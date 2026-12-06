@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.tara.speech-transcriber</string>
+	<key>CFBundleExecutable</key>
+	<string>transcribe</string>
+	<key>CFBundleName</key>
+	<string>Tara Speech Transcriber</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>2</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Tara uses macOS Speech Recognition to transcribe your microphone recordings so it can answer you.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Tara records your voice so it can transcribe your question and reply.</string>
+</dict>
+</plist>

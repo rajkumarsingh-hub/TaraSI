@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.build/
+build/
+dist/
+*.spec
+*.wav
+*.caf
+.DS_Store
+config.json
+/generated-items/
+/.coverage
+/--help
+/-p
+/machdep.cpu.brand_string

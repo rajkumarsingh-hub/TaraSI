@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026-11-30",
+  "adapters": [
+    {
+      "id": "ollama-local-text",
+      "runtime": "Ollama",
+      "adapter_type": "ollama_pull",
+      "capabilities": ["text_generation", "video_quality_review"],
+      "isolation": "User-installed Ollama runtime and local model store"
+    },
+    {
+      "id": "ltx-mlx",
+      "runtime": "Tara isolated MLX runtime",
+      "adapter_type": "huggingface_snapshot",
+      "capabilities": ["video_generation", "image_to_video", "video_section_update"],
+      "isolation": "Dedicated Python virtual environment under ~/.tara/runtime"
+    },
+    {
+      "id": "hf-bucket-mlx",
+      "runtime": "Hugging Face bucket sync + Tara MLX runtime",
+      "adapter_type": "huggingface_bucket_sync",
+      "capabilities": ["video_generation", "image_to_video", "video_section_update"],
+      "isolation": "Model weights are stored outside the app bundle under ~/.tara/models"
+    }
+  ],
+  "text_models": [
+    {
+      "id": "qwen3.5:4b",
+      "name": "qwen3.5:4b",
+      "adapter_id": "ollama-local-text",
+      "size_gb": 4,
+      "memory_gb": 8,
+      "recommended": true,
+      "license": "Apache-2.0",
+      "description": "Compact local model for chat, writing, and Tara planning.",
+      "license_url": "https://ollama.com/library/qwen3.5"
+    },
+    {
+      "id": "qwen3.5:9b",
+      "name": "qwen3.5:9b",
+      "adapter_id": "ollama-local-text",
+      "size_gb": 7,
+      "memory_gb": 16,
+      "recommended": false,
+      "license": "Apache-2.0",
+      "description": "Balanced local model for chat, writing, and reasoning.",
+      "license_url": "https://ollama.com/library/qwen3.5"
+    },
+    {
+      "id": "qwen4:35b-a3b",
+      "name": "qwen4:35b-a3b",
+      "adapter_id": "ollama-local-text",
+      "size_gb": 37,
+      "memory_gb": 48,
+      "recommended": false,
+      "license": "Apache-2.0",
+      "description": "Ollama's standard Q4 build. Its estimated 48 GB memory requirement exceeds this 24 GB machine; choose a low-memory GGUF variant below instead.",
+      "source_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B",
+      "license_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-iq4-xs",
+      "name": "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS",
+      "display_name": "Qwen4 35B-A3B · 4-bit low-memory GGUF",
+      "adapter_id": "ollama-local-text",
+      "size_gb": 32,
+      "memory_gb": 24,
+      "recommended": true,
+      "warning": "Tight memory fit. This quant is recommended for 24 GB devices by Unsloth, which keeps the large engram table on SSD. Keep Tara's context window short and close other memory-heavy apps; Ollama may use more memory than this estimate.",
+      "recommended_context_window": 8192,
+      "license": "Apache-2.0",
+      "description": "Unsloth's 4-bit quant is designed for 24 GB systems. The download is about 32 GB because its engram table stays on disk; actual memory use depends on context and runtime.",
+      "source_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+      "license_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-iq3-xxs",
+      "name": "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS",
+      "display_name": "Qwen4 35B-A3B · 3-bit low-memory GGUF",
+      "adapter_id": "ollama-local-text",
+      "size_gb": 29,
+      "memory_gb": 18,
+      "recommended": false,
+      "warning": "Reduced-precision quant. Use a short context for best memory headroom; answer quality may be lower than the 4-bit variant.",
+      "recommended_context_window": 8192,
+      "license": "Apache-2.0",
+      "description": "A smaller 3-bit quant for machines with less memory. It trades some model precision for lower runtime memory use.",
+      "source_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+      "license_url": "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+    }
+  ],
+  "models": [
+    {
+      "id": "ltx23_mlx_q4",
+      "name": "LTX-2.3 MLX Q4",
+      "repo": "dgrauet/ltx-2.3-mlx-q4",
+      "revision": "f306259444116d71927188af2fbbf7fdc1a8089a",
+      "adapter_id": "ltx-mlx",
+      "installer": "huggingface_snapshot",
+      "size_gb": 12,
+      "minimum_memory_gb": 16,
+      "recommended_memory_gb": 16,
+      "minimum_disk_extra_gb": 5,
+      "license": "LTX-2 Community License",
+      "license_url": "https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2",
+      "license_ack_key": "ltx_terms_acknowledged",
+      "path_key": "ltx_model_path",
+      "default_path": "~/.tara/models/ltx-2.3-mlx-q4",
+      "requirements": {
+        "platform": "macOS",
+        "architecture": "arm64",
+        "ffmpeg": true
+      }
+    },
+    {
+      "id": "ltx25_mlx_q8",
+      "name": "LTX-2.5 MLX int8",
+      "bucket_id": "RajKumarSingh2002/ltx-2.5-mlx-q8-bucket",
+      "source_url": "https://huggingface.co/buckets/RajKumarSingh2002/ltx-2.5-mlx-q8-bucket",
+      "adapter_id": "hf-bucket-mlx",
+      "installer": "huggingface_bucket_sync",
+      "size_gb": 75,
+      "minimum_memory_gb": 16,
+      "recommended_memory_gb": 32,
+      "minimum_disk_extra_gb": 5,
+      "license": "LTX-2.x Community License",
+      "license_url": "https://github.com/Lightricks/LTX-2/blob/main/LICENSE-2_x",
+      "license_ack_key": "ltx25_terms_acknowledged",
+      "path_key": "ltx25_model_path",
+      "default_path": "~/.tara/models/ltx-2.5-mlx-q8",
+      "requirements": {
+        "platform": "macOS",
+        "architecture": "arm64",
+        "ffmpeg": true,
+        "low_memory_mode": true
+      }
+    }
+  ]
+}

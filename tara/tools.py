@@ -1,0 +1,1467 @@
+"""Actions Tara can take on this Mac, inside the folder policy."""
+
+from __future__ import annotations
+
+import subprocess
+import html
+import ipaddress
+import socket
+import base64
+import array
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import ssl
+import certifi
+import tempfile
+import uuid
+import urllib.error
+import urllib.request
+from datetime import datetime
+from hashlib import sha256
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import parse_qs, quote_plus, urlencode, urljoin, urlparse
+from urllib.request import Request, build_opener, HTTPHandler, HTTPSHandler, HTTPRedirectHandler
+
+from tara.config import DATA_DIR, Settings
+from tara.artifacts import ARTIFACT_DIR, discard_chat_artifacts, stage_artifact
+from tara.memory import ConversationTitleConflict, Memory
+from tara.mcp import MCPClient
+from tara.policy import FolderPolicy, is_destructive
+from tara.voice import ffmpeg_executable, say_executable
+from tara.video import DEFAULT_GEMMA_MODEL, DEFAULT_LTX_MODEL, DEFAULT_LTX25_MODEL, DEFAULT_LTX_CLI, selected_video_model
+
+MAX_READ = 80_000
+MAX_OUTPUT = 12_000
+
+
+def web_search_request(query: str) -> tuple[str, str, str]:
+    """Return the sanitized query, provider name, and exact public search URL."""
+    query = " ".join(str(query).split())[:240]
+    is_bollywood_release_search = (
+        re.search(r"\bbollywood\b", query, re.I)
+        and re.search(r"\bmovies?\b", query, re.I)
+        and re.search(r"\b(latest|recent|new|top|last|20\d{2})\b", query, re.I)
+    )
+    if is_bollywood_release_search:
+        year = str(datetime.now().year)
+        query = f'latest Hindi Bollywood movies released in India {year} theatrical release dates -Hollywood'
+        url = "https://news.google.com/rss/search?" + urlencode({
+            "q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en",
+        })
+        return query, "Google News RSS", url
+    url = "https://www.bing.com/search?format=rss&q=" + quote_plus(query)
+    return query, "Bing RSS", url
+
+
+def redact_trace_text(value: str, limit: int = 280) -> str:
+    """Produce a short UI-safe excerpt without credentials or opaque payloads."""
+    text = str(value or "")
+    text = re.sub(r"(?i)\b(?:bearer\s+)[A-Za-z0-9._~+/=-]+", "[redacted]", text)
+    text = re.sub(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", "[redacted]", text)
+    text = re.sub(r"(?is)-----BEGIN (?:PGP|RSA|EC|OPENSSH) [^-]+-----.*?-----END (?:PGP|RSA|EC|OPENSSH) [^-]+-----", "[encrypted block omitted]", text)
+    text = re.sub(r"(?is)<(?:encrypted|ciphertext|encoded)[^>]*>.*?</(?:encrypted|ciphertext|encoded)>", "[encrypted value omitted]", text)
+    text = re.sub(
+        r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|passwd|authorization|cookie|session|signature|client[_-]?secret|ciphertext|encrypted[_-]?data|payload)\b\s*[:=]\s*([^\s,;&]+)",
+        r"\1=[redacted]", text,
+    )
+    text = re.sub(r"(?i)data:[^\s,;]+;base64,[A-Za-z0-9+/=]+", "[encoded data omitted]", text)
+    text = re.sub(r"https?://[^\s)\]>]+", "[source link omitted]", text)
+    text = re.sub(r"\b[A-Za-z0-9_-]{48,}={0,2}\b", "[encoded value omitted]", text)
+    text = re.sub(r"\b[0-9a-fA-F]{40,}\b", "[encoded value omitted]", text)
+    text = " ".join(text.split())
+    return text[:limit].rstrip()
+
+
+def display_public_url(value: str) -> str:
+    """Show a public host/path while omitting query data and opaque path tokens."""
+    try:
+        parsed = urlparse(str(value or ""))
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return "public URL"
+        segments = []
+        for segment in parsed.path.split("/"):
+            if not segment:
+                continue
+            opaque = len(segment) >= 28 and bool(re.fullmatch(r"[A-Za-z0-9_%=-]+", segment))
+            segments.append("[redacted]" if opaque else redact_trace_text(segment, 80))
+        suffix = "/" + "/".join(segments) if segments else ""
+        return f"{parsed.hostname}{suffix}"
+    except ValueError:
+        return "public URL"
+
+
+def web_trace_summary(tool: str, arguments: dict, result: str) -> str:
+    """Return a concise, redacted description suitable for the progress bubble."""
+    saved = arguments.get("trace_summary")
+    if saved:
+        return redact_trace_text(str(saved), 600)
+    result = str(result or "")
+    if tool == "web_search":
+        body = result.split("\n\n", 1)[1] if "\n\n" in result else result
+        blocks = [block for block in body.split("\n\n") if block.strip()]
+        titles = []
+        for block in blocks:
+            lines = block.splitlines()
+            if lines:
+                title = redact_trace_text(lines[0], 100)
+                if title and title not in {"No results found.", "No safe public result URL; search snippet follows."}:
+                    titles.append(title)
+        count_match = re.search(r"Parsed (\d+) RSS search results", result)
+        count = int(count_match.group(1)) if count_match else len(titles)
+        return f"Parsed {count} results. " + ("Titles: " + "; ".join(titles[:4]) if titles else "No readable result titles.")
+    output = result.split("Output:", 1)[-1].strip()
+    url = arguments.get("request_url") or arguments.get("url") or ""
+    label = display_public_url(str(url))
+    preview = redact_trace_text(output, 240)
+    if not preview:
+        return f"Read {label}; no readable page text was returned."
+    return f"Read {label}; page text: {preview}"
+
+
+def clean_web_output(value: str) -> str:
+    """Sanitize saved web-backed replies for display in the chat transcript."""
+    text = re.sub(r"\[([^\]]+)\]\(https?://[^\s)]+(?:\s+['\"][^)]*['\"])?\)", r"\1", str(value or ""))
+    text = re.sub(r"https?://[^\s)\]>]+", "", text)
+    text = re.sub(r"(?im)^\s*(?:sources?|references?|citations?)\s*:\s*.*(?:\n(?:\s*[-*].*)?)*", "", text)
+    return redact_trace_text(text, 12_000).strip()
+
+
+class Toolbox:
+    def __init__(self, settings: Settings, policy: FolderPolicy, memory: Memory, confirm):
+        self.settings = settings
+        self.policy = policy
+        self.memory = memory
+        self.confirm = confirm
+        self.mcp = MCPClient(settings.data.get("mcp_servers") or [], confirm)
+        self.conversation_id = ""
+        self.deleted_current_conversation = False
+        self.merged_current_into: str | None = None
+
+    def available_tool_schemas(self) -> list[dict]:
+        schemas = list(TOOL_SCHEMAS)
+        if self.memory.skill_enabled("mcp_tools"):
+            schemas.extend(self.mcp.tool_schemas())
+        return schemas
+
+    def configured_output_path(self, file_type: str, filename: str) -> Path | None:
+        safe_name = Path(filename).name.strip() or "output"
+        path = self.settings.output_path(file_type, safe_name)
+        if path is None or not self.policy.can_write(path):
+            return None
+        stem, suffix = path.stem, path.suffix
+        number = 2
+        while path.exists():
+            path = path.with_name(f"{stem}-{number}{suffix}")
+            number += 1
+        return path
+
+    def dispatch(self, name: str, arguments: dict) -> str:
+        required_skill = {
+            "web_search": "internet_read",
+            "web_fetch": "internet_read",
+            "install_web_skill": "internet_read",
+            "create_image": "image_generate",
+            "create_audio_file": "audio_create",
+            "create_lipsync_video": "video_lipsync",
+        }.get(name)
+        if required_skill and not self.memory.skill_enabled(required_skill):
+            label = required_skill.replace("_", " ")
+            if not self._confirm(
+                f"This action needs the {label} skill. Enable it so Tara can continue?",
+                f"skill.enable.{required_skill}", f"Enable {label} skill",
+            ):
+                return f"Cancelled. The {label} skill remains disabled."
+            try:
+                self.memory.set_skill_enabled(required_skill, True)
+            except ValueError:
+                return f"The {label} skill is unavailable in Tara's library. Add it in Settings before using it."
+        if name.startswith("mcp_"):
+            if not self.memory.skill_enabled("mcp_tools"):
+                return "Connected tools are disabled. Ask to enable connected tools, then try again."
+            return self.mcp.call(name, arguments or {})
+        handler = HANDLERS.get(name)
+        if handler is None:
+            return f"Unknown action: {name}"
+        try:
+            return handler(self, arguments or {})
+        except Exception as exc:  # surface tool failures to the model, don't crash the loop
+            return f"Action failed: {exc}"
+
+    def list_access(self, _arguments: dict) -> str:
+        return self.policy.describe()
+
+    def enable_connected_tools(self, _arguments: dict) -> str:
+        if self.memory.skill_enabled("mcp_tools"):
+            return "Connected tools are already enabled. Ask again to use the requested connected tool."
+        if not self._confirm(
+            "This request needs connected tools. Enable them so Tara can discover and use the configured services?",
+            "skill.enable.mcp_tools", "Enable connected tools",
+        ):
+            return "Cancelled. Connected tools remain disabled."
+        try:
+            self.memory.set_skill_enabled("mcp_tools", True)
+        except ValueError:
+            return "Connected tools are unavailable in Tara's skill library. Enable them in Settings first."
+        return "Connected tools enabled. Ask again and Tara can now discover the configured services."
+
+    def set_folder(self, arguments: dict) -> str:
+        path = arguments.get("path") or ""
+        access = arguments.get("access") or ""
+        if not path:
+            return "A folder path is required."
+        try:
+            saved = self.settings.set_folder(path, access)
+        except ValueError as exc:
+            return str(exc)
+        self.policy = FolderPolicy(self.settings.folders)
+        return f"Set {saved} to {access}."
+
+    def list_directory(self, arguments: dict) -> str:
+        path = self._existing(_need(arguments, "path"))
+        if isinstance(path, str):
+            return path
+        if not self.policy.can_read(path):
+            return self._denied(path)
+        if not path.is_dir():
+            return f"{path} is not a directory."
+        names = []
+        for entry in sorted(path.iterdir(), key=lambda item: item.name.lower()):
+            if entry.name in {".git", "node_modules"}:
+                continue
+            suffix = "/" if entry.is_dir() else ""
+            names.append(entry.name + suffix)
+        if not names:
+            return f"{path} is empty."
+        return "\n".join(names[:200])
+
+    def read_file(self, arguments: dict) -> str:
+        path = self._existing(_need(arguments, "path"))
+        if isinstance(path, str):
+            return path
+        if not self.policy.can_read(path):
+            return self._denied(path)
+        if not path.is_file():
+            return f"{path} is not a file."
+        text = path.read_text(errors="replace")
+        if len(text) > MAX_READ:
+            return text[:MAX_READ] + "\n...[truncated]"
+        return text or f"{path} is empty."
+
+    def write_file(self, arguments: dict) -> str:
+        raw = arguments.get("path")
+        if not isinstance(raw, str) or not raw.strip():
+            path = self.configured_output_path("text", f"text-{datetime.now():%Y%m%d-%H%M%S}.txt")
+            if path is None:
+                return "Set a Text save location inside an allowed read-write folder in Settings."
+        else:
+            path = Path(raw).expanduser()
+        content = arguments.get("content")
+        if content is None:
+            return "Missing content."
+        if not self.policy.can_write(path):
+            return self._denied(path, write=True)
+        if path.exists() and path.is_dir():
+            return f"{path} is a directory."
+        if path.exists() and self.settings.confirm_destructive:
+            scope = _approval_id("file.replace", str(path.resolve()))
+            if not self._confirm(f"{path} already exists. Replace it?", scope, f"Replace {path}"):
+                return "Left the existing file alone."
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        return f"Wrote {path}."
+
+    def create_file(self, arguments: dict) -> str:
+        """Create a new text/data artifact privately for inline preview and download."""
+        filename = Path(str(arguments.get("filename") or "generated.txt")).name
+        content = arguments.get("content")
+        if not isinstance(content, str):
+            return "Missing content."
+        if len(content.encode("utf-8")) > 8_000_000:
+            return "Generated text files are limited to 8 MB."
+        suffix = Path(filename).suffix.lower()
+        supported = {".txt", ".md", ".csv", ".tsv", ".json", ".html", ".htm", ".xml", ".yaml", ".yml"}
+        if suffix not in supported:
+            return "This local text-file generator supports TXT, Markdown, CSV, TSV, JSON, HTML, XML, and YAML files."
+        destination = str(arguments.get("path") or "").strip()
+        if destination:
+            requested = Path(destination).expanduser()
+            filename = requested.name if requested.suffix else filename
+            destination = str(requested)
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        working = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}{suffix}"
+        try:
+            working.write_text(content, encoding="utf-8")
+            token = stage_artifact(working, filename, "file", destination)
+            return f"TARA_ARTIFACT:{token}"
+        finally:
+            working.unlink(missing_ok=True)
+
+    def make_directory(self, arguments: dict) -> str:
+        raw = _need(arguments, "path")
+        if raw.startswith("Missing "):
+            return raw
+        path = Path(raw).expanduser()
+        if not self.policy.can_write(path):
+            return self._denied(path, write=True)
+        path.mkdir(parents=True, exist_ok=True)
+        return f"Ready {path}."
+
+    def search(self, arguments: dict) -> str:
+        raw = _need(arguments, "path")
+        query = _need(arguments, "query")
+        if raw.startswith("Missing ") or query.startswith("Missing "):
+            return raw if raw.startswith("Missing ") else query
+        path = self._existing(raw)
+        if isinstance(path, str):
+            return path
+        if not self.policy.can_read(path):
+            return self._denied(path)
+        if not _rg_available():
+            return _search_python(path, query)
+        result = subprocess.run(
+            ["rg", "-n", "--max-count", "40", "-g", "!.git", "-g", "!node_modules", query, str(path)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 1:
+            return "No matches."
+        if result.returncode not in {0, 1}:
+            return result.stderr.strip() or "Search failed."
+        return _clip(result.stdout.strip() or "No matches.")
+
+    def run_command(self, arguments: dict) -> str:
+        command = _need(arguments, "command")
+        if command.startswith("Missing "):
+            return command
+        cwd_raw = arguments.get("cwd") or ""
+        cwd = Path(cwd_raw).expanduser() if cwd_raw else None
+        if cwd is None:
+            return "A working directory inside an allowed folder is required."
+        problem = self.policy.check_command(command, cwd)
+        if problem:
+            return problem
+        if self.settings.confirm_destructive and is_destructive(command):
+            scope = _approval_id("shell.destructive", command)
+            if not self._confirm(f"Run this? {command}", scope, f"Run destructive command: {command}"):
+                return "Cancelled."
+        result = subprocess.run(
+            command,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        output = (result.stdout or "") + (result.stderr or "")
+        output = _clip(output.strip())
+        status = f"exit {result.returncode}"
+        return f"{status}\n{output}".strip()
+
+    def create_project(self, arguments: dict) -> str:
+        parent_raw = _need(arguments, "parent")
+        name = _need(arguments, "name")
+        if parent_raw.startswith("Missing ") or name.startswith("Missing "):
+            return parent_raw if parent_raw.startswith("Missing ") else name
+        if "/" in name or name in {".", ".."} or name.startswith("."):
+            return "Use a plain project name, without slashes."
+        parent = Path(parent_raw).expanduser()
+        if not parent.is_dir():
+            return f"{parent} is not a directory."
+        if not self.policy.can_write(parent):
+            return self._denied(parent, write=True)
+        dest = parent / name
+        if dest.exists():
+            return f"{dest} already exists."
+        dest.mkdir()
+        blurb = (arguments.get("description") or f"# {name}\n").strip() + "\n"
+        if not blurb.startswith("#"):
+            blurb = f"# {name}\n\n{blurb}"
+        (dest / "README.md").write_text(blurb if blurb.endswith("\n") else blurb + "\n")
+        subprocess.run(["git", "init"], cwd=dest, capture_output=True, text=True)
+        return f"Created {dest}."
+
+    def remember(self, arguments: dict) -> str:
+        fact = _need(arguments, "fact")
+        if fact.startswith("Missing "):
+            return fact
+        row_id = self.memory.remember(fact)
+        return f"Remembered ({row_id})."
+
+    def recall(self, arguments: dict) -> str:
+        query = _need(arguments, "query")
+        if query.startswith("Missing "):
+            return query
+        facts = self.memory.teachings()
+        episodes = self.memory.similar_episodes(query)
+        lines = []
+        if facts:
+            lines.append("Taught:")
+            lines.extend(f"- {fact}" for fact in facts)
+        if episodes:
+            lines.append("Past moments:")
+            for episode in episodes:
+                lines.append(f"- They said: {episode['user_text']}")
+                lines.append(f"  You did: {episode['actions']}")
+                lines.append(f"  Result: {episode['outcome']}")
+        return "\n".join(lines) if lines else "Nothing stored yet."
+
+    def manage_conversation(self, arguments: dict) -> str:
+        operation = str(arguments.get("operation", "")).strip().lower()
+        if operation not in {"list", "rename", "delete", "merge"}:
+            return "Choose whether to list, rename, delete, or merge conversations."
+        conversations = self.memory.conversations(self.memory.user_id)
+        if operation == "list":
+            if not conversations:
+                return "There are no saved conversations."
+            return "Saved conversations:\n" + "\n".join(
+                f"- {item['title']} (id {item['id'][-8:]})" for item in conversations
+            )
+
+        current_markers = {"", "current", "this", "this conversation", "current conversation", "this chat", "current chat"}
+        def resolve(target_value: str, *, default_current: bool = True) -> list[dict]:
+            target_value = " ".join(target_value.split()).strip()
+            if (not target_value and default_current) or target_value.lower() in current_markers:
+                return [item for item in conversations if item["id"] == self.conversation_id]
+            normalized = re.sub(r"^(the|my)\s+", "", target_value, flags=re.IGNORECASE)
+            normalized = re.sub(r"\s+(conversation|chat)$", "", normalized, flags=re.IGNORECASE).strip()
+            return [
+                item for item in conversations
+                if item["title"].casefold() == normalized.casefold() or item["id"] == target_value
+            ]
+        target = " ".join(str(arguments.get("target", "current")).split()).strip()
+        if operation == "merge":
+            source_value = str(arguments.get("source", "current"))
+            sources = resolve(source_value)
+            targets = resolve(target, default_current=False)
+            if len(sources) != 1 or len(targets) != 1:
+                return "I couldn't identify both conversations to merge. Use the exact titles, or ask me to list saved conversations."
+            source, destination = sources[0], targets[0]
+            if not self.memory.merge_conversations(source["id"], destination["id"], self.memory.user_id):
+                return "I couldn't merge those saved conversations."
+            if source["id"] == self.conversation_id:
+                self.merged_current_into = destination["id"]
+            return f"Merged “{source['title']}” into “{destination['title']}”."
+        matches = resolve(target)
+        if not matches:
+            if target.lower() in current_markers:
+                return "The current chat has not been saved yet, so there is nothing to change."
+            return f"I couldn't find a saved conversation named “{target}”. Use the exact title or ask me to list saved conversations."
+        if len(matches) > 1:
+            return "That title matches more than one saved conversation. Ask me to list conversations and choose the matching ID."
+        selected = matches[0]
+        if operation == "rename":
+            title = str(arguments.get("title", ""))
+            try:
+                if not self.memory.rename_conversation(selected["id"], title, self.memory.user_id):
+                    return "I couldn't rename that saved conversation."
+            except ConversationTitleConflict as conflict:
+                return f"A conversation named “{conflict.title}” already exists. Ask whether to merge these conversations or choose a different title."
+            return f"Renamed the conversation to “{' '.join(title.split())[:80]}”."
+        outcomes = [episode["outcome"] for episode in self.memory.conversation_history(selected["id"])]
+        if not self.memory.delete_conversation(selected["id"], self.memory.user_id):
+            return "I couldn't delete that saved conversation."
+        removed = discard_chat_artifacts(outcomes)
+        if selected["id"] == self.conversation_id:
+            self.deleted_current_conversation = True
+        extra = f" Removed {removed} generated file{'s' if removed != 1 else ''} from temporary storage." if removed else ""
+        return f"Deleted the conversation “{selected['title']}”.{extra}"
+
+    def web_search(self, arguments: dict) -> str:
+        query, provider, url = web_search_request(_need(arguments, "query"))
+        arguments["query"] = query
+        arguments["provider"] = provider
+        arguments["request_url"] = url
+        if not query or query.startswith("Missing "):
+            return query or "A public search query is required."
+        scope = _approval_id("internet.search", query)
+        shown_query = redact_trace_text(query, 240)
+        shown_url = display_public_url(url)
+        if not self._confirm(
+            f"Send this public search query to {provider} over HTTPS? The provider receives the query and your network address; no chat, memory, or files are attached. Sensitive or encoded values and URL query parameters are hidden in this preview.\n\nQuery: {shown_query}\nURL: {shown_url}",
+            scope,
+            f"HTTPS search query: {query}",
+        ):
+            return "Search cancelled."
+        try:
+            accessed_urls: list[str] = []
+            body = _read_public_url(url, 1_000_000, accessed_urls=accessed_urls)
+        except Exception as exc:
+            return f"Search failed: {exc}"
+        arguments["accessed_urls"] = list(dict.fromkeys(accessed_urls))
+        parser = _SearchResults()
+        parser.feed(body.decode("utf-8", errors="replace"))
+        results = [(_decode_bing_link(link), title, snippet) for title, link, snippet in parser.results][:6]
+        titles = [redact_trace_text(title, 100) for _link, title, _snippet in results if title]
+        accessed_labels = list(dict.fromkeys(display_public_url(item) for item in arguments["accessed_urls"]))
+        arguments["trace_summary"] = (
+            f"Parsed {len(results)} results. "
+            + ("Titles: " + "; ".join(titles[:4]) + ". " if titles else "No readable result titles. ")
+            + "URL accessed: " + (", ".join(accessed_labels[:3]) or display_public_url(url))
+        )
+        content = "\n\n".join(
+            f"{title}\n{link or 'No safe public result URL; search snippet follows.'}\n{snippet}"
+            for link, title, snippet in results
+        ) or "No results found."
+        return (
+            f"Provider: {provider}\nRequested URL: {url}\n"
+            f"URLs accessed: {', '.join(arguments['accessed_urls']) or url}\n"
+            f"Processing: Parsed {len(results)} RSS search results and extracted each title, link, and snippet.\n\n{content}"
+        )
+
+    def web_fetch(self, arguments: dict) -> str:
+        url = _need(arguments, "url").strip()
+        if url.startswith("Missing "):
+            return url
+        if urlparse(url).scheme not in {"http", "https"}:
+            return "Give me a public http:// or https:// URL and I can try it."
+        arguments["provider"] = urlparse(url).hostname or "public website"
+        arguments["request_url"] = url
+        scope = _approval_id("internet.fetch", url)
+        if not self._confirm(f"Fetch this public URL with read-only GET requests? If the page is client-rendered, Tara may also read up to three same-site JavaScript bundles. HTTPS uses verified TLS. The site receives the requested URLs and your network address; no chat, memory, or files are attached. Sensitive or encoded values and URL query parameters are hidden in this preview.\n\n{display_public_url(url)}", scope, f"Read public URL: {display_public_url(url)}"):
+            return "Fetch cancelled."
+        try:
+            accessed_urls: list[str] = []
+            body = _read_public_url(url, 1_000_000, accessed_urls=accessed_urls)
+        except Exception as exc:
+            return f"Fetch failed: {exc}"
+        parser = _ReadableText()
+        parser.feed(body.decode("utf-8", errors="replace"))
+        content = " ".join(" ".join(parser.parts).split())
+        # Many portfolio and dashboard sites are client-rendered: the initial
+        # document has an empty root and the actual page copy lives in its JS bundle.
+        if len(content) < 4_000 and parser.script_urls:
+            page_origin = urlparse(url)
+            script_text = []
+            for script_ref in parser.script_urls[:3]:
+                script_url = urljoin(url, script_ref)
+                script = urlparse(script_url)
+                if (script.scheme not in {"http", "https"}
+                        or script.hostname != page_origin.hostname
+                        or script.port != page_origin.port
+                        or not script.path.lower().endswith((".js", ".mjs"))):
+                    continue
+                try:
+                    source = _read_public_url(script_url, 1_000_000, accessed_urls=accessed_urls).decode("utf-8", errors="replace")
+                except Exception:
+                    continue
+                script_text.extend(_extract_readable_js_strings(source))
+            if script_text:
+                content = (content + "\n\nPage content from its same-site JavaScript bundle: "
+                           + " ".join(script_text))
+        arguments["accessed_urls"] = list(dict.fromkeys(accessed_urls))
+        accessed_labels = list(dict.fromkeys(display_public_url(item) for item in arguments["accessed_urls"]))
+        preview = redact_trace_text(content, 240)
+        arguments["trace_summary"] = (
+            f"Read {display_public_url(url)}; extracted {len(content)} characters of page text. "
+            + (f"URLs accessed: {', '.join(accessed_labels[:3])}. " if accessed_labels else "")
+            + (f"Preview: {preview}" if preview else "No readable page text was found.")
+        )
+        processing = (
+            "Processing: Used read-only GET requests, extracted visible text, and fetched same-site JavaScript bundles only when needed for a client-rendered page.\n"
+            f"URLs accessed: {', '.join(arguments['accessed_urls'])}"
+        )
+        return f"Source: {url}\n{processing}\nOutput: {content[:12_000]}" if content else f"Source: {url}\n{processing}\nOutput: No readable page text found."
+
+    def list_apps(self, _arguments: dict) -> str:
+        script = (
+            'tell application "System Events" to get name of '
+            "(processes whose background only is false)"
+        )
+        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        if result.returncode != 0:
+            return (
+                "Couldn't list apps. Allow this terminal under "
+                "System Settings → Privacy & Security → Automation.\n"
+                + result.stderr.strip()
+            )
+        return result.stdout.strip() or "No visible apps."
+
+    def open_app(self, arguments: dict) -> str:
+        name = _need(arguments, "name")
+        if name.startswith("Missing "):
+            return name
+        result = subprocess.run(["open", "-a", name], capture_output=True, text=True)
+        if result.returncode != 0:
+            return result.stderr.strip() or f"Couldn't open {name}."
+        return f"Opened {name}."
+
+    def focus_app(self, arguments: dict) -> str:
+        name = _need(arguments, "name")
+        if name.startswith("Missing "):
+            return name
+        script = f'tell application "{_applescript_string(name)}" to activate'
+        return _osascript(script, f"Brought {name} to the front.")
+
+    def type_into_app(self, arguments: dict) -> str:
+        name = _need(arguments, "name")
+        text = arguments.get("text")
+        if name.startswith("Missing "):
+            return name
+        if text is None:
+            return "Missing text."
+        submit = bool(arguments.get("submit"))
+        lines = [
+            f'tell application "{_applescript_string(name)}" to activate',
+            "delay 0.4",
+            'tell application "System Events"',
+        ]
+        parts = text.split("\n")
+        for index, part in enumerate(parts):
+            lines.append(f'  keystroke "{_applescript_string(part)}"')
+            if index < len(parts) - 1 or submit:
+                lines.append("  key code 36")
+        lines.append("end tell")
+        return _osascript(
+            "\n".join(lines),
+            f"Typed into {name}. If nothing appeared, allow this terminal under Accessibility.",
+        )
+
+    def run_applescript(self, arguments: dict) -> str:
+        script = _need(arguments, "script")
+        if script.startswith("Missing "):
+            return script
+        if re_delete(script) and self.settings.confirm_destructive:
+            scope = _approval_id("applescript.destructive", script)
+            if not self._confirm("This AppleScript looks destructive. Run it?", scope, "Run destructive AppleScript"):
+                return "Cancelled."
+        return _osascript(script, "AppleScript finished.")
+
+    def install_web_skill(self, arguments: dict) -> str:
+        url = _need(arguments, "url").strip()
+        name = _need(arguments, "name").strip()
+        if url.startswith("Missing ") or name.startswith("Missing "):
+            return url if url.startswith("Missing ") else name
+        if urlparse(url).scheme not in {"http", "https"}:
+            return "Skill downloads require a public http:// or https:// URL."
+        scope = _approval_id("skill.download", url)
+        if not self._confirm(f"Download this public skill over {'HTTPS with verified TLS' if urlparse(url).scheme == 'https' else 'HTTP'}? It will be saved as disabled text for you to review. No code will be run.\n\n{url}", scope, f"Download skill from {url}"):
+            return "Skill download cancelled."
+        try:
+            body = _read_public_url(url, 32_000)
+        except Exception as exc:
+            return f"Skill download failed: {exc}"
+        if b"\0" in body:
+            return "That file is binary; Tara only installs plain-text skill instructions."
+        content = body.decode("utf-8", errors="replace")
+        if "<html" in content[:1000].lower():
+            parser = _ReadableText(); parser.feed(content); content = "\n".join(parser.parts)
+        if not content.strip():
+            return "That page did not contain readable skill instructions."
+        skill_id = self.memory.add_skill(name, content, url)
+        return f"Added '{name}' to the skill library as disabled text. Review and enable it in Settings. (ID: {skill_id})"
+
+    def create_audio_file(self, arguments: dict) -> str:
+        raw = arguments.get("path")
+        text = _need(arguments, "text")
+        if text.startswith("Missing "):
+            return text
+        filename = Path(raw).name if isinstance(raw, str) and raw.strip() else f"audio-{datetime.now():%Y%m%d-%H%M%S}.aiff"
+        if Path(filename).suffix.lower() not in {".aiff", ".aif", ".caf"}:
+            return "Choose an .aiff, .aif, or .caf output path."
+        if len(text) > 6000:
+            return "Audio scripts are limited to 6,000 characters."
+        say = say_executable()
+        if not say:
+            return "Audio generation needs macOS's local speech engine."
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        working = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}{Path(filename).suffix.lower()}"
+        try:
+            result = subprocess.run(
+                [say, "-v", self.settings.voice_name, "-r", str(self.settings.voice_rate), "-o", str(working), text],
+                capture_output=True, text=True, timeout=120,
+            )
+            if result.returncode != 0 or not working.is_file():
+                return result.stderr.strip() or "Audio generation failed."
+            token = stage_artifact(working, filename, "audio", str(raw or ""))
+            return f"TARA_ARTIFACT:{token}"
+        finally:
+            working.unlink(missing_ok=True)
+
+    def create_image(self, arguments: dict) -> str:
+        prompt = _need(arguments, "prompt")
+        if prompt.startswith("Missing "):
+            return prompt
+        if len(prompt) > 4000:
+            return "Image prompts are limited to 4,000 characters."
+        reference_images = arguments.get("reference_images") or []
+        if not isinstance(reference_images, list) or any(not isinstance(item, str) for item in reference_images):
+            return "The reference image input is invalid."
+        model = selected_video_model(self.settings.data)
+        explicit_style = bool(re.search(r"\b(cartoon|animated|anime|manga|illustrat(?:ion|ed)|painting|painted|drawing|sketch|watercolor|oil painting|pixel art|3d render|claymation|comic|vector)\b", prompt, re.I))
+        scene = prompt.strip()
+        configured_characters = self.settings.data.get("video_characters", [])
+        if isinstance(configured_characters, list):
+            referenced = [item for item in configured_characters if isinstance(item, dict) and item.get("name") and re.search(rf"(?<!\w){re.escape(str(item['name']))}(?!\w)", scene, re.I)]
+            for character in referenced:
+                scene += f"\n\nPreserve this saved character exactly: {character['name']}. Visual identity: {str(character.get('description', '')).strip()}."
+                if character.get("image_guidance"):
+                    scene += f" Image-generation guidance: {str(character['image_guidance']).strip()}."
+        if not explicit_style:
+            scene = "Photorealistic real-world image. Natural photographic detail, physically plausible materials and lighting, realistic proportions. " + scene
+        else:
+            scene = "Create the requested image in the explicitly requested visual style. " + scene
+        scene += " Compose a single still scene with the requested subject clearly recognizable. No captions, labels, borders, or watermarks unless requested."
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        preview_image = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}.png"
+        source_video = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}.mp4"
+        reference_image_path = None
+        try:
+            if model.get("id") in {"ltx23_mlx_q4", "ltx25_mlx_q8"} and model.get("generation_enabled"):
+                cli = Path(str(model.get("runtime_path") or self.settings.data.get("ltx_runtime_path") or DEFAULT_LTX_CLI)).expanduser()
+                default_weights = DEFAULT_LTX_MODEL if model.get("id") == "ltx23_mlx_q4" else DEFAULT_LTX25_MODEL
+                configured_weights_key = "ltx_model_path" if model.get("id") == "ltx23_mlx_q4" else "ltx25_model_path"
+                weights = Path(str(model.get("model_path") or self.settings.data.get(configured_weights_key) or default_weights)).expanduser()
+                ffmpeg = ffmpeg_executable()
+                if not ffmpeg:
+                    return "Image generation needs FFmpeg to extract a still frame from the local LTX model."
+                command = [str(cli), "generate", "--prompt", scene]
+                if reference_images:
+                    try:
+                        reference_bytes = base64.b64decode(reference_images[0], validate=True)
+                    except (ValueError, TypeError):
+                        return "The attached reference image could not be decoded."
+                    if reference_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                        reference_suffix = ".png"
+                    elif reference_bytes.startswith(b"\xff\xd8\xff"):
+                        reference_suffix = ".jpg"
+                    else:
+                        return "The attached image must be PNG or JPEG to use as an LTX reference."
+                    reference_image_path = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}{reference_suffix}"
+                    reference_image_path.write_bytes(reference_bytes)
+                    command.extend(["--image", str(reference_image_path)])
+                command.extend(["--model", str(weights)])
+                if model.get("id") == "ltx23_mlx_q4":
+                    gemma = Path(str(self.settings.data.get("ltx_text_encoder_path") or DEFAULT_GEMMA_MODEL)).expanduser()
+                    command.extend(["--gemma", str(gemma)])
+                command.extend(["--distilled", "--low-ram", "--no-audio", "--height", "512", "--width", "512",
+                                "--frames", "17", "--frame-rate", "24", "--output", str(source_video)])
+                rendered = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+                if rendered.returncode or not source_video.is_file() or source_video.stat().st_size == 0:
+                    detail = rendered.stderr.strip().splitlines()
+                    return detail[-1][:400] if detail else "LTX-2.5 did not create the image clip."
+                extract_args = [ffmpeg, "-nostdin", "-v", "error", "-i", str(source_video)]
+                if reference_images:
+                    extract_args.extend(["-vf", r"select=eq(n\,8)"])
+                extract_args.extend(["-frames:v", "1", "-update", "1", "-y", str(preview_image)])
+                extracted = subprocess.run(extract_args, capture_output=True, text=True, timeout=60)
+                if extracted.returncode or not preview_image.is_file():
+                    return extracted.stderr.strip()[-400:] or "LTX-2.5 created a clip, but Tara could not extract its first frame."
+            else:
+                endpoint = self.settings.image_generation_url
+                parsed = urlparse(endpoint)
+                if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.scheme not in {"http", "https"}:
+                    return "Set a local image-generation backend in Tara Settings. Remote endpoints are not supported."
+                negative = "text, watermark, border" if explicit_style else "cartoon, illustration, drawing, vector art, text, watermark, border"
+                payload = {"prompt": scene, "negative_prompt": negative, "steps": 28, "width": 768, "height": 768, "cfg_scale": 7, "batch_size": 1}
+                image_endpoint = "/sdapi/v1/txt2img"
+                if reference_images:
+                    payload.update({"init_images": reference_images[:1], "denoising_strength": 0.55})
+                    image_endpoint = "/sdapi/v1/img2img"
+                request = urllib.request.Request(endpoint + image_endpoint, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
+                with urllib.request.urlopen(request, timeout=900) as response:
+                    result = json.loads(response.read().decode("utf-8"))
+                images = result.get("images") or []
+                if not images:
+                    return "The local image-generation backend did not return an image."
+                encoded = str(images[0]).split(",", 1)[-1]
+                image_bytes = base64.b64decode(encoded, validate=True)
+                if not image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                    return "The local image-generation backend returned an unsupported image format."
+                preview_image.write_bytes(image_bytes)
+            output_path = str(arguments.get("path") or "").strip()
+            filename = Path(output_path).name if output_path else f"image-{datetime.now():%Y%m%d-%H%M%S}.png"
+            token = stage_artifact(preview_image, filename, "image", output_path)
+            return f"TARA_ARTIFACT:{token}"
+        except urllib.error.HTTPError as exc:
+            if reference_images and exc.code in {404, 405}:
+                return "The local image backend is running, but its image-to-image endpoint is unavailable. Enable img2img in that backend or enable a local LTX model with image conditioning."
+            return f"Image generation failed: {str(exc)[:400]}"
+        except urllib.error.URLError as exc:
+            if reference_images:
+                return ("The attached image reached Tara, but no local image-to-image generator is reachable. "
+                        "Start the configured local image backend or enable a local LTX model with image conditioning. "
+                        f"({str(exc.reason)[:180]})")
+            return f"Image generation failed: {str(exc)[:400]}"
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError) as exc:
+            return f"Image generation failed: {str(exc)[:400]}"
+        finally:
+            source_video.unlink(missing_ok=True)
+            preview_image.unlink(missing_ok=True)
+            if reference_image_path:
+                reference_image_path.unlink(missing_ok=True)
+
+    def create_lipsync_video(self, arguments: dict) -> str:
+        raw = arguments.get("path")
+        text = _need(arguments, "text")
+        if text.startswith("Missing "):
+            return text
+        filename = Path(raw).name if isinstance(raw, str) and raw.strip() else f"video-{datetime.now():%Y%m%d-%H%M%S}.mp4"
+        if Path(filename).suffix.lower() != ".mp4":
+            return "Choose an .mp4 output path."
+        if len(text) > 1800:
+            return "Video scripts are limited to 1,800 characters."
+        requested_duration = arguments.get("duration_seconds")
+        if requested_duration is not None:
+            if isinstance(requested_duration, bool) or not isinstance(requested_duration, int) or not 1 <= requested_duration <= 60:
+                return "Choose a whole-number video duration from 1 to 60 seconds."
+        say = say_executable()
+        ffmpeg = ffmpeg_executable()
+        if not say or not ffmpeg or not shutil.which("swift"):
+            return "Video creation needs the local macOS voice, Swift, and ffmpeg."
+        ARTIFACT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}.mp4"
+        if getattr(sys, "frozen", False):
+            scripts = Path(getattr(sys, "_MEIPASS", Path(__file__))).parent / "Resources" / "scripts"
+        else:
+            scripts = Path(__file__).resolve().parent.parent / "scripts"
+        renderer = scripts / "render_avatar_frames.swift"
+        with tempfile.TemporaryDirectory(prefix="tara-video-") as directory:
+            temp = Path(directory)
+            audio = temp / "speech.aiff"
+            levels_path = temp / "levels.json"
+            frames = temp / "frames"
+            frames.mkdir()
+            rate = self.settings.voice_rate
+            target_frames = requested_duration * 24 if requested_duration is not None else None
+            pcm = None
+            for attempt in range(4):
+                spoken = subprocess.run(
+                    [say, "-v", self.settings.voice_name, "-r", str(rate), "-o", str(audio), text],
+                    capture_output=True, text=True, timeout=90,
+                )
+                if spoken.returncode != 0 or not audio.exists():
+                    return spoken.stderr.strip() or "Could not synthesize the video audio."
+                pcm = subprocess.run(
+                    [ffmpeg, "-nostdin", "-v", "error", "-i", str(audio), "-f", "s16le", "-ac", "1", "-ar", "24000", "-"],
+                    capture_output=True, timeout=40,
+                )
+                if pcm.returncode != 0 or not pcm.stdout:
+                    return pcm.stderr.decode(errors="replace")[-1000:] or "Could not analyze the speech audio."
+                if requested_duration is None:
+                    break
+                speech_duration = len(pcm.stdout) / 2 / 24000
+                if speech_duration <= requested_duration:
+                    break
+                if attempt == 3 or rate >= 500:
+                    return f"This narration is too long for a {requested_duration}-second video. Shorten the text and try again."
+                rate = min(500, max(rate + 1, math.ceil(rate * speech_duration / requested_duration * 1.04)))
+            if pcm is None or pcm.returncode != 0 or not pcm.stdout:
+                return "Could not analyze the speech audio."
+            samples = array.array("h")
+            samples.frombytes(pcm.stdout[:len(pcm.stdout) - len(pcm.stdout) % 2])
+            if sys.byteorder != "little":
+                samples.byteswap()
+            per_frame = 1000
+            rms_values = []
+            for start in range(0, len(samples), per_frame):
+                chunk = samples[start:start + per_frame]
+                rms_values.append(math.sqrt(sum(value * value for value in chunk) / max(1, len(chunk))))
+            peak = max(rms_values, default=0) or 1
+            levels = [min(1.0, max(0.0, (value / peak - 0.07) / 0.65)) for value in rms_values]
+            if target_frames is not None:
+                levels = (levels + [0.0] * target_frames)[:target_frames]
+            levels_path.write_text(json.dumps(levels))
+            rendered = subprocess.run(
+                ["swift", str(renderer), str(levels_path), str(frames)],
+                capture_output=True, text=True, timeout=180,
+            )
+            if rendered.returncode != 0:
+                return rendered.stderr.strip()[-1200:] or "Could not render the avatar frames."
+            command = [ffmpeg, "-nostdin", "-v", "error", "-y", "-framerate", "24", "-i", str(frames / "frame-%06d.png"),
+                       "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
+            if requested_duration is not None:
+                command.extend(["-af", f"apad=whole_dur={requested_duration}", "-t", str(requested_duration)])
+            command.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(path)])
+            output = subprocess.run(command, capture_output=True, text=True, timeout=180)
+            if output.returncode != 0 or not path.exists():
+                return output.stderr.strip()[-1200:] or "Could not assemble the video."
+        duration_note = f" as a {requested_duration}-second MP4" if requested_duration is not None else " as an MP4"
+        token = stage_artifact(path, filename, "video", str(raw or ""))
+        path.unlink(missing_ok=True)
+        return f"TARA_ARTIFACT:{token}"
+
+    def _confirm(self, question: str, approval_key: str, label: str) -> bool:
+        try:
+            return bool(self.confirm(question, approval_key, label))
+        except TypeError:
+            return bool(self.confirm(question))
+
+    def _existing(self, raw: str) -> Path | str:
+        if raw.startswith("Missing "):
+            return raw
+        path = Path(raw).expanduser()
+        if not path.exists():
+            return f"{path} does not exist."
+        return path
+
+    def _denied(self, path: Path, write: bool = False) -> str:
+        kind = "write" if write else "read"
+        return (
+            f"No {kind} access to {path}. "
+            "Add it with set_folder, or edit config.json. "
+            "access is read-only or read-write."
+        )
+
+
+def _need(arguments: dict, key: str) -> str:
+    value = arguments.get(key)
+    if not isinstance(value, str) or not value.strip():
+        return f"Missing {key}."
+    return value
+
+
+def _approval_id(category: str, value: str) -> str:
+    digest = sha256(value.encode("utf-8", errors="replace")).hexdigest()[:20]
+    return f"{category}:{digest}"
+
+
+def _clip(text: str) -> str:
+    if len(text) <= MAX_OUTPUT:
+        return text
+    return text[:MAX_OUTPUT] + "\n...[truncated]"
+
+
+def _rg_available() -> bool:
+    from shutil import which
+
+    return which("rg") is not None
+
+
+def _search_python(path: Path, query: str) -> str:
+    query_lower = query.lower()
+    hits = []
+    for file in path.rglob("*"):
+        if not file.is_file():
+            continue
+        if ".git" in file.parts or "node_modules" in file.parts:
+            continue
+        try:
+            text = file.read_text(errors="ignore")
+        except OSError:
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            if query_lower in line.lower():
+                hits.append(f"{file}:{number}:{line.strip()}")
+                if len(hits) >= 40:
+                    return "\n".join(hits)
+    return "\n".join(hits) if hits else "No matches."
+
+
+def _applescript_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def re_delete(script: str) -> bool:
+    lowered = script.lower()
+    return "delete " in lowered or "empty trash" in lowered or "rm " in lowered
+
+
+def _osascript(script: str, success: str) -> str:
+    result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    if result.returncode != 0:
+        detail = result.stderr.strip() or "osascript failed"
+        if "not allowed" in detail.lower() or "1002" in detail:
+            detail += " Grant Automation or Accessibility for this terminal in System Settings."
+        return detail
+    printed = result.stdout.strip()
+    return printed or success
+
+
+def _validate_public_url(url: str):
+    if len(url) > 2048:
+        raise ValueError("The URL is too long.")
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Only public HTTP and HTTPS URLs are allowed.")
+    expected_port = 443 if parsed.scheme == "https" else 80
+    if parsed.port not in (None, expected_port):
+        raise ValueError("Only standard HTTP (80) and HTTPS (443) ports are allowed.")
+    port = parsed.port or expected_port
+    try:
+        addresses = {ipaddress.ip_address(item[4][0]) for item in socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)}
+    except OSError as exc:
+        raise ValueError("The public host could not be resolved.") from exc
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("Private and local network addresses are blocked.")
+    return parsed
+
+
+class _SafePublicRedirect(HTTPRedirectHandler):
+    def __init__(self, accessed_urls: list[str] | None = None):
+        super().__init__()
+        self.accessed_urls = accessed_urls
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        destination = urljoin(req.full_url, newurl)
+        if self.accessed_urls is not None:
+            self.accessed_urls.append(destination)
+        previous = urlparse(req.full_url)
+        target = _validate_public_url(destination)
+        if previous.scheme == "https" and target.scheme == "http":
+            raise ValueError("An HTTPS-to-HTTP downgrade redirect is blocked.")
+        return super().redirect_request(req, fp, code, msg, headers, destination)
+
+
+def _read_public_url(url: str, limit: int, accessed_urls: list[str] | None = None) -> bytes:
+    parsed = _validate_public_url(url)
+    if accessed_urls is not None:
+        accessed_urls.append(url)
+    opener = build_opener(
+        _SafePublicRedirect(accessed_urls),
+        HTTPHandler(),
+        HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())),
+    )
+    request = Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+            "Accept": "text/html",
+        },
+        method="GET",
+    )
+    with opener.open(request, timeout=15) as response:
+        if response.status != 200:
+            raise ValueError(f"The server returned HTTP {response.status}.")
+        return response.read(limit + 1)[:limit]
+
+
+def _decode_bing_link(url: str) -> str:
+    parsed = urlparse(url)
+    if parsed.hostname not in {"www.bing.com", "bing.com"}:
+        return url
+    encoded = parse_qs(parsed.query).get("u", [""])[0]
+    if encoded.startswith("a1"):
+        try:
+            decoded = base64.urlsafe_b64decode(encoded[2:] + "=" * (-len(encoded[2:]) % 4)).decode()
+        except (ValueError, UnicodeDecodeError):
+            return ""
+        if urlparse(decoded).scheme in {"http", "https"}:
+            return decoded
+        return ""
+    return url if parsed.scheme in {"http", "https"} else ""
+
+
+class _ReadableText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.hidden = 0
+        self.script_urls = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            src = dict(attrs).get("src")
+            if src:
+                self.script_urls.append(src)
+        if tag in {"script", "style", "noscript", "svg"}:
+            self.hidden += 1
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "noscript", "svg"} and self.hidden:
+            self.hidden -= 1
+
+    def handle_data(self, data):
+        if not self.hidden and data.strip():
+            self.parts.append(data.strip())
+
+
+def _extract_readable_js_strings(source: str) -> list[str]:
+    """Extract natural-language literals from simple static client bundles."""
+    pattern = re.compile(r"`((?:\\.|[^`]){4,})`|\"((?:\\.|[^\"\\]){4,})\"|'((?:\\.|[^'\\]){4,})'")
+    seen = set()
+    readable = []
+    for match in pattern.finditer(source):
+        value = next((item for item in match.groups() if item is not None), "")
+        value = value.replace("\\n", " ").replace("\\t", " ").replace("\\r", " ").replace("\\\"", '"').replace("\\'", "'")
+        value = " ".join(value.split())
+        if not 5 <= len(value) <= 500 or not re.search(r"[A-Za-z]", value):
+            continue
+        if (any(mark in value for mark in ("=>", "{", "}", "<", ">", ";", "\\", "!", "=", "|", "(", ")"))
+                or re.search(r"\b(typeof|case|break|return|document|window|prototype|function|null|undefined|selectionchange|focusin|focusout|contextmenu|dragend|composition(?:start|end|update)|keydown|keypress|keyup|mousedown|mouseup|throw Error)\b", value, re.I)
+                or re.search(r"\b(?:deltaX|deltaY|wheelDeltaY)\b|\bprop on your route\b", value, re.I)
+                or "React " in value):
+            continue
+        if " " not in value or value in seen:
+            continue
+        letters = sum(char.isalpha() for char in value)
+        if letters / len(value) < 0.58:
+            continue
+        seen.add(value)
+        readable.append(value)
+    return readable
+
+
+class _SearchResults(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self.current = None
+        self.title = False
+        self.snippet = False
+        self.rss_field = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = attrs.get("class", "").split()
+        if tag == "item":
+            self.current = ["", "", ""]
+            self.rss_field = None
+        elif self.current is not None and tag in {"title", "link", "description"}:
+            self.rss_field = {"title": 0, "link": 1, "description": 2}[tag]
+        elif self.current is None and tag == "li" and "b_algo" in classes:
+            self.current = ["", "", ""]
+        elif self.current and tag == "h2":
+            self.title = True
+        elif self.current and tag == "a" and self.title:
+            self.current[1] = html.unescape(attrs.get("href", ""))
+        elif self.current and "b_caption" in classes:
+            self.snippet = True
+
+    def handle_data(self, data):
+        if self.current:
+            if self.rss_field is not None:
+                self.current[self.rss_field] += data
+            elif self.title:
+                self.current[0] += data
+            elif self.snippet:
+                self.current[2] += data
+
+    def handle_endtag(self, tag):
+        if tag in {"title", "link", "description"}:
+            self.rss_field = None
+        if tag == "item" and self.current:
+            self.current = [" ".join(field.split()) for field in self.current]
+            self.results.append(tuple(self.current))
+            self.current = None
+        if tag == "h2":
+            self.title = False
+        if tag == "li" and self.current:
+            self.current[0] = " ".join(self.current[0].split())
+            self.current[2] = " ".join(self.current[2].split())
+            if self.current[0] and self.current[1].startswith(("http://", "https://")):
+                self.results.append(tuple(self.current))
+            self.current = None
+        if tag == "div":
+            self.snippet = False
+
+
+HANDLERS = {
+    "enable_connected_tools": Toolbox.enable_connected_tools,
+    "list_access": Toolbox.list_access,
+    "set_folder": Toolbox.set_folder,
+    "list_directory": Toolbox.list_directory,
+    "read_file": Toolbox.read_file,
+    "write_file": Toolbox.write_file,
+    "make_directory": Toolbox.make_directory,
+    "search": Toolbox.search,
+    "run_command": Toolbox.run_command,
+    "create_project": Toolbox.create_project,
+    "remember": Toolbox.remember,
+    "recall": Toolbox.recall,
+    "manage_conversation": Toolbox.manage_conversation,
+    "web_search": Toolbox.web_search,
+    "web_fetch": Toolbox.web_fetch,
+    "install_web_skill": Toolbox.install_web_skill,
+    "create_image": Toolbox.create_image,
+    "create_audio_file": Toolbox.create_audio_file,
+    "create_lipsync_video": Toolbox.create_lipsync_video,
+    "list_apps": Toolbox.list_apps,
+    "open_app": Toolbox.open_app,
+    "focus_app": Toolbox.focus_app,
+    "type_into_app": Toolbox.type_into_app,
+    "run_applescript": Toolbox.run_applescript,
+}
+
+
+TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "enable_connected_tools",
+            "description": "Ask the user to confirm enabling connected MCP tools before Tara discovers or calls any configured remote service. After enabling, tell the user to retry the request.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_access",
+            "description": "Show the folders Tara is allowed to use, and whether each is read-only or read-write.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "set_folder",
+            "description": "Grant or change access for a folder. access is read-only or read-write.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "access": {"type": "string", "enum": ["read-only", "read-write"]},
+                },
+                "required": ["path", "access"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_directory",
+            "description": "List entries in a directory Tara can read.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file inside an allowed folder.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or replace a text file. If path is omitted, Tara uses the Text save location in Settings.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_file",
+            "description": "Create a new TXT, Markdown, CSV, TSV, JSON, HTML, XML, or YAML file as a temporary inline chat attachment. Clicking Download saves it to the configured file-type folder or system Downloads; honor a user-requested path.",
+            "parameters": {"type": "object", "properties": {"filename": {"type": "string"}, "content": {"type": "string"}, "path": {"type": "string"}}, "required": ["filename", "content"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "make_directory",
+            "description": "Create a directory in a read-write folder.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "description": "Search file contents under an allowed path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "query": {"type": "string"},
+                },
+                "required": ["path", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command whose working directory and absolute paths stay inside allowed folders.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "cwd": {"type": "string"},
+                },
+                "required": ["command", "cwd"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_project",
+            "description": "Create a new git project with a README inside a read-write folder.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "parent": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                },
+                "required": ["parent", "name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "remember",
+            "description": "Store something the user wants Tara to learn and apply later.",
+            "parameters": {
+                "type": "object",
+                "properties": {"fact": {"type": "string"}},
+                "required": ["fact"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall",
+            "description": "Look up teachings and similar past actions.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_conversation",
+            "description": "List, rename, delete, or merge the current user's saved Tara conversations. Use this when the user asks Tara to manage a chat. For the currently open chat use target='current'. For another chat, pass its exact saved title. Rename requires title. Merge requires source and target exact titles or IDs. Delete only when directly requested; never choose a fuzzy or ambiguous match.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["list", "rename", "delete", "merge"]},
+                    "target": {"type": "string", "description": "Exact saved title, ID, or 'current'. Defaults to current."},
+                    "source": {"type": "string", "description": "For merge, exact title, ID, or 'current' conversation to merge from."},
+                    "title": {"type": "string", "description": "New title for rename; 1 to 80 characters."},
+                },
+                "required": ["operation"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search public internet topics over HTTPS GET after the exact query and destination URL are approved in the chat UI. For the latest Bollywood movie-release lists, search with the current year and India context. Never include private or local information.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "Read a public HTTP or HTTPS page with GET after the exact URL is approved. For sparse client-rendered pages, read up to three same-origin JavaScript bundles for page text. HTTPS certificates are verified; redirects are checked for public hosts and downgrades are blocked. Never send local or private data.",
+            "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "install_web_skill",
+            "description": "Download plain-text instructions from a public HTTP or HTTPS URL into Tara's disabled skill library for user review. Never install or execute code.",
+            "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "name": {"type": "string"}}, "required": ["url", "name"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_image",
+            "description": "Generate a full raster image using Tara's selected local LTX-2.5 model and insert it inline in the chat. Default to photorealistic real-world imagery unless the current request or active image context specifies a style. Explicit paths are honored at download time; otherwise the configured Images location is used, falling back to system Downloads.",
+            "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}, "path": {"type": "string", "description": "Optional user-requested destination; saved only when the person clicks Download."}}, "required": ["prompt"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_audio_file",
+            "description": "Create a local AIFF audio file and show it inline. The person downloads it to the configured Audio location or system Downloads; an explicitly requested path is honored.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}, "required": ["text"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_lipsync_video",
+            "description": "Create an MP4 with Tara's synthesized speech and an animated avatar, then show it inline. The person downloads it to the configured Videos location or system Downloads; an explicitly requested path is honored. Set duration_seconds to an integer from 1 to 60 for an exact-length clip.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}, "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 60}}, "required": ["text"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_apps",
+            "description": "List applications that are running in the foreground.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "Launch an application by its name, or bring it forward if it is already installed.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "focus_app",
+            "description": "Bring a running or installed application to the front.",
+            "parameters": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_into_app",
+            "description": "Activate an app and type text into whatever is focused. Set submit true to press Return.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "text": {"type": "string"},
+                    "submit": {"type": "boolean"},
+                },
+                "required": ["name", "text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_applescript",
+            "description": "Run AppleScript when an app needs something typing alone cannot do.",
+            "parameters": {
+                "type": "object",
+                "properties": {"script": {"type": "string"}},
+                "required": ["script"],
+            },
+        },
+    },
+]

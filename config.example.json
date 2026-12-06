@@ -1,0 +1,27 @@
+{
+  "name": "Tara",
+  "model": "qwen3.5:9b",
+  "context_window": 262144,
+  "conversation_history_limit": "all",
+  "response_mode": "casual",
+  "speech_output_mode": "always",
+  "ollama_host": "http://127.0.0.1:11434",
+  "image_generation_url": "http://127.0.0.1:7860",
+  "speaker_verification_model": "",
+  "speaker_match_threshold": 0.52,
+  "voice": {
+    "voice": "Tara",
+    "rate": 178
+  },
+  "confirm_destructive": true,
+  "folders": [
+    {
+      "path": "/Volumes/Projects",
+      "access": "read-write"
+    }
+  ],
+  "output_directories": {},
+  "video_working_directory": "~/.tara/video-work",
+  "ltx_model_path": "",
+  "mcp_servers": []
+}
