@@ -11,6 +11,10 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
+use std::{
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -18,6 +22,8 @@ use std::{
 use subtle::ConstantTimeEq;
 
 const KEY_SERVICE: &str = "com.tara.desktop.database";
+
+static DATABASE_KEY_CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
 
 fn data_root() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("TARA_DATA_DIR") {
@@ -2502,25 +2508,49 @@ fn database_key(database: Database, allow_create: bool) -> Result<String, String
         *key = Some(generated.clone());
         return Ok(generated);
     }
-    let entry = Entry::new(KEY_SERVICE, database.key_id())
-        .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
-    match entry.get_password() {
-        Ok(key) if valid_key(&key) => Ok(key),
-        Ok(_) => Err("invalid_database_key_in_secure_store".to_owned()),
-        Err(keyring::Error::NoEntry) => {
-            if !allow_create {
-                return Err("database_key_missing_recovery_required".to_owned());
+    let cache = DATABASE_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cached_database_key(cache, database.key_id(), || {
+        let entry = Entry::new(KEY_SERVICE, database.key_id())
+            .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
+        match entry.get_password() {
+            Ok(key) if valid_key(&key) => Ok(key),
+            Ok(_) => Err("invalid_database_key_in_secure_store".to_owned()),
+            Err(keyring::Error::NoEntry) => {
+                if !allow_create {
+                    return Err("database_key_missing_recovery_required".to_owned());
+                }
+                let mut bytes = [0_u8; 32];
+                getrandom(&mut bytes).map_err(|_| "secure_random_unavailable".to_owned())?;
+                let key = encode_hex(&bytes);
+                entry
+                    .set_password(&key)
+                    .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
+                Ok(key)
             }
-            let mut bytes = [0_u8; 32];
-            getrandom(&mut bytes).map_err(|_| "secure_random_unavailable".to_owned())?;
-            let key = encode_hex(&bytes);
-            entry
-                .set_password(&key)
-                .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
-            Ok(key)
+            Err(_) => Err("secure_credential_store_unavailable".to_owned()),
         }
-        Err(_) => Err("secure_credential_store_unavailable".to_owned()),
+    })
+}
+
+fn cached_database_key(
+    cache: &Mutex<HashMap<&'static str, String>>,
+    key_id: &'static str,
+    load: impl FnOnce() -> Result<String, String>,
+) -> Result<String, String> {
+    // Keyring access can prompt on macOS. Keep each database key in process
+    // memory so normal operations do not re-query the credential store.
+    let mut keys = cache
+        .lock()
+        .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
+    if let Some(key) = keys.get(key_id) {
+        return Ok(key.clone());
     }
+    let key = load()?;
+    if !valid_key(&key) {
+        return Err("invalid_database_key_in_secure_store".to_owned());
+    }
+    keys.insert(key_id, key.clone());
+    Ok(key)
 }
 
 fn valid_key(key: &str) -> bool {
@@ -3158,6 +3188,28 @@ fn set_private_file(_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+
+    #[test]
+    fn database_key_cache_loads_each_key_once_per_process() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Mutex::new(HashMap::new());
+        let loads = AtomicUsize::new(0);
+        let load = || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok("ab".repeat(32))
+        };
+
+        let first = cached_database_key(&cache, "memory-v1", load).unwrap();
+        let second = cached_database_key(&cache, "memory-v1", || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok("cd".repeat(32))
+        })
+        .unwrap();
+
+        assert_eq!(first, second);
+        assert_eq!(loads.load(Ordering::SeqCst), 1);
+    }
 
     fn scratch_dir() -> PathBuf {
         let path = std::env::temp_dir().join(format!("tara-step7-{}", uuid::Uuid::new_v4()));
