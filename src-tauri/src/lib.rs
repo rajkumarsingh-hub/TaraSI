@@ -1,0 +1,2076 @@
+use regex::RegexBuilder;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Instant,
+};
+use tauri::{Emitter, RunEvent};
+use tauri_plugin_shell::{
+    process::{CommandChild, CommandEvent},
+    ShellExt,
+};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+mod storage;
+
+const PROTOCOL_VERSION: u64 = 1;
+const MAX_FRAME_BYTES: usize = 1_048_576;
+const WORKER_NAME: &str = "tara-python";
+const MAX_UPLOAD_BYTES: u64 = 540_000_000;
+const MAX_UPLOAD_CHUNK: usize = 256_000;
+const MAX_RESPONSE_CHUNK: usize = 256_000;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerFrame {
+    version: u64,
+    #[serde(default)]
+    request_id: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    operation: String,
+    #[serde(default)]
+    worker: String,
+    #[serde(default)]
+    worker_version: String,
+    #[serde(default)]
+    operations: Vec<String>,
+    #[serde(default)]
+    payload: Value,
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    retryable: bool,
+    #[serde(default)]
+    sequence: u64,
+    #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    percent: Option<u8>,
+}
+
+#[derive(Clone, Serialize)]
+struct WorkerProgress {
+    request_id: String,
+    sequence: u64,
+    stage: String,
+    percent: Option<u8>,
+    message: String,
+}
+
+#[derive(Clone, Serialize)]
+struct WorkerStatus {
+    status: &'static str,
+    worker_version: String,
+}
+
+struct Inner {
+    child: Mutex<Option<CommandChild>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Result<WorkerFrame, String>>>>,
+    ready: Mutex<Option<String>>,
+    alive: Mutex<bool>,
+    generation: AtomicU64,
+    uploads: Mutex<HashMap<String, UploadEntry>>,
+    responses: Mutex<std::collections::HashSet<String>>,
+    authorizations: Mutex<HashMap<String, PendingAuthorization>>,
+}
+
+struct PendingAuthorization {
+    operation: String,
+    payload: Value,
+    created: Instant,
+    reply: Option<oneshot::Sender<bool>>,
+    generation: u64,
+}
+
+async fn request_user_authorization(
+    app: &tauri::AppHandle,
+    inner: &Arc<Inner>,
+    operation: &str,
+    target: &str,
+    question: &str,
+) -> Result<bool, String> {
+    if target.len() > 512 || question.trim().is_empty() || question.len() > 6000 {
+        return Err("invalid_request".into());
+    }
+    let generation = inner.generation.load(Ordering::SeqCst);
+    let request_id = Uuid::new_v4().simple().to_string();
+    let (sender, receiver) = oneshot::channel();
+    {
+        let mut pending = inner.authorizations.lock().map_err(|_| "unavailable")?;
+        pending.retain(|_, item| item.created.elapsed() < std::time::Duration::from_secs(300));
+        if pending.len() >= 64 {
+            return Err("too_many_requests".into());
+        }
+        pending.insert(
+            request_id.clone(),
+            PendingAuthorization {
+                operation: operation.to_owned(),
+                payload: Value::Null,
+                created: Instant::now(),
+                reply: Some(sender),
+                generation: inner.generation.load(Ordering::SeqCst),
+            },
+        );
+    }
+    if app
+        .emit(
+            "permission-request",
+            json!({
+                "request_id": request_id,
+                "operation": operation,
+                "target": target,
+                "question": question
+            }),
+        )
+        .is_err()
+    {
+        inner
+            .authorizations
+            .lock()
+            .ok()
+            .map(|mut pending| pending.remove(&request_id));
+        return Ok(false);
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(300), receiver).await {
+        Ok(Ok(allowed)) => Ok(allowed
+            && inner.generation.load(Ordering::SeqCst) == generation
+            && *inner.alive.lock().map_err(|_| "unavailable")?),
+        _ => {
+            inner
+                .authorizations
+                .lock()
+                .ok()
+                .map(|mut pending| pending.remove(&request_id));
+            Ok(false)
+        }
+    }
+}
+
+struct UploadEntry {
+    file: File,
+    path: PathBuf,
+    total: u64,
+    written: u64,
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct WorkerManager(Arc<Inner>);
+
+fn write_worker_frame(inner: &Inner, frame: Value) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec(&frame).map_err(|_| "invalid_request")?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err("resource_limit".into());
+    }
+    Ok(inner
+        .child
+        .lock()
+        .map_err(|_| "worker unavailable")?
+        .as_mut()
+        .ok_or("worker unavailable")?
+        .write(&bytes)
+        .map_err(|_| "worker_crashed")?)
+}
+
+fn validate_write_target(payload: &Value) -> Result<(PathBuf, bool), String> {
+    let raw_path = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    if content.len() > 300_000 {
+        return Err("resource_limit".into());
+    }
+    let requested = PathBuf::from(raw_path);
+    if !requested.is_absolute() || requested.file_name().is_none() {
+        return Err("invalid_request".into());
+    }
+    let parent = requested
+        .parent()
+        .ok_or("invalid_request")?
+        .canonicalize()
+        .map_err(|_| "invalid_target")?;
+    let leaf = requested.file_name().ok_or("invalid_request")?;
+    let original_target = parent.join(leaf);
+    let exists = original_target.exists();
+    let target = if exists {
+        let meta = fs::symlink_metadata(&original_target).map_err(|_| "invalid_target")?;
+        if !meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            return Err("invalid_target".into());
+        }
+        original_target
+            .canonicalize()
+            .map_err(|_| "invalid_target")?
+    } else {
+        original_target
+    };
+    if is_protected_path(&target)
+        || configured_access_for(&target)?.as_deref() != Some("read-write")
+    {
+        return Err("access_denied".into());
+    }
+    Ok((target, exists))
+}
+
+fn configured_access_for(target: &PathBuf) -> Result<Option<String>, String> {
+    let config = std::env::var_os("TARA_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_default()
+                .join(".tara/config.json")
+        });
+    let data: Value =
+        serde_json::from_slice(&fs::read(config).map_err(|_| "settings_unavailable")?)
+            .map_err(|_| "settings_unavailable")?;
+    let folders = data
+        .get("folders")
+        .and_then(Value::as_array)
+        .ok_or("folder_access_unavailable")?;
+    let mut best: Option<(usize, String)> = None;
+    for folder in folders {
+        let Some(access) = folder.get("access").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(access, "read-only" | "read-write") {
+            continue;
+        }
+        let Some(raw_root) = folder.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let Ok(root) = PathBuf::from(raw_root).canonicalize() else {
+            continue;
+        };
+        if target.starts_with(&root) {
+            let depth = root.components().count();
+            if best
+                .as_ref()
+                .is_none_or(|(current_depth, _)| depth > *current_depth)
+            {
+                best = Some((depth, access.to_owned()));
+            }
+        }
+    }
+    Ok(best.map(|(_, access)| access))
+}
+
+fn is_protected_path(target: &PathBuf) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return true;
+    };
+    [
+        home.join(".ssh"),
+        home.join("Library/Keychains"),
+        home.join("Library/Cookies"),
+        home.join(".tara"),
+    ]
+    .iter()
+    .any(|blocked| target.starts_with(blocked))
+}
+
+fn validate_read_target(raw_path: &str, expect_directory: bool) -> Result<PathBuf, String> {
+    let requested = PathBuf::from(raw_path);
+    if !requested.is_absolute() {
+        return Err("invalid_request".into());
+    }
+    let target = requested.canonicalize().map_err(|_| "invalid_target")?;
+    let metadata = fs::metadata(&target).map_err(|_| "invalid_target")?;
+    if (expect_directory && !metadata.is_dir()) || (!expect_directory && !metadata.is_file()) {
+        return Err("invalid_target".into());
+    }
+    if is_protected_path(&target) || configured_access_for(&target)?.is_none() {
+        return Err("access_denied".into());
+    }
+    Ok(target)
+}
+
+fn read_file_payload(payload: &Value) -> Result<Value, String> {
+    let raw = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    let path = validate_read_target(raw, false)?;
+    let bytes = fs::read(path).map_err(|_| "read_failed")?;
+    let text = String::from_utf8_lossy(&bytes);
+    let text: String = text.chars().take(80_000).collect();
+    Ok(json!({"ok": true, "text": text}))
+}
+
+fn list_directory_payload(payload: &Value) -> Result<Value, String> {
+    let raw = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    let path = validate_read_target(raw, true)?;
+    let mut entries = fs::read_dir(path)
+        .map_err(|_| "read_failed")?
+        .take(1000)
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if matches!(name.as_str(), ".git" | "node_modules") {
+                return None;
+            }
+            let kind = entry.file_type().ok()?;
+            if !kind.is_dir() && !kind.is_file() {
+                return None;
+            }
+            Some((name, kind.is_dir()))
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|left, right| left.0.to_lowercase().cmp(&right.0.to_lowercase()));
+    let names = entries
+        .into_iter()
+        .take(200)
+        .map(
+            |(name, is_dir)| {
+                if is_dir {
+                    format!("{name}/")
+                } else {
+                    name
+                }
+            },
+        )
+        .collect::<Vec<_>>();
+    Ok(json!({"ok": true, "entries": names}))
+}
+
+fn search_directory_payload(payload: &Value) -> Result<Value, String> {
+    let raw = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    let query = payload
+        .get("query")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    if query.is_empty() || query.len() > 256 {
+        return Err("invalid_request".into());
+    }
+    let regex = RegexBuilder::new(query)
+        .size_limit(1_000_000)
+        .build()
+        .map_err(|_| "invalid_query")?;
+    let root = validate_read_target(raw, true)?;
+    let mut directories = vec![root.clone()];
+    let mut output = Vec::new();
+    let mut visited_files = 0usize;
+    let mut visited_bytes = 0u64;
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                directories.push(entry.path());
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            visited_files += 1;
+            if visited_files > 500 {
+                break;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.len() > 2_000_000
+                || visited_bytes.saturating_add(metadata.len()) > 20_000_000
+            {
+                continue;
+            }
+            let Ok(bytes) = fs::read(entry.path()) else {
+                continue;
+            };
+            visited_bytes = visited_bytes.saturating_add(bytes.len() as u64);
+            if bytes.contains(&0) {
+                continue;
+            }
+            let contents = String::from_utf8_lossy(&bytes);
+            for (line_number, line) in contents.lines().enumerate() {
+                if regex.is_match(line) {
+                    let entry_path = entry.path();
+                    let relative = entry_path
+                        .strip_prefix(&root)
+                        .unwrap_or(&entry_path)
+                        .to_string_lossy();
+                    output.push(format!("{}:{}:{}", relative, line_number + 1, line.trim()));
+                    if output.len() >= 40 {
+                        break;
+                    }
+                }
+            }
+            if output.len() >= 40 {
+                break;
+            }
+        }
+        if visited_files > 500 || output.len() >= 40 {
+            break;
+        }
+    }
+    let mut text = output.join("\n");
+    if text.is_empty() {
+        text = "No matches.".into();
+    }
+    if text.len() > 12_000 {
+        let mut end = 12_000;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Ok(json!({"ok": true, "text": text}))
+}
+
+fn api_permission_intent(
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Result<Option<(String, String)>, String> {
+    let route = path.split('?').next().unwrap_or(path);
+    if method == "GET" {
+        if !route.starts_with("/api/charts/download/") {
+            let one_segment_id = |prefix: &str| {
+                route.strip_prefix(prefix).is_some_and(|id| {
+                    !id.is_empty()
+                        && id.len() <= 80
+                        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                })
+            };
+            let valid_hex_id =
+                |id: &str| id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit());
+            let media_content = route
+                .strip_prefix("/api/media/")
+                .and_then(|rest| rest.strip_suffix("/content"))
+                .is_some_and(valid_hex_id);
+            let artifact_content = route
+                .strip_prefix("/api/artifacts/")
+                .is_some_and(valid_hex_id);
+            let known_read = matches!(
+                route,
+                "/api/health"
+                    | "/api/media"
+                    | "/api/video/characters/bin"
+                    | "/api/preferences"
+                    | "/api/settings"
+                    | "/api/settings/model-discovery"
+                    | "/api/models/setup"
+                    | "/api/history"
+                    | "/api/conversations"
+                    | "/api/memory"
+                    | "/api/video/projects"
+                    | "/api/video/characters"
+            ) || media_content
+                || artifact_content
+                || one_segment_id("/api/models/install/")
+                || one_segment_id("/api/video/jobs/")
+                || one_segment_id("/api/jobs/");
+            if known_read {
+                return Ok(None);
+            }
+            return Err(
+                "This API read route is not available until its Rust broker is implemented.".into(),
+            );
+        }
+    }
+    if matches!(
+        route,
+        "/api/skills/download"
+            | "/api/open-location"
+            | "/api/settings/mcp"
+            | "/api/video/settings"
+            | "/api/voice/model"
+            | "/api/confirm"
+            | "/api/stop"
+    ) {
+        return Err("This action is not available until its Rust broker is implemented.".into());
+    }
+    if route == "/api/settings/model-discovery" && method == "POST" {
+        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+        if data.get("action").and_then(Value::as_str) == Some("check_now") {
+            return Err("Model discovery is paused until its network request is handled by the Rust broker.".into());
+        }
+    }
+    if route == "/api/preferences" && method == "POST" {
+        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+        let values = data
+            .as_object()
+            .filter(|values| !values.is_empty())
+            .ok_or("invalid_request")?;
+        for (key, value) in values {
+            let text = value.as_str().ok_or("invalid_request")?;
+            let allowed = match key.as_str() {
+                "response_mode" => matches!(text, "casual" | "formal"),
+                "speech_output_mode" => matches!(text, "always" | "voice_only"),
+                "theme" => matches!(text, "light" | "dark" | "system"),
+                "speech_recognition_language" => {
+                    !text.is_empty()
+                        && text.len() <= 16
+                        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                }
+                _ => false,
+            };
+            if !allowed {
+                return Err("invalid_request".into());
+            }
+        }
+    }
+    if route == "/api/settings/context" && method == "POST" {
+        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+        let values = data
+            .as_object()
+            .filter(|values| !values.is_empty())
+            .ok_or("invalid_request")?;
+        for (key, value) in values {
+            let allowed = match key.as_str() {
+                "context_window" => value
+                    .as_u64()
+                    .is_some_and(|number| (1..=2_000_000).contains(&number)),
+                "conversation_history_limit" => value
+                    .as_str()
+                    .is_some_and(|range| matches!(range, "all" | "6" | "12" | "24")),
+                _ => false,
+            };
+            if !allowed {
+                return Err("invalid_request".into());
+            }
+        }
+    }
+    if matches!(
+        route,
+        "/api/settings/approval" | "/api/settings/output-directories"
+    ) {
+        return Err(
+            "This settings change is not available until the Rust settings broker is implemented."
+                .into(),
+        );
+    }
+    let protected_mutation = matches!(
+        route,
+        "/api/models/install"
+            | "/api/models/uninstall"
+            | "/api/settings/mcp"
+            | "/api/settings/mcp/remove"
+            | "/api/settings/skill"
+            | "/api/video/generate"
+            | "/api/video/segments/update"
+            | "/api/video/license"
+            | "/api/models/license/ltx25"
+            | "/api/settings/model-discovery"
+            | "/api/voice/admin/primary"
+            | "/api/voice/admin/transfer"
+            | "/api/voice/enrollments/export"
+            | "/api/voice/profiles/export"
+            | "/api/voice/preview"
+            | "/api/voice/profiles/name"
+            | "/api/voice/profiles/rename"
+            | "/api/voice/enrollment/start"
+            | "/api/voice/enrollment/sample"
+            | "/api/voice/profiles/preview"
+            | "/api/settings/voice-mode"
+            | "/api/settings/model-capabilities"
+            | "/api/memory"
+            | "/api/memory/edit"
+            | "/api/conversations/rename"
+    ) || route.ends_with("/delete")
+        || route.ends_with("/trash")
+        || route.ends_with("/restore")
+        || route.starts_with("/api/media/") && route.ends_with("/rename")
+        || route.ends_with("/merge")
+        || route.ends_with("/remove")
+        || route.ends_with("/uninstall")
+        || route.ends_with("/resume")
+        || route.starts_with("/api/artifacts/download/")
+        || method == "GET" && route.starts_with("/api/charts/download/")
+        || method == "DELETE";
+    if !protected_mutation {
+        // Keep the Python compatibility API behind an explicit route inventory.
+        // A typo or newly-added endpoint must not silently gain mutation access.
+        let known_mutation = matches!(
+            route,
+            "/api/turn"
+                | "/api/media/upload"
+                | "/api/charts/stage"
+                | "/api/conversations"
+                | "/api/conversations/rename"
+                | "/api/video/projects"
+                | "/api/video/projects/update"
+                | "/api/video/prompt"
+                | "/api/video/story-plan"
+                | "/api/video/segments/prompt"
+                | "/api/video/characters"
+                | "/api/video/settings"
+                | "/api/video/subtitles"
+                | "/api/video/segments/update"
+                | "/api/preferences"
+                | "/api/settings/context"
+                | "/api/settings/model-capabilities"
+                | "/api/settings/voice-mode"
+                | "/api/voice/model"
+                | "/api/voice/select"
+                | "/api/voice/preview"
+                | "/api/voice/enrollment/start"
+                | "/api/voice/enrollment/sample"
+                | "/api/voice/enrollment/cancel"
+                | "/api/voice/profiles/name"
+                | "/api/voice/profiles/rename"
+                | "/api/voice/profiles/preview"
+                | "/api/voice/enrollments/export"
+                | "/api/voice/profiles/export"
+                | "/api/voice/language"
+                | "/api/memory"
+                | "/api/memory/edit"
+                | "/api/voice"
+                | "/api/transcribe"
+                | "/api/interrupt"
+                | "/api/turn/cancel"
+                | "/api/interrupt-voice"
+                | "/api/confirm"
+                | "/api/stop"
+        ) || route.starts_with("/api/media/")
+            && ["/rename", "/trash", "/restore"]
+                .iter()
+                .any(|suffix| route.ends_with(suffix))
+            || route.starts_with("/api/video/jobs/") && route.ends_with("/cancel")
+            || route.starts_with("/api/models/install/")
+                && (route.ends_with("/cancel") || route.ends_with("/resume"));
+        if known_mutation {
+            return Ok(None);
+        }
+        return Err(
+            "This API mutation is not available until its Rust broker is implemented.".into(),
+        );
+    }
+    let data: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(body).map_err(|_| "invalid_request")?
+    };
+    let target = if method == "GET" && route.starts_with("/api/charts/download/") {
+        let token = route.trim_start_matches("/api/charts/download/");
+        if token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("invalid_request".into());
+        }
+        let kind = path
+            .split_once('?')
+            .map(|(_, query)| {
+                query
+                    .split('&')
+                    .find_map(|item| item.strip_prefix("kind="))
+                    .unwrap_or("chart")
+            })
+            .unwrap_or("chart");
+        if !matches!(kind, "chart" | "image") {
+            return Err("invalid_request".into());
+        }
+        format!("{kind} artifact {token}")
+    } else if route == "/api/models/install" || route == "/api/models/uninstall" {
+        let model = data
+            .get("repo")
+            .and_then(Value::as_str)
+            .or_else(|| data.get("model_id").and_then(Value::as_str))
+            .or_else(|| data.get("id").and_then(Value::as_str))
+            .unwrap_or("");
+        let quant = data.get("quant").and_then(Value::as_str).unwrap_or("");
+        if quant.is_empty() {
+            model.to_owned()
+        } else {
+            format!("{model} ({quant})")
+        }
+    } else if route == "/api/settings/mcp" {
+        data.get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    } else if method == "DELETE" && route.starts_with("/api/video/projects/") {
+        let project_id = route.trim_start_matches("/api/video/projects/");
+        if project_id.is_empty()
+            || project_id.len() > 80
+            || !project_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || !data
+                .get("delete_media_files")
+                .and_then(Value::as_bool)
+                .is_some()
+        {
+            return Err("invalid_request".into());
+        }
+        format!("video project {project_id}")
+    } else if route == "/api/video/segments/update" {
+        let project_id = data
+            .get("project_id")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let export_index = data
+            .get("export_index")
+            .and_then(Value::as_u64)
+            .ok_or("invalid_request")?;
+        let start = data
+            .get("start")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or("invalid_request")?;
+        let end = data
+            .get("end")
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value > start)
+            .ok_or("invalid_request")?;
+        if project_id.is_empty()
+            || project_id.len() > 80
+            || !project_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || end - start > 5.0
+        {
+            return Err("invalid_request".into());
+        }
+        format!("project {project_id}, export {export_index}, section {start:.2}–{end:.2}s")
+    } else if route == "/api/settings/model-discovery" {
+        let action = match data.get("action").and_then(Value::as_str).unwrap_or("") {
+            "check_now" => "check for model updates now".to_owned(),
+            "pause" => "pause scheduled model discovery".to_owned(),
+            "resume" => "resume scheduled model discovery".to_owned(),
+            "skip" => "skip this model discovery cycle".to_owned(),
+            "set_interval" => format!(
+                "set model discovery interval to {} days",
+                data.get("interval_days")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            ),
+            _ => return Err("invalid_request".into()),
+        };
+        action
+    } else if route == "/api/settings/voice-mode" {
+        let mode = data.get("mode").and_then(Value::as_str).unwrap_or("");
+        if !matches!(mode, "profiles" | "open") {
+            return Err("invalid_request".into());
+        }
+        format!("voice input mode: {mode}")
+    } else if route == "/api/settings/skill" {
+        let id = data
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let enabled = data
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .ok_or("invalid_request")?;
+        if id.is_empty()
+            || id.len() > 100
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Err("invalid_request".into());
+        }
+        format!("{} skill {id}", if enabled { "enable" } else { "disable" })
+    } else if route == "/api/settings/model-capabilities" {
+        if data.get("restore_defaults").and_then(Value::as_bool) == Some(true) {
+            "restore installed model capability defaults".to_owned()
+        } else {
+            let valid_capabilities = [
+                "text_generation",
+                "video_generation",
+                "video_text_encoder",
+                "video_upscaling",
+                "video_section_update",
+                "video_quality_review",
+                "narration",
+                "ambient_audio",
+            ];
+            let mut changes = Vec::new();
+            if let Some(assignments) = data.get("assignments").and_then(Value::as_object) {
+                for (capability, model) in assignments {
+                    let model = model.as_str().ok_or("invalid_request")?;
+                    if !valid_capabilities.contains(&capability.as_str())
+                        || model.is_empty()
+                        || model.len() > 160
+                        || model.chars().any(char::is_control)
+                    {
+                        return Err("invalid_request".into());
+                    }
+                    changes.push(format!("{capability} → {model}"));
+                }
+            }
+            if let Some(value) = data.get("review_approval_percent") {
+                let value = value
+                    .as_u64()
+                    .filter(|value| *value <= 100)
+                    .ok_or("invalid_request")?;
+                changes.push(format!("video review threshold: {value}%"));
+            }
+            if let Some(value) = data.get("review_max_iterations") {
+                let value = value
+                    .as_u64()
+                    .filter(|value| (1..=10).contains(value))
+                    .ok_or("invalid_request")?;
+                changes.push(format!("maximum video retakes: {value}"));
+            }
+            if changes.is_empty() {
+                return Err("invalid_request".into());
+            }
+            changes.join(" · ")
+        }
+    } else if route == "/api/memory" || route == "/api/memory/edit" {
+        let fact = data
+            .get("fact")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let fact = fact.trim();
+        if fact.is_empty() || fact.len() > 8_000 {
+            return Err("invalid_request".into());
+        }
+        format!("saved fact: {}", fact.chars().take(240).collect::<String>())
+    } else if route == "/api/voice/enrollment/sample" || route == "/api/voice/profiles/preview" {
+        let query = path.split_once('?').map(|(_, query)| query).unwrap_or("");
+        let mut profile_id = None;
+        let mut language = None;
+        for item in query.split('&') {
+            let Some((key, value)) = item.split_once('=') else {
+                continue;
+            };
+            let valid = !value.is_empty()
+                && value.len() <= 64
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+            if key == "profile_id" {
+                if !valid {
+                    return Err("invalid_request".into());
+                }
+                profile_id = Some(value);
+            } else if key == "language" {
+                if !valid {
+                    return Err("invalid_request".into());
+                }
+                language = Some(value);
+            }
+        }
+        let profile_id = profile_id.ok_or("invalid_request")?;
+        let language = language.ok_or("invalid_request")?;
+        format!("Speaker profile {profile_id}, language {language}")
+    } else {
+        [
+            "conversation_id",
+            "id",
+            "project_id",
+            "character_id",
+            "profile_id",
+            "speaker_id",
+            "source_id",
+            "target_id",
+            "id",
+            "language",
+            "name",
+            "filename",
+            "voice",
+            "title",
+        ]
+        .iter()
+        .filter_map(|key| {
+            data.get(key)
+                .and_then(Value::as_str)
+                .map(|value| format!("{key}: {}", value.chars().take(120).collect::<String>()))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+    };
+    let target = if target.is_empty() {
+        route.to_owned()
+    } else {
+        target.chars().take(300).collect()
+    };
+    if target.chars().any(char::is_control) {
+        return Err("invalid_request".into());
+    }
+    let action = if route == "/api/models/install" {
+        "install the selected model"
+    } else if route == "/api/models/uninstall" {
+        "remove the selected model"
+    } else if route.ends_with("/resume") {
+        "resume the selected model download"
+    } else if route == "/api/settings/mcp" {
+        "contact this remote MCP endpoint and save it"
+    } else if route == "/api/settings/mcp/remove" {
+        "remove this MCP endpoint"
+    } else if route == "/api/settings/model-discovery" {
+        "change the model discovery schedule"
+    } else if route == "/api/settings/voice-mode" {
+        "change whether voice input requires a speaker profile match"
+    } else if route == "/api/settings/skill" {
+        "change this skill's availability"
+    } else if route == "/api/settings/model-capabilities" {
+        "change Tara's model capability or video review settings"
+    } else if route == "/api/memory" {
+        "save this fact in Tara's local memory"
+    } else if route == "/api/memory/edit" {
+        "replace this saved fact in Tara's local memory"
+    } else if route == "/api/conversations/rename" {
+        "rename this saved conversation"
+    } else if route == "/api/voice/admin/primary" {
+        "make the selected speaker profile the primary voice identity"
+    } else if route == "/api/voice/admin/transfer" {
+        "transfer voice administration to the selected profile"
+    } else if route == "/api/voice/enrollments/export" {
+        "export the selected speaker enrollment"
+    } else if route == "/api/voice/profiles/export" {
+        "export the selected speaker profile"
+    } else if route == "/api/voice/preview" {
+        "play a preview of the selected local voice"
+    } else if route == "/api/voice/profiles/name" {
+        "save a name for the new speaker profile"
+    } else if route == "/api/voice/profiles/rename" {
+        "rename the selected speaker profile"
+    } else if route == "/api/voice/enrollment/start" {
+        "start speaker enrollment for the selected profile and language"
+    } else if route == "/api/voice/enrollment/sample" {
+        "add this recorded sample to speaker enrollment"
+    } else if route == "/api/voice/profiles/preview" {
+        "check the selected speaker profile using this temporary recording"
+    } else if route == "/api/settings/skill" {
+        "change this skill setting"
+    } else if route == "/api/video/generate" {
+        "start local video generation for this project"
+    } else if route == "/api/video/segments/update" {
+        "regenerate this selected video section using the local video model"
+    } else if route == "/api/video/license" || route == "/api/models/license/ltx25" {
+        "record acceptance of the selected model terms"
+    } else if method == "GET" && route.starts_with("/api/charts/download/") {
+        "save this chart to Tara's configured output folder"
+    } else if route.starts_with("/api/artifacts/download/") {
+        "save this generated file to Tara’s configured output folder"
+    } else if method == "DELETE" && route.starts_with("/api/video/projects/") {
+        if data.get("delete_media_files").and_then(Value::as_bool) == Some(true) {
+            "permanently delete this video project and its generated media files"
+        } else {
+            "permanently delete this video project while leaving generated media files in place"
+        }
+    } else if method == "DELETE" {
+        "permanently delete this selected item"
+    } else if route.ends_with("/delete") || route.ends_with("/trash") {
+        "delete or move this item to trash"
+    } else if route.ends_with("/restore") {
+        "restore this item"
+    } else if route.starts_with("/api/media/") && route.ends_with("/rename") {
+        "rename this media item"
+    } else if route.ends_with("/merge") {
+        "merge these saved items"
+    } else if route.ends_with("/uninstall") {
+        "remove this installed item"
+    } else {
+        "change this local item"
+    };
+    Ok(Some((
+        target.clone(),
+        format!("Allow Tara to {action}?\n{target}"),
+    )))
+}
+
+fn set_clipboard_text(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| "unavailable")?;
+    #[cfg(target_os = "windows")]
+    let mut child = Command::new("clip.exe")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| "unavailable")?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut child = Command::new("xclip")
+        .args(["-selection", "clipboard"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|_| "unavailable")?;
+    child
+        .stdin
+        .take()
+        .ok_or("unavailable")?
+        .write_all(text.as_bytes())
+        .map_err(|_| "unavailable")?;
+    if !child.wait().map_err(|_| "unavailable")?.success() {
+        return Err("unavailable".into());
+    }
+    Ok(())
+}
+
+fn write_text_atomically(target: &PathBuf, content: &str) -> Result<(), String> {
+    let parent = target.parent().ok_or("invalid_target")?;
+    let temp = parent.join(format!(".tara-write-{}.tmp", Uuid::new_v4().simple()));
+    #[cfg(unix)]
+    let existing_permissions = fs::metadata(target).ok().map(|meta| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(meta.permissions().mode() & 0o777)
+    });
+    #[cfg(not(unix))]
+    let existing_permissions = fs::metadata(target).ok().map(|meta| meta.permissions());
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temp).map_err(|_| "write_failed")?;
+    let result = (|| {
+        file.write_all(content.as_bytes())
+            .map_err(|_| "write_failed")?;
+        file.sync_all().map_err(|_| "write_failed")?;
+        if let Some(permissions) = existing_permissions {
+            fs::set_permissions(&temp, permissions).map_err(|_| "write_failed")?;
+        }
+        fs::rename(&temp, target).map_err(|_| "write_failed")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+#[tauri::command]
+async fn permission_decide(
+    worker: tauri::State<'_, WorkerManager>,
+    request_id: String,
+    decision: String,
+) -> Result<(), String> {
+    if Uuid::parse_str(&request_id).is_err() || !matches!(decision.as_str(), "once" | "cancel") {
+        return Err("invalid_request".into());
+    }
+    let mut pending = worker
+        .0
+        .authorizations
+        .lock()
+        .map_err(|_| "unavailable")?
+        .remove(&request_id)
+        .ok_or("expired")?;
+    if let Some(reply) = pending.reply.take() {
+        let _ = reply.send(
+            decision == "once" && pending.created.elapsed() <= std::time::Duration::from_secs(300),
+        );
+        return Ok(());
+    }
+    if pending.generation != worker.0.generation.load(Ordering::SeqCst)
+        || !*worker.0.alive.lock().map_err(|_| "unavailable")?
+    {
+        return Err("worker_crashed".into());
+    }
+    let mut payload = json!({"ok": false, "message": "Cancelled. No action was taken."});
+    if decision == "once" && pending.created.elapsed() <= std::time::Duration::from_secs(300) {
+        match pending.operation.as_str() {
+            "process.open_application" => {
+                let app_name = pending
+                    .payload
+                    .get("app_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if app_name.trim().is_empty()
+                    || app_name.len() > 120
+                    || app_name.chars().any(char::is_control)
+                    || app_name.contains('/')
+                    || app_name.contains('\\')
+                {
+                    payload = json!({"ok": false, "message": "The app launch request is invalid."});
+                } else {
+                    match tokio::process::Command::new("/usr/bin/open")
+                        .arg("-a")
+                        .arg(app_name)
+                        .status()
+                        .await
+                    {
+                        Ok(status) if status.success() => {
+                            payload = json!({"ok": true, "message": format!("Opened {app_name}.")})
+                        }
+                        Ok(_) => {
+                            payload = json!({"ok": false, "message": format!("Could not open {app_name}.")})
+                        }
+                        Err(_) => {
+                            payload = json!({"ok": false, "message": "Tara could not start the approved app launch."})
+                        }
+                    }
+                }
+            }
+            "filesystem.write_text" => {
+                match (
+                    validate_write_target(&pending.payload),
+                    pending.payload.get("content").and_then(Value::as_str),
+                ) {
+                    (Ok((target, _)), Some(content)) => {
+                        match write_text_atomically(&target, content) {
+                            Ok(()) => {
+                                payload = json!({"ok": true, "message": format!("Wrote {}.", target.display())})
+                            }
+                            Err(_) => {
+                                payload = json!({"ok": false, "message": "The file could not be written."})
+                            }
+                        }
+                    }
+                    _ => {
+                        payload = json!({"ok": false, "message": "File access changed while approval was pending. No file was written."})
+                    }
+                }
+            }
+            "conversation.delete"
+            | "conversation.merge"
+            | "conversation.rename"
+            | "authorization.confirm_once" => {
+                payload = json!({"ok": true, "message": "Approved once for this exact conversation operation."});
+            }
+            _ => {
+                payload = json!({"ok": false, "message": "This permission request is no longer supported."})
+            }
+        }
+    }
+    write_worker_frame(
+        &worker.0,
+        json!({
+            "version": PROTOCOL_VERSION,
+            "request_id": request_id,
+            "type": "broker_result",
+            "payload": payload
+        }),
+    )
+}
+
+fn fail_pending(inner: &Inner, reason: &str) {
+    if let Ok(mut pending) = inner.pending.lock() {
+        for (_, sender) in pending.drain() {
+            let _ = sender.send(Err(reason.to_owned()));
+        }
+    }
+}
+
+fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> {
+    let generation = inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let sidecar = app
+        .shell()
+        .sidecar("tara-worker")
+        .map_err(|e| e.to_string())?
+        .env("TARA_TAURI_WORKER", "1")
+        .set_process_group(true)
+        .kill_on_drop(true);
+    let (mut events, child) = sidecar.spawn().map_err(|e| e.to_string())?;
+    {
+        let mut slot = inner.child.lock().map_err(|_| "worker lock unavailable")?;
+        if let Some(old) = slot.take() {
+            let _ = old.kill();
+        }
+        *slot = Some(child);
+    }
+    *inner.alive.lock().map_err(|_| "worker state unavailable")? = true;
+    *inner.ready.lock().map_err(|_| "worker state unavailable")? = None;
+    let restart_app = app.clone();
+    let progress_app = app.clone();
+    let restart_inner = inner.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut pending_bytes = Vec::<u8>::new();
+        let mut should_restart = false;
+        while let Some(event) = events.recv().await {
+            match event {
+                CommandEvent::Stdout(bytes) => {
+                    if pending_bytes.len().saturating_add(bytes.len()) > MAX_FRAME_BYTES + 1 {
+                        should_restart = true;
+                        break;
+                    }
+                    pending_bytes.extend_from_slice(&bytes);
+                    while let Some(newline) = pending_bytes.iter().position(|b| *b == b'\n') {
+                        let line: Vec<u8> = pending_bytes.drain(..=newline).collect();
+                        if line.len() > MAX_FRAME_BYTES + 1 {
+                            continue;
+                        }
+                        let parsed = serde_json::from_slice::<WorkerFrame>(
+                            &line[..line.len().saturating_sub(1)],
+                        );
+                        let Ok(frame) = parsed else {
+                            should_restart = true;
+                            break;
+                        };
+                        if frame.version != PROTOCOL_VERSION {
+                            should_restart = true;
+                            break;
+                        }
+                        if frame.kind == "hello" {
+                            if frame.worker == WORKER_NAME
+                                && frame.operations.contains(&"worker.ping".to_owned())
+                                && frame.operations.contains(&"legacy.api_request".to_owned())
+                                && frame.operations.contains(&"runtime.start".to_owned())
+                            {
+                                *inner.ready.lock().unwrap() = Some(frame.worker_version);
+                                let startup_inner = inner.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = worker_request(
+                                        &startup_inner,
+                                        "runtime.start",
+                                        json!({}),
+                                        15,
+                                    )
+                                    .await;
+                                });
+                            } else {
+                                should_restart = true;
+                                break;
+                            }
+                        } else if frame.kind == "broker_request" {
+                            let request_id = frame.request_id.clone();
+                            if let Some(storage_operation) =
+                                frame.operation.strip_prefix("storage.")
+                            {
+                                let result = if Uuid::parse_str(&request_id).is_err() {
+                                    Err("invalid_request".to_owned())
+                                } else {
+                                    match storage_operation.split_once('.') {
+                                        Some(("media", operation)) => {
+                                            storage::media_operation(operation, &frame.payload)
+                                        }
+                                        Some(("video", operation)) => {
+                                            storage::video_operation(operation, &frame.payload)
+                                        }
+                                        Some(("memory", operation)) => {
+                                            storage::memory_operation(operation, &frame.payload)
+                                        }
+                                        _ => Err("unsupported_storage_operation".to_owned()),
+                                    }
+                                };
+                                let payload = result.unwrap_or_else(|code| {
+                                    // Keep the user-facing message generic while retaining a
+                                    // safe, machine-readable diagnostic for packaged startup
+                                    // failures (migration conflicts, missing keys, etc.).
+                                    eprintln!("Tara storage broker {storage_operation} failed: {code}");
+                                    json!({
+                                        "ok": false,
+                                        "code": code,
+                                        "message": "The local media storage request could not be completed."
+                                    })
+                                });
+                                let _ = write_worker_frame(
+                                    &inner,
+                                    json!({
+                                        "version": PROTOCOL_VERSION,
+                                        "request_id": request_id,
+                                        "type": "broker_result",
+                                        "payload": payload
+                                    }),
+                                );
+                                continue;
+                            }
+                            if matches!(
+                                frame.operation.as_str(),
+                                "filesystem.read_file"
+                                    | "filesystem.list_directory"
+                                    | "filesystem.search"
+                            ) {
+                                let result = if Uuid::parse_str(&request_id).is_err() {
+                                    Err("invalid_request".to_owned())
+                                } else {
+                                    match frame.operation.as_str() {
+                                        "filesystem.read_file" => read_file_payload(&frame.payload),
+                                        "filesystem.list_directory" => {
+                                            list_directory_payload(&frame.payload)
+                                        }
+                                        _ => search_directory_payload(&frame.payload),
+                                    }
+                                };
+                                let payload = result.unwrap_or_else(|_| json!({"ok": false, "message": "That read request is invalid or outside the granted folders."}));
+                                let _ = write_worker_frame(
+                                    &inner,
+                                    json!({
+                                        "version": PROTOCOL_VERSION,
+                                        "request_id": request_id,
+                                        "type": "broker_result",
+                                        "payload": payload
+                                    }),
+                                );
+                                continue;
+                            }
+                            let prompt = match frame.operation.as_str() {
+                                "process.open_application" => {
+                                    let app_name = frame
+                                        .payload
+                                        .get("app_name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .trim();
+                                    if !app_name.is_empty()
+                                        && app_name.len() <= 120
+                                        && !app_name.chars().any(char::is_control)
+                                        && !app_name.contains('/')
+                                        && !app_name.contains('\\')
+                                    {
+                                        Some((
+                                            app_name.to_owned(),
+                                            format!("Allow Tara to open {app_name}?"),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                "filesystem.write_text" => validate_write_target(&frame.payload)
+                                    .ok()
+                                    .map(|(target, exists)| {
+                                        let path = target.to_string_lossy().into_owned();
+                                        let action = if exists { "replace" } else { "create" };
+                                        (
+                                            path.clone(),
+                                            format!(
+                                                "Allow Tara to {action} this text file?\n{path}"
+                                            ),
+                                        )
+                                    }),
+                                "conversation.delete" => {
+                                    let title = frame
+                                        .payload
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let id = frame
+                                        .payload
+                                        .get("conversation_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !title.is_empty()
+                                        && title.len() <= 160
+                                        && !title.chars().any(char::is_control)
+                                        && !id.is_empty()
+                                        && id.len() <= 80
+                                        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                                    {
+                                        Some((title.to_owned(), format!("Allow Tara to permanently delete “{title}” ({}) and its associated temporary artifacts?", &id[id.len().saturating_sub(8)..])))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                "conversation.rename" => {
+                                    let title = frame
+                                        .payload
+                                        .get("new_title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let id = frame
+                                        .payload
+                                        .get("conversation_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !title.trim().is_empty()
+                                        && title.len() <= 160
+                                        && !title.chars().any(char::is_control)
+                                        && !id.is_empty()
+                                        && id.len() <= 80
+                                        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                                    {
+                                        Some((
+                                            title.to_owned(),
+                                            format!(
+                                                "Allow Tara to rename this conversation to “{}”?",
+                                                title.trim()
+                                            ),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                "conversation.merge" => {
+                                    let source = frame
+                                        .payload
+                                        .get("source_title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let destination = frame
+                                        .payload
+                                        .get("destination_title")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let source_id = frame
+                                        .payload
+                                        .get("source_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let destination_id = frame
+                                        .payload
+                                        .get("destination_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let valid_ids = [source_id, destination_id].iter().all(|id| {
+                                        !id.is_empty()
+                                            && id.len() <= 80
+                                            && id
+                                                .chars()
+                                                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                                    });
+                                    if !source.is_empty()
+                                        && source.len() <= 160
+                                        && !source.chars().any(char::is_control)
+                                        && !destination.is_empty()
+                                        && destination.len() <= 160
+                                        && !destination.chars().any(char::is_control)
+                                        && valid_ids
+                                    {
+                                        Some((source.to_owned(), format!("Allow Tara to merge “{source}” into “{destination}”?")))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                "authorization.confirm_once" => {
+                                    let question = frame
+                                        .payload
+                                        .get("question")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let label = frame
+                                        .payload
+                                        .get("label")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    let scope = frame
+                                        .payload
+                                        .get("scope")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if !question.trim().is_empty()
+                                        && question.len() <= 6000
+                                        && !label.trim().is_empty()
+                                        && label.len() <= 240
+                                        && !scope.is_empty()
+                                        && scope.len() <= 256
+                                        && !question.chars().any(|c| c == '\0')
+                                        && !label.chars().any(char::is_control)
+                                    {
+                                        Some((label.to_owned(), question.to_owned()))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if Uuid::parse_str(&request_id).is_err() || prompt.is_none() {
+                                let _ = write_worker_frame(
+                                    &inner,
+                                    json!({
+                                        "version": PROTOCOL_VERSION, "request_id": request_id,
+                                        "type": "broker_result", "payload": {"ok": false, "message": "The authorization request is invalid or outside the granted scope."}
+                                    }),
+                                );
+                                continue;
+                            }
+                            let mut pending = inner.authorizations.lock().unwrap();
+                            pending.retain(|_, item| {
+                                item.created.elapsed() < std::time::Duration::from_secs(300)
+                            });
+                            if pending.len() >= 64 || pending.contains_key(&request_id) {
+                                drop(pending);
+                                let _ = write_worker_frame(
+                                    &inner,
+                                    json!({
+                                        "version": PROTOCOL_VERSION, "request_id": request_id,
+                                        "type": "broker_result", "payload": {"ok": false, "message": "Too many permission requests are pending."}
+                                    }),
+                                );
+                                continue;
+                            }
+                            pending.insert(
+                                request_id.clone(),
+                                PendingAuthorization {
+                                    operation: frame.operation.clone(),
+                                    payload: frame.payload,
+                                    created: Instant::now(),
+                                    reply: None,
+                                    generation,
+                                },
+                            );
+                            drop(pending);
+                            let (target, question) = prompt.unwrap();
+                            let _ = progress_app.emit(
+                                "permission-request",
+                                json!({
+                                    "request_id": request_id,
+                                    "operation": frame.operation,
+                                    "target": target,
+                                    "question": question
+                                }),
+                            );
+                        } else if frame.kind == "progress" {
+                            let _ = progress_app.emit(
+                                "worker-progress",
+                                WorkerProgress {
+                                    request_id: frame.request_id,
+                                    sequence: frame.sequence,
+                                    stage: frame.stage,
+                                    percent: frame.percent.filter(|value| *value <= 100),
+                                    message: frame.message.chars().take(240).collect(),
+                                },
+                            );
+                        } else if let Some(sender) =
+                            inner.pending.lock().unwrap().remove(&frame.request_id)
+                        {
+                            let completed_id = frame.request_id.clone();
+                            let result = if frame.kind == "error" {
+                                Err(if frame.code.is_empty() {
+                                    "internal".to_owned()
+                                } else {
+                                    frame.code.clone()
+                                })
+                            } else if frame.kind == "result" {
+                                Ok(frame)
+                            } else {
+                                Err("protocol_error".to_owned())
+                            };
+                            let _ = progress_app.emit("worker-request-completed", completed_id);
+                            let _ = sender.send(result);
+                        }
+                    }
+                }
+                CommandEvent::Terminated(_) => {
+                    should_restart = true;
+                    break;
+                }
+                CommandEvent::Error(_) => {}
+                _ => {}
+            }
+        }
+        if inner.generation.load(Ordering::SeqCst) == generation && should_restart {
+            *inner.alive.lock().unwrap() = false;
+            *inner.ready.lock().unwrap() = None;
+            fail_pending(&inner, "worker_crashed");
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if restart_inner.generation.load(Ordering::SeqCst) == generation {
+                    let _ = spawn_worker(restart_app, restart_inner);
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+async fn worker_ping(worker: tauri::State<'_, WorkerManager>) -> Result<WorkerStatus, String> {
+    let inner = worker.0.clone();
+    let version = inner
+        .ready
+        .lock()
+        .map_err(|_| "worker state unavailable")?
+        .clone()
+        .ok_or("unavailable")?;
+    let payload = worker_request(&inner, "worker.ping", json!({}), 3).await?;
+    Ok(WorkerStatus {
+        status: "ready",
+        worker_version: payload
+            .get("worker_version")
+            .and_then(Value::as_str)
+            .unwrap_or(&version)
+            .to_owned(),
+    })
+}
+
+async fn worker_request(
+    inner: &Arc<Inner>,
+    operation: &str,
+    payload: Value,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    worker_request_with_id(
+        inner,
+        Uuid::new_v4().to_string(),
+        operation,
+        payload,
+        timeout_secs,
+    )
+    .await
+}
+
+async fn worker_request_with_id(
+    inner: &Arc<Inner>,
+    request_id: String,
+    operation: &str,
+    payload: Value,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    if !*inner.alive.lock().map_err(|_| "worker state unavailable")? {
+        return Err("unavailable".into());
+    }
+    let (sender, receiver) = oneshot::channel();
+    inner
+        .pending
+        .lock()
+        .map_err(|_| "worker state unavailable")?
+        .insert(request_id.clone(), sender);
+    let request = json!({"version": PROTOCOL_VERSION, "request_id": request_id, "operation":operation, "payload":payload, "deadline_ms": timeout_secs * 1000});
+    let mut wire = serde_json::to_vec(&request).map_err(|_| "invalid_request")?;
+    wire.push(b'\n');
+    if wire.len() > MAX_FRAME_BYTES {
+        inner
+            .pending
+            .lock()
+            .map_err(|_| "worker state unavailable")?
+            .remove(&request_id);
+        return Err("resource_limit".into());
+    }
+    let write = inner
+        .child
+        .lock()
+        .map_err(|_| "worker state unavailable")?
+        .as_mut()
+        .ok_or("unavailable")?
+        .write(&wire);
+    if write.is_err() {
+        inner
+            .pending
+            .lock()
+            .map_err(|_| "worker state unavailable")?
+            .remove(&request_id);
+        return Err("worker_crashed".into());
+    }
+    let response =
+        tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), receiver).await;
+    let _ = inner
+        .pending
+        .lock()
+        .map(|mut pending| pending.remove(&request_id));
+    let frame = response
+        .map_err(|_| "timeout")?
+        .map_err(|_| "worker_crashed")??;
+    Ok(frame.payload)
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacyResponse {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_handle: Option<String>,
+}
+
+#[tauri::command]
+async fn legacy_api_request(
+    app: tauri::AppHandle,
+    worker: tauri::State<'_, WorkerManager>,
+    request_id: String,
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Option<String>,
+) -> Result<LegacyResponse, String> {
+    if Uuid::parse_str(&request_id).is_err()
+        || !matches!(method.as_str(), "GET" | "POST" | "DELETE")
+        || !path.starts_with("/api/")
+        || path.len() > 4096
+        || path.chars().any(|c| matches!(c, '\r' | '\n' | '#'))
+    {
+        return Err("invalid_request".into());
+    }
+    let body = body.unwrap_or_default();
+    if body.len() > 700_000 {
+        return Err("resource_limit".into());
+    }
+    if method == "POST" && path.split('?').next() == Some("/api/clipboard") {
+        let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        let text = data
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        if text.len() > 30_000 || text.contains('\0') {
+            return Err("resource_limit".into());
+        }
+        set_clipboard_text(text)?;
+        return Ok(LegacyResponse {
+            status: 200,
+            headers: HashMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+            body: json!({"copied": true}).to_string(),
+            body_handle: None,
+        });
+    }
+    if let Some((target, question)) = api_permission_intent(&method, &path, &body)? {
+        if !request_user_authorization(&app, &worker.0, "api.request", &target, &question).await? {
+            return Err("cancelled".into());
+        }
+    }
+    let mut safe_headers = HashMap::new();
+    for (key, value) in headers {
+        if matches!(
+            key.to_ascii_lowercase().as_str(),
+            "content-type" | "x-tara-admin-password" | "x-tara-hands-free"
+        ) && key.len() < 128
+            && value.len() <= 4096
+            && !key.chars().any(|c| matches!(c, '\r' | '\n'))
+            && !value.chars().any(|c| matches!(c, '\r' | '\n'))
+        {
+            safe_headers.insert(key, value);
+        }
+    }
+    let payload = worker_request_with_id(
+        &worker.0,
+        request_id,
+        "legacy.api_request",
+        json!({
+            "method": method, "path": path, "headers": safe_headers, "body": body
+        }),
+        300,
+    )
+    .await?;
+    parse_legacy_response(&worker, payload)
+}
+
+#[tauri::command]
+fn cancel_worker_request(
+    worker: tauri::State<'_, WorkerManager>,
+    request_id: String,
+) -> Result<&'static str, String> {
+    if Uuid::parse_str(&request_id).is_err() {
+        return Err("invalid_request".into());
+    }
+    let pending = worker
+        .0
+        .pending
+        .lock()
+        .map_err(|_| "unavailable")?
+        .contains_key(&request_id);
+    if !pending {
+        return Ok("completed");
+    }
+    let frame = json!({"version": PROTOCOL_VERSION, "request_id": request_id, "type":"cancel"});
+    let mut bytes = serde_json::to_vec(&frame).map_err(|_| "invalid_request")?;
+    bytes.push(b'\n');
+    worker
+        .0
+        .child
+        .lock()
+        .map_err(|_| "unavailable")?
+        .as_mut()
+        .ok_or("unavailable")?
+        .write(&bytes)
+        .map_err(|_| "worker_crashed")?;
+    Ok("pending")
+}
+
+fn parse_legacy_response(worker: &WorkerManager, payload: Value) -> Result<LegacyResponse, String> {
+    let response: LegacyResponse = serde_json::from_value(payload).map_err(|_| "protocol_error")?;
+    if let Some(handle) = &response.body_handle {
+        if handle.len() != 32 || !handle.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("protocol_error".into());
+        }
+        worker
+            .0
+            .responses
+            .lock()
+            .map_err(|_| "unavailable")?
+            .insert(handle.clone());
+    }
+    Ok(response)
+}
+
+#[tauri::command]
+fn legacy_api_body_read(
+    worker: tauri::State<'_, WorkerManager>,
+    handle: String,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, String> {
+    if length == 0 || length > MAX_RESPONSE_CHUNK {
+        return Err("resource_limit".into());
+    }
+    if !worker
+        .0
+        .responses
+        .lock()
+        .map_err(|_| "unavailable")?
+        .contains(&handle)
+    {
+        return Err("invalid_request".into());
+    }
+    let path = response_path(&handle)?;
+    let mut file = File::open(&path).map_err(|_| "unavailable")?;
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|_| "unavailable")?;
+    let mut bytes = vec![0; length];
+    let count = file.read(&mut bytes).map_err(|_| "unavailable")?;
+    bytes.truncate(count);
+    Ok(bytes)
+}
+
+#[tauri::command]
+fn legacy_api_body_delete(worker: tauri::State<'_, WorkerManager>, handle: String) {
+    if let Ok(mut responses) = worker.0.responses.lock() {
+        if responses.remove(&handle) {
+            if let Ok(path) = response_path(&handle) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn validate_api_target(method: &str, path: &str) -> Result<(), String> {
+    if !matches!(method, "GET" | "POST" | "DELETE")
+        || !path.starts_with("/api/")
+        || path.len() > 4096
+        || path.chars().any(|c| matches!(c, '\r' | '\n' | '#'))
+    {
+        return Err("invalid_request".into());
+    }
+    Ok(())
+}
+
+fn allowed_headers(headers: HashMap<String, String>) -> HashMap<String, String> {
+    headers
+        .into_iter()
+        .filter(|(key, value)| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "content-type" | "x-tara-admin-password" | "x-tara-hands-free"
+            ) && key.len() < 128
+                && value.len() <= 4096
+                && !key.chars().any(|c| matches!(c, '\r' | '\n'))
+                && !value.chars().any(|c| matches!(c, '\r' | '\n'))
+        })
+        .collect()
+}
+
+fn upload_path(upload_id: &str) -> Result<PathBuf, String> {
+    if upload_id.len() != 32 || !upload_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid_request".into());
+    }
+    let root = dirs::home_dir()
+        .ok_or("unavailable")?
+        .join(".tara/temp/ipc");
+    fs::create_dir_all(&root).map_err(|_| "unavailable")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|_| "unavailable")?;
+    }
+    Ok(root.join(format!("{upload_id}.upload")))
+}
+
+fn response_path(handle: &str) -> Result<PathBuf, String> {
+    if handle.len() != 32 || !handle.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid_request".into());
+    }
+    let root = dirs::home_dir()
+        .ok_or("unavailable")?
+        .join(".tara/temp/ipc");
+    Ok(root.join(format!("{handle}.response")))
+}
+
+#[tauri::command]
+async fn legacy_api_upload_begin(
+    app: tauri::AppHandle,
+    worker: tauri::State<'_, WorkerManager>,
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    total_bytes: u64,
+) -> Result<String, String> {
+    validate_api_target(&method, &path)?;
+    if total_bytes == 0 || total_bytes > MAX_UPLOAD_BYTES {
+        return Err("resource_limit".into());
+    }
+    if let Some((target_label, question)) = api_permission_intent(&method, &path, "")? {
+        if !request_user_authorization(&app, &worker.0, "api.request", &target_label, &question)
+            .await?
+        {
+            return Err("cancelled".into());
+        }
+    }
+    let upload_id = Uuid::new_v4().simple().to_string();
+    let path_on_disk = upload_path(&upload_id)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path_on_disk).map_err(|_| "unavailable")?;
+    worker.0.uploads.lock().map_err(|_| "unavailable")?.insert(
+        upload_id.clone(),
+        UploadEntry {
+            file,
+            path: path_on_disk,
+            total: total_bytes,
+            written: 0,
+            method,
+            target: path,
+            headers: allowed_headers(headers),
+        },
+    );
+    Ok(upload_id)
+}
+
+#[tauri::command]
+fn legacy_api_upload_chunk(
+    worker: tauri::State<'_, WorkerManager>,
+    upload_id: String,
+    chunk: Vec<u8>,
+) -> Result<(), String> {
+    if chunk.is_empty() || chunk.len() > MAX_UPLOAD_CHUNK {
+        return Err("resource_limit".into());
+    }
+    let mut uploads = worker.0.uploads.lock().map_err(|_| "unavailable")?;
+    let upload = uploads.get_mut(&upload_id).ok_or("invalid_request")?;
+    let next = upload.written.saturating_add(chunk.len() as u64);
+    if next > upload.total {
+        return Err("resource_limit".into());
+    }
+    upload.file.write_all(&chunk).map_err(|_| "unavailable")?;
+    upload.written = next;
+    Ok(())
+}
+
+#[tauri::command]
+async fn legacy_api_upload_finish(
+    worker: tauri::State<'_, WorkerManager>,
+    upload_id: String,
+) -> Result<LegacyResponse, String> {
+    let upload = worker
+        .0
+        .uploads
+        .lock()
+        .map_err(|_| "unavailable")?
+        .remove(&upload_id)
+        .ok_or("invalid_request")?;
+    let UploadEntry {
+        file,
+        path,
+        total,
+        written,
+        method,
+        target,
+        headers,
+    } = upload;
+    let result: Result<LegacyResponse, String> = if written != total {
+        Err("invalid_request".to_owned())
+    } else if file.sync_all().is_err() {
+        Err("unavailable".to_owned())
+    } else {
+        let payload = worker_request_with_id(
+            &worker.0,
+            upload_id.clone(),
+            "legacy.api_request",
+            json!({"method": method, "path": target, "headers": headers, "body_handle": upload_id}),
+            300,
+        )
+        .await;
+        match payload {
+            Ok(value) => parse_legacy_response(&worker, value),
+            Err(error) => Err(error),
+        }
+    };
+    drop(file);
+    let _ = fs::remove_file(path);
+    result
+}
+
+#[tauri::command]
+fn legacy_api_upload_abort(worker: tauri::State<'_, WorkerManager>, upload_id: String) {
+    if let Ok(mut uploads) = worker.0.uploads.lock() {
+        if let Some(upload) = uploads.remove(&upload_id) {
+            drop(upload.file);
+            let _ = fs::remove_file(upload.path);
+        }
+    }
+}
+
+#[tauri::command]
+fn restart_worker(
+    app: tauri::AppHandle,
+    worker: tauri::State<'_, WorkerManager>,
+) -> Result<(), String> {
+    let inner = worker.0.clone();
+    fail_pending(&inner, "worker_crashed");
+    spawn_worker(app, inner)
+}
+
+pub fn run() {
+    let worker = WorkerManager(Arc::new(Inner {
+        child: Mutex::new(None),
+        pending: Mutex::new(HashMap::new()),
+        ready: Mutex::new(None),
+        alive: Mutex::new(false),
+        generation: AtomicU64::new(0),
+        uploads: Mutex::new(HashMap::new()),
+        responses: Mutex::new(std::collections::HashSet::new()),
+        authorizations: Mutex::new(HashMap::new()),
+    }));
+    let shutdown_worker = worker.clone();
+    let startup_worker = worker.clone();
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .manage(worker.clone())
+        .invoke_handler(tauri::generate_handler![
+            worker_ping,
+            permission_decide,
+            cancel_worker_request,
+            restart_worker,
+            legacy_api_request,
+            legacy_api_body_read,
+            legacy_api_body_delete,
+            legacy_api_upload_begin,
+            legacy_api_upload_chunk,
+            legacy_api_upload_finish,
+            legacy_api_upload_abort
+        ])
+        .setup(move |app| {
+            spawn_worker(app.handle().clone(), startup_worker.0.clone())
+                .map_err(std::io::Error::other)?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to build Tara desktop")
+        .run(move |_app, event| {
+            if matches!(event, RunEvent::Exit | RunEvent::ExitRequested { .. }) {
+                shutdown_worker.0.generation.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut child) = shutdown_worker.0.child.lock() {
+                    if let Some(mut child) = child.take() {
+                        let shutdown = json!({
+                            "version": PROTOCOL_VERSION,
+                            "request_id": Uuid::new_v4().simple().to_string(),
+                            "operation": "worker.shutdown",
+                            "payload": {}
+                        });
+                        if let Ok(mut frame) = serde_json::to_vec(&shutdown) {
+                            frame.push(b'\n');
+                            let _ = child.write(&frame);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(350));
+                        let _ = child.kill();
+                    }
+                }
+                fail_pending(&shutdown_worker.0, "cancelled");
+                if let Ok(mut uploads) = shutdown_worker.0.uploads.lock() {
+                    for (_, upload) in uploads.drain() {
+                        drop(upload.file);
+                        let _ = fs::remove_file(upload.path);
+                    }
+                }
+            }
+        });
+}

@@ -79,9 +79,18 @@ class MediaLibrary:
                 directory.chmod(0o700)
             except OSError:
                 pass
-        self.db = sqlite3.connect(self.root / "library.sqlite3", check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
+        self._rust_storage = os.environ.get("TARA_TAURI_WORKER") == "1"
         self.lock = threading.RLock()
+        if self._rust_storage:
+            self.db = None
+            self._rust("initialize", {})
+            return
+        database_path = self.root / "library.sqlite3"
+        from tara.storage_lock import acquire_legacy_database_lock
+
+        self._storage_lock = acquire_legacy_database_lock(database_path)
+        self.db = sqlite3.connect(database_path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
         self.db.execute("""CREATE TABLE IF NOT EXISTS media (
             id TEXT PRIMARY KEY, kind TEXT NOT NULL, source TEXT NOT NULL,
             filename TEXT NOT NULL, mime_type TEXT NOT NULL, file_name TEXT NOT NULL,
@@ -93,6 +102,16 @@ class MediaLibrary:
         if "deleted_at" not in columns:
             self.db.execute("ALTER TABLE media ADD COLUMN deleted_at REAL")
         self.db.commit()
+
+    @staticmethod
+    def _rust(operation: str, payload: dict) -> dict:
+        from tara.broker_client import request_storage_operation
+
+        result = request_storage_operation("media", operation, payload)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            message = result.get("message") if isinstance(result, dict) else None
+            raise ValueError(message or "The secure media library is unavailable.")
+        return result
 
     def add_bytes(self, data: bytes, filename: str, content_type: str = "", source: str = "uploaded") -> dict | None:
         if source not in {"uploaded", "generated"}:
@@ -169,12 +188,19 @@ class MediaLibrary:
             if thumbnail_name:
                 if thumb:
                     (self.thumbnails / thumbnail_name).write_bytes(thumb)
-            with self.lock:
-                self.db.execute("INSERT INTO media VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)", (
-                    item_id, kind, source, name, mime, file_name, thumbnail_name,
-                    width, height, ratio, created_at,
-                ))
-                self.db.commit()
+            if self._rust_storage:
+                self._rust("add", {
+                    "id": item_id, "kind": kind, "source": source, "filename": name,
+                    "mime_type": mime, "file_name": file_name, "thumbnail_name": thumbnail_name,
+                    "width": width, "height": height, "aspect_ratio": ratio, "created_at": created_at,
+                })
+            else:
+                with self.lock:
+                    self.db.execute("INSERT INTO media VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)", (
+                        item_id, kind, source, name, mime, file_name, thumbnail_name,
+                        width, height, ratio, created_at,
+                    ))
+                    self.db.commit()
         except Exception:
             target.unlink(missing_ok=True)
             if thumbnail_name:
@@ -211,6 +237,15 @@ class MediaLibrary:
         }
 
     def list(self, kind: str) -> dict:
+        if self._rust_storage:
+            rows = self._rust("list", {"kind": kind}).get("items", [])
+            public_rows = [self._public(row) for row in rows]
+            if kind == "bin":
+                return {"items": [row | {"deleted_at": raw.get("deleted_at")} for row, raw in zip(public_rows, rows)]}
+            return {
+                "uploaded": [row for row in public_rows if row["source"] == "uploaded"],
+                "generated": [row for row in public_rows if row["source"] == "generated"],
+            }
         if kind == "bin":
             with self.lock:
                 rows = [self._public(dict(row)) | {"deleted_at": row["deleted_at"]} for row in self.db.execute(
@@ -225,6 +260,8 @@ class MediaLibrary:
 
     def rename(self, item_id: str, filename: str) -> dict:
         name = safe_filename(filename)
+        if self._rust_storage:
+            return self._public(self._rust("rename", {"id": item_id, "filename": name})["media"])
         with self.lock:
             row = self.db.execute("SELECT * FROM media WHERE id=? AND deleted_at IS NULL", (item_id,)).fetchone()
             if not row:
@@ -237,6 +274,8 @@ class MediaLibrary:
         return self._public(updated)
 
     def move_to_bin(self, item_id: str) -> dict:
+        if self._rust_storage:
+            return self._rust("move_to_bin", {"id": item_id, "deleted_at": time.time()}) | {"moved": True}
         with self.lock:
             cursor = self.db.execute("UPDATE media SET deleted_at=? WHERE id=? AND deleted_at IS NULL", (time.time(), item_id))
             self.db.commit()
@@ -245,6 +284,8 @@ class MediaLibrary:
         return {"moved": True, "id": item_id}
 
     def restore(self, item_id: str) -> dict:
+        if self._rust_storage:
+            return self._public(self._rust("restore", {"id": item_id})["media"])
         with self.lock:
             cursor = self.db.execute("UPDATE media SET deleted_at=NULL WHERE id=? AND deleted_at IS NOT NULL", (item_id,))
             self.db.commit()
@@ -254,6 +295,12 @@ class MediaLibrary:
         return self._public(row)
 
     def delete_permanently(self, item_id: str) -> dict:
+        if self._rust_storage:
+            result = self._rust("delete_permanently", {"id": item_id})
+            (self.files / result["file_name"]).unlink(missing_ok=True)
+            if result.get("thumbnail_name"):
+                (self.thumbnails / result["thumbnail_name"]).unlink(missing_ok=True)
+            return {"deleted": True, "id": item_id}
         with self.lock:
             row = self.db.execute("SELECT * FROM media WHERE id=? AND deleted_at IS NOT NULL", (item_id,)).fetchone()
             if not row:
@@ -268,6 +315,19 @@ class MediaLibrary:
     def locate(self, item_id: str, thumbnail: bool = False) -> tuple[Path, str] | None:
         if not re.fullmatch(r"[a-f0-9]{32}", str(item_id)):
             return None
+        if self._rust_storage:
+            row = self._rust("get", {"id": item_id}).get("media")
+            if not row:
+                return None
+            if thumbnail:
+                if not row["thumbnail_name"]:
+                    return None
+                path = self.thumbnails / row["thumbnail_name"]
+                mime = "image/jpeg"
+            else:
+                path = self.files / row["file_name"]
+                mime = row["mime_type"]
+            return (path, mime) if path.is_file() else None
         with self.lock:
             row = self.db.execute("SELECT * FROM media WHERE id=?", (item_id,)).fetchone()
         if not row:
@@ -285,13 +345,21 @@ class MediaLibrary:
     def get(self, item_id: str) -> dict | None:
         if not re.fullmatch(r"[a-f0-9]{32}", str(item_id)):
             return None
+        if self._rust_storage:
+            row = self._rust("get", {"id": item_id}).get("media")
+            return self._public(row) if row else None
         with self.lock:
             row = self.db.execute("SELECT * FROM media WHERE id=?", (item_id,)).fetchone()
         return self._public(dict(row)) if row else None
 
     def close(self) -> None:
+        if self._rust_storage:
+            return
         with self.lock:
             self.db.close()
+            from tara.storage_lock import release_legacy_database_lock
+
+            release_legacy_database_lock(getattr(self, "_storage_lock", None))
 
 
 def register_generated_file(path: Path | str, filename: str | None = None, kind: str | None = None) -> dict | None:

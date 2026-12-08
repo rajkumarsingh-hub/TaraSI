@@ -1,6 +1,6 @@
 # Tara Desktop for macOS
 
-Tara is a macOS desktop application that preserves the original Tara chat interface inside an app window. It does not open an external browser. The packaged UI uses a loopback-only local API (`127.0.0.1`) for chat, settings, and microphone controls; it is not exposed on the network.
+Tara is a local-first macOS desktop assistant. The existing release remains available while the desktop shell migrates from PySide6 to Tauri. The legacy shell uses a loopback-only API; the Tauri candidate supervises a Python JSONL sidecar over private pipes and opens no worker network listener.
 
 ## Studio library
 
@@ -36,7 +36,7 @@ Memory and configuration are stored under `~/.tara`. The folder `/Volumes/Projec
 
 ## Development
 
-The numbered target-architecture migration is documented in [ARCHITECTURE_MIGRATION_PLAN.md](ARCHITECTURE_MIGRATION_PLAN.md). Each step has a completion gate and can be requested by number; the current UI is the visual reference throughout.
+The numbered target-architecture migration is documented in [ARCHITECTURE_MIGRATION_PLAN.md](ARCHITECTURE_MIGRATION_PLAN.md). Each step has a completion gate and can be requested by number; the current UI is the visual reference throughout. Step 1's feature checklist and visual baseline are in [UI_BASELINE.md](UI_BASELINE.md); Step 2's approved security and IPC contracts are in [ARCHITECTURE_CONTRACTS.md](ARCHITECTURE_CONTRACTS.md). React + TypeScript hosts the active UI, and the standard desktop build uses the Tauri/Rust shell with a private Python worker. The PySide release is an explicitly separate rollback build.
 
 ```sh
 python3 -m venv .venv
@@ -44,7 +44,20 @@ python3 -m venv .venv
 ./build_macos.sh
 ```
 
-The app is Python/PySide6 with its original HTML/CSS/JavaScript chat UI embedded in Qt WebEngine. The local chat API binds only to loopback; no browser is launched.
+The standard macOS build produces the Tauri desktop app. The previous PySide6 release remains an explicit rollback build with its loopback-only API:
+
+```sh
+./build_legacy_macos.sh
+```
+
+The Tauri app is built on macOS with the development requirements installed:
+
+```sh
+.venv/bin/pip install -r requirements-dev.txt
+./build_tauri_macos.sh
+```
+
+That script builds the architecture-specific Python sidecar, the React frontend, and the Tauri app bundle. `build_macos.sh` delegates to it so the default build uses the Rust authorization broker.
 
 ## Video workflow status
 

@@ -175,7 +175,7 @@ class ChatService:
         self._mark_interrupted_model_installs()
         # Packaged desktop launches perform an overdue scan in the background;
         # source/API sessions trigger it when discovery settings are opened.
-        if getattr(sys, "frozen", False):
+        if getattr(sys, "frozen", False) and os.environ.get("TARA_TAURI_WORKER") != "1":
             self.model_discovery_snapshot()
 
     def set_speech_output_mode(self, mode: str) -> str:
@@ -235,7 +235,7 @@ class ChatService:
             self.settings.save()
         return {"context_window": window, "context_window_model_limit": model_limit, "conversation_history_limit": history}
 
-    def _adapt_context_window_to_active_model(self) -> int | None:
+    def _adapt_context_window_to_active_model(self, *, persist: bool = True) -> int | None:
         """Clamp the effective window to the active model while retaining the user's preference."""
         limit = self._model_context_limit()
         if limit is None:
@@ -243,11 +243,12 @@ class ChatService:
         preferred_value = self.settings.data.get("context_window_preference")
         preferred = int(preferred_value or self.settings.context_window)
         effective = min(preferred, limit)
-        if preferred_value is None:
-            self.settings.data["context_window_preference"] = preferred
-        if self.settings.data.get("context_window") != effective or preferred_value is None:
-            self.settings.data["context_window"] = effective
-            self.settings.save()
+        if persist:
+            if preferred_value is None:
+                self.settings.data["context_window_preference"] = preferred
+            if self.settings.data.get("context_window") != effective or preferred_value is None:
+                self.settings.data["context_window"] = effective
+                self.settings.save()
         return limit
 
     def set_voice_input_mode(self, mode: str, password: str) -> str:
@@ -271,12 +272,11 @@ class ChatService:
         return mode
 
     def settings_snapshot(self) -> dict:
-        context_limit = self._adapt_context_window_to_active_model()
+        context_limit = self._adapt_context_window_to_active_model(persist=False)
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
             model_path = str(self.settings.data.get("speaker_verification_model", ""))
             installed = installed_macos_voices()
-            memory.sync_tts_voices(installed)
             return {
                 "approvals": memory.approvals(),
                 "skills": memory.skills(),
@@ -299,7 +299,10 @@ class ChatService:
                 "selected_voice": self.settings.voice_name,
                 "speech_output_mode": self.settings.data.get("speech_output_mode", "always"),
                 "theme": self.settings.data.get("theme", "system"),
-                "context_window": self.settings.context_window,
+                "context_window": min(
+                    int(self.settings.data.get("context_window_preference") or self.settings.context_window),
+                    context_limit,
+                ) if context_limit else self.settings.context_window,
                 "context_window_preference": int(self.settings.data.get("context_window_preference") or self.settings.context_window),
                 "context_window_model_limit": context_limit,
                 "context_window_options": context_window_options(context_limit, self.settings.context_window),
@@ -338,7 +341,7 @@ class ChatService:
                 due = (datetime.now(timezone.utc) - checked).total_seconds() >= interval * 86400
             except (TypeError, ValueError):
                 due = True
-        if enabled and due:
+        if enabled and due and os.environ.get("TARA_TAURI_WORKER") != "1":
             self._start_model_discovery()
         return {
             "enabled": enabled,
@@ -2154,6 +2157,10 @@ class ChatService:
             if not isinstance(item, dict):
                 continue
             server = {"id": str(item.get("id") or ""), "name": str(item.get("name") or "MCP server"), "url": str(item.get("url") or ""), "enabled": bool(item.get("enabled", True))}
+            if os.environ.get("TARA_TAURI_WORKER") == "1":
+                server.update(status="disabled", tool_count=0, tools=[])
+                results.append(server)
+                continue
             try:
                 details = MCPClient.inspect_server(server["name"], server["url"])
                 server.update(status="connected", tool_count=details["tool_count"], tools=details["tools"])
@@ -2542,6 +2549,16 @@ class ChatService:
             job["events"].append({"seq": len(job["events"]) + 1, "type": event_type, **data})
 
     def _request_confirmation(self, job_id: str, question: str, approval_key: str, approval_label: str) -> bool:
+        tauri_worker = os.environ.get("TARA_TAURI_WORKER") == "1"
+        if tauri_worker:
+            from tara.broker_client import request_authorization
+
+            result = request_authorization("authorization.confirm_once", {
+                "question": str(question)[:6000],
+                "scope": str(approval_key)[:256],
+                "label": str(approval_label)[:240],
+            })
+            return result.get("ok") is True
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
             enabled = memory.approval_enabled(approval_key)
@@ -2556,7 +2573,8 @@ class ChatService:
         with self.lock:
             self.confirmations[confirmation_id] = pending
         self._emit(job_id, "confirmation", confirmation_id=confirmation_id, question=question,
-                   approval_key=approval_key, approval_label=approval_label, approval_disabled=exists)
+                   approval_key=approval_key, approval_label=approval_label,
+                   approval_disabled=exists, allow_always=True)
         answered = signal.wait(timeout=300)
         with self.lock:
             self.confirmations.pop(confirmation_id, None)
@@ -2577,6 +2595,8 @@ class ChatService:
             if isinstance(decision, bool):
                 decision = "once" if decision else "cancel"
             if decision not in {"once", "always", "reenable", "cancel"}:
+                return False
+            if os.environ.get("TARA_TAURI_WORKER") == "1" and decision in {"always", "reenable"}:
                 return False
             pending["decision"] = decision
             pending["signal"].set()

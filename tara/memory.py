@@ -9,9 +9,11 @@ import re
 import secrets
 import sqlite3
 import time
+import os
 from pathlib import Path
 
 from tara.skills import BUILTIN_SKILLS
+from tara.storage_lock import acquire_legacy_database_lock, release_legacy_database_lock
 
 TOKEN = re.compile(r"[a-z0-9]+")
 
@@ -28,6 +30,14 @@ class Memory:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.user_id = "default"
+        self._rust_storage = os.environ.get("TARA_TAURI_WORKER") == "1"
+        if self._rust_storage:
+            self._db = None
+            self._fts_available = False
+            result = self._rust("initialize", {"created_at": time.time(), "built_in_skills": BUILTIN_SKILLS})
+            self._fts_available = bool(result.get("fts_available"))
+            return
+        self._storage_lock = acquire_legacy_database_lock(path)
         self._db = sqlite3.connect(path)
         path.parent.chmod(0o700)
         if path.exists():
@@ -219,14 +229,32 @@ class Memory:
             )
         self._db.commit()
 
+    @staticmethod
+    def _rust_raw(operation: str, payload: dict) -> dict:
+        from tara.broker_client import request_storage_operation
+        return request_storage_operation("memory", operation, payload)
+
+    @staticmethod
+    def _rust(operation: str, payload: dict) -> dict:
+        result = Memory._rust_raw(operation, payload)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            message = result.get("message") if isinstance(result, dict) else None
+            raise ValueError(message or "The secure memory store is unavailable.")
+        return result
+
     def close(self) -> None:
+        if self._rust_storage:
+            return
         self._db.close()
+        release_legacy_database_lock(getattr(self, "_storage_lock", None))
 
     @staticmethod
     def _title_key(title: str) -> str:
         return " ".join(title.split()).casefold()
 
     def _available_title(self, title: str, user_id: str, exclude_id: str | None = None) -> str:
+        if self._rust_storage:
+            return str(self._rust("available_title", {"title": title, "user_id": user_id, "exclude_id": exclude_id})["title"])
         base = " ".join(title.split())[:80] or "New Chat"
         rows = self._db.execute("select id,title_key from conversations where user_id=?", (user_id,)).fetchall()
         used = {key for conversation_id, key in rows if conversation_id != exclude_id}
@@ -242,6 +270,9 @@ class Memory:
         """Associate pre-profile local data with the machine's default user."""
         if not user_id or user_id == "default":
             return
+        if self._rust_storage:
+            self._rust("move_default_user_data", {"user_id": user_id})
+            return
         self._db.execute("update teachings set user_id=? where user_id='default'", (user_id,))
         self._db.execute("update episodes set user_id=? where user_id='default'", (user_id,))
         self._db.execute("update conversations set user_id=? where user_id='default'", (user_id,))
@@ -251,6 +282,8 @@ class Memory:
         cleaned = " ".join(text.split())
         if not cleaned:
             raise ValueError("Nothing to remember.")
+        if self._rust_storage:
+            return int(self._rust("remember", {"text": cleaned, "user_id": user_id or self.user_id, "created_at": time.time()})["id"])
         cur = self._db.execute(
             "insert into teachings (text, created_at, user_id) values (?, ?, ?)",
             (cleaned, time.time(), user_id or self.user_id),
@@ -261,6 +294,8 @@ class Memory:
         return int(cur.lastrowid)
 
     def teaching_entries(self, limit: int = 200, user_id: str | None = None) -> list[dict]:
+        if self._rust_storage:
+            return self._rust("teaching_entries", {"limit": limit, "user_id": user_id or self.user_id}).get("items", [])
         rows = self._db.execute(
             "select id,text from teachings where user_id=? order by id",
             (user_id or self.user_id,),
@@ -272,6 +307,8 @@ class Memory:
         cleaned = " ".join(text.split())
         if not cleaned:
             raise ValueError("A remembered fact cannot be empty.")
+        if self._rust_storage:
+            return bool(self._rust("update_teaching", {"id": teaching_id, "text": cleaned, "user_id": owner}).get("changed"))
         self._db.execute("begin immediate")
         try:
             found = self._db.execute(
@@ -293,6 +330,8 @@ class Memory:
 
     def delete_teaching(self, teaching_id: int, user_id: str | None = None) -> bool:
         owner = user_id or self.user_id
+        if self._rust_storage:
+            return bool(self._rust("delete_teaching", {"id": teaching_id, "user_id": owner}).get("changed"))
         self._db.execute("begin immediate")
         try:
             found = self._db.execute(
@@ -311,6 +350,8 @@ class Memory:
             raise
 
     def recent_action_entries(self, limit: int | None = None, user_id: str | None = None) -> list[dict]:
+        if self._rust_storage:
+            return self._rust("recent_action_entries", {"limit": limit, "user_id": user_id or self.user_id}).get("items", [])
         query = "select id,user_text,actions,outcome from episodes where user_id=? and actions!='[]' order by id desc"
         params: tuple = (user_id or self.user_id,)
         if limit is not None:
@@ -324,6 +365,8 @@ class Memory:
 
     def delete_recent_action(self, episode_id: int, user_id: str | None = None) -> bool:
         owner = user_id or self.user_id
+        if self._rust_storage:
+            return bool(self._rust("delete_recent_action", {"episode_id": episode_id, "user_id": owner}).get("changed"))
         self._db.execute("begin immediate")
         try:
             row = self._db.execute(
@@ -345,6 +388,8 @@ class Memory:
             raise
 
     def approvals(self) -> list[dict]:
+        if self._rust_storage:
+            return self._rust("approvals", {}).get("items", [])
         rows = self._db.execute(
             "select approval_key, label, enabled, created_at, updated_at from approvals order by created_at desc"
         ).fetchall()
@@ -354,18 +399,25 @@ class Memory:
         ]
 
     def approval_enabled(self, approval_key: str) -> bool:
+        if self._rust_storage:
+            return bool(self._rust("approval_enabled", {"approval_key": approval_key}).get("value"))
         row = self._db.execute(
             "select enabled from approvals where approval_key=?", (approval_key,)
         ).fetchone()
         return bool(row and row[0])
 
     def approval_exists(self, approval_key: str) -> bool:
+        if self._rust_storage:
+            return bool(self._rust("approval_exists", {"approval_key": approval_key}).get("value"))
         return self._db.execute(
             "select 1 from approvals where approval_key=?", (approval_key,)
         ).fetchone() is not None
 
     def set_approval(self, approval_key: str, label: str, enabled: bool) -> None:
         now = time.time()
+        if self._rust_storage:
+            self._rust("set_approval", {"approval_key": approval_key, "label": label, "enabled": enabled, "updated_at": now})
+            return
         self._db.execute(
             """insert into approvals (approval_key, label, enabled, created_at, updated_at)
                values (?, ?, ?, ?, ?)
@@ -376,6 +428,8 @@ class Memory:
         self._db.commit()
 
     def skills(self, enabled_only: bool = False, include_instructions: bool = False) -> list[dict]:
+        if self._rust_storage:
+            return self._rust("skills", {"enabled_only": enabled_only, "include_instructions": include_instructions}).get("items", [])
         rows = self._db.execute(
             "select id, name, description, instructions, source, enabled, built_in, created_at from skills "
             + ("where enabled=1 " if enabled_only else "")
@@ -391,10 +445,15 @@ class Memory:
         return result
 
     def skill_enabled(self, skill_id: str) -> bool:
+        if self._rust_storage:
+            return bool(self._rust("skill_enabled", {"skill_id": skill_id}).get("value"))
         row = self._db.execute("select enabled from skills where id=?", (skill_id,)).fetchone()
         return bool(row and row[0])
 
     def set_skill_enabled(self, skill_id: str, enabled: bool) -> None:
+        if self._rust_storage:
+            self._rust("set_skill_enabled", {"skill_id": skill_id, "enabled": enabled})
+            return
         cur = self._db.execute("update skills set enabled=? where id=?", (int(enabled), skill_id))
         if cur.rowcount == 0:
             raise ValueError("That skill is not in Tara's library.")
@@ -402,6 +461,8 @@ class Memory:
 
     def add_skill(self, name: str, instructions: str, source: str) -> str:
         clean_name = " ".join(name.split())[:100] or "Downloaded skill"
+        if self._rust_storage:
+            return str(self._rust("add_skill", {"name": clean_name, "instructions": instructions[:24_000], "source": source, "created_at": time.time()})["id"])
         base = re.sub(r"[^a-z0-9]+", "_", clean_name.lower()).strip("_")[:48] or "downloaded_skill"
         skill_id = f"web_{base}"
         suffix = 2
@@ -418,6 +479,8 @@ class Memory:
         return skill_id
 
     def primary_voice_profile(self) -> dict:
+        if self._rust_storage:
+            return self._rust("primary_voice_profile", {})["profile"]
         row = self._db.execute(
             "select id,name,profile_type,source,engine_voice,embedding,protected,created_at,updated_at "
             "from voice_profiles where id='user_primary'"
@@ -444,11 +507,17 @@ class Memory:
         return salt.hex(), digest.hex(), iterations
 
     def _admin_row(self):
+        if self._rust_storage:
+            row = self._rust("admin_row", {}).get("row")
+            return tuple(row) if row else None
         return self._db.execute(
             "select profile_id,password_salt,password_hash,iterations from tara_admin where id=1"
         ).fetchone()
 
     def admin_status(self) -> dict:
+        if self._rust_storage:
+            result = self._rust("admin_status", {})
+            return {"configured": bool(result["configured"]), "profile_id": result["profile_id"], "profile": self._with_language_names(result.get("profile"))}
         row = self._admin_row()
         return {
             "configured": bool(row),
@@ -457,6 +526,8 @@ class Memory:
         }
 
     def verify_admin_password(self, password: str) -> bool:
+        if self._rust_storage:
+            return bool(self._rust("verify_admin_password", {"password": password}).get("valid"))
         row = self._admin_row()
         if not row or not password or len(password) > 256:
             return False
@@ -465,7 +536,21 @@ class Memory:
         ).hex()
         return hmac.compare_digest(digest, row[2])
 
+    @staticmethod
+    def _with_language_names(profile: dict | None) -> dict | None:
+        if profile is None:
+            return None
+        from tara.languages import LANGUAGES
+
+        result = dict(profile)
+        languages = result.get("languages", [])
+        result["language_names"] = [LANGUAGES.get(code, {}).get("name", code) for code in languages]
+        return result
+
     def _speaker_profile(self, profile_id: str) -> dict | None:
+        if self._rust_storage:
+            result = self._rust("speaker_profile", {"profile_id": profile_id}).get("profile")
+            return self._with_language_names(result)
         row = self._db.execute(
             "select id,name,active_language,is_primary,created_at from speaker_people where id=?",
             (profile_id,),
@@ -494,6 +579,8 @@ class Memory:
         }
 
     def speaker_profiles(self) -> list[dict]:
+        if self._rust_storage:
+            return [self._with_language_names(profile) for profile in self._rust("speaker_profiles", {}).get("profiles", [])]
         ids = [row[0] for row in self._db.execute(
             "select id from speaker_people order by created_at,id"
         ).fetchall()]
@@ -508,6 +595,14 @@ class Memory:
         name = " ".join(name.split())
         if len(name) > 60:
             raise ValueError("Profile names are limited to 60 characters.")
+        if self._rust_storage:
+            result = self._rust("begin_speaker_enrollment", {
+                "name": name, "language": language, "password": password, "profile_id": profile_id,
+                "initial_password": initial_password, "defer_authorization": defer_authorization,
+                "new_profile_id": "speaker_" + secrets.token_hex(12), "created_at": time.time(), "updated_at": time.time(),
+            })
+            result["profile"] = self._with_language_names(result.get("profile"))
+            return result
         admin = self._admin_row()
         if profile_id:
             if not admin:
@@ -564,6 +659,13 @@ class Memory:
             raise ValueError("Voice profile not found.")
         if is_new and (not name or len(name) > 60):
             raise ValueError("Enter a profile name of 1 to 60 characters.")
+        if self._rust_storage:
+            result = self._rust("complete_speaker_enrollment", {
+                "profile_id": profile_id, "name": name, "password": password,
+                "initial_password": initial_password, "confirm_password": confirm_password,
+                "is_new": is_new, "updated_at": time.time(),
+            })
+            return self._with_language_names(result.get("profile"))
         admin = self._admin_row()
         if admin:
             if not self.verify_admin_password(password):
@@ -586,6 +688,8 @@ class Memory:
         return self._speaker_profile(profile_id)
 
     def export_speaker_profile(self, profile_id: str) -> dict:
+        if self._rust_storage:
+            return self._rust("export_speaker_profile", {"profile_id": profile_id})["export"]
         profile = self._speaker_profile(profile_id)
         if not profile:
             raise ValueError("Voice profile not found.")
@@ -599,6 +703,8 @@ class Memory:
         ]}
 
     def export_speaker_enrollment(self, profile_id: str, language: str) -> dict:
+        if self._rust_storage:
+            return self._rust("export_speaker_enrollment", {"profile_id": profile_id, "language": language})["export"]
         profile = self._speaker_profile(profile_id)
         if not profile or language not in profile["languages"]:
             raise ValueError("That profile has no completed enrollment for this language.")
@@ -621,6 +727,8 @@ class Memory:
         name = " ".join(name.split())
         if not name or len(name) > 60:
             raise ValueError("Enter a profile name of 1 to 60 characters.")
+        if self._rust_storage:
+            return self._with_language_names(self._rust("rename_speaker_profile", {"profile_id": profile_id, "name": name})["profile"])
         cursor = self._db.execute("update speaker_people set name=? where id=?", (name, profile_id))
         if not cursor.rowcount:
             raise ValueError("Voice profile not found.")
@@ -628,6 +736,9 @@ class Memory:
         return self._speaker_profile(profile_id)
 
     def cancel_speaker_enrollment(self, profile_id: str, language: str, *, discard_profile: bool = False) -> None:
+        if self._rust_storage:
+            self._rust("cancel_speaker_enrollment", {"profile_id": profile_id, "language": language, "discard_profile": discard_profile})
+            return
         self._db.execute("delete from speaker_enrollment_sessions where profile_id=? and language=?", (profile_id, language))
         self._db.execute("delete from speaker_embeddings where profile_id=? and language=?", (profile_id, language))
         if discard_profile:
@@ -635,6 +746,9 @@ class Memory:
         self._db.commit()
 
     def delete_speaker_profile(self, profile_id: str) -> None:
+        if self._rust_storage:
+            self._rust("delete_speaker_profile", {"profile_id": profile_id})
+            return
         if not self._speaker_profile(profile_id):
             raise ValueError("Voice profile not found.")
         self._db.execute("delete from speaker_embeddings where profile_id=?", (profile_id,))
@@ -651,6 +765,8 @@ class Memory:
         self._db.commit()
 
     def delete_speaker_enrollment(self, profile_id: str, language: str) -> dict:
+        if self._rust_storage:
+            return self._with_language_names(self._rust("delete_speaker_enrollment", {"profile_id": profile_id, "language": language})["profile"])
         profile = self._speaker_profile(profile_id)
         if not profile or language not in profile["languages"]:
             raise ValueError("That profile has no completed enrollment for this language.")
@@ -672,6 +788,10 @@ class Memory:
         self, profile_id: str, language: str, embedding: list[float], model_sha256: str,
         required_samples: int = 3,
     ) -> dict:
+        if self._rust_storage:
+            result = self._rust("add_speaker_sample", {"profile_id": profile_id, "language": language, "embedding": embedding, "model_sha256": model_sha256, "required_samples": required_samples, "created_at": time.time()})
+            result["profile"] = self._with_language_names(result.get("profile"))
+            return result
         session = self._db.execute(
             "select embeddings from speaker_enrollment_sessions where profile_id=? and language=?",
             (profile_id, language),
@@ -720,6 +840,9 @@ class Memory:
     def identify_speaker(
         self, embedding: list[float], model_sha256: str, threshold: float, language: str | None = None
     ) -> tuple[dict | None, str | None, float]:
+        if self._rust_storage:
+            result = self._rust("identify_speaker", {"embedding": embedding, "model_sha256": model_sha256, "threshold": threshold, "language": language})
+            return self._with_language_names(result.get("profile")), result.get("language"), float(result.get("score", 0.0))
         if language:
             rows = self._db.execute(
                 "select profile_id,language,embedding from speaker_embeddings where model_sha256=? and language=?",
@@ -745,6 +868,8 @@ class Memory:
         return self._speaker_profile(best[0]), best[1], best[2]
 
     def set_primary_speaker(self, profile_id: str, password: str) -> dict:
+        if self._rust_storage:
+            return self._with_language_names(self._rust("set_primary_speaker", {"profile_id": profile_id, "password": password})["profile"])
         if not self.verify_admin_password(password):
             raise ValueError("The admin password is incorrect.")
         profile = self._speaker_profile(profile_id)
@@ -756,6 +881,8 @@ class Memory:
         return self._speaker_profile(profile_id)
 
     def transfer_admin(self, profile_id: str, password: str) -> dict:
+        if self._rust_storage:
+            return self._with_language_names(self._rust("transfer_admin", {"profile_id": profile_id, "password": password})["profile"])
         if not self.verify_admin_password(password):
             raise ValueError("The admin password is incorrect.")
         profile = self._speaker_profile(profile_id)
@@ -768,6 +895,8 @@ class Memory:
     def set_speaker_language(self, profile_id: str, language: str) -> dict:
         from tara.languages import language as get_language
         get_language(language)
+        if self._rust_storage:
+            return self._with_language_names(self._rust("set_speaker_language", {"profile_id": profile_id, "language": language})["profile"])
         completed = self._db.execute(
             "select count(*) from speaker_embeddings where profile_id=? and language=?",
             (profile_id, language),
@@ -779,11 +908,16 @@ class Memory:
         return self._speaker_profile(profile_id)
 
     def default_speaker_profile(self) -> dict | None:
+        if self._rust_storage:
+            return self._with_language_names(self._rust("default_speaker_profile", {}).get("profile"))
         row = self._db.execute("select id from speaker_people where is_primary=1 limit 1").fetchone()
         return self._speaker_profile(row[0]) if row else None
 
     def sync_tts_voices(self, voices: list[dict]) -> None:
         now = time.time()
+        if self._rust_storage:
+            self._rust("sync_tts_voices", {"voices": voices, "updated_at": now})
+            return
         for voice in voices:
             voice_id = f"macos:{voice['id']}"
             self._db.execute(
@@ -797,26 +931,48 @@ class Memory:
         self._db.commit()
 
     def voice_library(self, installed_voices: list[dict]) -> list[dict]:
-        rows = self._db.execute(
+        if self._rust_storage:
+            voices = self._rust("voice_library", {}).get("items", [])
+        else:
+            rows = self._db.execute(
             "select id,name,profile_type,source,engine_voice,protected,created_at,updated_at "
             "from voice_profiles where profile_type='tts' order by name collate nocase"
-        ).fetchall()
-        keys = ("id", "name", "profile_type", "source", "engine_voice", "protected", "created_at", "updated_at")
+            ).fetchall()
+            keys = ("id", "name", "profile_type", "source", "engine_voice", "protected", "created_at", "updated_at")
+            voices = [dict(zip(keys, row)) for row in rows]
         installed_by_id = {voice["id"]: voice for voice in installed_voices}
-        voices = [dict(zip(keys, row)) for row in rows]
+        stored_engine_voices = {voice["engine_voice"] for voice in voices}
+        for voice in installed_voices:
+            if voice["id"] in stored_engine_voices:
+                continue
+            voices.append({
+                "id": f"macos:{voice['id']}",
+                "name": voice["name"],
+                "profile_type": "tts",
+                "source": voice["source"],
+                "engine_voice": voice["id"],
+                "protected": False,
+                "created_at": 0,
+                "updated_at": 0,
+            })
         for voice in voices:
             voice["protected"] = bool(voice["protected"])
             installed = installed_by_id.get(voice["engine_voice"], {})
             voice["installed"] = bool(installed)
             voice["locale"] = installed.get("locale", "Not installed")
             voice["sample"] = installed.get("sample", "")
-        return voices
+        return sorted(voices, key=lambda voice: str(voice["name"]).casefold())
 
     def _enrollment_count(self) -> int:
+        if self._rust_storage:
+            return int(self._rust("primary_voice_profile", {})["profile"]["sample_count"])
         row = self._db.execute("select embeddings from voice_enrollment where id=1").fetchone()
         return len(json.loads(row[0])) if row else 0
 
     def begin_voice_enrollment(self) -> None:
+        if self._rust_storage:
+            self._rust("begin_voice_enrollment", {"updated_at": time.time()})
+            return
         profile = self._db.execute("select embedding from voice_profiles where id='user_primary'").fetchone()
         if profile and profile[0]:
             raise ValueError("Your primary voice is already enrolled and protected from changes.")
@@ -827,6 +983,8 @@ class Memory:
         self._db.commit()
 
     def add_voice_sample(self, embedding: list[float], required_samples: int = 3) -> int:
+        if self._rust_storage:
+            return int(self._rust("add_voice_sample", {"embedding": embedding, "required_samples": required_samples, "updated_at": time.time()})["count"])
         current = self._db.execute("select embeddings from voice_enrollment where id=1").fetchone()
         embeddings = json.loads(current[0]) if current else []
         if len(embeddings) >= required_samples:
@@ -852,6 +1010,9 @@ class Memory:
         return len(embeddings)
 
     def verify_primary_voice(self, embedding: list[float], threshold: float) -> tuple[bool, float]:
+        if self._rust_storage:
+            result = self._rust("verify_primary_voice", {"embedding": embedding, "threshold": threshold})
+            return bool(result["valid"]), float(result["score"])
         row = self._db.execute("select embedding from voice_profiles where id='user_primary'").fetchone()
         if not row or not row[0]:
             return True, 0.0
@@ -864,6 +1025,8 @@ class Memory:
         return score >= threshold, score
 
     def teachings(self, limit: int = 40, user_id: str | None = None) -> list[str]:
+        if self._rust_storage:
+            return [str(item["text"]) for item in self._rust("teachings", {"limit": limit, "user_id": user_id or self.user_id}).get("items", [])]
         rows = self._db.execute(
             "select text from teachings where user_id=? order by id desc limit ?",
             (user_id or self.user_id, limit),
@@ -874,6 +1037,9 @@ class Memory:
         now = time.time()
         owner = user_id or self.user_id
         unique_title = self._available_title(title, owner)
+        if self._rust_storage:
+            self._rust("create_conversation", {"conversation_id": conversation_id, "title": unique_title, "title_key": self._title_key(unique_title), "user_id": owner, "kind": kind, "created_at": now})
+            return
         self._db.execute(
             "insert or ignore into conversations(id,title,created_at,updated_at,user_id,title_key,kind) values(?,?,?,?,?,?,?)",
             (conversation_id, unique_title, now, now, owner, self._title_key(unique_title), kind if kind == "video" else "chat"),
@@ -881,6 +1047,8 @@ class Memory:
         self._db.commit()
 
     def conversations(self, user_id: str | None = None) -> list[dict]:
+        if self._rust_storage:
+            return self._rust("conversations", {"user_id": user_id or self.user_id}).get("items", [])
         rows = self._db.execute(
             "select c.id,c.title,c.updated_at,count(e.id),c.kind from conversations c "
             "left join episodes e on e.conversation_id=c.id and e.user_id=c.user_id "
@@ -890,10 +1058,14 @@ class Memory:
         return [{"id": row[0], "title": row[1], "updated_at": row[2], "message_count": row[3], "kind": row[4]} for row in rows]
 
     def conversation_user(self, conversation_id: str) -> str | None:
+        if self._rust_storage:
+            return self._rust("conversation_user", {"conversation_id": conversation_id}).get("value")
         row = self._db.execute("select user_id from conversations where id=?", (conversation_id,)).fetchone()
         return row[0] if row else None
 
     def needs_conversation_title(self, conversation_id: str) -> bool:
+        if self._rust_storage:
+            return bool(self._rust("needs_conversation_title", {"conversation_id": conversation_id, "user_id": self.user_id}).get("value"))
         row = self._db.execute(
             "select title from conversations where id=? and user_id=?",
             (conversation_id, self.user_id),
@@ -905,6 +1077,13 @@ class Memory:
         if not cleaned:
             raise ValueError("A conversation name can't be empty.")
         owner = user_id or self.user_id
+        if self._rust_storage:
+            result = self._rust_raw("rename_conversation", {"conversation_id": conversation_id, "title": cleaned, "title_key": self._title_key(cleaned), "user_id": owner, "updated_at": time.time()})
+            if result.get("code") == "title_conflict":
+                raise ConversationTitleConflict(result.get("existing_title", ""), result.get("existing_id", ""))
+            if result.get("ok") is not True:
+                raise ValueError("The conversation could not be renamed.")
+            return bool(result.get("changed"))
         self._db.execute("begin immediate")
         try:
             if not self._db.execute("select 1 from conversations where id=? and user_id=?", (conversation_id, owner)).fetchone():
@@ -930,6 +1109,8 @@ class Memory:
         owner = user_id or self.user_id
         if source_id == target_id:
             raise ValueError("Choose two different conversations to merge.")
+        if self._rust_storage:
+            return bool(self._rust("merge_conversations", {"source_id": source_id, "target_id": target_id, "user_id": owner}).get("changed"))
         self._db.execute("begin immediate")
         try:
             rows = self._db.execute(
@@ -954,6 +1135,8 @@ class Memory:
 
     def delete_conversation(self, conversation_id: str, user_id: str | None = None) -> bool:
         owner = user_id or self.user_id
+        if self._rust_storage:
+            return bool(self._rust("delete_conversation", {"conversation_id": conversation_id, "user_id": owner}).get("changed"))
         if not self._db.execute("select 1 from conversations where id=? and user_id=?", (conversation_id, owner)).fetchone():
             return False
         episode_ids = [str(row[0]) for row in self._db.execute("select id from episodes where conversation_id=? and user_id=?", (conversation_id, owner))]
@@ -967,6 +1150,9 @@ class Memory:
     def delete_episode(self, episode_id: int, conversation_id: str, user_id: str | None = None) -> bool | None:
         """Delete one saved user/assistant turn and remove its search entry."""
         owner = user_id or self.user_id
+        if self._rust_storage:
+            result = self._rust("delete_episode", {"episode_id": episode_id, "conversation_id": conversation_id, "user_id": owner})
+            return bool(result.get("conversation_deleted")) if result.get("deleted") else None
         self._db.execute("begin immediate")
         try:
             row = self._db.execute(
@@ -1006,6 +1192,8 @@ class Memory:
     def update_artifact_reference(self, token: str, replacement: str, user_id: str | None = None) -> int:
         """Replace a generated-media marker in saved replies with its download notice."""
         owner = user_id or self.user_id
+        if self._rust_storage:
+            return int(self._rust("update_artifact_reference", {"token": token, "replacement": replacement, "user_id": owner}).get("count", 0))
         pattern = re.compile(r"!\[([^\]]*)\]\(tara-artifact:" + re.escape(token) + r"\)", re.I)
         rows = self._db.execute(
             "select id,outcome from episodes where user_id=? and outcome like ?",
@@ -1026,6 +1214,8 @@ class Memory:
 
     def episode_outcome(self, episode_id: int, conversation_id: str, user_id: str | None = None) -> str | None:
         owner = user_id or self.user_id
+        if self._rust_storage:
+            return self._rust("episode_outcome", {"episode_id": episode_id, "conversation_id": conversation_id, "user_id": owner}).get("value")
         row = self._db.execute(
             "select outcome from episodes where id=? and conversation_id=? and user_id=?",
             (episode_id, conversation_id, owner),
@@ -1033,6 +1223,8 @@ class Memory:
         return str(row[0]) if row else None
 
     def conversation_history(self, conversation_id: str, limit: int = 10_000) -> list[dict]:
+        if self._rust_storage:
+            return self._rust("conversation_history", {"conversation_id": conversation_id, "user_id": self.user_id, "limit": limit}).get("items", [])
         rows = self._db.execute(
             "select id,user_text,actions,outcome,created_at,duration_seconds,versions from episodes "
             "where user_id=? and conversation_id=? order by id desc limit ?",
@@ -1045,6 +1237,11 @@ class Memory:
 
     def add_episode(self, user_text: str, actions: list[dict], outcome: str, conversation_id: str = "default", conversation_title: str | None = None, duration_seconds: int = 0, replace_episode_id: int | None = None) -> None:
         now = time.time()
+        if self._rust_storage:
+            candidate = " ".join((conversation_title or user_text).split())[:80] or "New Chat"
+            title = self._available_title(candidate, self.user_id, exclude_id=conversation_id)
+            self._rust("add_episode", {"user_text": user_text, "actions": actions, "outcome": outcome, "conversation_id": conversation_id, "conversation_title": title, "title_key": self._title_key(title), "user_id": self.user_id, "created_at": now, "duration_seconds": max(0, int(duration_seconds)), "replace_episode_id": replace_episode_id})
+            return
         self._db.execute("begin immediate")
         try:
             existing = self._db.execute("select user_id,title from conversations where id=?", (conversation_id,)).fetchone()
@@ -1101,6 +1298,12 @@ class Memory:
 
     def relevant_memories(self, query: str, limit: int = 5, conversation_id: str | None = None) -> list[dict]:
         """Retrieve the most relevant teachings and past turns using local SQLite FTS5."""
+        if self._rust_storage and self._fts_available:
+            terms = list(dict.fromkeys(TOKEN.findall(query.lower())))
+            if not terms:
+                return []
+            match = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms[:24])
+            return self._rust("relevant_memories", {"match": match, "limit": limit, "conversation_id": conversation_id, "user_id": self.user_id}).get("items", [])
         if not self._fts_available:
             teachings = self.teachings(limit=200)
             ranked = sorted(
@@ -1139,6 +1342,8 @@ class Memory:
 
     def recent_episodes(self, limit: int | None = 8, conversation_id: str | None = None) -> list[dict]:
         """Return turns chronologically; pass limit=None for the full conversation."""
+        if self._rust_storage:
+            return self._rust("recent_episodes", {"limit": 20_000 if limit is None else limit, "conversation_id": conversation_id, "user_id": self.user_id}).get("items", [])
         if conversation_id is None:
             query = "select user_text, actions, outcome from episodes where user_id=?"
             values: tuple = (self.user_id,)
@@ -1158,6 +1363,16 @@ class Memory:
         ]
 
     def similar_episodes(self, query: str, limit: int = 3, conversation_id: str | None = None) -> list[dict]:
+        if self._rust_storage:
+            rows = self._rust("similar_candidates", {"conversation_id": conversation_id, "user_id": self.user_id}).get("items", [])
+            ranked = []
+            for item in rows:
+                action_text = " ".join(f"{action.get('tool', '')} {action.get('result', '')}" for action in item["actions"])
+                score = _overlap(query, f"{item['user_text']} {action_text} {item['outcome']}")
+                if score >= 0.25:
+                    ranked.append((score, item))
+            ranked.sort(key=lambda item: item[0], reverse=True)
+            return [item for _score, item in ranked[:limit]]
         if conversation_id is None:
             rows = self._db.execute("select user_text, actions, outcome from episodes where user_id=? order by id desc limit 200", (self.user_id,)).fetchall()
         else:

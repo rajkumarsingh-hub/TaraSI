@@ -74,7 +74,7 @@
     const trigger = document.createElement('summary'); trigger.textContent = '⋮'; trigger.title = 'More actions'; trigger.setAttribute('aria-label', `More actions for ${item.filename}`); menu.append(trigger);
     const actions = document.createElement('div'); actions.className = 'studio-media-actions';
     actions.append(actionButton('Rename', async () => {
-      const filename = promptImpl('New filename (keep the file extension):', item.filename);
+      const filename = await promptImpl('New filename (keep the file extension):', item.filename);
       if (!filename || filename === item.filename) return;
       try { await responseJSON(await fetch(`/api/media/${item.id}/rename`, { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({filename}) }), 'Could not rename media.'); await load(item.kind); }
       catch (error) { notify(error.message); }
@@ -97,11 +97,11 @@
     if (type === 'Character') {
       const download = document.createElement('button'); download.type = 'button'; download.textContent = 'Download JSON'; download.addEventListener('click', () => downloadCharacter(item)); actions.append(download);
       actions.append(actionButton('Restore', async () => { await binAction(`/api/video/characters/restore`, {id:item.id}, 'POST'); }));
-      actions.append(actionButton('Delete permanently', async () => { if (confirmImpl(`Permanently delete ${item.name}?`) !== true) return; await binAction(`/api/video/characters/bin/${item.id}`, null, 'DELETE'); }));
+      actions.append(actionButton('Delete permanently', async () => { if (await confirmImpl(`Permanently delete ${item.name}?`) !== true) return; await binAction(`/api/video/characters/bin/${item.id}`, null, 'DELETE'); }));
     } else {
       const download = document.createElement('a'); download.textContent = 'Download'; download.href = `${item.url}?download=1`; download.download = item.filename; actions.append(download);
       actions.append(actionButton('Restore', async () => { await binAction(`/api/media/${item.id}/restore`, null, 'POST'); }));
-      actions.append(actionButton('Delete permanently', async () => { if (confirmImpl(`Permanently delete ${item.filename}?`) !== true) return; await binAction(`/api/media/${item.id}`, null, 'DELETE'); }));
+      actions.append(actionButton('Delete permanently', async () => { if (await confirmImpl(`Permanently delete ${item.filename}?`) !== true) return; await binAction(`/api/media/${item.id}`, null, 'DELETE'); }));
     }
     row.append(actions); return row;
   }
@@ -109,6 +109,21 @@
   function downloadCharacter(character) {
     const blob = new Blob([JSON.stringify(character, null, 2)], {type:'application/json'});
     const url = URL.createObjectURL(blob); const link = document.createElement('a'); link.href = url; link.download = `${String(character.name || 'character').replace(/[^a-z0-9_-]+/gi,'_')}.json`; link.click(); URL.revokeObjectURL(url);
+  }
+
+  // Retained for the legacy media-list fallback; the React cards build their viewer directly.
+  function openOriginal(item) {
+    const viewer = document.createElement('div'); viewer.className = 'studio-original-viewer';
+    const media = document.createElement(item.kind === 'video' ? 'video' : 'img');
+    media.src = item.url; media.className = 'studio-original-media';
+    if (item.kind === 'video') { media.controls = true; media.playsInline = true; media.preload = 'metadata'; }
+    else { media.alt = item.filename; media.addEventListener('click', event => event.stopPropagation()); }
+    viewer.append(media);
+    const close = document.createElement('button'); close.type = 'button'; close.className = 'studio-original-close'; close.textContent = 'Close';
+    close.setAttribute('aria-label', 'Close full-size media');
+    close.addEventListener('click', () => document.dispatchEvent(new CustomEvent('tara:media-lightbox-close')));
+    viewer.append(close);
+    document.dispatchEvent(new CustomEvent('tara:media-lightbox-open', { detail: { content: viewer } }));
   }
 
   async function binAction(url, body, method) {
@@ -122,41 +137,15 @@
       responseJSON(await fetch('/api/video/characters/bin', {cache:'no-store'}), 'Could not load deleted characters.'),
     ]);
     const items = [...(media.items || []).map(item => ({...item, _type:item.kind === 'image' ? 'Image' : 'Video'})), ...(characterResponse.characters || []).map(item => ({...item,_type:'Character'}))];
-    const list = document.getElementById('studioBinItems'); list.replaceChildren(...items.map(item => binItem(item,item._type)));
-    document.getElementById('studioBinEmpty').hidden = items.length > 0;
+    const list = document.getElementById('studioBinItems');
+    list.dataset.items = JSON.stringify(items);
+    list.dispatchEvent(new CustomEvent('tara:studio-bin-update', { detail: { items } }));
     return items;
   }
 
-  function openOriginal(item) {
-    const lightbox = document.getElementById('mediaLightbox');
-    lightbox.replaceChildren();
-    const viewer = document.createElement('div'); viewer.className = 'studio-original-viewer';
-    const media = document.createElement(item.kind === 'video' ? 'video' : 'img');
-    media.src = item.url; media.className = 'studio-original-media';
-    if (item.kind === 'video') { media.controls = true; media.playsInline = true; media.preload = 'metadata'; }
-    else { media.alt = item.filename; media.addEventListener('click', event => event.stopPropagation()); }
-    viewer.append(media);
-    const close = document.createElement('button'); close.type = 'button'; close.className = 'studio-original-close'; close.textContent = 'Close';
-    close.setAttribute('aria-label', 'Close full-size media');
-    close.addEventListener('click', () => { lightbox.classList.add('hidden'); lightbox.replaceChildren(); });
-    viewer.append(close); lightbox.append(viewer); lightbox.classList.remove('hidden');
-  }
-
   function renderGroup(container, entries, kind, source) {
-    container.replaceChildren();
-    if (source === 'uploaded') {
-      const upload = document.createElement('button'); upload.type = 'button'; upload.className = 'studio-upload-tile';
-      upload.setAttribute('aria-label', `Upload ${kind === 'image' ? 'an image' : 'a video'}`);
-      upload.title = `Upload ${kind === 'image' ? 'an image' : 'a video'}`;
-      const plus = document.createElement('span'); plus.textContent = '+'; upload.append(plus);
-      const label = document.createElement('small'); label.textContent = 'Upload'; upload.append(label);
-      upload.addEventListener('click', () => document.getElementById(kind === 'image' ? 'studioImageUpload' : 'studioVideoUpload').click());
-      container.append(upload);
-    }
-    for (const item of entries) container.append(kind === 'image' ? imageNode(item) : videoNode(item));
-    const empty = document.createElement('p'); empty.className = 'studio-library-empty';
-    empty.textContent = entries.length ? '' : source === 'uploaded' ? `No uploaded ${kind === 'image' ? 'images' : 'videos'} yet.` : `No generated ${kind === 'image' ? 'images' : 'videos'} yet.`;
-    if (empty.textContent) container.append(empty);
+    container.dataset.items = JSON.stringify(entries);
+    container.dispatchEvent(new CustomEvent('tara:studio-media-group-update', { detail: { items: entries } }));
   }
 
   async function load(kind) {
@@ -183,40 +172,29 @@
   function show(section) {
     if (!sections[section]) return Promise.resolve(null);
     activeSection = section;
-    for (const [name, [navId, panelId]] of Object.entries(sections)) {
-      document.getElementById(navId).setAttribute('aria-current', name === section ? 'page' : 'false');
-      if (name !== 'settings') document.getElementById(panelId).hidden = name !== section;
+    const reactOwned = document.getElementById('videoSidebarContent')?.dataset.reactSidebar === 'true';
+    if (!reactOwned) {
+      for (const [name, [navId, panelId]] of Object.entries(sections)) {
+        document.getElementById(navId).setAttribute('aria-current', name === section ? 'page' : 'false');
+        if (name !== 'settings') document.getElementById(panelId).hidden = name !== section;
+      }
+      globalThis.videoProjectController?.setPane?.(section === 'settings' ? 'setup' : 'library');
+      document.getElementById('videoSidebarStudio').setAttribute('aria-expanded', 'true');
     }
-    globalThis.videoProjectController?.setPane?.(section === 'settings' ? 'setup' : 'library');
-    const parent = document.getElementById('videoSidebarStudio');
-    parent.setAttribute('aria-expanded', 'true');
-    if (section === 'images') return load('image').catch(error => { notify(error.message); throw error; });
-    if (section === 'videos') return load('video').catch(error => { notify(error.message); throw error; });
-    if (section === 'characters') return globalThis.videoProjectController?.showCharacterGallery?.() || globalThis.videoProjectController?.loadVideoCharacters?.() || Promise.resolve(null);
-    if (section === 'bin') return loadBin().catch(error => { notify(error.message); throw error; });
+    if (section === 'images' || section === 'videos') {
+      if (!reactOwned) return load(section === 'images' ? 'image' : 'video').catch(error => { notify(error.message); throw error; });
+      return Promise.resolve(null);
+    }
+    if (section === 'characters') return reactOwned ? Promise.resolve(null) : globalThis.videoProjectController?.showCharacterGallery?.() || Promise.resolve(null);
+    if (section === 'bin' && !reactOwned) return loadBin().catch(error => { notify(error.message); throw error; });
+    if (section === 'bin') return Promise.resolve(null);
     return Promise.resolve(null);
   }
 
   function bind() {
-    for (const section of Object.keys(sections).filter(name => name !== 'settings')) {
-      document.getElementById(sections[section][0]).addEventListener('click', () => {
-        document.dispatchEvent(new CustomEvent('tara:open-video-studio', { detail: { view: 'library', section } }));
-      });
-    }
-    for (const [kind, id] of [['image', 'studioImageUpload'], ['video', 'studioVideoUpload']]) {
-      const input = document.getElementById(id);
-      input.addEventListener('change', async () => {
-        try { await upload(kind, input.files); }
-        catch (error) { notify(error.message); }
-        finally { input.value = ''; }
-      });
-    }
-    document.getElementById('mediaLightbox').addEventListener('click', event => {
-      if (event.target.id === 'mediaLightbox') { event.currentTarget.classList.add('hidden'); event.currentTarget.replaceChildren(); }
-    });
     document.addEventListener('tara:open-video-studio', event => {
-      if (event.detail?.view === 'settings') show('settings').catch(() => {});
-      else if (event.detail?.view === 'library') show(event.detail.section).catch(() => {});
+      if (event.detail?.view === 'library') show(event.detail.section).catch(() => {});
+      else if (event.detail?.view === 'settings' && document.getElementById('videoSidebarContent')?.dataset.reactSidebar !== 'true') show('settings').catch(() => {});
     });
   }
 

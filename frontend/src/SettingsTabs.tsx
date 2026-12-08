@@ -1,0 +1,111 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
+
+const tabs = [
+  { id: 'overview', label: 'Overview' },
+  { id: 'models', label: 'AI models' },
+  { id: 'voices', label: 'Voice library' },
+  { id: 'profiles', label: 'Speaker profiles' },
+  { id: 'skills', label: 'Skills' },
+  { id: 'storage', label: 'Save locations' },
+  { id: 'tools', label: 'MCP tools' },
+] as const
+
+type TabId = typeof tabs[number]['id']
+type Props = { nav: HTMLElement; initialTab: TabId }
+
+export default function SettingsTabs({ nav, initialTab }: Props) {
+  const [activeTab, setActiveTab] = useState<TabId>(initialTab)
+  const mounted = useRef(false)
+
+  useEffect(() => {
+    const syncTab = (event: Event) => {
+      const tab = (event as CustomEvent<{ tab?: string }>).detail?.tab
+      if (tabs.some((item) => item.id === tab)) setActiveTab(tab as TabId)
+    }
+    nav.addEventListener('tara:settings-tab-state', syncTab)
+    return () => nav.removeEventListener('tara:settings-tab-state', syncTab)
+  }, [nav])
+
+  useEffect(() => {
+    const document = nav.ownerDocument
+    nav.dataset.activeTab = activeTab
+    for (const tab of tabs) {
+      const panel = document.getElementById(`tab-${tab.id}`)
+      if (panel) {
+        panel.hidden = tab.id !== activeTab
+        panel.classList.toggle('hidden', tab.id !== activeTab)
+      }
+    }
+    const selected = nav.querySelector<HTMLButtonElement>(`[data-tab="${activeTab}"]`)
+    if (!selected) return
+    const navBounds = nav.getBoundingClientRect()
+    const selectedBounds = selected.getBoundingClientRect()
+    if (activeTab === 'overview' || activeTab === 'models') nav.scrollLeft = 0
+    else if (selectedBounds.left < navBounds.left) nav.scrollLeft += selectedBounds.left - navBounds.left
+    else if (selectedBounds.right > navBounds.right) nav.scrollLeft += selectedBounds.right - navBounds.right
+  }, [activeTab, nav])
+
+  useEffect(() => {
+    if (!mounted.current) { mounted.current = true; return }
+    const labels: Record<TabId, string> = { overview: 'Overview', models: 'AI models', voices: 'Voice library', profiles: 'Speaker profiles', skills: 'Skills', storage: 'Save locations', tools: 'MCP tools' }
+    const subtitles: Record<TabId, string> = {
+      overview: 'Adjust Tara’s local settings',
+      models: 'Browse local AI models and capabilities',
+      voices: 'Adjust Tara’s local settings',
+      profiles: 'Adjust Tara’s local settings',
+      skills: 'Manage Tara’s skills and connected tools',
+      storage: 'Adjust Tara’s local settings',
+      tools: 'Manage Tara’s skills and connected tools',
+    }
+    const title = nav.ownerDocument.getElementById('workspaceTitle')
+    const subtitle = nav.ownerDocument.getElementById('workspaceSubtitle')
+    const CustomEventInFrame = nav.ownerDocument.defaultView?.CustomEvent
+    if (title && CustomEventInFrame) title.dispatchEvent(new CustomEventInFrame('tara:workspace-title', { detail: { text: `Settings - ${labels[activeTab]}` } }))
+    if (subtitle && CustomEventInFrame) subtitle.dispatchEvent(new CustomEventInFrame('tara:workspace-subtitle', { detail: { text: subtitles[activeTab] } }))
+  }, [activeTab, nav])
+
+  const selectTab = (tab: TabId) => {
+    setActiveTab(tab)
+    const CustomEventInFrame = nav.ownerDocument.defaultView?.CustomEvent
+    if (CustomEventInFrame) {
+      nav.dispatchEvent(new CustomEventInFrame('tara:settings-tab-state', { detail: { tab } }))
+    }
+  }
+
+  useEffect(() => {
+    const button = nav.ownerDocument.getElementById('openProfilesTab')
+    if (!button) return
+    const openProfiles = () => selectTab('profiles')
+    button.addEventListener('click', openProfiles)
+    return () => button.removeEventListener('click', openProfiles)
+  }, [nav])
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentTab: TabId) => {
+    const currentIndex = tabs.findIndex((tab) => tab.id === currentTab)
+    let nextIndex = currentIndex
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % tabs.length
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + tabs.length) % tabs.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = tabs.length - 1
+    else return
+
+    event.preventDefault()
+    const nextTab = tabs[nextIndex]
+    nav.querySelector<HTMLButtonElement>(`[data-tab="${nextTab.id}"]`)?.focus()
+    selectTab(nextTab.id)
+  }
+
+  return <>
+    {tabs.map((tab) => <button
+      key={tab.id}
+      type="button"
+      role="tab"
+      data-tab={tab.id}
+      aria-selected={activeTab === tab.id}
+      aria-controls={`tab-${tab.id}`}
+      tabIndex={activeTab === tab.id ? 0 : -1}
+      onClick={() => selectTab(tab.id)}
+      onKeyDown={(event) => handleKeyDown(event, tab.id)}
+    >{tab.label}</button>)}
+  </>
+}
