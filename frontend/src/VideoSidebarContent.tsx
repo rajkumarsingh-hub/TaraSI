@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import ConversationList from './ConversationList'
+import { ConversationListMount } from './ConversationList'
 import UnsavedVideoProjectList from './UnsavedVideoProjectList'
 import VideoSidebarNav from './VideoSidebarNav'
 import { VideoConversationLabel, UnsavedProjectsLabel } from './VideoSidebarSectionLabel'
@@ -20,7 +20,6 @@ export default function VideoSidebarContent({ mount }: Props) {
     return { conversations, drafts }
   })
   const [draftList, setDraftList] = useState<HTMLDivElement | null>(null)
-  const [conversationList, setConversationList] = useState<HTMLDivElement | null>(null)
 
   return <>
     <nav className="primary-nav video-sidebar-actions" aria-label="Video studio navigation"><VideoSidebarNav mount={mount} /></nav>
@@ -28,7 +27,6 @@ export default function VideoSidebarContent({ mount }: Props) {
     <div ref={setDraftList} className="conversation-list" id="unsavedVideoProjectList" role="list" aria-label="Unsaved video projects" data-project-state={JSON.stringify(initial.drafts)} />
     {draftList && <UnsavedVideoProjectList mount={draftList} />}
     <div className="side-label video-conversation-label" id="videoConversationLabelMount" hidden={!initial.conversations.conversations.length}><VideoConversationLabel /></div>
-    <div ref={setConversationList} className="conversation-list" id="videoConversationList" role="list" aria-label="Video conversations" data-conversation-state={JSON.stringify(initial.conversations)} />
-    {conversationList && <ConversationList mount={conversationList} />}
+    <ConversationListMount id="videoConversationList" ariaLabel="Video conversations" initialState={initial.conversations} />
   </>
 }

@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
 
@@ -167,7 +166,7 @@ export default function ConversationList({ mount }: { mount: HTMLElement }) {
     }
   }
 
-  return createPortal(<>{state.conversations.map(conversation => {
+  return <>{state.conversations.map(conversation => {
     const title = conversation.title || 'New Chat'
     const active = conversation.id === state.activeId
     const working = state.workingIds.includes(conversation.id)
@@ -185,7 +184,18 @@ export default function ConversationList({ mount }: { mount: HTMLElement }) {
       }}><RenameIcon /></button>
       <button type="button" className="conversation-action conversation-delete" title="Delete conversation" aria-label={`Delete conversation: ${title}`} disabled={deletingId === conversation.id} onClick={() => void deleteConversation(conversation)}><DeleteIcon /></button>
     </div>
-  })}</>, mount)
+  })}</>
+}
+
+export function ConversationListMount({ id, ariaLabel, initialState }: {
+  id: string
+  ariaLabel: string
+  initialState: ListState
+}) {
+  const [mount, setMount] = useState<HTMLDivElement | null>(null)
+  return <div ref={setMount} className="conversation-list" id={id} role="list" aria-label={ariaLabel} data-conversation-state={JSON.stringify(initialState)}>
+    {mount && <ConversationList mount={mount} />}
+  </div>
 }
 
 function ConversationRename({ id, title, onSave, onCancel }: { id: string; title: string; onSave: (id: string, title: string, input: HTMLInputElement, save: HTMLButtonElement) => void; onCancel: () => void }) {

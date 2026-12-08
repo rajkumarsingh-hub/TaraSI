@@ -2510,8 +2510,13 @@ fn database_key(database: Database, allow_create: bool) -> Result<String, String
     }
     let cache = DATABASE_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     cached_database_key(cache, database.key_id(), || {
-        let entry = Entry::new(KEY_SERVICE, database.key_id())
-            .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
+        let entry = Entry::new(KEY_SERVICE, database.key_id()).map_err(|error| {
+            eprintln!(
+                "Tara Keychain entry setup failed for {}: {error}",
+                database.key_id()
+            );
+            "secure_credential_store_unavailable".to_owned()
+        })?;
         match entry.get_password() {
             Ok(key) if valid_key(&key) => Ok(key),
             Ok(_) => Err("invalid_database_key_in_secure_store".to_owned()),
@@ -2522,14 +2527,45 @@ fn database_key(database: Database, allow_create: bool) -> Result<String, String
                 let mut bytes = [0_u8; 32];
                 getrandom(&mut bytes).map_err(|_| "secure_random_unavailable".to_owned())?;
                 let key = encode_hex(&bytes);
-                entry
-                    .set_password(&key)
-                    .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
+                entry.set_password(&key).map_err(|error| {
+                    eprintln!(
+                        "Tara Keychain credential creation failed for {}: {error}",
+                        database.key_id()
+                    );
+                    "secure_credential_store_unavailable".to_owned()
+                })?;
                 Ok(key)
             }
-            Err(_) => Err("secure_credential_store_unavailable".to_owned()),
+            Err(error) => {
+                eprintln!(
+                    "Tara Keychain credential read failed for {}: {error}",
+                    database.key_id()
+                );
+                Err("secure_credential_store_unavailable".to_owned())
+            }
         }
     })
+}
+
+/// Read each database key before background worker requests begin. On macOS,
+/// the first Keychain access may require user interaction; priming from Tauri's
+/// setup callback keeps that interaction on the app's main thread.
+pub(crate) fn prime_database_keys() -> Result<(), String> {
+    let root = data_root()?;
+    for (database, path) in [
+        (Database::Memory, root.join("secure/memory.sqlite")),
+        (
+            Database::VideoProjects,
+            root.join("secure/video-projects.sqlite"),
+        ),
+        (
+            Database::MediaLibrary,
+            root.join("secure/media-library/library.sqlite3"),
+        ),
+    ] {
+        database_key(database, !path.exists())?;
+    }
+    Ok(())
 }
 
 fn cached_database_key(

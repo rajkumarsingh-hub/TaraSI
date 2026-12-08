@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import ConversationList from './ConversationList'
+import { ConversationListMount } from './ConversationList'
 import ConversationSectionLabel from './ConversationSectionLabel'
 import NewChatButton from './NewChatButton'
 
@@ -17,12 +17,9 @@ function readInitialState(mount: HTMLElement): ConversationState {
 
 export default function ChatSidebarContent({ mount }: Props) {
   const [initialState] = useState(() => readInitialState(mount))
-  const [listMount, setListMount] = useState<HTMLDivElement | null>(null)
-
   return <>
     <nav className="primary-nav" aria-label="Chat navigation"><NewChatButton /></nav>
     <div className="side-label"><ConversationSectionLabel /></div>
-    <div ref={setListMount} className="conversation-list" id="conversationList" role="list" aria-label="Conversations" data-conversation-state={JSON.stringify(initialState)} />
-    {listMount && <ConversationList mount={listMount} />}
+    <ConversationListMount id="conversationList" ariaLabel="Conversations" initialState={initialState} />
   </>
 }
