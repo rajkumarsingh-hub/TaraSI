@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "config.example.json"
-DATA_DIR = Path.home() / ".tara"
+DATA_DIR = Path(os.environ.get("TARA_DATA_DIR", Path.home() / ".tara")).expanduser()
 OUTPUT_DIRECTORY_NAMES = {
     "images": "Tara Images",
     "videos": "Tara Videos",

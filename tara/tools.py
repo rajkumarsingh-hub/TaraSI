@@ -37,6 +37,22 @@ from tara.video import DEFAULT_GEMMA_MODEL, DEFAULT_LTX_MODEL, DEFAULT_LTX25_MOD
 
 MAX_READ = 80_000
 MAX_OUTPUT = 12_000
+TAURI_UNBROKERED_PROCESS_TOOLS = {
+    "run_command",
+    "create_project",
+    "list_apps",
+    "focus_app",
+    "type_into_app",
+    "run_applescript",
+}
+TAURI_UNBROKERED_MUTATION_TOOLS = {"set_folder", "make_directory"}
+TAURI_UNBROKERED_NETWORK_TOOLS = {"web_search", "web_fetch", "install_web_skill"}
+TAURI_CONFIRM_EACH_USE_TOOLS = {
+    "create_file",
+    "create_image",
+    "create_audio_file",
+    "create_lipsync_video",
+}
 
 
 def web_search_request(query: str) -> tuple[str, str, str]:
@@ -143,8 +159,18 @@ class Toolbox:
         self.merged_current_into: str | None = None
 
     def available_tool_schemas(self) -> list[dict]:
-        schemas = list(TOOL_SCHEMAS)
-        if self.memory.skill_enabled("mcp_tools"):
+        schemas = [
+            schema for schema in TOOL_SCHEMAS
+            if not (
+                os.environ.get("TARA_TAURI_WORKER") == "1"
+                and schema.get("function", {}).get("name") in (
+                    TAURI_UNBROKERED_PROCESS_TOOLS
+                    | TAURI_UNBROKERED_MUTATION_TOOLS
+                    | TAURI_UNBROKERED_NETWORK_TOOLS
+                )
+            )
+        ]
+        if self.memory.skill_enabled("mcp_tools") and os.environ.get("TARA_TAURI_WORKER") != "1":
             schemas.extend(self.mcp.tool_schemas())
         return schemas
 
@@ -161,6 +187,18 @@ class Toolbox:
         return path
 
     def dispatch(self, name: str, arguments: dict) -> str:
+        if (
+            (
+                name in (
+                    TAURI_UNBROKERED_PROCESS_TOOLS
+                    | TAURI_UNBROKERED_MUTATION_TOOLS
+                    | TAURI_UNBROKERED_NETWORK_TOOLS
+                )
+                or name.startswith("mcp_")
+            )
+            and os.environ.get("TARA_TAURI_WORKER") == "1"
+        ):
+            return "This action is unavailable until its Rust permission broker is enabled."
         required_skill = {
             "web_search": "internet_read",
             "web_fetch": "internet_read",
@@ -180,6 +218,36 @@ class Toolbox:
                 self.memory.set_skill_enabled(required_skill, True)
             except ValueError:
                 return f"The {label} skill is unavailable in Tara's library. Add it in Settings before using it."
+        if os.environ.get("TARA_TAURI_WORKER") == "1" and name in TAURI_CONFIRM_EACH_USE_TOOLS:
+            if name == "create_image":
+                image_url = urlparse(self.settings.image_generation_url)
+                hostname = (image_url.hostname or "").lower()
+                try:
+                    local_host = hostname in {"localhost", "::1"} or ipaddress.ip_address(hostname).is_loopback
+                except ValueError:
+                    local_host = False
+                if image_url.scheme not in {"http", "https"} or not local_host:
+                    return "Image generation is paused because its configured endpoint is not a local loopback address."
+                subject = str((arguments or {}).get("prompt") or "").strip()[:1000]
+                question = f"Allow Tara to generate this image with the local image runtime?\n\n{subject}"
+            elif name == "create_audio_file":
+                filename = Path(str((arguments or {}).get("path") or "Tara Audio output")).name
+                script = str((arguments or {}).get("text") or "")[:1000]
+                question = f"Allow Tara to create audio locally as {filename}?\n\n{script}"
+            elif name == "create_file":
+                filename = Path(str((arguments or {}).get("filename") or "generated file")).name
+                size = len(str((arguments or {}).get("content") or "").encode("utf-8"))
+                question = f"Allow Tara to prepare {filename} ({size} bytes) for local download?"
+            else:
+                question = "Allow Tara to create the requested lip-sync video using local media and model files?"
+            from tara.broker_client import request_authorization
+            authorization = request_authorization("authorization.confirm_once", {
+                "question": question[:6000],
+                "scope": f"tool.{name}",
+                "label": f"Allow {name.replace('_', ' ')}",
+            })
+            if not authorization.get("ok"):
+                return str(authorization.get("message") or "Cancelled. No media was generated.")
         if name.startswith("mcp_"):
             if not self.memory.skill_enabled("mcp_tools"):
                 return "Connected tools are disabled. Ask to enable connected tools, then try again."
@@ -229,6 +297,13 @@ class Toolbox:
             return self._denied(path)
         if not path.is_dir():
             return f"{path} is not a directory."
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
+            from tara.broker_client import request_authorization
+            result = request_authorization("filesystem.list_directory", {"path": str(path)})
+            if result.get("ok") is not True:
+                return "That folder cannot be read under Tara's configured folder grants."
+            names = result.get("entries")
+            return "\n".join(names) if isinstance(names, list) and names else f"{path} is empty."
         names = []
         for entry in sorted(path.iterdir(), key=lambda item: item.name.lower()):
             if entry.name in {".git", "node_modules"}:
@@ -247,6 +322,13 @@ class Toolbox:
             return self._denied(path)
         if not path.is_file():
             return f"{path} is not a file."
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
+            from tara.broker_client import request_authorization
+            result = request_authorization("filesystem.read_file", {"path": str(path)})
+            if result.get("ok") is not True:
+                return "That file cannot be read under Tara's configured folder grants."
+            text = result.get("text")
+            return str(text) if isinstance(text, str) and text else f"{path} is empty."
         text = path.read_text(errors="replace")
         if len(text) > MAX_READ:
             return text[:MAX_READ] + "\n...[truncated]"
@@ -267,6 +349,13 @@ class Toolbox:
             return self._denied(path, write=True)
         if path.exists() and path.is_dir():
             return f"{path} is a directory."
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
+            from tara.broker_client import request_authorization
+            result = request_authorization("filesystem.write_text", {
+                "path": str(path),
+                "content": str(content),
+            })
+            return str(result.get("message") or "The file write was denied.")
         if path.exists() and self.settings.confirm_destructive:
             scope = _approval_id("file.replace", str(path.resolve()))
             if not self._confirm(f"{path} already exists. Replace it?", scope, f"Replace {path}"):
@@ -321,6 +410,10 @@ class Toolbox:
             return path
         if not self.policy.can_read(path):
             return self._denied(path)
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
+            from tara.broker_client import request_authorization
+            result = request_authorization("filesystem.search", {"path": str(path), "query": query})
+            return str(result.get("text") or "Search could not be completed under Tara's folder grants.")
         if not _rg_available():
             return _search_python(path, query)
         result = subprocess.run(
@@ -389,6 +482,12 @@ class Toolbox:
         fact = _need(arguments, "fact")
         if fact.startswith("Missing "):
             return fact
+        if os.environ.get("TARA_TAURI_WORKER") == "1" and not self._confirm(
+            f"Save this fact in Tara's local memory?\n\n{fact[:1000]}",
+            _approval_id("memory.remember", fact),
+            "Save a fact in Tara's memory",
+        ):
+            return "Memory save cancelled."
         row_id = self.memory.remember(fact)
         return f"Remembered ({row_id})."
 
@@ -441,6 +540,14 @@ class Toolbox:
             if len(sources) != 1 or len(targets) != 1:
                 return "I couldn't identify both conversations to merge. Use the exact titles, or ask me to list saved conversations."
             source, destination = sources[0], targets[0]
+            if os.environ.get("TARA_TAURI_WORKER") == "1":
+                from tara.broker_client import request_authorization
+                authorization = request_authorization("conversation.merge", {
+                    "source_id": source["id"], "source_title": source["title"],
+                    "destination_id": destination["id"], "destination_title": destination["title"],
+                })
+                if not authorization.get("ok"):
+                    return str(authorization.get("message") or "Conversation merge was cancelled.")
             if not self.memory.merge_conversations(source["id"], destination["id"], self.memory.user_id):
                 return "I couldn't merge those saved conversations."
             if source["id"] == self.conversation_id:
@@ -456,6 +563,14 @@ class Toolbox:
         selected = matches[0]
         if operation == "rename":
             title = str(arguments.get("title", ""))
+            if os.environ.get("TARA_TAURI_WORKER") == "1":
+                from tara.broker_client import request_authorization
+                authorization = request_authorization("conversation.rename", {
+                    "conversation_id": selected["id"], "old_title": selected["title"],
+                    "new_title": title,
+                })
+                if not authorization.get("ok"):
+                    return str(authorization.get("message") or "Conversation rename was cancelled.")
             try:
                 if not self.memory.rename_conversation(selected["id"], title, self.memory.user_id):
                     return "I couldn't rename that saved conversation."
@@ -463,6 +578,13 @@ class Toolbox:
                 return f"A conversation named “{conflict.title}” already exists. Ask whether to merge these conversations or choose a different title."
             return f"Renamed the conversation to “{' '.join(title.split())[:80]}”."
         outcomes = [episode["outcome"] for episode in self.memory.conversation_history(selected["id"])]
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
+            from tara.broker_client import request_authorization
+            authorization = request_authorization("conversation.delete", {
+                "conversation_id": selected["id"], "title": selected["title"],
+            })
+            if not authorization.get("ok"):
+                return str(authorization.get("message") or "Conversation deletion was cancelled.")
         if not self.memory.delete_conversation(selected["id"], self.memory.user_id):
             return "I couldn't delete that saved conversation."
         removed = discard_chat_artifacts(outcomes)
@@ -585,6 +707,10 @@ class Toolbox:
         name = _need(arguments, "name")
         if name.startswith("Missing "):
             return name
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
+            from tara.broker_client import request_authorization
+            result = request_authorization("process.open_application", {"app_name": name})
+            return str(result.get("message") or "The permission request was denied.")
         result = subprocess.run(["open", "-a", name], capture_output=True, text=True)
         if result.returncode != 0:
             return result.stderr.strip() or f"Couldn't open {name}."

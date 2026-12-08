@@ -7,6 +7,7 @@ from email.parser import BytesParser
 from email import policy as email_policy
 import hashlib
 import json
+import mimetypes
 import os
 import queue
 import re
@@ -20,7 +21,7 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.error import URLError
 from urllib.request import urlopen
 from datetime import datetime
@@ -38,8 +39,10 @@ from tara.media_library import MAX_MEDIA_BYTES, MediaLibrary, safe_filename
 
 if getattr(sys, "frozen", False):
     WEB_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__))).parent / "Resources" / "web"
+    REACT_WEB_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__))).parent / "Resources" / "web-react"
 else:
     WEB_DIR = Path(__file__).resolve().parent / "web"
+    REACT_WEB_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 MAX_TEXT = 20_000
 MAX_AUDIO = 16 * 1024 * 1024
 MAX_CHART_SVG = 1_000_000
@@ -306,16 +309,43 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 raise ValueError("Request body is too large.")
             return self.rfile.read(length)
 
+        def _static_file(self, path: Path, cache_control: str = "no-store") -> None:
+            try:
+                payload = path.read_bytes()
+            except OSError:
+                self._json(404, {"error": "The requested UI asset was not found."})
+                return
+            content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path == "/":
-                page = (WEB_DIR / "index.html").read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(page)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(page)
+                react_index = REACT_WEB_DIR / "index.html"
+                # Keep source checkouts usable before the frontend toolchain is installed.
+                self._static_file(react_index if react_index.is_file() else WEB_DIR / "index.html")
+                return
+            if parsed.path in {"/legacy", "/legacy/", "/legacy/index.html"}:
+                self._static_file(WEB_DIR / "index.html")
+                return
+            if parsed.path == "/legacy-api-bridge.js":
+                self._static_file(REACT_WEB_DIR / "legacy-api-bridge.js")
+                return
+            if parsed.path.startswith("/assets/"):
+                assets_root = (REACT_WEB_DIR / "assets").resolve()
+                asset_path = (assets_root / unquote(parsed.path.removeprefix("/assets/"))).resolve()
+                try:
+                    asset_path.relative_to(assets_root)
+                except ValueError:
+                    self._json(404, {"error": "The requested UI asset was not found."})
+                    return
+                self._static_file(asset_path, "public, max-age=31536000, immutable")
                 return
             if parsed.path == "/video-projects.js":
                 try:

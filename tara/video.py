@@ -612,6 +612,14 @@ class VideoProjects:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.lock = threading.RLock()
+        self._rust_storage = os.environ.get("TARA_TAURI_WORKER") == "1"
+        if self._rust_storage:
+            self.db = None
+            self._rust("initialize", {})
+            return
+        from tara.storage_lock import acquire_legacy_database_lock
+
+        self._storage_lock = acquire_legacy_database_lock(path)
         self.db = sqlite3.connect(path, timeout=10, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -628,10 +636,31 @@ class VideoProjects:
         except OSError:
             pass
 
+    @staticmethod
+    def _rust(operation: str, payload: dict) -> dict:
+        from tara.broker_client import request_storage_operation
+
+        result = request_storage_operation("video", operation, payload)
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            message = result.get("message") if isinstance(result, dict) else None
+            raise ValueError(message or "The secure video project store is unavailable.")
+        return result
+
+    @staticmethod
+    def _rust_values(values: tuple) -> dict:
+        return {
+            "id": values[0], "title": values[1], "mode": values[2], "prompt": values[3],
+            "target_duration": values[4], "aspect_ratio": values[5], "frame_rate": values[6],
+            "output_path": values[7], "manifest": json.loads(values[9]),
+            "created_at": values[10], "updated_at": values[11],
+        }
+
     def create(self, data: dict, output_path: str) -> dict:
         project_id = str(uuid.uuid4())
         now = time.time()
         values = self._draft_values(data, project_id, now, output_path)
+        if self._rust_storage:
+            return self._rust("create", self._rust_values(values))["project"]
         with self.lock:
             self.db.execute("INSERT INTO video_projects VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", values)
             self.db.commit()
@@ -699,6 +728,14 @@ class VideoProjects:
                 "draft", json.dumps(manifest), now, now)
 
     def update(self, project_id: str, data: dict, output_path: str) -> dict:
+        if self._rust_storage:
+            current = self.get(project_id)
+            if current is None:
+                raise ValueError("That saved project was not found. Reload the project list and try again.")
+            if current["status"] != "draft":
+                raise ValueError("Only saved drafts can be edited.")
+            values = self._draft_values(data, project_id, time.time(), output_path)
+            return self._rust("update", self._rust_values(values))["project"]
         with self.lock:
             current = self.get(project_id)
             if current is None:
@@ -715,6 +752,14 @@ class VideoProjects:
             return self.get(project_id)
 
     def delete(self, project_id: str) -> None:
+        if self._rust_storage:
+            current = self.get(project_id)
+            if current is None:
+                raise ValueError("That saved project was not found. Reload the project list and try again.")
+            if current["status"] not in {"draft", "generated"}:
+                raise ValueError("A project with an active video job cannot be deleted.")
+            self._rust("delete", {"id": project_id})
+            return
         with self.lock:
             current = self.get(project_id)
             if current is None:
@@ -736,6 +781,8 @@ class VideoProjects:
             export["subtitle_track"] = subtitle_track
             export["subtitle_path"] = subtitle_path
             manifest.setdefault("exports", []).append(export)
+            if self._rust_storage:
+                return self._rust("update_manifest", {"id": project_id, "manifest": manifest, "status": "generated", "updated_at": time.time()})["project"]
             self.db.execute(
                 "UPDATE video_projects SET status='generated', manifest=?, updated_at=? WHERE id=?",
                 (json.dumps(manifest), time.time(), project_id),
@@ -757,6 +804,8 @@ class VideoProjects:
             review = export.setdefault("quality_review", {"status": "unavailable"})
             review["subtitle_score"] = score
             review["subtitle_review_method"] = "WebVTT cue timing and planned dialogue coverage"
+            if self._rust_storage:
+                return self._rust("update_manifest", {"id": project_id, "manifest": current["manifest"], "status": current["status"], "updated_at": time.time()})["project"]
             self.db.execute("UPDATE video_projects SET manifest=?, updated_at=? WHERE id=?", (json.dumps(current["manifest"]), time.time(), project_id))
             self.db.commit()
             return self.get(project_id)
@@ -775,11 +824,16 @@ class VideoProjects:
                 updated_section["story_plan"] = story_plan
                 updated_section["story_plan_text_edited"] = bool(story_plan_text_edited)
             exports.append({"path": output_path, "created_at": time.time(), "created_by": "tara", "version_of": source_index, "updated_section": updated_section, "quality_review": quality_review or {"status": "unavailable"}, "subtitle_track": subtitle_track, "subtitle_path": output_path})
+            if self._rust_storage:
+                return self._rust("update_manifest", {"id": project_id, "manifest": current["manifest"], "status": "generated", "updated_at": time.time()})["project"]
             self.db.execute("UPDATE video_projects SET manifest=?, updated_at=? WHERE id=?", (json.dumps(current["manifest"]), time.time(), project_id))
             self.db.commit()
             return self.get(project_id)
 
     def mark_video_generating(self, project_id: str) -> None:
+        if self._rust_storage:
+            self._rust("set_status", {"id": project_id, "status": "generating", "updated_at": time.time()})
+            return
         with self.lock:
             current = self.get(project_id)
             if current is None or current["status"] != "draft":
@@ -788,11 +842,19 @@ class VideoProjects:
             self.db.commit()
 
     def mark_video_generation_failed(self, project_id: str) -> None:
+        if self._rust_storage:
+            try:
+                self._rust("set_status", {"id": project_id, "status": "draft", "updated_at": time.time()})
+            except ValueError:
+                pass
+            return
         with self.lock:
             self.db.execute("UPDATE video_projects SET status='draft', updated_at=? WHERE id=? AND status='generating'", (time.time(), project_id))
             self.db.commit()
 
     def get(self, project_id: str) -> dict | None:
+        if self._rust_storage:
+            return self._rust("get", {"id": project_id}).get("project")
         with self.lock:
             row = self.db.execute("SELECT * FROM video_projects WHERE id=?", (project_id,)).fetchone()
             if not row:
@@ -802,14 +864,21 @@ class VideoProjects:
             return item
 
     def list(self) -> list[dict]:
+        if self._rust_storage:
+            return self._rust("list", {}).get("projects", [])
         with self.lock:
             project_ids = [row[0] for row in self.db.execute(
                 "SELECT id FROM video_projects ORDER BY updated_at DESC")]
             return [self.get(project_id) for project_id in project_ids]
 
     def close(self) -> None:
+        if self._rust_storage:
+            return
         with self.lock:
             self.db.close()
+            from tara.storage_lock import release_legacy_database_lock
+
+            release_legacy_database_lock(getattr(self, "_storage_lock", None))
 
 
 def create_project(projects: VideoProjects, settings, data: dict) -> dict:

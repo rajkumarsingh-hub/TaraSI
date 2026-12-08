@@ -168,9 +168,33 @@ class TaraDesktopWindow(QMainWindow):
 
     def _toggle_sidebar_from_titlebar(self):
         self.sidebar_expanded = not self.sidebar_expanded
+        self._sync_sidebar_state()
+
+    def _sync_sidebar_state(self):
+        collapsed = str(not self.sidebar_expanded).lower()
         self.view.page().runJavaScript(
-            "document.getElementById('appShell')?.classList.toggle('sidebar-collapsed', "
-            f"{str(not self.sidebar_expanded).lower()});"
+            """(() => {
+              let observer;
+              const apply = () => {
+                const frame = document.querySelector('iframe[data-tara-legacy]');
+                const shell = frame?.contentDocument?.getElementById('appShell')
+                  || document.getElementById('appShell');
+                if (shell) {
+                  shell.classList.toggle('sidebar-collapsed', COLLAPSED);
+                  observer?.disconnect();
+                  return true;
+                }
+                if (frame && frame.dataset.taraSidebarSync !== 'true') {
+                  frame.dataset.taraSidebarSync = 'true';
+                  frame.addEventListener('load', apply, { once: true });
+                }
+                return false;
+              };
+              observer = new MutationObserver(() => apply());
+              observer.observe(document.documentElement, { childList: true, subtree: true });
+              if (apply()) observer.disconnect();
+              setTimeout(() => observer?.disconnect(), 5000);
+            })();""".replace("COLLAPSED", collapsed)
         )
 
     def _permission_requested(self, permission: QWebEnginePermission):
@@ -215,10 +239,7 @@ class TaraDesktopWindow(QMainWindow):
             self.status.setText("Tara's chat UI could not load. Close and reopen the app.")
             self.status.show()
             return
-        self.view.page().runJavaScript(
-            "document.getElementById('appShell')?.classList.toggle('sidebar-collapsed', "
-            f"{str(not self.sidebar_expanded).lower()});"
-        )
+        self._sync_sidebar_state()
         if sys.platform == "darwin":
             QTimer.singleShot(100, self._install_sidebar_titlebar_accessory)
 

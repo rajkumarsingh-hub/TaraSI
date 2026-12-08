@@ -1,0 +1,171 @@
+import { useEffect, useState, type CSSProperties, type MouseEvent } from 'react'
+import { dispatchBridgeEvent } from './bridgeEvent'
+import { requestTextInput } from './adminRequests'
+
+type MediaItem = {
+  id: string
+  kind: 'image' | 'video'
+  filename: string
+  url: string
+  thumbnail_url?: string
+  width?: number
+  height?: number
+  aspect_ratio?: string
+}
+
+function parseItems(mount: HTMLElement): MediaItem[] {
+  try {
+    const value = JSON.parse(mount.dataset.items || '[]')
+    return Array.isArray(value) ? value : []
+  } catch { return [] }
+}
+
+export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
+  const kind = mount.dataset.kind === 'video' ? 'video' : 'image'
+  const source = mount.dataset.source === 'generated' ? 'generated' : 'uploaded'
+  const [items, setItems] = useState(() => parseItems(mount))
+
+  useEffect(() => {
+    const update = (event: Event) => {
+      const next = (event as CustomEvent<{ items?: MediaItem[] }>).detail?.items
+      if (Array.isArray(next)) setItems(next)
+    }
+    mount.addEventListener('tara:studio-media-group-update', update)
+    return () => mount.removeEventListener('tara:studio-media-group-update', update)
+  }, [mount])
+
+  useEffect(() => {
+    if (source !== 'uploaded') return
+    const doc = mount.ownerDocument
+    const load = async () => {
+      try {
+        const response = await fetch(`/api/media?kind=${kind}`, { cache: 'no-store' })
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || `Could not load ${kind}s.`)
+        for (const groupSource of ['uploaded', 'generated'] as const) {
+          const group = doc.getElementById(kind === 'image'
+            ? groupSource === 'uploaded' ? 'studioImagesUploaded' : 'studioImagesGenerated'
+            : groupSource === 'uploaded' ? 'studioVideosUploaded' : 'studioVideosGenerated')
+          if (group) dispatchBridgeEvent(group, 'tara:studio-media-group-update', { items: result[groupSource] || [] })
+        }
+      } catch (error) {
+        dispatchBridgeEvent(doc.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : `Could not load ${kind}s.` })
+      }
+    }
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ view?: string; section?: string }>).detail
+      if (detail?.view === 'library' && detail.section === `${kind}s`) void load()
+    }
+    const onRefresh = (event: Event) => {
+      const requestedKind = (event as CustomEvent<{ kind?: string }>).detail?.kind
+      if (requestedKind === kind) void load()
+    }
+    doc.addEventListener('tara:open-video-studio', onOpen)
+    doc.addEventListener('tara:studio-media-refresh-request', onRefresh)
+    return () => {
+      doc.removeEventListener('tara:open-video-studio', onOpen)
+      doc.removeEventListener('tara:studio-media-refresh-request', onRefresh)
+    }
+  }, [mount, kind, source])
+
+  useEffect(() => {
+    if (source !== 'uploaded') return
+    const input = mount.ownerDocument.getElementById(kind === 'image' ? 'studioImageUpload' : 'studioVideoUpload')
+    if (!(input instanceof mount.ownerDocument.defaultView!.HTMLInputElement)) return
+    const upload = async () => {
+      const files = Array.from(input.files || [])
+      if (!files.length) return
+      try {
+        for (const file of files) {
+          const body = new FormData()
+          body.append('file', file, file.name)
+          const response = await fetch('/api/media/upload', { method: 'POST', body })
+          const result = await response.json()
+          if (!response.ok) throw new Error(result.error || `Could not upload ${file.name}.`)
+        }
+        dispatchBridgeEvent(mount.ownerDocument, 'tara:studio-media-refresh-request', { kind })
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${files.length} ${kind === 'image' ? 'image' : 'video'}${files.length === 1 ? '' : 's'} uploaded.` })
+      } catch (error) {
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+      } finally { input.value = '' }
+    }
+    input.addEventListener('change', upload)
+    return () => input.removeEventListener('change', upload)
+  }, [mount, kind, source])
+
+  const request = async (name: string, item?: MediaItem, action?: string) => {
+    if (name === 'tara:studio-media-open' && item) {
+      const doc = mount.ownerDocument
+      const viewer = doc.createElement('div')
+      viewer.className = 'studio-original-viewer'
+      const media = doc.createElement(item.kind === 'video' ? 'video' : 'img')
+      media.src = item.url
+      media.className = 'studio-original-media'
+      if (item.kind === 'video') { (media as HTMLVideoElement).controls = true; (media as HTMLVideoElement).playsInline = true; (media as HTMLVideoElement).preload = 'metadata' }
+      else { (media as HTMLImageElement).alt = item.filename; media.addEventListener('click', event => event.stopPropagation()) }
+      viewer.append(media)
+      const close = doc.createElement('button')
+      close.type = 'button'; close.className = 'studio-original-close'; close.textContent = 'Close'; close.setAttribute('aria-label', 'Close full-size media')
+      close.addEventListener('click', () => dispatchBridgeEvent(doc, 'tara:media-lightbox-close'))
+      viewer.append(close)
+      dispatchBridgeEvent(doc, 'tara:media-lightbox-open', { content: viewer })
+      return
+    }
+    if (name === 'tara:studio-media-action' && item) {
+      try {
+        if (action === 'rename') {
+          const filename = await requestTextInput(mount.ownerDocument, 'New filename (keep the file extension):', item.filename)
+          if (!filename || filename === item.filename) return
+          const response = await fetch(`/api/media/${encodeURIComponent(item.id)}/rename`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename }) })
+          const result = await response.json()
+          if (!response.ok) throw new Error(result.error || 'Could not rename media.')
+          dispatchBridgeEvent(mount.ownerDocument, 'tara:studio-media-refresh-request', { kind })
+        } else if (action === 'trash') {
+          const response = await fetch(`/api/media/${encodeURIComponent(item.id)}/trash`, { method: 'POST' })
+          const result = await response.json()
+          if (!response.ok) throw new Error(result.error || 'Could not move media to the Temporary Bin.')
+          setItems(current => current.filter(entry => entry.id !== item.id))
+          dispatchBridgeEvent(mount.ownerDocument, 'tara:studio-media-refresh-request', { kind })
+        }
+      } catch (error) {
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+      }
+      return
+    }
+    dispatchBridgeEvent(mount.ownerDocument, name, { item, action })
+  }
+  const upload = () => mount.ownerDocument.getElementById(kind === 'image' ? 'studioImageUpload' : 'studioVideoUpload')?.click()
+
+  return <>
+    {source === 'uploaded' && <button type="button" className="studio-upload-tile" aria-label={`Upload ${kind === 'image' ? 'an image' : 'a video'}`} title={`Upload ${kind === 'image' ? 'an image' : 'a video'}`} onClick={upload}>
+      <span>+</span><small>Upload</small>
+    </button>}
+    {items.map((item) => <MediaCard key={item.id} item={{ ...item, kind }} onOpen={() => request('tara:studio-media-open', item)} onAction={(action) => request('tara:studio-media-action', item, action)} />)}
+    {!items.length && <p className="studio-library-empty">{source === 'uploaded' ? `No uploaded ${kind === 'image' ? 'images' : 'videos'} yet.` : `No generated ${kind === 'image' ? 'images' : 'videos'} yet.`}</p>}
+  </>
+}
+
+function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: () => void; onAction: (action: string) => void }) {
+  const [dimensions, setDimensions] = useState({ width: item.width || 0, height: item.height || 0 })
+  const portrait = item.kind === 'image' ? dimensions.height > dimensions.width : item.aspect_ratio === '9:16'
+  const style = { '--media-ratio': item.kind === 'image' && dimensions.width && dimensions.height ? `${dimensions.width} / ${dimensions.height}` : portrait ? '9 / 16' : '16 / 9' } as CSSProperties
+  const className = `studio-media-card ${portrait ? 'studio-media-portrait' : 'studio-media-landscape'}`
+  const action = (event: MouseEvent, name: string) => { event.stopPropagation(); onAction(name) }
+
+  return <div className={className}>
+    <button type="button" className={`studio-media-tile ${item.kind === 'image' ? 'studio-image-tile' : 'studio-video-tile'}`} style={style} title={`Open ${item.filename}`} aria-label={`Open ${item.kind} ${item.filename}`} onClick={onOpen}>
+      {item.kind === 'image' || item.thumbnail_url
+        ? <img src={item.thumbnail_url || item.url} alt={item.kind === 'image' ? item.filename : ''} loading="lazy" onLoad={(event) => setDimensions({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />
+        : <span className="studio-video-placeholder">▶</span>}
+      <span className="studio-media-name">{item.filename}</span>
+    </button>
+    <details className="studio-card-menu">
+      <summary title="More actions" aria-label={`More actions for ${item.filename}`}>⋮</summary>
+      <div className="studio-media-actions" onClick={(event) => event.stopPropagation()}>
+        <button type="button" onClick={(event) => action(event, 'rename')}>Rename</button>
+        <a href={`${item.url}?download=1`} download={item.filename}>Download</a>
+        <button type="button" onClick={(event) => action(event, 'trash')}>Move to Bin</button>
+      </div>
+    </details>
+  </div>
+}

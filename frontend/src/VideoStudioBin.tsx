@@ -1,0 +1,110 @@
+import { useEffect, useState } from 'react'
+import { dispatchBridgeEvent } from './bridgeEvent'
+import { requestConfirmation } from './confirmRequest'
+
+type BinItem = {
+  id: string
+  _type: 'Image' | 'Video' | 'Character'
+  kind?: 'image' | 'video'
+  filename?: string
+  name?: string
+  url?: string
+  deleted_at?: number
+}
+
+function readItems(mount: HTMLElement): BinItem[] {
+  try { const parsed = JSON.parse(mount.dataset.items || '[]'); return Array.isArray(parsed) ? parsed : [] } catch { return [] }
+}
+
+export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
+  const [items, setItems] = useState(() => readItems(mount))
+  const [pending, setPending] = useState('')
+  useEffect(() => {
+    const update = (event: Event) => {
+      const next = (event as CustomEvent<{ items?: BinItem[] }>).detail?.items
+      if (Array.isArray(next)) setItems(next)
+    }
+    mount.addEventListener('tara:studio-bin-update', update)
+    return () => mount.removeEventListener('tara:studio-bin-update', update)
+  }, [mount])
+
+  useEffect(() => {
+    const load = async () => {
+      try {
+        const [mediaResponse, characterResponse] = await Promise.all([
+          fetch('/api/media?kind=bin', { cache: 'no-store' }),
+          fetch('/api/video/characters/bin', { cache: 'no-store' }),
+        ])
+        const [media, characters] = await Promise.all([mediaResponse.json(), characterResponse.json()])
+        if (!mediaResponse.ok) throw new Error(media.error || 'Could not load Temporary Bin.')
+        if (!characterResponse.ok) throw new Error(characters.error || 'Could not load deleted characters.')
+        const next: BinItem[] = [
+          ...(media.items || []).map((item: Omit<BinItem, '_type'>) => ({ ...item, _type: item.kind === 'image' ? 'Image' as const : 'Video' as const })),
+          ...(characters.characters || []).map((item: Omit<BinItem, '_type'>) => ({ ...item, _type: 'Character' as const })),
+        ]
+        mount.dataset.items = JSON.stringify(next)
+        setItems(next)
+      } catch (error) {
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : 'Could not load Temporary Bin.' })
+      }
+    }
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ view?: string; section?: string }>).detail
+      if (detail?.view === 'library' && detail.section === 'bin') void load()
+    }
+    const onRefresh = () => void load()
+    mount.ownerDocument.addEventListener('tara:open-video-studio', onOpen)
+    mount.ownerDocument.addEventListener('tara:studio-bin-refresh-request', onRefresh)
+    return () => {
+      mount.ownerDocument.removeEventListener('tara:open-video-studio', onOpen)
+      mount.ownerDocument.removeEventListener('tara:studio-bin-refresh-request', onRefresh)
+    }
+  }, [mount])
+
+  const action = async (name: string, item: BinItem) => {
+    if (name === 'download' && item._type === 'Character') {
+      const blob = new Blob([JSON.stringify(item, null, 2)], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const link = mount.ownerDocument.createElement('a')
+      link.href = url
+      link.download = `${String(item.name || 'character').replace(/[^a-z0-9_-]+/gi, '_')}.json`
+      link.click()
+      mount.ownerDocument.defaultView?.setTimeout(() => URL.revokeObjectURL(url), 1000)
+      return
+    }
+    if (pending) return
+    if (name === 'delete' && !await requestConfirmation(mount.ownerDocument, `Permanently delete ${item._type === 'Character' ? item.name : item.filename}?`, 'This cannot be undone.')) return
+    setPending(`${item._type}-${item.id}`)
+    try {
+      const url = item._type === 'Character'
+        ? name === 'restore' ? '/api/video/characters/restore' : `/api/video/characters/bin/${encodeURIComponent(item.id)}`
+        : name === 'restore' ? `/api/media/${encodeURIComponent(item.id)}/restore` : `/api/media/${encodeURIComponent(item.id)}`
+      const response = await fetch(url, {
+        method: name === 'restore' ? 'POST' : 'DELETE',
+        ...(item._type === 'Character' && name === 'restore' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.id }) } : {}),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not update Temporary Bin.')
+      setItems(current => current.filter(entry => !(entry.id === item.id && entry._type === item._type)))
+      dispatchBridgeEvent(mount.ownerDocument, 'tara:studio-bin-refresh-request')
+      dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: name === 'restore' ? `${item.name || item.filename} restored.` : `${item.name || item.filename} permanently deleted.` })
+    } catch (error) {
+      dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+    } finally { setPending('') }
+  }
+
+  if (!items.length) return <p className="studio-library-empty">The Temporary Bin is empty.</p>
+  return <>{items.map((item) => {
+    const label = item.filename || item.name || 'Unnamed item'
+    return <div className="studio-bin-item" key={`${item._type}-${item.id}`}>
+      <div>{label}<small>{item._type} · moved {new Date((item.deleted_at || 0) * 1000).toLocaleString()}</small></div>
+      <div className="studio-bin-actions">
+        {item._type === 'Character'
+          ? <button type="button" onClick={() => void action('download', item)}>Download JSON</button>
+          : <a href={`${item.url}?download=1`} download={item.filename}>Download</a>}
+        <button type="button" disabled={pending === `${item._type}-${item.id}`} onClick={() => void action('restore', item)}>Restore</button>
+        <button type="button" disabled={pending === `${item._type}-${item.id}`} onClick={() => void action('delete', item)}>Delete permanently</button>
+      </div>
+    </div>
+  })}</>
+}

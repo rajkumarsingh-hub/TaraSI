@@ -14,3 +14,5 @@ config.json
 /--help
 /-p
 /machdep.cpu.brand_string
+/src-tauri/target/
+/src-tauri/binaries/tara-worker-*
