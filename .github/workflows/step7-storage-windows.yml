@@ -1,0 +1,39 @@
+name: Step 7 Windows storage checks
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src-tauri/**"
+      - "tara/storage_lock.py"
+      - "tara/memory.py"
+      - "tara/video.py"
+      - "tara/media_library.py"
+      - ".github/workflows/step7-storage-windows.yml"
+  pull_request:
+    paths:
+      - "src-tauri/**"
+      - "tara/storage_lock.py"
+      - "tara/memory.py"
+      - "tara/video.py"
+      - "tara/media_library.py"
+      - ".github/workflows/step7-storage-windows.yml"
+
+jobs:
+  windows-storage:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: step7-windows-${{ runner.os }}-${{ hashFiles('src-tauri/Cargo.lock') }}
+      - name: Compile and exercise SQLCipher migration
+        env:
+          # Storage unit tests do not package or launch the Python worker.
+          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib storage_tests
