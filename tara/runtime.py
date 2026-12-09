@@ -69,8 +69,8 @@ class LlamaCppRuntime:
         port = int(self.settings.data.get("llama_cpp_port", 11435))
         if not 1 <= port <= 65535:
             raise RuntimeError("Tara's llama.cpp port must be between 1 and 65535.")
-        configured_port = urllib.parse.urlsplit(self.provider.host).port
-        if configured_port is not None and configured_port != port:
+        configured_port = urllib.parse.urlsplit(self.provider.host).port or 80
+        if configured_port != port:
             raise RuntimeError("Tara's llama.cpp endpoint and supervised server port do not match.")
         context = int(self.settings.context_window)
         if not 1 <= context <= 2_000_000:
