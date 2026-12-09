@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
+import ctypes
 from pathlib import Path
 from tara.model_providers import llama_cpp_models, ollama_for, provider_for_model
 
@@ -196,6 +197,27 @@ def system_specifications() -> dict:
             try:
                 memory_bytes = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=3, check=True).stdout.strip())
             except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        elif platform.system() == "Windows":
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            try:
+                status = MemoryStatus()
+                status.dwLength = ctypes.sizeof(MemoryStatus)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                    memory_bytes = int(status.ullTotalPhys)
+            except (AttributeError, OSError, TypeError, ValueError):
                 pass
     processor_name = platform.processor() or platform.machine()
     if platform.system() == "Darwin":

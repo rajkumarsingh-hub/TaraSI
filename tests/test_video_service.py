@@ -8,8 +8,10 @@ import subprocess
 from pathlib import Path
 from unittest import mock
 
+import tara.video
 from tara.config import Settings
 from tara.service import ChatService, _require_subtitle_free_review
+from tara.video import system_specifications
 
 
 class VideoServiceTests(unittest.TestCase):
@@ -30,6 +32,22 @@ class VideoServiceTests(unittest.TestCase):
         self.addCleanup(self.data_patch.stop)
         self.service = ChatService(self.settings)
         self.addCleanup(self.service.video_projects.close)
+
+    def test_windows_system_specifications_read_physical_memory(self):
+        def report_memory(pointer):
+            pointer._obj.ullTotalPhys = 8 * 1024 ** 3
+            return 1
+
+        fake_kernel32 = type("Kernel32", (), {"GlobalMemoryStatusEx": staticmethod(report_memory)})()
+        with mock.patch("tara.video.platform.system", return_value="Windows"), \
+             mock.patch("tara.video.os.sysconf", side_effect=AttributeError), \
+             mock.patch.object(tara.video.ctypes, "windll", type("Windll", (), {"kernel32": fake_kernel32})(), create=True), \
+             mock.patch("tara.video.shutil.disk_usage", return_value=type("Disk", (), {"free": 10 * 1024 ** 3})()), \
+             mock.patch("tara.video.TARA_HOME", Path(self.temporary.name) / "missing-home"):
+            specs = system_specifications()
+
+        self.assertEqual(specs["memory_gb"], 8.0)
+        self.assertEqual(specs["free_disk_gb"], 10.0)
 
     def test_video_export_requires_reviewer_to_confirm_every_frame_is_subtitle_free(self):
         passing={"status":"passed","transitions":[{"frame":0,"burned_subtitles":False,"text_overlay_evidence":"none visible"}]}
