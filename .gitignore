@@ -4,6 +4,8 @@ __pycache__/
 .build/
 build/
 dist/
+node_modules/
+coverage/
 *.spec
 *.wav
 *.caf

@@ -229,7 +229,9 @@ class VideoApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("text/javascript", content_type)
         self.assertIn(b"/api/video/projects/update", body)
-        self.assertIn(b"/api/video/segments/update", body)
+        # Section updates are owned by the migrated React form component.
+        component = (Path(__file__).resolve().parents[1] / "frontend/src/VideoProjectSectionUpdate.tsx").read_bytes()
+        self.assertIn(b"/api/video/segments/update", component)
 
     def test_project_list_failure_is_reported_as_server_error(self):
         with mock.patch.object(self.service, "video_project_list", side_effect=RuntimeError("database unavailable")):

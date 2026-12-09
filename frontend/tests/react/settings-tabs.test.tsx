@@ -1,0 +1,56 @@
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import SettingsTabs from '../../src/SettingsTabs'
+
+afterEach(() => { cleanup(); document.body.replaceChildren() })
+
+function setup() {
+  const nav = document.createElement('nav')
+  const title = document.createElement('h1'); title.id = 'workspaceTitle'
+  const subtitle = document.createElement('p'); subtitle.id = 'workspaceSubtitle'
+  for (const id of ['overview', 'models', 'voices', 'profiles', 'skills', 'storage', 'tools']) {
+    const panel = document.createElement('section'); panel.id = `tab-${id}`; document.body.append(panel)
+  }
+  const profilesShortcut = document.createElement('button'); profilesShortcut.id = 'openProfilesTab'
+  document.body.append(nav, title, subtitle, profilesShortcut)
+  return { nav, title, subtitle, profilesShortcut }
+}
+
+describe('React Settings navigation', () => {
+  it('selects the requested section, updates its panel and announces the workspace title', async () => {
+    const { nav, title, subtitle } = setup()
+    const titleUpdate = vi.fn(); title.addEventListener('tara:workspace-title', titleUpdate)
+    const subtitleUpdate = vi.fn(); subtitle.addEventListener('tara:workspace-subtitle', subtitleUpdate)
+    render(<SettingsTabs nav={nav} initialTab="overview" />, { container: nav })
+    fireEvent.click(screen.getByRole('tab', { name: 'AI models' }))
+    expect(nav.dataset.activeTab).toBe('models')
+    expect(document.getElementById('tab-models')?.hidden).toBe(false)
+    expect(document.getElementById('tab-overview')?.hidden).toBe(true)
+    expect(screen.getByRole('tab', { name: 'AI models' }).getAttribute('aria-selected')).toBe('true')
+    const titleEvent = titleUpdate.mock.calls[0]?.[0] as CustomEvent<{ text: string }>
+    const subtitleEvent = subtitleUpdate.mock.calls[0]?.[0] as CustomEvent<{ text: string }>
+    expect(titleEvent.detail.text).toBe('Settings - AI models')
+    expect(subtitleEvent.detail.text).toBe('Browse local AI models and capabilities')
+  })
+
+  it('supports arrow-key navigation and the speaker-profile shortcut', () => {
+    const { nav, profilesShortcut } = setup()
+    render(<SettingsTabs nav={nav} initialTab="overview" />, { container: nav })
+    fireEvent.keyDown(screen.getByRole('tab', { name: 'Overview' }), { key: 'ArrowRight' })
+    expect(nav.dataset.activeTab).toBe('models')
+    const shortcut = vi.fn()
+    profilesShortcut.addEventListener('click', shortcut)
+    fireEvent.click(profilesShortcut)
+    expect(nav.dataset.activeTab).toBe('profiles')
+    expect(screen.getByRole('tab', { name: 'Speaker profiles' }).getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('accepts valid tab-state bridge events and ignores invalid section names', () => {
+    const { nav } = setup()
+    render(<SettingsTabs nav={nav} initialTab="overview" />, { container: nav })
+    act(() => nav.dispatchEvent(new CustomEvent('tara:settings-tab-state', { detail: { tab: 'storage' } })))
+    expect(nav.dataset.activeTab).toBe('storage')
+    act(() => nav.dispatchEvent(new CustomEvent('tara:settings-tab-state', { detail: { tab: 'missing' } })))
+    expect(nav.dataset.activeTab).toBe('storage')
+  })
+})

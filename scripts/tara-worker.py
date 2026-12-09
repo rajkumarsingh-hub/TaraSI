@@ -103,7 +103,8 @@ def _start_runtime() -> dict:
     def start() -> None:
         try:
             _runtime.start(_RuntimeStatus())
-        except Exception:
+        except Exception as exc:
+            print(f"Tara runtime startup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
             return
 
     _runtime_thread = threading.Thread(target=start, name="tara-runtime-startup", daemon=True)
@@ -261,18 +262,35 @@ if os.environ.get("TARA_TAURI_WORKER") == "1":
 
 
 def _run_api_request(request_id: str, payload: dict, cancelled: threading.Event) -> None:
+    started = time.monotonic()
+    method = payload.get("method")
+    method = method if method in {"GET", "POST", "DELETE"} else "UNKNOWN"
+    candidate_route = str(payload.get("path", "unknown")).split("?", 1)[0]
+    route = candidate_route if candidate_route in {"/api/health", "/api/conversations"} else "/api/<other>"
     try:
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "progress", "sequence": 1, "stage": "dispatch", "message": "Handling a local request"})
         if cancelled.is_set():
             send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "cancelled", "message": "The request was cancelled before it started.", "retryable": False})
             return
         result = _dispatch_api(payload)
+        if method == "GET" and route in {"/api/health", "/api/conversations"}:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            detail = ""
+            if route == "/api/conversations":
+                try:
+                    conversations = json.loads(result.get("body", "{}")).get("conversations", [])
+                    detail = f" rows={len(conversations)}"
+                except (AttributeError, TypeError, json.JSONDecodeError):
+                    detail = " rows=invalid-response"
+            print(f"Tara worker API: method=GET route={route} elapsed_ms={elapsed_ms}{detail}", file=sys.stderr, flush=True)
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": result})
     except OverflowError as exc:
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": str(exc), "retryable": False})
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        print(f"Tara worker API rejected: method={method} route={route} error={type(exc).__name__}", file=sys.stderr, flush=True)
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "invalid_request", "message": "The worker request is invalid.", "retryable": False})
-    except Exception:
+    except Exception as exc:
+        print(f"Tara worker API failed: method={method} route={route} error={type(exc).__name__}", file=sys.stderr, flush=True)
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "internal", "message": "Tara could not complete that local request.", "retryable": False})
     finally:
         with _active_lock:

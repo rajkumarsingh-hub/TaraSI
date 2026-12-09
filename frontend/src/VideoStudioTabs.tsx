@@ -20,9 +20,18 @@ export default function VideoStudioTabs({ nav, projectList, initialTab }: { nav:
 
   useEffect(() => {
     const syncFromLegacy = () => {
+      // The legacy video controller publishes its requested pane before it
+      // emits tara:video-pane-state. Prefer that request over the old tab's
+      // aria-selected value while the React state update is committing.
+      const requestedPane = nav.dataset.activePane
+      if (requestedPane === 'library' || tabs.some((tab) => tab.id === requestedPane)) {
+        setActiveTab(requestedPane as PaneId)
+      }
       const selected = tabs.find((tab) => nav.querySelector<HTMLElement>(`#${tab.elementId}`)?.getAttribute('aria-selected') === 'true')
-      if (selected) setActiveTab(selected.id)
-      else if (activeTab !== 'library') setActiveTab('library')
+      if (requestedPane !== 'library' && !tabs.some((tab) => tab.id === requestedPane)) {
+        if (selected) setActiveTab(selected.id)
+        else if (activeTab !== 'library') setActiveTab('library')
+      }
       setPromptDisabled(nav.querySelector<HTMLElement>('#videoUpdatedPromptTab')?.hasAttribute('disabled') ?? true)
       setProjectCount(String(projectList?.children.length ?? nav.querySelector('#videoProjectCount')?.textContent ?? '0'))
     }

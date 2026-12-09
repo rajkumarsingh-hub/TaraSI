@@ -1760,6 +1760,28 @@
       activeTurnPair=null;
       messagesEl.querySelectorAll('.turn-delete').forEach(button=>button.disabled=false);
     }
+    function waitForReactConversationList() {
+      const list=document.getElementById('conversationList');
+      if(list?.dataset.reactConversationList==='true')return Promise.resolve(true);
+      return new Promise(resolve=>{
+        let finished=false;
+        const done=ready=>{
+          if(finished)return;
+          finished=true;
+          clearTimeout(timeout);
+          document.removeEventListener('tara:conversation-list-ready',onReady);
+          resolve(ready);
+        };
+        const onReady=event=>{
+          if(event.detail?.id==='conversationList')done(true);
+        };
+        const timeout=setTimeout(()=>done(false),3000);
+        document.addEventListener('tara:conversation-list-ready',onReady);
+        // Close the check/listen race if React completed between the first
+        // marker check and listener registration.
+        if(list?.dataset.reactConversationList==='true')done(true);
+      });
+    }
     async function syncActiveUser(userId) {
       if(!userId || activeUserId===userId)return;
       const firstUser=activeUserId===null;
@@ -3164,6 +3186,7 @@
       try {
         await loadPreferences();
       await loadSettings();
+        await waitForReactConversationList();
         await refreshConversations();
         activeConversationId=crypto.randomUUID().replaceAll('-','');
         clearChatMessages();

@@ -76,7 +76,7 @@ def model_registry(settings: dict) -> list[dict]:
         ltx_message = "LTX-2.3 MLX requires a compatible Apple Silicon Mac."
     elif not runtime_available:
         ltx_status = "missing_runtime"
-        ltx_message = "Install the isolated Tara MLX runtime before generating video."
+        ltx_message = "Install the isolated Tara MLX runtime for LTX-2.3 before generating video."
     elif not model_present:
         ltx_status = "missing_weights"
         ltx_message = "The LTX-2.3 MLX Q4 weights are missing or incomplete."

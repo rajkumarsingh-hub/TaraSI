@@ -13,11 +13,23 @@ export default function VideoSidebarNav({ mount }: { mount: HTMLElement }) {
         const panel = doc.getElementById(id)
         if (panel) panel.hidden = name !== section
       }
+      // Each time the Characters library is opened, return to its gallery.
+      // A prior details/editor screen must not remain visible alongside it.
       for (const id of ['videoCharacterDetailsContent', 'videoCharacterFormContent']) {
         const panel = doc.getElementById(id)
-        if (panel) panel.hidden = section !== 'characters'
+        if (panel) panel.hidden = true
       }
       for (const button of doc.querySelectorAll<HTMLButtonElement>('[data-studio-section]')) button.setAttribute('aria-current', button.dataset.studioSection === section ? 'page' : 'false')
+      // The legacy sidebar used to set the workspace heading as part of its
+      // navigation handler. The React-owned sidebar must publish that state
+      // itself (the legacy controller deliberately exits when React owns it).
+      const labels: Record<string, string> = { images: 'Images', videos: 'Videos', characters: 'Characters', bin: 'Temporary Bin' }
+      const heading = doc.getElementById('workspaceTitle')
+      const subtitle = doc.getElementById('workspaceSubtitle')
+      if (heading) dispatchBridgeEvent(heading, 'tara:workspace-title', { text: `Video Studio - ${labels[section]}` })
+      if (subtitle) dispatchBridgeEvent(subtitle, 'tara:workspace-subtitle', {
+        text: section === 'bin' ? 'Restore or permanently remove studio items' : `Manage ${labels[section].toLowerCase()} in the studio library`,
+      })
     }
     doc.addEventListener('tara:open-video-studio', onOpen)
     return () => doc.removeEventListener('tara:open-video-studio', onOpen)

@@ -19,6 +19,9 @@ const connecting: ConnectionState = {
   disconnected: false,
 }
 
+const HEALTH_CHECK_TIMEOUT_MS = 15_000
+const HEALTH_RETRY_MS = 10_000
+
 function stateFromHealth(health: HealthResponse): ConnectionState {
   if (!health.ok) throw new Error('Tara is unavailable.')
   return {
@@ -33,9 +36,24 @@ function stateFromHealth(health: HealthResponse): ConnectionState {
 }
 
 async function readHealth(): Promise<ConnectionState> {
-  const response = await fetch('/api/health', { cache: 'no-store' })
-  if (!response.ok) throw new Error('Tara is unavailable.')
-  return stateFromHealth((await response.json()) as HealthResponse)
+  const controller = new AbortController()
+  let timeout = 0
+  try {
+    const timedOut = new Promise<never>((_resolve, reject) => {
+      timeout = window.setTimeout(() => {
+        controller.abort()
+        reject(new Error('Tara health check timed out.'))
+      }, HEALTH_CHECK_TIMEOUT_MS)
+    })
+    const response = await Promise.race([
+      fetch('/api/health', { cache: 'no-store', signal: controller.signal }),
+      timedOut,
+    ])
+    if (!response.ok) throw new Error('Tara is unavailable.')
+    return stateFromHealth((await response.json()) as HealthResponse)
+  } finally {
+    window.clearTimeout(timeout)
+  }
 }
 
 export default function ConnectionStatus({ mount }: { mount: HTMLElement }) {
@@ -44,17 +62,22 @@ export default function ConnectionStatus({ mount }: { mount: HTMLElement }) {
   useEffect(() => {
     let active = true
     let timeout: number | undefined
+    let retryDelay = 5000
 
     const refresh = async () => {
       try {
         const next = await readHealth()
-        if (active) setStatus(next)
+        if (active) {
+          setStatus(next)
+          retryDelay = 5000
+        }
       } catch {
         if (active) {
           setStatus({ label: 'Tara disconnected', offline: false, disconnected: true })
+          retryDelay = HEALTH_RETRY_MS
         }
       } finally {
-        if (active) timeout = window.setTimeout(refresh, 5000)
+        if (active) timeout = window.setTimeout(refresh, retryDelay)
       }
     }
 

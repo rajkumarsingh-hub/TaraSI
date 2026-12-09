@@ -95,7 +95,7 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
     }
     const loadConversations = async (event?: Event) => {
       event?.stopImmediatePropagation()
-      const detail = (event as CustomEvent<{ resolve?: (data: unknown) => void; reject?: (error: Error) => void }>).detail
+      const detail = event ? (event as CustomEvent<{ resolve?: (data: unknown) => void; reject?: (error: Error) => void }>).detail : undefined
       const generation = ++loadGeneration.current
       try {
         const response = await fetchFromMount(mount, '/api/conversations', { cache: 'no-store' })
@@ -114,7 +114,14 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
     }
     doc.addEventListener('tara:conversation-history-load-request', loadHistory)
     doc.addEventListener('tara:conversation-list-load-request', loadConversations)
+    // Retry replaces the request listeners to discard any stale in-flight
+    // generation and immediately reloads the persisted list.
+    if (reloadToken > 0) void loadConversations()
     mount.dataset.reactConversationList = 'true'
+    // The legacy page initializes independently of React. Signal only after
+    // the request listeners are installed so its first list refresh cannot
+    // race ahead, miss the event, and leave the sidebar empty forever.
+    dispatchBridgeEvent(doc, 'tara:conversation-list-ready', { id: mount.id })
     return () => {
       doc.removeEventListener('tara:conversation-history-load-request', loadHistory)
       doc.removeEventListener('tara:conversation-list-load-request', loadConversations)
@@ -274,7 +281,6 @@ function ConversationRename({ id, title, onSave, onCancel }: { id: string; title
       event.preventDefault()
       const nextTitle = input.current?.value.trim() || ''
       if (!nextTitle || !input.current || !save.current || save.current.disabled) return
-      save.current.disabled = true
       void onSave(id, nextTitle, input.current, save.current)
     }}>
       <input ref={input} className="conversation-rename-input" defaultValue={title} maxLength={80} aria-label="Conversation name" required />
