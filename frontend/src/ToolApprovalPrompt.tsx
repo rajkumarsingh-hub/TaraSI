@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { isTauriRuntime } from './isTauriRuntime'
 
 type ApprovalRequest = {
   host: HTMLElement
@@ -35,7 +36,7 @@ export default function ToolApprovalPrompt({ mount }: { mount: HTMLElement }) {
   }, [mount, request])
 
   useEffect(() => {
-    if (!('__TAURI_INTERNALS__' in window)) return
+    if (!isTauriRuntime()) return
     let unlisten: (() => void) | undefined
     void listen<{ request_id: string; question: string }>('permission-request', ({ payload }) => {
       setBusy(false)

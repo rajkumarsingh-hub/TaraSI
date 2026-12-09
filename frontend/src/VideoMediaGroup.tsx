@@ -2,6 +2,7 @@ import { useEffect, useState, type CSSProperties, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestTextInput } from './adminRequests'
 import { downloadMediaFile, mediaDownloadHref, useMediaObjectUrl } from './useMediaObjectUrl'
+import { isTauriRuntime } from './isTauriRuntime'
 
 type MediaItem = {
   id: string
@@ -168,7 +169,7 @@ function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (media
     onOpen(originalUrl)
   }, [openPending, originalUrl, onOpen])
   const download = (event: MouseEvent<HTMLAnchorElement>) => {
-    if (!window.__TAURI_INTERNALS__) return
+    if (!isTauriRuntime()) return
     event.preventDefault()
     const doc = event.currentTarget.ownerDocument
     const source = `${item.url}${item.url.includes('?') ? '&' : '?'}download=1`

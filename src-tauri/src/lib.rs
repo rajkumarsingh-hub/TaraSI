@@ -1222,6 +1222,13 @@ fn relay_worker_stderr(bytes: &[u8]) {
     }
 }
 
+fn dispatch_storage_broker(work: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("tara-storage-broker".to_owned())
+        .spawn(work)
+        .map(|_| ())
+}
+
 fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> {
     let generation = inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let sidecar = app
@@ -1297,42 +1304,78 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                             if let Some(storage_operation) =
                                 frame.operation.strip_prefix("storage.")
                             {
-                                let result = if Uuid::parse_str(&request_id).is_err() {
-                                    Err("invalid_request".to_owned())
-                                } else {
-                                    match storage_operation.split_once('.') {
-                                        Some(("media", operation)) => {
-                                            storage::media_operation(operation, &frame.payload)
+                                // Keychain access and encrypted database migration can block
+                                // while macOS waits for authorization. Keep that work off the
+                                // stdout reader so worker replies continue to be processed.
+                                let storage_operation = storage_operation.to_owned();
+                                let storage_request_id = request_id.clone();
+                                let storage_payload = frame.payload;
+                                let storage_inner = inner.clone();
+                                eprintln!("Tara storage broker: operation={storage_operation} stage=started");
+                                let storage_started = Instant::now();
+                                let spawn_result = dispatch_storage_broker(move || {
+                                    let result = if Uuid::parse_str(&storage_request_id).is_err() {
+                                        Err("invalid_request".to_owned())
+                                    } else {
+                                        match storage_operation.split_once('.') {
+                                            Some(("media", operation)) => storage::media_operation(
+                                                operation,
+                                                &storage_payload,
+                                            ),
+                                            Some(("video", operation)) => storage::video_operation(
+                                                operation,
+                                                &storage_payload,
+                                            ),
+                                            Some(("memory", operation)) => {
+                                                storage::memory_operation(
+                                                    operation,
+                                                    &storage_payload,
+                                                )
+                                            }
+                                            _ => Err("unsupported_storage_operation".to_owned()),
                                         }
-                                        Some(("video", operation)) => {
-                                            storage::video_operation(operation, &frame.payload)
+                                    };
+                                    let payload = match result {
+                                        Ok(payload) => {
+                                            eprintln!("Tara storage broker: operation={storage_operation} status=ok elapsed_ms={}", storage_started.elapsed().as_millis());
+                                            payload
                                         }
-                                        Some(("memory", operation)) => {
-                                            storage::memory_operation(operation, &frame.payload)
+                                        Err(code) => {
+                                            // Keep the user-facing message generic while retaining a
+                                            // safe, machine-readable diagnostic for storage failures.
+                                            eprintln!("Tara storage broker: operation={storage_operation} status=failed code={code} elapsed_ms={}", storage_started.elapsed().as_millis());
+                                            json!({
+                                                "ok": false,
+                                                "code": code,
+                                                "message": "The local encrypted storage request could not be completed."
+                                            })
                                         }
-                                        _ => Err("unsupported_storage_operation".to_owned()),
-                                    }
-                                };
-                                let payload = result.unwrap_or_else(|code| {
-                                    // Keep the user-facing message generic while retaining a
-                                    // safe, machine-readable diagnostic for packaged startup
-                                    // failures (migration conflicts, missing keys, etc.).
-                                    eprintln!("Tara storage broker {storage_operation} failed: {code}");
-                                    json!({
-                                        "ok": false,
-                                        "code": code,
-                                        "message": "The local media storage request could not be completed."
-                                    })
+                                    };
+                                    let _ = write_worker_frame(
+                                        &storage_inner,
+                                        json!({
+                                            "version": PROTOCOL_VERSION,
+                                            "request_id": storage_request_id,
+                                            "type": "broker_result",
+                                            "payload": payload
+                                        }),
+                                    );
                                 });
-                                let _ = write_worker_frame(
-                                    &inner,
-                                    json!({
-                                        "version": PROTOCOL_VERSION,
-                                        "request_id": request_id,
-                                        "type": "broker_result",
-                                        "payload": payload
-                                    }),
-                                );
+                                if spawn_result.is_err() {
+                                    let _ = write_worker_frame(
+                                        &inner,
+                                        json!({
+                                            "version": PROTOCOL_VERSION,
+                                            "request_id": request_id,
+                                            "type": "broker_result",
+                                            "payload": {
+                                                "ok": false,
+                                                "code": "resource_limit",
+                                                "message": "The local encrypted storage request could not be started."
+                                            }
+                                        }),
+                                    );
+                                }
                                 continue;
                             }
                             if matches!(
@@ -1631,7 +1674,9 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
 
 #[cfg(test)]
 mod worker_diagnostic_tests {
-    use super::safe_worker_diagnostic;
+    use super::{dispatch_storage_broker, safe_worker_diagnostic};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     #[test]
     fn relays_only_bounded_worker_diagnostics_without_request_content() {
@@ -1654,6 +1699,29 @@ mod worker_diagnostic_tests {
                 .len()
                 <= 512
         );
+    }
+
+    #[test]
+    fn storage_broker_work_does_not_block_protocol_reader_progress() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (finished_tx, finished_rx) = mpsc::channel();
+        dispatch_storage_broker(move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            finished_tx.send(()).unwrap();
+        })
+        .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+        // The protocol reader remains free to forward worker replies while
+        // this storage call is blocked on an external authorization prompt.
+        let (reply_tx, reply_rx) = mpsc::channel();
+        reply_tx.send("worker reply").unwrap();
+        assert_eq!(reply_rx.recv().unwrap(), "worker reply");
+
+        release_tx.send(()).unwrap();
+        finished_rx.recv_timeout(Duration::from_secs(1)).unwrap();
     }
 }
 
@@ -1733,6 +1801,7 @@ async fn worker_request_with_id(
             .lock()
             .map_err(|_| "worker state unavailable")?
             .remove(&request_id);
+        eprintln!("Tara worker IPC failed: operation={operation} error=write_failed");
         return Err("worker_crashed".into());
     }
     let response =
@@ -1742,7 +1811,10 @@ async fn worker_request_with_id(
         .lock()
         .map(|mut pending| pending.remove(&request_id));
     let frame = response
-        .map_err(|_| "timeout")?
+        .map_err(|_| {
+            eprintln!("Tara worker IPC failed: operation={operation} error=timeout");
+            "timeout"
+        })?
         .map_err(|_| "worker_crashed")??;
     Ok(frame.payload)
 }

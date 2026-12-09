@@ -2,6 +2,7 @@ import { useEffect, useState, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
 import { downloadMediaFile } from './useMediaObjectUrl'
+import { isTauriRuntime } from './isTauriRuntime'
 
 type BinItem = {
   id: string
@@ -101,7 +102,7 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
 function BinEntry({ item, pending, onAction }: { item: BinItem; pending: boolean; onAction: (name: string) => void }) {
   const label = item.filename || item.name || 'Unnamed item'
   const download = (event: MouseEvent<HTMLElement>) => {
-    if (!window.__TAURI_INTERNALS__ || !item.url) return
+    if (!isTauriRuntime() || !item.url) return
     event.preventDefault()
     const doc = event.currentTarget.ownerDocument
     const source = `${item.url}${item.url.includes('?') ? '&' : '?'}download=1`
@@ -114,7 +115,7 @@ function BinEntry({ item, pending, onAction }: { item: BinItem; pending: boolean
     <div className="studio-bin-actions">
       {item._type === 'Character'
         ? <button type="button" onClick={() => onAction('download')}>Download JSON</button>
-        : window.__TAURI_INTERNALS__
+        : isTauriRuntime()
           ? <button type="button" onClick={download}>Download</button>
           : <a href={`${item.url}${item.url?.includes('?') ? '&' : '?'}download=1`} download={item.filename}>Download</a>}
       <button type="button" disabled={pending} onClick={() => onAction('restore')}>Restore</button>

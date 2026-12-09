@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import { isTauriRuntime } from './isTauriRuntime'
 
 const liveUrls = new Map<string, number>()
 
@@ -44,7 +45,7 @@ export async function downloadMediaFile(doc: Document, source: string, filename?
 
 /** Resolve API media through the desktop fetch bridge before assigning it to a native media element. */
 export function useMediaObjectUrl(source?: string, enabled = true): string | undefined {
-  const isDesktop = typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__)
+  const isDesktop = isTauriRuntime()
   const [resolved, setResolved] = useState<string | undefined>(() => isDesktop ? undefined : source)
 
   useEffect(() => {

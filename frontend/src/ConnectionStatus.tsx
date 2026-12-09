@@ -19,7 +19,11 @@ const connecting: ConnectionState = {
   disconnected: false,
 }
 
-const HEALTH_CHECK_TIMEOUT_MS = 15_000
+// The first health request can construct the chat service and wait for
+// Keychain approval while encrypted databases are initialized. Keep one
+// request pending for the worker's full authorization window instead of
+// retrying and stacking duplicate startup requests.
+const HEALTH_CHECK_TIMEOUT_MS = 300_000
 const HEALTH_RETRY_MS = 10_000
 
 function stateFromHealth(health: HealthResponse): ConnectionState {

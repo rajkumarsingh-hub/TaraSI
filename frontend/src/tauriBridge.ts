@@ -1,5 +1,6 @@
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
+import { isTauriRuntime } from './isTauriRuntime'
 
 interface LegacyResponse {
   status: number
@@ -80,7 +81,7 @@ async function attachResponseBody(response: LegacyResponse): Promise<LegacyRespo
   }
 }
 
-if (window.__TAURI_INTERNALS__) {
+if (isTauriRuntime()) {
   window.__taraApiRequest = async ({ requestId, signal, ...request }) =>
     withAbort(requestId, signal, async () =>
       attachResponseBody(await invoke<LegacyResponse>('legacy_api_request', { ...request, requestId })),
@@ -139,8 +140,8 @@ if (window.__TAURI_INTERNALS__) {
       return Response.json({ error: 'This upload exceeds Tara’s local size limit.' }, { status: 413 })
     }
     const isMultipart = (headers['content-type'] || '').toLowerCase().startsWith('multipart/form-data')
-    let body: string | null = ''
-    if (!isMultipart && bytes.byteLength <= maxInlineBytes) {
+    let body: string | null = isMultipart || bytes.byteLength > maxInlineBytes ? null : ''
+    if (body !== null) {
       try { body = new TextDecoder('utf-8', { fatal: true }).decode(bytes) }
       catch { body = null }
     }

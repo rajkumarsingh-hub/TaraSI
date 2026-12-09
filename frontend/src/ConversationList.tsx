@@ -1,5 +1,6 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import { isTauriRuntime } from './isTauriRuntime'
 
 type Conversation = { id: string; title?: string; kind?: string; message_count?: number; _workingPlaceholder?: boolean }
 type ListState = { conversations: Conversation[]; activeId: string; workingIds: string[] }
@@ -24,7 +25,7 @@ function fetchFromMount(mount: HTMLElement, input: RequestInfo | URL, init?: Req
   // React runs in the shell document even though this component owns an iframe
   // node. In Tauri, use the shell fetch shim so API requests reach the worker
   // bridge instead of depending on the iframe's independently patched fetch.
-  if (window.__TAURI_INTERNALS__) return window.fetch(input, init)
+  if (isTauriRuntime()) return window.fetch(input, init)
   const frame = mount.ownerDocument.defaultView
   return frame ? frame.fetch(input, init) : window.fetch(input, init)
 }

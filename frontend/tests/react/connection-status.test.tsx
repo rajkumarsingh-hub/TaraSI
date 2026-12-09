@@ -20,7 +20,7 @@ describe('connection status', () => {
     const mount = document.createElement('div')
     render(<ConnectionStatus mount={mount} />)
     expect(screen.getByRole('status').textContent).toContain('Connecting…')
-    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(300_000) })
     expect(screen.getByRole('status').textContent).toContain('Tara disconnected')
     expect(mount.classList.contains('disconnected')).toBe(true)
   })
