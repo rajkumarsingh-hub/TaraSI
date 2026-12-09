@@ -13,8 +13,28 @@ SPEC = importlib.util.spec_from_file_location("fetch_llama_runtime", SCRIPT)
 RUNTIME = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUNTIME)
 
+STAGE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "stage_windows_llama_runtime.py"
+STAGE_SPEC = importlib.util.spec_from_file_location("stage_windows_llama_runtime", STAGE_SCRIPT)
+STAGE = importlib.util.module_from_spec(STAGE_SPEC)
+STAGE_SPEC.loader.exec_module(STAGE)
+
 
 class RuntimePackagingTests(unittest.TestCase):
+    def test_windows_portable_build_stages_runtime_next_to_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary)
+            source = repo / "src-tauri" / "resources" / "llama"
+            source.mkdir(parents=True)
+            (source / "llama-server.exe").write_bytes(b"verified server")
+            (source / "runtime.dll").write_bytes(b"runtime dependency")
+            release_dir = repo / "src-tauri" / "target" / "release"
+
+            staged_server = STAGE.stage_runtime(repo, release_dir)
+
+            self.assertEqual(staged_server, release_dir / "llama" / "llama-server.exe")
+            self.assertEqual(staged_server.read_bytes(), b"verified server")
+            self.assertEqual((staged_server.parent / "runtime.dll").read_bytes(), b"runtime dependency")
+
     def test_windows_archive_without_project_license_gets_verified_upstream_license(self):
         archive_bytes = io.BytesIO()
         with zipfile.ZipFile(archive_bytes, "w") as archive:

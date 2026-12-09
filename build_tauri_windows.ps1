@@ -65,3 +65,6 @@ Push-Location src-tauri
 ..\frontend\node_modules\.bin\tauri.cmd build
 if ($LASTEXITCODE -ne 0) { throw "Tauri Windows build failed." }
 Pop-Location
+$ReleaseDirectory = Join-Path $PSScriptRoot "src-tauri\target\release"
+& $Python scripts/stage_windows_llama_runtime.py --release-dir $ReleaseDirectory
+if ($LASTEXITCODE -ne 0) { throw "Failed to stage the verified llama.cpp runtime beside Tara." }
