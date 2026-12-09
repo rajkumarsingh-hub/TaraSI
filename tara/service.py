@@ -34,7 +34,7 @@ from tara.tools import _ReadableText, _read_public_url, clean_web_output, displa
 from tara.voice import Voice, installed_macos_voices
 from tara.speaker import embedding_from_wav, model_status
 from tara.context_window import context_window_options, ollama_model_context_limit
-from tara.model_providers import OllamaProvider, ollama_for
+from tara.model_providers import LlamaCppProvider, OllamaProvider, llama_cpp_models, ollama_for, provider_for_model
 from tara.video import (
     DEFAULT_GEMMA_MODEL,
     DEFAULT_LTX_CLI,
@@ -133,7 +133,7 @@ def _application_location() -> Path:
 class ChatService:
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.model_provider = ollama_for(settings)
+        self.model_provider = provider_for_model(settings)
         self.video_projects = VideoProjects(DATA_DIR / "video-projects.sqlite")
         self.response_mode = settings.data.get("response_mode", "casual")
         if self.response_mode not in {"casual", "formal"}:
@@ -203,7 +203,9 @@ class ChatService:
 
     def _model_context_limit(self, model_name: str | None = None) -> int | None:
         name = model_name or self.settings.model
-        limit = ollama_model_context_limit(self.settings.ollama_host, name)
+        limit = (provider_for_model(self.settings, name).context_limit(name)
+                 if str(name).startswith("llama.cpp:")
+                 else ollama_model_context_limit(self.settings.ollama_host, name))
         try:
             curated = next((item for item in model_setup_catalog(self.settings.data).get("text_models", []) if item.get("name") == name), None)
             recommended_limit = int(curated.get("recommended_context_window") or 0) if curated else 0
@@ -212,6 +214,12 @@ class ChatService:
         if recommended_limit > 0:
             return min(limit, recommended_limit) if limit else recommended_limit
         return limit
+
+    def _model_provider_host(self, model_name: str | None = None) -> str:
+        name = model_name or self.settings.model
+        if str(name).startswith("llama.cpp:"):
+            return str(self.settings.data.get("llama_cpp_host") or "http://127.0.0.1:11435")
+        return self.settings.ollama_host
 
     def set_context_settings(self, data: dict) -> dict:
         model_limit = self._model_context_limit()
@@ -619,6 +627,7 @@ class ChatService:
         if isinstance(requested, dict) and any(str(value).removeprefix("ollama:") in uninstalling for value in requested.values()):
             raise ValueError("Tara is removing this model. Wait for removal to finish before assigning it.")
         assignments = save_capability_models(self.settings, data, available_ollama_model_info(self.settings))
+        self.model_provider = provider_for_model(self.settings)
         if data.get("restore_defaults") is True or (isinstance(data.get("assignments"), dict) and "text_generation" in data["assignments"]):
             self._adapt_context_window_to_active_model()
         return assignments
@@ -636,15 +645,26 @@ class ChatService:
             result["active_install"]["resumable"] = bool(latest_job.get("retry_payload"))
         result["installer_runtime"] = str(Path(self.settings.data.get("ltx_runtime_path") or DEFAULT_LTX_CLI).expanduser().parent)
         text_models = available_ollama_model_info(self.settings)
-        running_models = self._running_ollama_models()
+        selected_is_llama = self.settings.model.startswith("llama.cpp:")
+        selected_llama_id = self.settings.model.removeprefix("llama.cpp:") if selected_is_llama else ""
+        registered_llama_models = llama_cpp_models(self.settings)
+        running_models = self.model_provider.running_models() if selected_is_llama else self._running_ollama_models()
         result["text_model"] = {
             "runner_installed": bool(shutil.which("ollama") or Path("/opt/homebrew/bin/ollama").is_file() or Path("/Applications/Ollama.app/Contents/Resources/ollama").is_file()),
             "selected": self.settings.model,
-            "available": any(item["name"] == self.settings.model for item in text_models),
+            "available": (any(item["id"] == selected_llama_id for item in registered_llama_models)
+                          if selected_is_llama else any(item["name"] == self.settings.model for item in text_models)),
             "installed_models": [item["name"] for item in text_models],
             "running_models": sorted(running_models) if running_models is not None else None,
             "usage_status_verified": running_models is not None,
             "suggested": result.get("text_models", []),
+            "provider": "llama.cpp" if selected_is_llama else "ollama",
+        }
+        result["llama_cpp"] = {
+            "runtime_installed": bool(self.settings.data.get("llama_server_path") or shutil.which("llama-server")),
+            "models": registered_llama_models,
+            "selected": selected_llama_id,
+            "running_models": sorted(running_models) if selected_is_llama and running_models is not None else [],
         }
         return result
 
@@ -661,7 +681,7 @@ class ChatService:
         if model_id in allowed_text_models:
             model_info = allowed_text_models[model_id]
             specs = model_catalog["specifications"]
-            ollama = self.model_provider.executable
+            ollama = ollama_for(self.settings).executable
             if not ollama:
                 raise ValueError("Install Ollama from https://ollama.com/download/mac, then reopen Tara to install a chat model.")
             if specs["memory_gb"] < model_info["memory_gb"] or specs["free_disk_gb"] < model_info["size_gb"] + 2:
@@ -989,7 +1009,7 @@ class ChatService:
             raise ValueError("Tara could not verify whether Ollama is using this model. Check that Ollama is running, then try again.")
         if name in running:
             raise ValueError("Ollama is currently using this model. Wait until it is unloaded, then try removal again.")
-        ollama = self.model_provider.executable
+        ollama = ollama_for(self.settings).executable
         if not ollama:
             raise ValueError("Tara could not locate the Ollama command-line tool.")
         job_id = uuid.uuid4().hex
@@ -1003,7 +1023,7 @@ class ChatService:
         return dict(job)
 
     def _running_ollama_models(self) -> set[str] | None:
-        return self.model_provider.running_models()
+        return ollama_for(self.settings).running_models()
 
     def _run_ollama_model_uninstall(self, job_id: str, ollama: Path | str | None, model_name: str) -> None:
         try:
@@ -1268,16 +1288,16 @@ class ChatService:
         selected = str(capability.get("selected") or "")
         threshold, limit = int(catalog.get("review_approval_percent", 95)), int(catalog.get("review_max_iterations", 3))
         result = {"status": "unavailable", "frames_checked": 0, "transitions_checked": 0, "anomalies": [], "repair_attempts": 0, "approval_percent": threshold, "max_iterations": limit}
-        if not selected.startswith("ollama:"):
+        if not selected.startswith(("ollama:", "llama.cpp:")):
             return result
-        model = selected.split(":", 1)[1]
+        model = selected.split(":", 1)[1] if selected.startswith("ollama:") else selected
         def progress(message):
             self._check_video_cancelled(job_id)
             with self.lock:
                 if job_id in self.video_jobs: self.video_jobs[job_id]["progress"] = message
         try:
             progress("Reviewing the updated video frame by frame…")
-            result = review_video_file(output_path, prompt, model, self.settings.ollama_host, progress, threshold)
+            result = review_video_file(output_path, prompt, model, self._model_provider_host(model), progress, threshold)
             self._check_video_cancelled(job_id)
             result.update(repair_attempts=0, max_iterations=limit)
             iteration_reviews = [{
@@ -1316,7 +1336,7 @@ class ChatService:
                     if code or not retake.is_file() or not retake.stat().st_size:
                         result["repair_error"] = "\n".join(tail[-3:]) or f"LTX retake exited with status {code}."
                         break
-                    candidate = review_video_file(retake, prompt, model, self.settings.ollama_host, progress, threshold)
+                    candidate = review_video_file(retake, prompt, model, self._model_provider_host(model), progress, threshold)
                     self._check_video_cancelled(job_id)
                     old_scores = {int(row["frame"]): min(int(row["score"]), int(row["prompt_match_score"])) for row in result.get("transitions", [])}
                     new_rows = {int(row["frame"]): row for row in candidate.get("transitions", [])}
@@ -1331,7 +1351,7 @@ class ChatService:
                     if improved_windows:
                         assembled = Path(temp) / f"best-{attempt}.mp4"
                         stitch_best_regions(base, best_regions, assembled, candidate["frames_checked"], candidate["frame_rate"], candidate["resolution"]["width"], candidate["resolution"]["height"])
-                        checked = review_video_file(assembled, prompt, model, self.settings.ollama_host, progress, threshold)
+                        checked = review_video_file(assembled, prompt, model, self._model_provider_host(model), progress, threshold)
                         history[-1]["assembled_score"] = checked["score"]
                         history[-1]["assembled_prompt_match_score"] = checked["prompt_match_score"]
                         iteration_reviews.append({"iteration":attempt,"assembled":True,"score":checked["score"],"prompt_match_score":checked["prompt_match_score"],"transition_scores":checked["transitions"]})
@@ -1421,8 +1441,8 @@ class ChatService:
             approval_percent = int(catalog.get("review_approval_percent", 95))
             max_iterations = int(catalog.get("review_max_iterations", 3))
             quality_review = {"status": "unavailable", "frames_checked": 0, "transitions_checked": 0, "anomalies": [], "repair_attempts": 0, "approval_percent": approval_percent, "max_iterations": max_iterations}
-            if selected_review_model.startswith("ollama:"):
-                review_model = selected_review_model.split(":", 1)[1]
+            if selected_review_model.startswith(("ollama:", "llama.cpp:")):
+                review_model = selected_review_model.split(":", 1)[1] if selected_review_model.startswith("ollama:") else selected_review_model
                 self._video_run_event(job_id, "reviewer_configured", model=review_model, approval_percent=approval_percent, max_iterations=max_iterations)
                 def update_review_progress(message):
                     self._check_video_cancelled(job_id)
@@ -1432,7 +1452,7 @@ class ChatService:
                 try:
                     update_review_progress("Reviewing adjacent video frames with Tara’s local vision model…")
                     self._video_run_stage(job_id, "initial_review", "start")
-                    quality_review = review_video_file(output_path, project["prompt"], review_model, self.settings.ollama_host, update_review_progress, approval_percent)
+                    quality_review = review_video_file(output_path, project["prompt"], review_model, self._model_provider_host(review_model), update_review_progress, approval_percent)
                     self._video_run_stage(job_id, "initial_review", "finish", frames_checked=quality_review.get("frames_checked", 0), transitions_checked=quality_review.get("transitions_checked", 0), score=quality_review.get("score"), prompt_match_score=quality_review.get("prompt_match_score"), prompt_match_threshold=PROMPT_MATCH_THRESHOLD)
                     self._video_run_event(job_id, "initial_review_complete", anomalies=len(quality_review.get("anomalies", [])))
                     quality_review["repair_attempts"] = 0
@@ -1490,7 +1510,7 @@ class ChatService:
 
                             update_review_progress(f"Scoring characters and backgrounds in retake iteration {attempt}/{max_iterations}…")
                             self._video_run_stage(job_id, "retake_review", "start", iteration=attempt)
-                            candidate_review = review_video_file(retake_output, project["prompt"], review_model, self.settings.ollama_host, update_review_progress, approval_percent)
+                            candidate_review = review_video_file(retake_output, project["prompt"], review_model, self._model_provider_host(review_model), update_review_progress, approval_percent)
                             self._video_run_stage(job_id, "retake_review", "finish", iteration=attempt, frames_checked=candidate_review.get("frames_checked", 0), transitions_checked=candidate_review.get("transitions_checked", 0), score=candidate_review.get("score"), prompt_match_score=candidate_review.get("prompt_match_score"), prompt_match_threshold=PROMPT_MATCH_THRESHOLD)
                             self._check_video_cancelled(job_id)
                             current_scores = {int(item["frame"]): min(int(item["score"]), int(item["prompt_match_score"])) for item in quality_review.get("transitions", [])}
@@ -1551,7 +1571,7 @@ class ChatService:
                                 )
                                 update_review_progress(f"Rechecking the assembled best-scoring frames after iteration {attempt}/{max_iterations}…")
                                 self._video_run_stage(job_id, "assembled_review", "start", iteration=attempt)
-                                current_review = review_video_file(current_video, project["prompt"], review_model, self.settings.ollama_host, update_review_progress, approval_percent)
+                                current_review = review_video_file(current_video, project["prompt"], review_model, self._model_provider_host(review_model), update_review_progress, approval_percent)
                                 self._video_run_stage(job_id, "assembled_review", "finish", iteration=attempt, frames_checked=current_review.get("frames_checked", 0), transitions_checked=current_review.get("transitions_checked", 0), score=current_review.get("score"), prompt_match_score=current_review.get("prompt_match_score"), prompt_match_threshold=PROMPT_MATCH_THRESHOLD)
                                 history_entry["assembled_score"] = current_review["score"]
                                 history_entry["assembled_prompt_match_score"] = current_review["prompt_match_score"]
@@ -2403,13 +2423,19 @@ class ChatService:
             memory.close()
 
     def health(self) -> dict:
-        model_ready = self.settings.model in available_ollama_models(self.settings)
+        if self.settings.model.startswith("llama.cpp:"):
+            running = self.model_provider.running_models()
+            model_ready = bool(running and self.settings.model.removeprefix("llama.cpp:") in running)
+        else:
+            model_ready = self.settings.model in available_ollama_models(self.settings)
         return {
             "ok": not self.stopping,
             "name": self.settings.name,
             "model": self.settings.model,
             "ollama_ready": model_ready,
-            "ollama_installed": bool(self.model_provider.executable),
+            "ollama_installed": bool(ollama_for(self.settings).executable),
+            "llama_cpp_installed": bool(shutil.which("llama-server") or self.settings.data.get("llama_server_path")),
+            "model_provider": "llama.cpp" if self.settings.model.startswith("llama.cpp:") else "ollama",
         }
 
     def start_turn(self, text: str, conversation_id: str = "default", speak_reply: bool = False, attachments=None, edit_episode_id: int | None = None) -> str:

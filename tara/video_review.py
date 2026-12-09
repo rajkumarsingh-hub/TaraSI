@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from typing import Callable
-from tara.model_providers import OllamaProvider
+from tara.model_providers import LlamaCppProvider, OllamaProvider
 
 
 class VideoReviewError(RuntimeError):
@@ -167,7 +167,8 @@ def _request_pairwise_review(host: str, model: str, prompt: str, frame_indices: 
         "messages": [{"role": "user", "content": indexed_prompt, "images": images}],
     }
     try:
-        result = OllamaProvider(host).chat(body, timeout=90)
+        provider = LlamaCppProvider(host, model) if model.startswith("llama.cpp:") else OllamaProvider(host)
+        result = provider.chat(body, timeout=90)
     except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
         raise VideoReviewError(f"Local visual reviewer request failed: {exc}") from exc
     if not isinstance(result, dict) or not isinstance(result.get("message"), dict):

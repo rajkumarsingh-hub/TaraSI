@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from tara.model_providers import ollama_for
+from tara.model_providers import llama_cpp_models, ollama_for, provider_for_model
 
 TARA_HOME = Path.home() / ".tara"
 DEFAULT_LTX_MODEL = TARA_HOME / "models" / "ltx-2.3-mlx-q4"
@@ -342,6 +342,9 @@ def available_ollama_model_info(settings) -> list[dict]:
 def capability_model_catalog(settings, ollama_models: list[str] | list[dict] | None = None) -> dict:
     """Describe compatible local models, capability assignments, and install hints."""
     ollama_models = list(available_ollama_model_info(settings) if ollama_models is None else ollama_models)
+    if ollama_models is not None and ollama_models is not False:
+        ollama_models.extend({**item, "name": str(item.get("name") or item["id"]), "provider": "llama.cpp"}
+                             for item in llama_cpp_models(settings))
     registry = model_registry(settings.data)
     ltx = next(item for item in registry if item["id"] == "ltx23_mlx_q4")
     ltx25 = next(item for item in registry if item["id"] == "ltx25_mlx_q8")
@@ -358,14 +361,19 @@ def capability_model_catalog(settings, ollama_models: list[str] | list[dict] | N
         if isinstance(item, dict):
             name = str(item.get("name") or item.get("model") or "").strip()
             model_caps = item.get("capabilities") or []
+            provider_name = str(item.get("provider") or "Ollama")
+            model_key = str(item.get("id") or name)
         else:
             name = str(item).strip()
             model_caps = []
+            provider_name = "Ollama"
+            model_key = name
         if name:
             capabilities = ["text_generation"]
             if "vision" in model_caps:
                 capabilities.append("video_quality_review")
-            models.append({"id": f"ollama:{name}", "name": name, "provider": "Ollama", "installed": True,
+            reference = f"llama.cpp:{model_key}" if provider_name.lower() in {"llama.cpp", "llama_cpp"} else f"ollama:{name}"
+            models.append({"id": reference, "name": name, "provider": provider_name, "installed": True,
                            "hint": "", "capabilities": capabilities})
     models.extend([
         {"id": "ltx23_mlx_q4", "name": "LTX-2.3 MLX Q4", "provider": "MLX", "installed": installed["ltx23_mlx_q4"],
@@ -382,8 +390,8 @@ def capability_model_catalog(settings, ollama_models: list[str] | list[dict] | N
          "hint": "Available for Tara replies; narration export is not connected yet.", "capabilities": []},
     ])
     choices = {item["id"]: item for item in models}
-    default_text_model = str(settings.data.get("model_default") or settings.model)
-    current_model = f"ollama:{default_text_model}"
+    default_text_model = str(settings.data.get("model_default") or settings.model or "")
+    current_model = default_text_model if default_text_model.startswith(("ollama:", "llama.cpp:")) else f"ollama:{default_text_model}"
     current_assignments = settings.data.get("model_capabilities") or {}
     vision_compatible = [m["id"] for m in models if m["installed"] and "video_quality_review" in m["capabilities"]]
     preferred_vision = next((m for m in vision_compatible if m == "ollama:qwen3.5:4b"), "")
@@ -468,6 +476,9 @@ def save_capability_models(settings, data: dict, ollama_models: list[str] | None
     if text_model.startswith("ollama:"):
         settings.data.setdefault("model_default", settings.model)
         settings.data["model"] = text_model.split(":", 1)[1]
+    elif text_model.startswith("llama.cpp:"):
+        settings.data.setdefault("model_default", settings.model)
+        settings.data["model"] = text_model
     settings.data["model_capabilities"] = assignments
     if threshold_to_save is not None:
         settings.data["video_review_approval_percent"] = threshold_to_save
@@ -1295,11 +1306,15 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         "think": False, "options": {"temperature": 0.3, "num_predict": 3500},
     }).encode()
     try:
-        result = ollama_for(settings).chat(json.loads(payload.decode("utf-8")), timeout=180)
+        result = provider_for_model(settings).chat(json.loads(payload.decode("utf-8")), timeout=180)
     except OSError as exc:
+        if not str(settings.model).startswith("llama.cpp:"):
+            raise RuntimeError(
+                f"Tara could not reach local Ollama for {settings.model}. Check that Ollama is running and the model is available. ({exc})"
+            ) from exc
         raise RuntimeError(
-            f"Tara could not reach local Ollama at {settings.ollama_host}. "
-            f"Start Ollama and make sure {settings.model} is available. ({exc})"
+            f"Tara could not reach the selected local model provider for {settings.model}. "
+            f"Check the provider runtime and make sure the model is available. ({exc})"
         ) from exc
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RuntimeError("The local model returned an unreadable prompt response.") from exc

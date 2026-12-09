@@ -1,8 +1,12 @@
 import json
+import hashlib
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
-from tara.model_providers import OllamaProvider, provider_for
+from tara.model_providers import LlamaCppProvider, OllamaProvider, provider_for
+from tara.runtime import LlamaCppRuntime
 
 
 class OllamaProviderTests(unittest.TestCase):
@@ -78,6 +82,78 @@ class OllamaProviderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "could not rm"):
                 provider.remove("qwen3.5:9b", on_progress=progress.append)
         self.assertEqual(progress, ["deleted model"])
+
+
+class LlamaCppProviderTests(unittest.TestCase):
+    def test_provider_requires_a_loopback_http_endpoint(self):
+        self.assertEqual(LlamaCppProvider("http://localhost:11435").provider_id, "llama.cpp")
+        for host in ("https://127.0.0.1:11435", "http://192.168.1.5:11435", "http://user@localhost:11435"):
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                LlamaCppProvider(host)
+
+    def test_openai_request_translation_maps_ollama_images_and_limits(self):
+        payload = LlamaCppProvider._openai_payload({
+            "model": "llama.cpp:gemma-vision-q4", "stream": False,
+            "messages": [{"role": "user", "content": "Describe it", "images": ["YWJj"]}],
+            "options": {"temperature": 0.2, "num_predict": 64},
+            "tools": [{"type": "function", "function": {"name": "search", "parameters": {}}}],
+        }, "gemma-vision-q4")
+        self.assertEqual(payload["model"], "gemma-vision-q4")
+        self.assertEqual(payload["max_tokens"], 64)
+        image = payload["messages"][0]["content"][1]
+        self.assertEqual(image["image_url"]["url"], "data:image/jpeg;base64,YWJj")
+        self.assertEqual(payload["tools"][0]["function"]["name"], "search")
+
+    def test_chat_normalizes_openai_response_to_ollama_agent_shape(self):
+        provider = LlamaCppProvider(model_id="llama.cpp:local-q4")
+        response = mock.MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({"choices": [{"message": {
+            "role": "assistant", "content": "hello", "tool_calls": [{"function": {"name": "search", "arguments": "{}"}}],
+        }}]}).encode()
+        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=response) as open_url:
+            result = provider.chat({"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(result["message"]["content"], "hello")
+        self.assertEqual(result["message"]["tool_calls"][0]["function"]["name"], "search")
+        self.assertEqual(open_url.call_args.args[0].full_url, "http://127.0.0.1:11435/v1/chat/completions")
+
+    def test_stream_chat_parses_sse_into_agent_deltas(self):
+        provider = LlamaCppProvider(model_id="local-q4")
+        response = mock.MagicMock()
+        response.__enter__.return_value.__iter__.return_value = iter([
+            b'data: {"choices":[{"delta":{"role":"assistant","content":"hi"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":" there"},"finish_reason":"stop"}]}\n\n',
+            b'data: [DONE]\n\n',
+        ])
+        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=response):
+            events = list(provider.stream_chat({"messages": [{"role": "user", "content": "hello"}]}))
+        self.assertEqual([item["message"]["content"] for item in events], ["hi", " there"])
+        self.assertTrue(events[-1]["done"])
+
+    def test_local_discovery_context_and_vision_details_are_registry_based(self):
+        provider = LlamaCppProvider(models=[{
+            "id": "gemma-vision-q4", "name": "Gemma vision Q4", "context_length": 8192,
+            "capabilities": ["text_generation", "vision"],
+        }])
+        self.assertEqual(provider.discover()[0]["provider"], "llama.cpp")
+        self.assertEqual(provider.context_limit("llama.cpp:gemma-vision-q4"), 8192)
+        self.assertEqual(provider.show("gemma-vision-q4")["capabilities"], ["text_generation", "vision"])
+
+    def test_runtime_verifies_registered_gguf_checksum_and_containment(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "models"
+            root.mkdir()
+            model = root / "tiny.gguf"
+            model.write_bytes(b"gguf-fixture")
+            digest = hashlib.sha256(model.read_bytes()).hexdigest()
+            with mock.patch("tara.runtime.TARA_MODEL_ROOT", root):
+                self.assertEqual(LlamaCppRuntime._verified_model_path(
+                    {"path": str(model), "sha256": digest}), model.resolve())
+                with self.assertRaisesRegex(RuntimeError, "integrity"):
+                    LlamaCppRuntime._verified_model_path({"path": str(model), "sha256": "0" * 64})
+                outside = Path(temporary) / "outside.gguf"
+                outside.write_bytes(b"gguf-fixture")
+                with self.assertRaisesRegex(RuntimeError, "outside"):
+                    LlamaCppRuntime._verified_model_path({"path": str(outside), "sha256": digest})
 
 
 if __name__ == "__main__":

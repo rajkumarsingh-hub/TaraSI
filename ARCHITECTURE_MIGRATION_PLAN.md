@@ -325,6 +325,8 @@ Create a provider contract for chat, vision, model discovery, install/remove sta
 
 Add a supervised llama.cpp runtime using GGUF models. Build model discovery, license review, explicit user-initiated downloads, quantization selection, checksums/integrity verification, hardware checks, cancellation, and removal through Tara's Rust-controlled operations. Keep Ollama as a selectable fallback until task-by-task parity is proven.
 
+**Status (2026-12-09): In progress; not available for user selection yet.** The provider adapter now translates Tara's chat, tool, stream, and image requests to llama-server's local OpenAI-compatible API, and the runtime prototype binds only to loopback and verifies registered GGUF and vision-projector hashes before launch. Existing Ollama operations remain on the Ollama adapter when llama.cpp is selected. Provider and integrity regressions are covered by tests. The required user-facing model catalog, license review, explicit GGUF downloads, quantization choices, hardware preflight, resumable/cancellable install, removal, Rust-owned downloader/runtime packaging, and supported-Mac/Windows chat and vision validation are not implemented. The current host also has no llama-server binary, so end-to-end runtime execution has not been verified. Do not treat Step 9 as complete until those gates pass.
+
 **Complete when:** selected chat and vision models work through llama.cpp on supported Mac and Windows hardware, and provider switching does not corrupt conversations or settings.
 
 #### Step 10 — Unify speech behind adapters and expand sherpa-onnx

@@ -7,9 +7,11 @@ existing ``ollama:<model>`` model references are intentionally stable.
 from __future__ import annotations
 
 import json
+import ipaddress
 import shutil
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -165,13 +167,200 @@ class OllamaProvider:
         self._run_lifecycle("rm", model, on_progress, on_process)
 
 
-def provider_for(provider_id: str, host: str = "http://127.0.0.1:11434") -> ModelProvider:
+class LlamaCppProvider:
+    """llama.cpp ``llama-server`` adapter using its OpenAI-compatible local API.
+
+    Model files are registered by the desktop runtime manager. This adapter only
+    invokes the already supervised loopback server.
+    """
+
+    provider_id = "llama.cpp"
+
+    def __init__(self, host: str = "http://127.0.0.1:11435", model_id: str = "",
+                 models: list[dict] | None = None):
+        self.host = str(host or "http://127.0.0.1:11435").rstrip("/")
+        parsed = urllib.parse.urlsplit(self.host)
+        hostname = (parsed.hostname or "").lower()
+        try:
+            is_loopback = hostname == "localhost" or ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            is_loopback = False
+        if parsed.scheme != "http" or not is_loopback or parsed.username or parsed.password or parsed.path not in {"", "/"}:
+            raise ValueError("llama.cpp must use a local loopback HTTP endpoint.")
+        self.model_id = model_id.removeprefix("llama.cpp:")
+        self.models = [item for item in (models or []) if isinstance(item, dict)]
+        self._models_by_id = {str(item.get("id") or ""): item for item in self.models}
+
+    @staticmethod
+    def _openai_payload(payload: dict, model_id: str) -> dict:
+        messages = []
+        for original in payload.get("messages") or []:
+            if not isinstance(original, dict):
+                continue
+            message = {key: value for key, value in original.items() if key not in {"images", "thinking"}}
+            images = original.get("images") or []
+            if images:
+                content = message.get("content") or ""
+                parts = [{"type": "text", "text": str(content)}] if content else []
+                for image in images:
+                    encoded = str(image or "")
+                    if encoded.startswith("data:image/"):
+                        image_url = encoded
+                    else:
+                        image_url = f"data:image/jpeg;base64,{encoded}"
+                    parts.append({"type": "image_url", "image_url": {"url": image_url}})
+                message["content"] = parts
+            messages.append(message)
+        options = payload.get("options") or {}
+        request = {
+            "model": model_id or str(payload.get("model") or "local-model"),
+            "messages": messages,
+            "stream": bool(payload.get("stream", False)),
+            "temperature": options.get("temperature", 0.4),
+        }
+        if options.get("num_predict"):
+            request["max_tokens"] = options["num_predict"]
+        if payload.get("tools"):
+            request["tools"] = payload["tools"]
+        if payload.get("format") == "json":
+            request["response_format"] = {"type": "json_object"}
+        if payload.get("keep_alive"):
+            # llama-server keeps its selected model resident for the lifetime of
+            # the supervised process; Ollama's per-request unload option has no
+            # equivalent.
+            pass
+        return request
+
+    @staticmethod
+    def _ollama_message(choice: dict) -> dict:
+        message = choice.get("message") or choice.get("delta") or {}
+        calls = []
+        for call in message.get("tool_calls") or []:
+            function = call.get("function") or {}
+            calls.append({"function": {
+                "name": function.get("name", ""),
+                "arguments": function.get("arguments", ""),
+            }})
+        response = {"role": message.get("role") or "assistant", "content": message.get("content") or ""}
+        if calls:
+            response["tool_calls"] = calls
+        reasoning = message.get("reasoning_content") or message.get("reasoning")
+        if reasoning:
+            response["thinking"] = reasoning
+        return response
+
+    def _request(self, payload: dict, timeout: float) -> dict:
+        body = json.dumps(self._openai_payload(payload, self.model_id)).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.host}/v1/chat/completions", data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+        if not isinstance(result, dict) or result.get("error"):
+            detail = result.get("error") if isinstance(result, dict) else "invalid response envelope"
+            raise RuntimeError(f"llama.cpp chat failed: {detail}")
+        choices = result.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            raise ValueError("llama.cpp returned no chat choice.")
+        return {"message": self._ollama_message(choices[0]), "done": True}
+
+    def chat(self, payload: dict, timeout: float = 90) -> dict:
+        return self._request(payload, timeout)
+
+    def generate(self, payload: dict, timeout: float = 180) -> dict:
+        text = str(payload.get("prompt") or "")
+        result = self.chat({"model": self.model_id, "stream": False, "messages": [{"role": "user", "content": text}], "options": payload.get("options", {})}, timeout)
+        return {"response": result["message"].get("content", ""), "done": True}
+
+    def stream_chat(self, payload: dict, timeout: float = 180,
+                    cancelled: Callable[[], bool] | None = None) -> Iterator[dict]:
+        body = self._openai_payload(payload, self.model_id)
+        body["stream"] = True
+        request = urllib.request.Request(
+            f"{self.host}/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            for raw_line in response:
+                if cancelled and cancelled():
+                    break
+                line = raw_line.decode("utf-8").strip()
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    continue
+                event = json.loads(data)
+                choices = event.get("choices") if isinstance(event, dict) else None
+                if choices and isinstance(choices[0], dict):
+                    yield {"message": self._ollama_message(choices[0]), "done": bool(choices[0].get("finish_reason"))}
+
+    def discover(self) -> list[dict]:
+        return [dict(item, provider=self.provider_id, installed=True) for item in self.models]
+
+    def show(self, model: str, timeout: float = 2) -> dict | None:
+        item = self._models_by_id.get(model.removeprefix("llama.cpp:"))
+        if not item:
+            return None
+        return {"capabilities": list(item.get("capabilities") or []),
+                "model_info": {"general.context_length": item.get("context_length")}}
+
+    def running_models(self) -> set[str] | None:
+        request = urllib.request.Request(f"{self.host}/health")
+        try:
+            with urllib.request.urlopen(request, timeout=1.5) as response:
+                if response.status == 200 and self.model_id:
+                    return {self.model_id}
+        except (OSError, TimeoutError, urllib.error.URLError):
+            return None
+        return set()
+
+    def context_limit(self, model: str, timeout: float = 2) -> int | None:
+        item = self._models_by_id.get(model.removeprefix("llama.cpp:"))
+        value = item.get("context_length") if item else None
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+    def install(self, model: str, on_progress: Callable[[str], bool | None] | None = None,
+                on_process: Callable[[subprocess.Popen | None], None] | None = None) -> None:
+        raise RuntimeError("llama.cpp model downloads must use Tara's authorized desktop model manager.")
+
+    def remove(self, model: str, on_progress: Callable[[str], None] | None = None,
+               on_process: Callable[[subprocess.Popen | None], None] | None = None) -> None:
+        raise RuntimeError("llama.cpp model removal must use Tara's authorized desktop model manager.")
+
+
+def provider_for(provider_id: str, host: str = "http://127.0.0.1:11434", *,
+                 model_id: str = "", models: list[dict] | None = None) -> ModelProvider:
     """Resolve a stable provider ID to its adapter."""
     if provider_id == "ollama":
         return OllamaProvider(host)
+    if provider_id == "llama.cpp":
+        return LlamaCppProvider(host, model_id, models)
     raise ValueError(f"Unsupported model provider: {provider_id}")
 
 
 def ollama_for(settings: Any) -> OllamaProvider:
     """Build the configured Ollama adapter without changing persisted settings."""
     return OllamaProvider(getattr(settings, "ollama_host", None))
+
+
+def llama_cpp_models(settings: Any) -> list[dict]:
+    """Read only registered local GGUF models from the user's app settings."""
+    values = getattr(settings, "data", {}).get("llama_cpp_models", [])
+    if isinstance(values, dict):
+        values = [dict(value, id=key) for key, value in values.items() if isinstance(value, dict)]
+    if not isinstance(values, list):
+        return []
+    return [item for item in values if isinstance(item, dict) and isinstance(item.get("id"), str)]
+
+
+def provider_for_model(settings: Any, model: str | None = None) -> ModelProvider:
+    """Resolve an explicit provider-qualified model ID, keeping legacy names Ollama-backed."""
+    model_ref = str(model or getattr(settings, "model", "") or "")
+    if model_ref.startswith("llama.cpp:"):
+        return provider_for(
+            "llama.cpp", getattr(settings, "data", {}).get("llama_cpp_host", "http://127.0.0.1:11435"),
+            model_id=model_ref, models=llama_cpp_models(settings),
+        )
+    return ollama_for(settings)

@@ -15,7 +15,7 @@ from tara.config import DATA_DIR, Settings
 from tara.artifacts import locate_artifact
 from tara.memory import Memory
 from tara.policy import FolderPolicy
-from tara.model_providers import ollama_for
+from tara.model_providers import llama_cpp_models, provider_for_model
 from tara.tools import Toolbox, display_public_url, redact_trace_text, web_search_request, web_trace_summary
 
 THINKING = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -45,7 +45,7 @@ def generate_conversation_title(settings: Settings, opening_message: str) -> str
         "options": {"temperature": 0.2, "num_ctx": min(int(settings.context_window or 1024), 1024), "num_predict": 48},
     }
     try:
-        result = ollama_for(settings).chat(payload, timeout=90)
+        result = provider_for_model(settings).chat(payload, timeout=90)
         raw = str((result.get("message") or {}).get("content") or "")
         title = visible_text(raw).splitlines()[0].strip().strip("\"'`“”‘’#* ")
         title = re.sub(r"^(?:conversation title|title)\s*:\s*", "", title, flags=re.I).strip()
@@ -768,7 +768,7 @@ SIMILAR PAST MOMENTS
         }
         try:
             accumulated = {"role": "assistant", "content": "", "tool_calls": []}
-            for body in ollama_for(self.settings).stream_chat(
+            for body in provider_for_model(self.settings, model or self.settings.model).stream_chat(
                 payload, timeout=180,
             ):
                 part = body.get("message") or {}
@@ -972,16 +972,21 @@ def _vision_model_for_turn(settings) -> str | None:
     """Keep the selected model when it can see images; otherwise use a local vision model for this turn."""
     try:
         from tara.video import available_ollama_model_info
-        models = available_ollama_model_info(settings)
+        models = available_ollama_model_info(settings) + [
+            {**item, "name": f"llama.cpp:{item['id']}", "provider": "llama.cpp"}
+            for item in llama_cpp_models(settings)
+        ]
         selected = str(settings.model).strip()
 
         def has_vision(item: dict) -> bool:
             if "vision" in (item.get("capabilities") or []):
                 return True
+            if str(item.get("provider") or "").lower() == "llama.cpp":
+                return False
             name = str(item.get("name") or "").strip()
             if not name:
                 return False
-            detail = ollama_for(settings).show(name, timeout=2)
+            detail = provider_for_model(settings, name).show(name, timeout=2)
             return "vision" in (detail.get("capabilities") or []) if detail else False
 
         by_name = {str(item.get("name") or "").strip(): item for item in models}
