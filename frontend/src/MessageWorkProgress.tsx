@@ -34,7 +34,11 @@ function MessageWorkProgress({ mount, initialState }: Props) {
   const [state, setState] = useState(() => {
     try {
       const actions = JSON.parse(mount.dataset.historyActions || 'null') as HistoryAction[] | null
-      if (Array.isArray(actions)) return { ...initialState, items: actions.flatMap(historyActionText) }
+      if (Array.isArray(actions)) return {
+        ...initialState,
+        items: actions.flatMap(historyActionText),
+        status: actions.length ? 'Completed actions' : 'No actions recorded',
+      }
     } catch { /* use the progress state supplied by the controller */ }
     return initialState
   })
@@ -81,9 +85,14 @@ function MessageWorkProgress({ mount, initialState }: Props) {
     try {
       const current = JSON.parse(mount.dataset.workState || '{}') as State
       if (Array.isArray(current.items) && typeof current.status === 'string') {
-        let hasHistoryActions = false
-        try { hasHistoryActions = Array.isArray(JSON.parse(mount.dataset.historyActions || 'null')) } catch { /* use the controller state */ }
-        setState(previous => ({ ...current, items: hasHistoryActions && !current.items.length ? previous.items : current.items }))
+        let historyActions: HistoryAction[] | null = null
+        try {
+          const parsed = JSON.parse(mount.dataset.historyActions || 'null')
+          if (Array.isArray(parsed)) historyActions = parsed
+        } catch { /* use the controller state */ }
+        setState(previous => historyActions
+          ? { ...current, items: historyActions.flatMap(historyActionText), status: historyActions.length ? 'Completed actions' : 'No actions recorded' }
+          : { ...current, items: current.items.length ? current.items : previous.items })
       }
     } catch { /* keep the initial progress state */ }
     setDuration(Number(mount.dataset.workDurationSeconds || 0))

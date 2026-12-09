@@ -3173,7 +3173,6 @@
       }
     }
     document.addEventListener('tara:settings-refresh-request',()=>loadSettings().catch(error=>toast(error.message)));
-    document.addEventListener('tara:conversation-list-react-ready',()=>refreshConversations().catch(error=>toast(error.message)),{once:true});
     init();
   </script>
 </body>
