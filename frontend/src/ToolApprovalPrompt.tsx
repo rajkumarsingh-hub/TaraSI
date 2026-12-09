@@ -27,6 +27,14 @@ export default function ToolApprovalPrompt({ mount }: { mount: HTMLElement }) {
   }, [mount])
 
   useEffect(() => {
+    // The host is hidden while idle to avoid taking up space. Reveal it when
+    // an API authorization is pending; otherwise the native broker waits for
+    // a decision that the user cannot see or make.
+    mount.hidden = !request
+    return () => { mount.hidden = true }
+  }, [mount, request])
+
+  useEffect(() => {
     if (!('__TAURI_INTERNALS__' in window)) return
     let unlisten: (() => void) | undefined
     void listen<{ request_id: string; question: string }>('permission-request', ({ payload }) => {

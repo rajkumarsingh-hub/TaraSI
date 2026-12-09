@@ -45,6 +45,48 @@ describe('React conversation sidebar', () => {
     expect((requested.mock.calls[0][0] as CustomEvent).detail.id).toBe('new')
   })
 
+  it('rejects switching chats while a reply is working and keeps the active row selected', () => {
+    const mount = mountList()
+    const requested = vi.fn()
+    const toast = document.createElement('div'); toast.id = 'toast'; document.body.append(toast)
+    const toastShown = vi.fn()
+    toast.addEventListener('tara:toast-show', toastShown)
+    document.addEventListener('tara:conversation-row-open', requested)
+    render(<ConversationList mount={mount} initialState={{ conversations: [
+      { id: 'working', title: 'Current reply' }, { id: 'other', title: 'Other chat' },
+    ], activeId: 'working', workingIds: ['working'] }} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Other chat' }))
+
+    expect(requested).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Current reply' }).getAttribute('aria-current')).toBe('true')
+    expect(screen.getByRole('button', { name: 'Other chat' }).hasAttribute('aria-current')).toBe(false)
+    expect((toastShown.mock.calls[0][0] as CustomEvent<{ message: string }>).detail.message).toContain('Wait for the current reply')
+  })
+
+  it('marks an older history response stale when a newer chat load finishes first', async () => {
+    const mount = mountList()
+    const responses = new Map<string, (value: unknown) => void>()
+    const fetch = vi.fn((input: RequestInfo | URL) => new Promise(resolve => {
+      const id = new URL(String(input), 'http://tara.local').searchParams.get('conversation_id') || ''
+      responses.set(id, resolve)
+    }))
+    vi.stubGlobal('fetch', fetch)
+    stubWindowFetch(fetch as typeof window.fetch)
+    render(<ConversationList mount={mount} />)
+
+    const load = (id: string) => new Promise(resolve => {
+      document.dispatchEvent(new CustomEvent('tara:conversation-history-load-request', { detail: { id, resolve } }))
+    })
+    const older = load('older')
+    const newer = load('newer')
+    await waitFor(() => expect(responses.size).toBe(2))
+    responses.get('newer')!({ ok: true, json: async () => ({ messages: [{ user: 'new' }] }) })
+    await expect(newer).resolves.toEqual({ messages: [{ user: 'new' }] })
+    responses.get('older')!({ ok: true, json: async () => ({ messages: [{ user: 'old' }] }) })
+    await expect(older).resolves.toEqual({ stale: true, messages: [] })
+  })
+
   it('ignores sibling list updates and applies state updates for its own mount', async () => {
     const mount = mountList()
     const sibling = document.createElement('div')
@@ -73,21 +115,13 @@ describe('React conversation sidebar', () => {
     await waitFor(() => expect(document.querySelector('button[title="Recovered chat"]')).not.toBeNull())
   })
 
-  it('deletes once, updates the row immediately, and waits for refresh completion', async () => {
+  it('requests a native approval with the chat title, removes the row after the API succeeds, and waits for refresh', async () => {
     const mount = mountList()
-    const confirmMount = document.createElement('div')
-    confirmMount.id = 'confirmDialogMount'
-    document.body.append(confirmMount)
     const toast = document.createElement('div'); toast.id = 'toast'; document.body.append(toast)
     const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ temporary_artifacts_removed: 0 }) })
     vi.stubGlobal('fetch', fetch)
     stubWindowFetch(fetch as typeof window.fetch)
     render(<ConversationList mount={mount} initialState={{ conversations: [{ id: 'x', title: 'Remove me' }], activeId: '', workingIds: [] }} />)
-    const onConfirm = (event: Event) => {
-      const id = (event as CustomEvent<{ id: number }>).detail.id
-      confirmMount.dispatchEvent(new CustomEvent('tara:confirm-dialog-result', { detail: { id, value: true } }))
-    }
-    confirmMount.addEventListener('tara:confirm-dialog-open', onConfirm)
     const onDeleted = (event: Event) => {
       const detail = (event as CustomEvent<{ refreshComplete: { resolve: () => void } }>).detail
       detail.refreshComplete.resolve()
@@ -95,7 +129,29 @@ describe('React conversation sidebar', () => {
     document.addEventListener('tara:conversation-deleted', onDeleted)
     fireEvent.click(screen.getByRole('button', { name: 'Delete conversation: Remove me' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove me' })).toBeNull())
-    expect(fetch).toHaveBeenCalledWith('/api/conversations/x', { method: 'DELETE' })
+    expect(fetch).toHaveBeenCalledWith('/api/conversations/x', {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Remove me' }),
+    })
+  })
+
+  it('unlocks the delete action when native approval is cancelled so the user can retry', async () => {
+    const mount = mountList()
+    const toast = document.createElement('div'); toast.id = 'toast'; document.body.append(toast)
+    const fetch = vi.fn()
+      .mockRejectedValueOnce(new Error('cancelled'))
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ temporary_artifacts_removed: 0 }) })
+    vi.stubGlobal('fetch', fetch)
+    stubWindowFetch(fetch as typeof window.fetch)
+    render(<ConversationList mount={mount} initialState={{ conversations: [{ id: 'retry', title: 'Retry delete' }], activeId: '', workingIds: [] }} />)
+    const onDeleted = (event: Event) => (event as CustomEvent<{ refreshComplete: { resolve: () => void } }>).detail.refreshComplete.resolve()
+    document.addEventListener('tara:conversation-deleted', onDeleted)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete conversation: Retry delete' }))
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Delete conversation: Retry delete' }) as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(screen.getByRole('button', { name: 'Delete conversation: Retry delete' }))
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry delete' })).toBeNull())
   })
 
   it('renames a row through the persisted API and handles an empty title safely', async () => {

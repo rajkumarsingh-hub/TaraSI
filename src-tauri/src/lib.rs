@@ -144,7 +144,12 @@ async fn request_user_authorization(
             .map(|mut pending| pending.remove(&request_id));
         return Ok(false);
     }
-    match tokio::time::timeout(std::time::Duration::from_secs(300), receiver).await {
+    let approval_timeout = if operation == "api.request" {
+        std::time::Duration::from_secs(60)
+    } else {
+        std::time::Duration::from_secs(300)
+    };
+    match tokio::time::timeout(approval_timeout, receiver).await {
         Ok(Ok(allowed)) => Ok(allowed
             && inner.generation.load(Ordering::SeqCst) == generation
             && *inner.alive.lock().map_err(|_| "unavailable")?),
@@ -691,6 +696,26 @@ fn api_permission_intent(
             return Err("invalid_request".into());
         }
         format!("{kind} artifact {token}")
+    } else if method == "DELETE" && route.starts_with("/api/conversations/") {
+        let id = route.trim_start_matches("/api/conversations/");
+        if id.is_empty()
+            || id.len() > 80
+            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err("invalid_request".into());
+        }
+        let title = data
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("saved conversation");
+        if title.trim().is_empty() || title.len() > 160 || title.chars().any(char::is_control) {
+            return Err("invalid_request".into());
+        }
+        format!(
+            "conversation “{}” ({})",
+            title.trim(),
+            &id[id.len().saturating_sub(8)..]
+        )
     } else if route == "/api/models/install" || route == "/api/models/uninstall" {
         let model = data
             .get("repo")
@@ -973,6 +998,8 @@ fn api_permission_intent(
         } else {
             "permanently delete this video project while leaving generated media files in place"
         }
+    } else if method == "DELETE" && route.starts_with("/api/conversations/") {
+        "permanently delete this saved conversation; generated files not downloaded will also be removed"
     } else if method == "DELETE" {
         "permanently delete this selected item"
     } else if route.ends_with("/delete") || route.ends_with("/trash") {
@@ -1740,7 +1767,11 @@ async fn legacy_api_request(
     if method == "GET" && path.split('?').next() == Some("/api/conversations") {
         let count = serde_json::from_str::<Value>(&response.body)
             .ok()
-            .and_then(|body| body.get("conversations").and_then(Value::as_array).map(Vec::len));
+            .and_then(|body| {
+                body.get("conversations")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+            });
         eprintln!(
             "Tara conversation list API: status={} rows={}",
             response.status,
@@ -2084,4 +2115,36 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod api_permission_tests {
+    use super::api_permission_intent;
+
+    #[test]
+    fn conversation_delete_permission_names_the_saved_chat() {
+        let (target, question) = api_permission_intent(
+            "DELETE",
+            "/api/conversations/chat-123456789",
+            r#"{"title":"A saved chat"}"#,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(target, "conversation “A saved chat” (23456789)");
+        assert!(question.contains("permanently delete this saved conversation"));
+        assert!(question.contains("generated files not downloaded"));
+        assert!(question.contains("A saved chat"));
+    }
+
+    #[test]
+    fn conversation_delete_rejects_invalid_ids_and_titles() {
+        assert!(api_permission_intent("DELETE", "/api/conversations/bad/id", "{}").is_err());
+        assert!(api_permission_intent(
+            "DELETE",
+            "/api/conversations/chat-1",
+            r#"{"title":"bad\ntitle"}"#,
+        )
+        .is_err());
+    }
 }

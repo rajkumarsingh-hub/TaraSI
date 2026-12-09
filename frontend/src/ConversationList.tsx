@@ -1,6 +1,5 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
-import { requestConfirmation } from './confirmRequest'
 
 type Conversation = { id: string; title?: string; kind?: string; message_count?: number; _workingPlaceholder?: boolean }
 type ListState = { conversations: Conversation[]; activeId: string; workingIds: string[] }
@@ -83,14 +82,18 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
 
   useEffect(() => {
     const doc = mount.ownerDocument
+    let historyGeneration = 0
     const loadHistory = async (event: Event) => {
       event.stopImmediatePropagation()
       const detail = (event as CustomEvent<{ id?: string; resolve?: (data: unknown) => void; reject?: (error: Error) => void }>).detail
+      const generation = ++historyGeneration
       try {
         const response = await fetchFromMount(mount, `/api/history?conversation_id=${encodeURIComponent(detail?.id || '')}`)
         const data = await response.json()
         if (!response.ok) throw new Error(data.error || 'Could not load conversation history.')
-        detail?.resolve?.(data)
+        // A later row selection supersedes this request. Resolve it as stale so
+        // the legacy history renderer can discard it without painting old rows.
+        detail?.resolve?.(generation === historyGeneration ? data : { stale: true, messages: [] })
       } catch (error) { detail?.reject?.(error instanceof Error ? error : new Error(String(error))) }
     }
     const loadConversations = async (event?: Event) => {
@@ -139,12 +142,15 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
       return
     }
     const title = conversation.title || 'New Chat'
-    if (!await requestConfirmation(mount.ownerDocument, 'Delete this conversation?', 'Any generated file in this conversation, if not downloaded already, will also be removed from storage.')) return
     deletingIdsRef.current.add(conversation.id)
     setDeletingIds(new Set(deletingIdsRef.current))
     let deleted = false
     try {
-      const response = await fetchFromMount(mount, `/api/conversations/${encodeURIComponent(conversation.id)}`, { method: 'DELETE' })
+      const response = await fetchFromMount(mount, `/api/conversations/${encodeURIComponent(conversation.id)}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+      })
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || 'Could not delete the saved conversation.')
       deleted = true
@@ -163,7 +169,10 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
       })
     } catch (error) {
       if (deleted) setLoadError(true)
-      const message = error instanceof Error ? error.message : String(error)
+      const rawMessage = error instanceof Error ? error.message : String(error)
+      const message = rawMessage === 'cancelled' || rawMessage === 'expired'
+        ? 'Delete approval was cancelled or expired. You can try again.'
+        : rawMessage
       dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', {
         message: deleted ? `Conversation deleted, but the sidebar could not refresh: ${message}` : message,
       })
@@ -229,6 +238,10 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
     if (renamingId === conversation.id) return <ConversationRename key={conversation.id} id={conversation.id} title={title} onSave={saveConversationName} onCancel={() => setRenamingId(null)} />
     return <div key={conversation.id} role="listitem" className={`conversation-row${working ? ' is-working' : ''}`} data-conversation-id={conversation.id} data-kind={conversation.kind || 'chat'}>
       <button type="button" className="conversation-link" title={title} aria-current={active || undefined} onClick={() => {
+        if (state.workingIds.length) {
+          dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Wait for the current reply to finish before switching chats.' })
+          return
+        }
         setState(current => ({ ...current, activeId: conversation.id }))
         request('tara:conversation-row-open', conversation.id)
       }}>{title}</button>

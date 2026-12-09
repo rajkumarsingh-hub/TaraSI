@@ -275,6 +275,8 @@
     .message-edit-actions .edit-save { background:#24624d; border-color:#24624d; color:white; }
     .turn-delete:hover { background:#f9e9e7; color:#a23e38; }
     .confirmation { margin-top: 12px; padding: 13px; background: #fff8ed; border: 1px solid #ead3a5; border-radius: 12px; }
+    #toolApprovalPromptMount:not([hidden]) { position:fixed; z-index:10000; top:16px; left:50%; width:min(560px,calc(100vw - 32px)); transform:translateX(-50%); }
+    #toolApprovalPromptMount .confirmation { margin-top:0; box-shadow:0 16px 48px rgba(17,24,39,.22); }
     .confirm-question { font-size: 13px; }
     .confirm-actions { display: flex; gap: 8px; margin-top: 10px; }
     .confirm-actions button { border: 0; border-radius: 9px; padding: 7px 12px; font-size: 12px; }
@@ -3160,6 +3162,7 @@
         data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Could not load conversation history.');
       }
+      if(data?.stale)return;
       const historyMount=document.getElementById('conversationHistoryMount');
       if(historyMount?.dataset.reactConversationHistory==='true'){
         setWelcomeVisible(!data.messages.length);
