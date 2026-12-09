@@ -6,10 +6,9 @@ import base64
 import json
 import subprocess
 import tempfile
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Callable
+from tara.model_providers import OllamaProvider
 
 
 class VideoReviewError(RuntimeError):
@@ -167,15 +166,9 @@ def _request_pairwise_review(host: str, model: str, prompt: str, frame_indices: 
         "options": {"num_predict": 768},
         "messages": [{"role": "user", "content": indexed_prompt, "images": images}],
     }
-    request = urllib.request.Request(
-        f"{host.rstrip('/')}/api/chat",
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
     try:
-        with urllib.request.urlopen(request, timeout=90) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        result = OllamaProvider(host).chat(body, timeout=90)
+    except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
         raise VideoReviewError(f"Local visual reviewer request failed: {exc}") from exc
     if not isinstance(result, dict) or not isinstance(result.get("message"), dict):
         raise VideoReviewError("Local visual reviewer returned an invalid response envelope.")

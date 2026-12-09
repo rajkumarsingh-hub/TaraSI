@@ -1,5 +1,11 @@
 # Tara model setup and adapter contract
 
+## Runtime provider contract
+
+Chat and model-runtime calls use `tara/model_providers.py`. `ModelProvider` defines streaming and non-streaming chat, model discovery/details, running-model and context-limit queries, and install/remove operations with progress callbacks. `OllamaProvider` implements that interface using Ollama's local API and CLI. Vision requests use the same chat methods with Ollama image inputs; structured frame review remains validated by Tara's review layer. `ChatService` turns provider lifecycle progress into durable job status, cancellation, and restart recovery.
+
+Persisted provider settings and model references remain compatible: existing names such as `qwen3.5:9b`, IDs such as `ollama:qwen3.5:9b`, `model`, `model_default`, and `model_capabilities` keep their current shape. Adding a provider must not rewrite these values unless a separately reviewed migration is added.
+
 Tara’s application package does not bundle model weights. Its bundled catalog at `tara/model_adapters/catalog.json` describes supported adapters, model revisions, capabilities, software/runtime requirements, approximate download sizes, licenses, and hardware limits.
 
 ## Setup flow

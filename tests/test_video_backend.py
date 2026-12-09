@@ -174,9 +174,9 @@ class CapabilityModelTests(unittest.TestCase):
     def test_ollama_discovery_reads_installed_models_and_handles_connection_failure(self):
         settings=self.settings()
         response=mock.MagicMock();response.__enter__.return_value.read.return_value=json.dumps({"models":[{"name":"zeta"},{"model":"alpha"},{"name":"zeta"}]}).encode()
-        with mock.patch("tara.video.urllib.request.urlopen",return_value=response):
+        with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
             self.assertEqual(available_ollama_models(settings),["alpha","zeta"])
-        with mock.patch("tara.video.urllib.request.urlopen",side_effect=urllib.error.URLError("offline")):
+        with mock.patch("tara.model_providers.urllib.request.urlopen",side_effect=urllib.error.URLError("offline")):
             self.assertEqual(available_ollama_models(settings),[])
 
     def test_save_capability_assignments_and_restore_only_installed_defaults(self):
@@ -551,7 +551,7 @@ class VideoPromptGenerationTests(unittest.TestCase):
         plan = {"characters": [], "shots": [{"scene_id":"sunrise","scene_title":"Sunrise","start_seconds":0,"end_seconds":18,"characters":[],"action":"The sun rises over the sea.","staging":"The horizon remains in view.","camera":"A slow wide shot.","lighting":"Warm dawn light.","dialogue":[]}],"generation_prompt":"Cinematic shots of a sunrise."}
         response = io.BytesIO(json.dumps({"message": {"content": json.dumps(plan)}}).encode())
         data = {"prompt": "Sunrise over the sea", "target_duration": 18, "aspect_ratio": "9:16", "frame_rate": 30, "narration": True, "ambience": False}
-        with mock.patch("tara.video.urllib.request.urlopen", return_value=response) as open_url:
+        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=response) as open_url:
             result = generate_video_prompt(self.settings, data)
         self.assertIn("Cinematic shots of a sunrise.", result)
         self.assertIn("TIMELINE", result)
@@ -571,15 +571,15 @@ class VideoPromptGenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Enter a topic"):
             generate_video_prompt(self.settings, {"prompt": " "})
         response = io.BytesIO(json.dumps({"message": {"content": " "}}).encode())
-        with mock.patch("tara.video.urllib.request.urlopen", return_value=response):
+        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=response):
             with self.assertRaisesRegex(RuntimeError, "empty story plan"):
                 generate_video_prompt(self.settings, {"prompt": "Waves at night"})
 
     def test_generate_video_prompt_reports_local_model_connection_and_response_errors(self):
-        with mock.patch("tara.video.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
+        with mock.patch("tara.model_providers.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
             with self.assertRaisesRegex(RuntimeError, "could not reach local Ollama"):
                 generate_video_prompt(self.settings, {"prompt": "Waves"})
-        with mock.patch("tara.video.urllib.request.urlopen", return_value=io.BytesIO(b"not json")):
+        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=io.BytesIO(b"not json")):
             with self.assertRaisesRegex(RuntimeError, "unreadable prompt response"):
                 generate_video_prompt(self.settings, {"prompt": "Waves"})
 

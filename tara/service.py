@@ -17,13 +17,9 @@ import tempfile
 import threading
 import time
 import uuid
-import urllib.error
-import urllib.request
 from pathlib import Path
 from datetime import datetime, timezone
-from urllib.error import URLError
 from urllib.parse import urlparse
-from urllib.request import urlopen
 
 from tara.agent import Agent
 from tara.attachments import prepare_attachments
@@ -38,6 +34,7 @@ from tara.tools import _ReadableText, _read_public_url, clean_web_output, displa
 from tara.voice import Voice, installed_macos_voices
 from tara.speaker import embedding_from_wav, model_status
 from tara.context_window import context_window_options, ollama_model_context_limit
+from tara.model_providers import OllamaProvider, ollama_for
 from tara.video import (
     DEFAULT_GEMMA_MODEL,
     DEFAULT_LTX_CLI,
@@ -136,6 +133,7 @@ def _application_location() -> Path:
 class ChatService:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.model_provider = ollama_for(settings)
         self.video_projects = VideoProjects(DATA_DIR / "video-projects.sqlite")
         self.response_mode = settings.data.get("response_mode", "casual")
         if self.response_mode not in {"casual", "formal"}:
@@ -663,7 +661,7 @@ class ChatService:
         if model_id in allowed_text_models:
             model_info = allowed_text_models[model_id]
             specs = model_catalog["specifications"]
-            ollama = next((path for path in (shutil.which("ollama"), "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/Applications/Ollama.app/Contents/Resources/ollama") if path and Path(path).is_file()), None)
+            ollama = self.model_provider.executable
             if not ollama:
                 raise ValueError("Install Ollama from https://ollama.com/download/mac, then reopen Tara to install a chat model.")
             if specs["memory_gb"] < model_info["memory_gb"] or specs["free_disk_gb"] < model_info["size_gb"] + 2:
@@ -679,7 +677,7 @@ class ChatService:
                 job.update(kind="ollama_pull", retry_payload={"model_id": model_id, "accepted_terms": True})
                 self.model_install_jobs[job_id] = job
                 self._persist_model_install_jobs()
-            threading.Thread(target=self._run_ollama_model_install, args=(job_id, Path(ollama), model_info["id"]), daemon=True).start()
+            threading.Thread(target=self._run_ollama_model_install, args=(job_id, ollama, model_info["id"]), daemon=True).start()
             return dict(job)
         if data.get("accepted_terms") is not True:
             raise ValueError("Review the selected model license and confirm before downloading.")
@@ -828,26 +826,28 @@ class ChatService:
         if changed:
             self._persist_model_install_jobs()
 
-    def _run_ollama_model_install(self, job_id: str, ollama: Path, model_name: str) -> None:
+    def _run_ollama_model_install(self, job_id: str, ollama: Path | str | None, model_name: str) -> None:
         try:
-            process = subprocess.Popen([str(ollama), "pull", model_name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-            with self.lock:
-                self._model_install_processes[job_id] = process
-                if self.model_install_jobs[job_id].get("status") == "cancelling":
-                    self._terminate_model_process(process)
-                else:
-                    self.model_install_jobs[job_id].update(status="running", phase="download", progress_percent=max(10, int(self.model_install_jobs[job_id].get("progress_percent", 0))), progress=f"Downloading {model_name} from Ollama…")
-                    self._persist_model_install_jobs()
-            assert process.stdout is not None
-            for line in process.stdout:
-                message = line.strip()
-                if message:
-                    with self.lock:
-                        if job_id in self.model_install_jobs:
-                            self._update_model_pull_progress(job_id, message)
-            code = process.wait()
-            if code:
-                raise RuntimeError(f"Ollama could not download {model_name}. Check the Ollama service and try again.")
+            provider = OllamaProvider(self.settings.ollama_host, executable=ollama) if ollama else self.model_provider
+            def progress(message: str) -> bool:
+                with self.lock:
+                    job = self.model_install_jobs.get(job_id)
+                    if not job or job.get("status") == "cancelling":
+                        return False
+                    if job.get("status") == "queued":
+                        job.update(status="running", phase="download", progress_percent=max(10, int(job.get("progress_percent", 0))), progress=f"Downloading {model_name} from Ollama…")
+                    if message:
+                        self._update_model_pull_progress(job_id, message)
+                    return True
+            def track_process(process: subprocess.Popen | None) -> None:
+                with self.lock:
+                    if process is None:
+                        self._model_install_processes.pop(job_id, None)
+                    else:
+                        self._model_install_processes[job_id] = process
+                    if process and self.model_install_jobs.get(job_id, {}).get("status") == "cancelling":
+                        self._terminate_model_process(process)
+            provider.install(model_name, on_progress=progress, on_process=track_process)
             self._update_model_install(job_id, phase="verify", progress_percent=88, progress="Verifying that Ollama completed and registered the model…")
             if model_name not in available_ollama_models(self.settings):
                 raise RuntimeError("Ollama finished the transfer but Tara could not find the installed model in its local model list.")
@@ -989,7 +989,7 @@ class ChatService:
             raise ValueError("Tara could not verify whether Ollama is using this model. Check that Ollama is running, then try again.")
         if name in running:
             raise ValueError("Ollama is currently using this model. Wait until it is unloaded, then try removal again.")
-        ollama = next((path for path in (shutil.which("ollama"), "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/Applications/Ollama.app/Contents/Resources/ollama") if path and Path(path).is_file()), None)
+        ollama = self.model_provider.executable
         if not ollama:
             raise ValueError("Tara could not locate the Ollama command-line tool.")
         job_id = uuid.uuid4().hex
@@ -999,40 +999,34 @@ class ChatService:
                 raise ValueError("A model operation is already in progress.")
             self.model_install_jobs[job_id] = job
             self._persist_model_install_jobs()
-        threading.Thread(target=self._run_ollama_model_uninstall, args=(job_id, Path(ollama), name), daemon=True).start()
+        threading.Thread(target=self._run_ollama_model_uninstall, args=(job_id, ollama, name), daemon=True).start()
         return dict(job)
 
     def _running_ollama_models(self) -> set[str] | None:
-        request = urllib.request.Request(f"{self.settings.ollama_host}/api/ps")
-        try:
-            with urllib.request.urlopen(request, timeout=1.5) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            return {str(row.get("name") or row.get("model") or "").strip() for row in payload.get("models", []) if isinstance(row, dict)}
-        except (OSError, TimeoutError, urllib.error.URLError, json.JSONDecodeError, AttributeError):
-            return None
+        return self.model_provider.running_models()
 
-    def _run_ollama_model_uninstall(self, job_id: str, ollama: Path, model_name: str) -> None:
+    def _run_ollama_model_uninstall(self, job_id: str, ollama: Path | str | None, model_name: str) -> None:
         try:
+            provider = OllamaProvider(self.settings.ollama_host, executable=ollama) if ollama else self.model_provider
             running = self._running_ollama_models()
             if running is None:
                 raise RuntimeError("Tara could not verify that Ollama is not using this model. Keep the model installed and try again when Ollama is reachable.")
             if model_name in running:
                 raise RuntimeError("Ollama began using this model before removal started. Wait until it is unloaded, then try again.")
-            process = subprocess.Popen([str(ollama), "rm", model_name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-            with self.lock:
-                self._model_install_processes[job_id] = process
-                self.model_install_jobs[job_id].update(status="running", phase="download", progress_percent=15, progress=f"Removing {model_name} and its local model files…")
-                self._persist_model_install_jobs()
-            assert process.stdout is not None
-            for line in process.stdout:
-                message = line.strip()
-                if message:
-                    with self.lock:
-                        if job_id in self.model_install_jobs:
-                            self.model_install_jobs[job_id]["progress"] = message[-400:]
-                            self._persist_model_install_jobs()
-            if process.wait():
-                raise RuntimeError(f"Ollama could not remove {model_name}.")
+            def progress(message: str) -> None:
+                with self.lock:
+                    if job_id in self.model_install_jobs:
+                        job = self.model_install_jobs[job_id]
+                        job.update(status="running", phase="download", progress_percent=15,
+                                   progress=(message[-400:] or f"Removing {model_name} and its local model files…"))
+                        self._persist_model_install_jobs()
+            def track_process(process: subprocess.Popen | None) -> None:
+                with self.lock:
+                    if process is None:
+                        self._model_install_processes.pop(job_id, None)
+                    else:
+                        self._model_install_processes[job_id] = process
+            provider.remove(model_name, on_progress=progress, on_process=track_process)
             with self.lock:
                 self.model_install_jobs[job_id].update(phase="verify", progress_percent=88, progress="Verifying that the model was removed from Ollama…")
                 self._persist_model_install_jobs()
@@ -2409,19 +2403,13 @@ class ChatService:
             memory.close()
 
     def health(self) -> dict:
-        model_ready = False
-        try:
-            with urlopen(f"{self.settings.ollama_host}/api/tags", timeout=2) as response:
-                models = json.loads(response.read().decode()).get("models", [])
-            model_ready = any(model.get("name") == self.settings.model for model in models)
-        except (URLError, TimeoutError, json.JSONDecodeError):
-            pass
+        model_ready = self.settings.model in available_ollama_models(self.settings)
         return {
             "ok": not self.stopping,
             "name": self.settings.name,
             "model": self.settings.model,
             "ollama_ready": model_ready,
-            "ollama_installed": bool(shutil.which("ollama") or Path("/opt/homebrew/bin/ollama").is_file() or Path("/Applications/Ollama.app/Contents/Resources/ollama").is_file()),
+            "ollama_installed": bool(self.model_provider.executable),
         }
 
     def start_turn(self, text: str, conversation_id: str = "default", speak_reply: bool = False, attachments=None, edit_episode_id: int | None = None) -> str:

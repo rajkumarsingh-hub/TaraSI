@@ -10,13 +10,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable
-import urllib.error
-import urllib.request
 
 from tara.config import DATA_DIR, Settings
 from tara.artifacts import locate_artifact
 from tara.memory import Memory
 from tara.policy import FolderPolicy
+from tara.model_providers import ollama_for
 from tara.tools import Toolbox, display_public_url, redact_trace_text, web_search_request, web_trace_summary
 
 THINKING = re.compile(r"<think>.*?</think>", re.DOTALL)
@@ -45,14 +44,8 @@ def generate_conversation_title(settings: Settings, opening_message: str) -> str
         "think": False,
         "options": {"temperature": 0.2, "num_ctx": min(int(settings.context_window or 1024), 1024), "num_predict": 48},
     }
-    request = urllib.request.Request(
-        f"{settings.ollama_host}/api/chat",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
-    )
     try:
-        with urllib.request.urlopen(request, timeout=90) as response:
-            result = json.loads(response.read().decode())
+        result = ollama_for(settings).chat(payload, timeout=90)
         raw = str((result.get("message") or {}).get("content") or "")
         title = visible_text(raw).splitlines()[0].strip().strip("\"'`“”‘’#* ")
         title = re.sub(r"^(?:conversation title|title)\s*:\s*", "", title, flags=re.I).strip()
@@ -773,45 +766,36 @@ SIMILAR PAST MOMENTS
                 "num_ctx": self.settings.context_window,
             },
         }
-        request = urllib.request.Request(
-            f"{self.settings.ollama_host}/api/chat",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
-        )
         try:
             accumulated = {"role": "assistant", "content": "", "tool_calls": []}
-            with urllib.request.urlopen(request, timeout=180) as response:
-                for raw_line in response:
-                    if cancelled and cancelled():
-                        accumulated["cancelled"] = True
-                        break
-                    if not raw_line.strip():
-                        continue
-                    body = json.loads(raw_line.decode())
-                    if body.get("error"):
-                        raise RuntimeError(str(body["error"]))
-                    part = body.get("message") or {}
-                    delta = part.get("content") or ""
-                    accumulated["content"] += delta
-                    if delta and progress and stream_deltas:
-                        progress({"type": "delta", "text": delta})
-                    if part.get("thinking"):
-                        accumulated["thinking"] = accumulated.get("thinking", "") + part["thinking"]
-                    for index, call in enumerate(part.get("tool_calls") or []):
-                        while len(accumulated["tool_calls"]) <= index:
-                            accumulated["tool_calls"].append({"function": {"name": "", "arguments": ""}})
-                        target = accumulated["tool_calls"][index]["function"]
-                        function = call.get("function") or {}
-                        target["name"] += function.get("name", "")
-                        arguments = function.get("arguments", "")
-                        if isinstance(arguments, str):
-                            target["arguments"] += arguments
-                        elif isinstance(arguments, dict):
-                            target["arguments"] = arguments
-                    if not self.interruptions.empty():
-                        accumulated["interrupted"] = True
-                        break
-        except urllib.error.URLError as exc:
+            for body in ollama_for(self.settings).stream_chat(
+                payload, timeout=180,
+            ):
+                part = body.get("message") or {}
+                delta = part.get("content") or ""
+                accumulated["content"] += delta
+                if delta and progress and stream_deltas:
+                    progress({"type": "delta", "text": delta})
+                if part.get("thinking"):
+                    accumulated["thinking"] = accumulated.get("thinking", "") + part["thinking"]
+                for index, call in enumerate(part.get("tool_calls") or []):
+                    while len(accumulated["tool_calls"]) <= index:
+                        accumulated["tool_calls"].append({"function": {"name": "", "arguments": ""}})
+                    target = accumulated["tool_calls"][index]["function"]
+                    function = call.get("function") or {}
+                    target["name"] += function.get("name", "")
+                    arguments = function.get("arguments", "")
+                    if isinstance(arguments, str):
+                        target["arguments"] += arguments
+                    elif isinstance(arguments, dict):
+                        target["arguments"] = arguments
+                if cancelled and cancelled():
+                    accumulated["cancelled"] = True
+                    break
+                if not self.interruptions.empty():
+                    accumulated["interrupted"] = True
+                    break
+        except OSError as exc:
             raise RuntimeError(
                 f"Ollama isn't reachable at {self.settings.ollama_host}. "
                 f"Start it with `ollama serve`, and make sure `{self.settings.model}` is pulled. ({exc})"
@@ -997,17 +981,8 @@ def _vision_model_for_turn(settings) -> str | None:
             name = str(item.get("name") or "").strip()
             if not name:
                 return False
-            request = urllib.request.Request(
-                f"{settings.ollama_host}/api/show",
-                data=json.dumps({"model": name}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            try:
-                with urllib.request.urlopen(request, timeout=2) as response:
-                    detail = json.loads(response.read().decode("utf-8"))
-                return "vision" in (detail.get("capabilities") or [])
-            except (OSError, urllib.error.URLError, json.JSONDecodeError, UnicodeDecodeError):
-                return False
+            detail = ollama_for(settings).show(name, timeout=2)
+            return "vision" in (detail.get("capabilities") or []) if detail else False
 
         by_name = {str(item.get("name") or "").strip(): item for item in models}
         current = by_name.get(selected)

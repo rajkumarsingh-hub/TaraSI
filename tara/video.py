@@ -13,10 +13,9 @@ import sqlite3
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from pathlib import Path
+from tara.model_providers import ollama_for
 
 TARA_HOME = Path.home() / ".tara"
 DEFAULT_LTX_MODEL = TARA_HOME / "models" / "ltx-2.3-mlx-q4"
@@ -317,30 +316,26 @@ MAX_VIDEO_REVIEW_ITERATIONS = 10
 
 def available_ollama_models(settings) -> list[str]:
     """Return model names installed in Tara's local Ollama service, if reachable."""
-    request = urllib.request.Request(f"{settings.ollama_host}/api/tags")
     try:
-        with urllib.request.urlopen(request, timeout=1.5) as response:
-            body = json.loads(response.read().decode("utf-8"))
-        return sorted({str(item.get("name") or item.get("model") or "").strip() for item in body.get("models", []) if item.get("name") or item.get("model")})
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+        models = ollama_for(settings).discover()
+        return sorted({str(item.get("name") or item.get("model") or "").strip() for item in models if item.get("name") or item.get("model")})
+    except (OSError, TimeoutError, ValueError, RuntimeError, AttributeError):
         return []
 
 
 def available_ollama_model_info(settings) -> list[dict]:
     """Return installed Ollama model names and declared capabilities from its local tag API."""
-    request = urllib.request.Request(f"{settings.ollama_host}/api/tags")
     try:
-        with urllib.request.urlopen(request, timeout=1.5) as response:
-            body = json.loads(response.read().decode("utf-8"))
+        models = ollama_for(settings).discover()
         return [
             {
                 "name": str(item.get("name") or item.get("model") or "").strip(),
                 "capabilities": list(item.get("capabilities") or []),
             }
-            for item in body.get("models", [])
+            for item in models
             if item.get("name") or item.get("model")
         ]
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+    except (OSError, TimeoutError, ValueError, RuntimeError, AttributeError):
         return []
 
 
@@ -1299,14 +1294,9 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         "model": settings.model, "messages": messages, "stream": False, "format": "json",
         "think": False, "options": {"temperature": 0.3, "num_predict": 3500},
     }).encode()
-    request = urllib.request.Request(
-        f"{settings.ollama_host}/api/chat", data=payload,
-        headers={"Content-Type": "application/json"},
-    )
     try:
-        with urllib.request.urlopen(request, timeout=180) as response:
-            result = json.loads(response.read().decode())
-    except urllib.error.URLError as exc:
+        result = ollama_for(settings).chat(json.loads(payload.decode("utf-8")), timeout=180)
+    except OSError as exc:
         raise RuntimeError(
             f"Tara could not reach local Ollama at {settings.ollama_host}. "
             f"Start Ollama and make sure {settings.model} is available. ({exc})"

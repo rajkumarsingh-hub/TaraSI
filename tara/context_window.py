@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import time
-import urllib.error
-import urllib.request
+from tara.model_providers import OllamaProvider
 
 
 CONTEXT_WINDOW_CHOICES = (8192, 16384, 32768, 65536, 131072, 262144)
@@ -23,26 +21,7 @@ def ollama_model_context_limit(host: str, model: str, timeout: float = 2.0) -> i
     now = time.monotonic()
     if cached and cached[0] > now:
         return cached[1]
-    request = urllib.request.Request(
-        f"{host}/api/show",
-        data=json.dumps({"model": model}).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-    )
-    limit = None
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-        model_info = payload.get("model_info", {}) if isinstance(payload, dict) else {}
-        if isinstance(model_info, dict):
-            values = [
-                int(value) for name, value in model_info.items()
-                if str(name).split(".")[-1] == "context_length"
-                and isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0
-            ]
-            if values:
-                limit = min(values)
-    except (OSError, urllib.error.URLError, TimeoutError, ValueError, TypeError, json.JSONDecodeError, UnicodeDecodeError):
-        pass
+    limit = OllamaProvider(host).context_limit(model, timeout)
     # Cache successful results for five minutes and unavailable metadata briefly.
     _CONTEXT_CACHE[key] = (now + (300 if limit else 10), limit)
     return limit

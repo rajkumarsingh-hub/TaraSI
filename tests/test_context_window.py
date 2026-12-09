@@ -15,7 +15,7 @@ class ModelContextWindowTests(unittest.TestCase):
         response.__enter__.return_value.read.return_value=json.dumps({
             "model_info":{"qwen3.context_length":262144,"general.parameter_count":9000000000}
         }).encode()
-        with mock.patch("tara.context_window.urllib.request.urlopen",return_value=response) as open_url:
+        with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response) as open_url:
             limit=ollama_model_context_limit("http://localhost:11434/","qwen3.5:9b")
         self.assertEqual(limit,262144)
         request=open_url.call_args.args[0]
@@ -27,7 +27,7 @@ class ModelContextWindowTests(unittest.TestCase):
         response.__enter__.return_value.read.return_value=json.dumps({
             "model_info":{"architecture.context_length":131072,"alternate.context_length":65536}
         }).encode()
-        with mock.patch("tara.context_window.urllib.request.urlopen",return_value=response):
+        with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
             self.assertEqual(ollama_model_context_limit("http://localhost:11434","mixed-model"),65536)
 
     def test_builds_context_choices_capped_by_model_and_includes_exact_nonstandard_limit(self):
@@ -36,7 +36,7 @@ class ModelContextWindowTests(unittest.TestCase):
         self.assertEqual(context_window_options(None),[8192,16384,32768,65536,131072,262144])
 
     def test_unknown_model_or_unavailable_show_does_not_crash_settings(self):
-        with mock.patch("tara.context_window.urllib.request.urlopen",side_effect=OSError("offline")):
+        with mock.patch("tara.model_providers.urllib.request.urlopen",side_effect=OSError("offline")):
             self.assertIsNone(ollama_model_context_limit("http://localhost:11434","offline-model"))
         self.assertIsNone(ollama_model_context_limit("http://localhost:11434",""))
 

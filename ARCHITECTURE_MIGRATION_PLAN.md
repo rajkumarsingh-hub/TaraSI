@@ -317,6 +317,8 @@ Rust `cargo check` and the Step 7 migration unit test pass on macOS ARM64; Pytho
 
 Create a provider contract for chat, vision, model discovery, install/remove status, context limits, and progress. Adapt the current Ollama integration to it first. Preserve model IDs and settings or provide a clear migration for them.
 
+**Status (2026-12-09): Complete for the existing Ollama-backed chat and review workflows.** `tara/model_providers.py` defines the `ModelProvider` contract and `OllamaProvider` adapter. Chat title generation and streaming, user chat/tool calls, image-capability discovery, video frame vision review, structured storyboard generation, installed model discovery, model details and running state, context-limit discovery, runtime startup/warmup, and Ollama pull/remove operations now use that adapter. The existing `ollama:<model>` IDs, selected model, context-window setting, and capability assignment keys are unchanged. The service continues to persist install/remove job status, cancellation, and progress and consumes progress events from the provider. Six new provider tests cover resolution, API payloads, streaming cancellation, discovery/details/context/running state, lifecycle progress/cancellation, and failure reporting. The focused provider, chat, context, video review, and model service suite passed 149 tests; the complete Python suite passed 281 tests. The rebuilt app was installed at `/Applications/Tara.app`, reached Ready with Ollama, and restored saved conversations in the sidebar.
+
 **Complete when:** Tara can use Ollama through the new provider contract with existing chat and review behavior intact.
 
 #### Step 9 — Add llama.cpp as a GGUF provider

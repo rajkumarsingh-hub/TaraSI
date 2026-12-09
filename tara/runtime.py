@@ -2,20 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import shutil
 import subprocess
 import time
-import urllib.error
-import urllib.request
-from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
-
-def _ollama_executable() -> str | None:
-    candidates = [shutil.which("ollama"), "/opt/homebrew/bin/ollama", "/usr/local/bin/ollama",
-                  "/Applications/Ollama.app/Contents/Resources/ollama"]
-    return next((item for item in candidates if item and Path(item).is_file()), None)
+from tara.model_providers import ollama_for
 
 
 class RuntimeManager:
@@ -24,15 +15,13 @@ class RuntimeManager:
     def __init__(self, settings):
         self.settings = settings
         self.process: subprocess.Popen | None = None
-        self.executable = _ollama_executable()
+        self.provider = ollama_for(settings)
+        self.executable = self.provider.executable
 
     def _tags(self) -> set[str] | None:
         try:
-            request = urllib.request.Request(f"{self.settings.ollama_host}/api/tags")
-            with urllib.request.urlopen(request, timeout=1.5) as response:
-                data = json.loads(response.read().decode())
-            return {item.get("name", "") for item in data.get("models", [])}
-        except (OSError, urllib.error.URLError, json.JSONDecodeError):
+            return {str(item.get("name") or item.get("model") or "") for item in self.provider.discover()}
+        except (OSError, TimeoutError, ValueError, RuntimeError):
             return None
 
     def start(self, status: Signal) -> None:
@@ -63,16 +52,11 @@ class RuntimeManager:
             status.emit("Tara is ready. Choose a text model in Settings → AI models to start chatting.")
             return
         status.emit(f"Loading {model} into memory…")
-        warm_request = urllib.request.Request(
-            f"{self.settings.ollama_host}/api/generate",
-            data=json.dumps({
+        warm_request = {
                 "model": model, "prompt": " ", "stream": False, "think": False,
                 "keep_alive": "10m", "options": {"num_predict": 1, "num_ctx": self.settings.context_window},
-            }).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(warm_request, timeout=180):
-            pass
+            }
+        self.provider.generate(warm_request, timeout=180)
         status.emit(f"Ready · Ollama · {model}")
 
     def stop(self) -> None:

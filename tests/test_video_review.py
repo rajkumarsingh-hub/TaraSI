@@ -79,7 +79,7 @@ class PairwiseReviewerTests(unittest.TestCase):
             ]}
             response=mock.MagicMock()
             response.__enter__.return_value.read.return_value=json.dumps({"message":{"content":json.dumps(content)}}).encode()
-            with mock.patch("tara.video_review.urllib.request.urlopen",return_value=response) as open_url:
+            with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response) as open_url:
                 result=_request_pairwise_review("http://localhost:11434/","qwen3.5:4b","fox",[4,5,6],paths)
             self.assertEqual([(item["frame"], item["score"]) for item in result], [(4, 80), (5, 97)])
             self.assertTrue(all(item["burned_subtitles"] is False for item in result))
@@ -103,7 +103,7 @@ class PairwiseReviewerTests(unittest.TestCase):
             responses=[]
             for payload in payloads:
                 response=mock.MagicMock();response.__enter__.return_value.read.return_value=json.dumps(payload).encode();responses.append(response)
-            with mock.patch("tara.video_review.urllib.request.urlopen",side_effect=responses) as open_url:
+            with mock.patch("tara.model_providers.urllib.request.urlopen",side_effect=responses) as open_url:
                 result=_request_pairwise_review("http://localhost","vision","fox",[0,1,2],paths)
             self.assertEqual([item["score"] for item in result],[98,72])
             self.assertEqual(open_url.call_count,2)
@@ -116,7 +116,7 @@ class PairwiseReviewerTests(unittest.TestCase):
             for path in paths:path.write_bytes(b"frame")
             response=mock.MagicMock()
             response.__enter__.return_value.read.return_value=json.dumps({"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":96,"background_score":96,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},{"pair":1,"character_score":94,"background_score":94,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"}]})}}).encode()
-            with mock.patch("tara.video_review.urllib.request.urlopen",return_value=response):
+            with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
                 result=_request_pairwise_review("http://localhost","vision","fox",[4,5,6],paths)
             self.assertEqual([(item["frame"],item["score"]) for item in result],[(4,96),(5,94)])
 
@@ -132,7 +132,7 @@ class PairwiseReviewerTests(unittest.TestCase):
             responses=[]
             for payload in payloads:
                 response=mock.MagicMock();response.__enter__.return_value.read.return_value=json.dumps(payload).encode();responses.append(response)
-            with mock.patch("tara.video_review.urllib.request.urlopen",side_effect=responses) as open_url:
+            with mock.patch("tara.model_providers.urllib.request.urlopen",side_effect=responses) as open_url:
                 result=_request_pairwise_review("http://localhost","vision","scene",[0,1,2],paths)
             self.assertEqual([(item["frame"],item["score"]) for item in result],[(0,97),(1,95)])
             self.assertEqual(open_url.call_count,3)
@@ -143,18 +143,18 @@ class PairwiseReviewerTests(unittest.TestCase):
             responses=[b"not-json",json.dumps({"message":{"content":"not-json"}}).encode(),json.dumps({"message":{"content":"[]"}}).encode()]
             for payload in responses:
                 response=mock.MagicMock();response.__enter__.return_value.read.return_value=payload
-                with mock.patch("tara.video_review.urllib.request.urlopen",return_value=response):
+                with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
                     with self.assertRaises(VideoReviewError):
                         _request_pairwise_review("http://localhost","model","scene",[0],[image])
-            with mock.patch("tara.video_review.urllib.request.urlopen",side_effect=TimeoutError("late")):
+            with mock.patch("tara.model_providers.urllib.request.urlopen",side_effect=TimeoutError("late")):
                 with self.assertRaisesRegex(VideoReviewError,"request failed"):
                     _request_pairwise_review("http://localhost","model","scene",[0],[image])
             response=mock.MagicMock();response.__enter__.return_value.read.return_value=json.dumps([]).encode()
-            with mock.patch("tara.video_review.urllib.request.urlopen",return_value=response):
+            with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
                 with self.assertRaisesRegex(VideoReviewError,"response envelope"):
                     _request_pairwise_review("http://localhost","model","scene",[0],[image])
             response=mock.MagicMock();response.__enter__.return_value.read.return_value=json.dumps({"message":{"content":"{\"transitions\":[]}"}}).encode()
-            with mock.patch("tara.video_review.urllib.request.urlopen",return_value=response):
+            with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
                 with self.assertRaisesRegex(VideoReviewError,"skipped 1 adjacent"):
                     _request_pairwise_review("http://localhost","model","scene",[0,1],[image,image])
 
@@ -163,7 +163,7 @@ class PairwiseReviewerTests(unittest.TestCase):
             image=Path(temporary)/"frame.jpg"; image.write_bytes(b"frame")
             response=mock.MagicMock()
             response.__enter__.return_value.read.return_value=json.dumps({"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":99,"background_score":99,"prompt_match_score":100}]})}}).encode()
-            with mock.patch("tara.video_review.urllib.request.urlopen",return_value=response):
+            with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
                 with self.assertRaisesRegex(VideoReviewError,"skipped 1 adjacent"):
                     _request_pairwise_review("http://localhost","model","scene",[0,1],[image,image])
 
