@@ -112,6 +112,40 @@ def _start_runtime() -> dict:
     return {"status": "starting"}
 
 
+def _restart_runtime_for_selected_model() -> dict:
+    """Recreate the supervisor after installation changes the selected provider."""
+    global _runtime, _runtime_thread
+    previous_runtime = _runtime
+    previous_thread = _runtime_thread
+
+    def restart() -> None:
+        global _runtime, _runtime_thread
+        try:
+            from tara.runtime import RuntimeManager
+
+            if previous_thread is not None and previous_thread.is_alive():
+                previous_thread.join()
+            if previous_runtime is not None:
+                previous_runtime.stop()
+            runtime = RuntimeManager(_get_settings())
+            _runtime = runtime
+
+            def start() -> None:
+                try:
+                    runtime.start(_RuntimeStatus())
+                except Exception as exc:
+                    print(f"Tara runtime startup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+            thread = threading.Thread(target=start, name="tara-runtime-restart", daemon=True)
+            _runtime_thread = thread
+            thread.start()
+        except Exception as exc:
+            print(f"Tara runtime restart failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+
+    threading.Thread(target=restart, name="tara-runtime-handoff", daemon=True).start()
+    return {"status": "starting"}
+
+
 def _shutdown() -> None:
     if _service is not None:
         try:
@@ -357,6 +391,7 @@ def main() -> int:
             elif operation == "model.gguf.register":
                 _get_handler()
                 payload = _service.register_llama_gguf_model(request.get("payload", {}))
+                payload["runtime"] = _restart_runtime_for_selected_model()
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
             elif operation == "model.gguf.remove_plan":
                 _get_handler()

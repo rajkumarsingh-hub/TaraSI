@@ -561,6 +561,18 @@ class VideoServiceTests(unittest.TestCase):
             self.assertTrue(self.service.model_discovery_snapshot()["llama_cpp_installed"])
             self.assertTrue(self.service.health()["llama_cpp_installed"])
 
+    def test_llama_health_reports_provider_and_loaded_model_readiness(self):
+        server = self.root / "llama-server"
+        server.write_text("test runtime", encoding="utf-8")
+        self.settings.data["model"] = "llama.cpp:smolvlm-q8"
+        self.service.model_provider = mock.Mock()
+        self.service.model_provider.running_models.return_value = {"smolvlm-q8"}
+        with mock.patch.dict("os.environ", {"TARA_LLAMA_SERVER": str(server)}):
+            health = self.service.health()
+        self.assertEqual(health["model_provider"], "llama.cpp")
+        self.assertTrue(health["llama_cpp_ready"])
+        self.assertFalse(health["ollama_ready"])
+
     def test_model_discovery_actions_pause_resume_skip_and_set_interval(self):
         with mock.patch.object(self.service,"_start_model_discovery",return_value=False):
             self.assertFalse(self.service.set_model_discovery({"action":"pause"})["enabled"])

@@ -14,6 +14,19 @@ describe('connection status', () => {
     expect((await screen.findByRole('status')).textContent).toContain('Ready · qwen3.5:9b · Ollama')
   })
 
+  it('reports the selected llama.cpp model as loading and then ready', async () => {
+    const fetchHealth = vi.fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true, model: 'llama.cpp:smolvlm-q8', model_provider: 'llama.cpp', llama_cpp_ready: false, llama_cpp_installed: true }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true, model: 'llama.cpp:smolvlm-q8', model_provider: 'llama.cpp', llama_cpp_ready: true, llama_cpp_installed: true }) })
+    vi.stubGlobal('fetch', fetchHealth)
+    vi.useFakeTimers()
+    render(<ConnectionStatus mount={document.createElement('div')} />)
+    await act(async () => { await Promise.resolve() })
+    expect(screen.getByRole('status').textContent).toContain('Tara running · loading smolvlm-q8 · llama.cpp')
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); await Promise.resolve() })
+    expect(screen.getByRole('status').textContent).toContain('Ready · smolvlm-q8 · llama.cpp')
+  })
+
   it('leaves Connecting and reports disconnected when the health bridge never responds', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))

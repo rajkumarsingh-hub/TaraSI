@@ -5,6 +5,9 @@ type HealthResponse = {
   model: string
   ollama_ready: boolean
   ollama_installed: boolean
+  model_provider?: 'ollama' | 'llama.cpp'
+  llama_cpp_ready?: boolean
+  llama_cpp_installed?: boolean
 }
 
 type ConnectionState = {
@@ -28,6 +31,16 @@ const HEALTH_RETRY_MS = 10_000
 
 function stateFromHealth(health: HealthResponse): ConnectionState {
   if (!health.ok) throw new Error('Tara is unavailable.')
+  const provider = health.model_provider || (health.model.startsWith('llama.cpp:') ? 'llama.cpp' : 'ollama')
+  if (provider === 'llama.cpp') {
+    const model = health.model.replace(/^llama\.cpp:/, '')
+    const ready = Boolean(health.llama_cpp_ready)
+    return {
+      label: ready ? `Ready · ${model} · llama.cpp` : `Tara running · loading ${model} · llama.cpp`,
+      offline: !ready,
+      disconnected: false,
+    }
+  }
   return {
     label: health.ollama_ready
       ? `Ready · ${health.model} · Ollama`

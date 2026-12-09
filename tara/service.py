@@ -2587,19 +2587,24 @@ class ChatService:
             memory.close()
 
     def health(self) -> dict:
+        llama_cpp_ready = False
         if self.settings.model.startswith("llama.cpp:"):
             running = self.model_provider.running_models()
-            model_ready = bool(running and self.settings.model.removeprefix("llama.cpp:") in running)
+            llama_cpp_ready = bool(running and self.settings.model.removeprefix("llama.cpp:") in running)
+            model_provider = "llama.cpp"
+            ollama_ready = False
         else:
-            model_ready = self.settings.model in available_ollama_models(self.settings)
+            ollama_ready = self.settings.model in available_ollama_models(self.settings)
+            model_provider = "ollama"
         return {
             "ok": not self.stopping,
             "name": self.settings.name,
             "model": self.settings.model,
-            "ollama_ready": model_ready,
+            "ollama_ready": ollama_ready,
             "ollama_installed": bool(ollama_for(self.settings).executable),
+            "llama_cpp_ready": llama_cpp_ready,
             "llama_cpp_installed": _llama_server_executable(self.settings) is not None,
-            "model_provider": "llama.cpp" if self.settings.model.startswith("llama.cpp:") else "ollama",
+            "model_provider": model_provider,
         }
 
     def start_turn(self, text: str, conversation_id: str = "default", speak_reply: bool = False, attachments=None, edit_episode_id: int | None = None) -> str:

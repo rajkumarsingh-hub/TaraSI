@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import runpy
 import threading
+import time
+import types
 import unittest
 from contextlib import redirect_stderr
 from unittest.mock import patch
@@ -65,6 +67,33 @@ class WorkerDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("sensitive query text", stderr.getvalue())
         self.assertNotIn("private=query", stderr.getvalue())
         self.assertEqual(frames[-1]["code"], "invalid_request")
+
+    def test_registering_a_model_restarts_runtime_for_the_new_selection(self):
+        worker = self.load_worker()
+        namespace = worker["_restart_runtime_for_selected_model"].__globals__
+        events = []
+
+        class PreviousRuntime:
+            def stop(self): events.append("old-stop")
+
+        class ReplacementRuntime:
+            def __init__(self, _settings): events.append("new-runtime")
+            def start(self, _status): events.append("new-start")
+            def stop(self): events.append("new-stop")
+
+        runtime_module = types.ModuleType("tara.runtime")
+        runtime_module.RuntimeManager = ReplacementRuntime
+        with patch.dict("sys.modules", {"tara.runtime": runtime_module}), \
+             patch.dict(namespace, {"_runtime": PreviousRuntime(), "_runtime_thread": None, "_get_settings": lambda: object()}):
+            result = worker["_restart_runtime_for_selected_model"]()
+            self.assertEqual(result["status"], "starting")
+            thread = namespace["_runtime_thread"]
+            deadline = time.monotonic() + 2
+            while thread.ident is None and time.monotonic() < deadline:
+                time.sleep(0.001)
+            thread.join(timeout=2)
+
+        self.assertEqual(events, ["old-stop", "new-runtime", "new-start"])
 
 
 if __name__ == "__main__":
