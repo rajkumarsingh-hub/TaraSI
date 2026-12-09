@@ -63,11 +63,17 @@
     if (oldObjectUrl) URL.revokeObjectURL(oldObjectUrl)
     delete element.dataset.taraDesktopObjectUrl
     element.dataset.taraDesktopSource = source
-    request({ method: 'GET', path: source, headers: {}, body: '' }).then((response) => {
+    request({ requestId: crypto.randomUUID(), method: 'GET', path: source, headers: {}, body: '' }).then(async (response) => {
       if (element.getAttribute('src') !== source || response.status < 200 || response.status >= 300) return
-      const media = response.body instanceof Blob
-        ? response.body
-        : new Blob([response.body], { type: response.headers['content-type'] || 'application/octet-stream' })
+      const body = response.body
+      // The response Blob is constructed in the parent Tauri window, so
+      // `instanceof Blob` is false in this iframe even though it is binary.
+      // Copy its bytes into this realm's Blob to avoid rendering the text
+      // "[object Blob]" as if it were an image or video.
+      const bytes = body && typeof body === 'object' && typeof body.arrayBuffer === 'function'
+        ? await body.arrayBuffer()
+        : body
+      const media = new Blob([bytes], { type: response.headers['content-type'] || 'application/octet-stream' })
       const objectUrl = URL.createObjectURL(media)
       element.dataset.taraDesktopObjectUrl = objectUrl
       element.setAttribute('src', objectUrl)

@@ -40,4 +40,4 @@ npm --prefix frontend run test:react
 npm --prefix frontend run coverage:react
 ```
 
-The latest React run passed 41 tests and measured 25.68% whole-frontend line coverage. Coverage gates protect the critical connection, conversation sidebar, Video Studio navigation, media, characters, bin, and project controls from regression. The whole-project reports include unrelated existing chat, voice, desktop, and general-purpose code; most migrated React screens remain untested.
+The latest React run passed 42 tests and measured 25.78% whole-frontend line coverage. Coverage gates protect the critical connection, conversation sidebar, Video Studio navigation, media, characters, bin, and project controls from regression. The media bridge regression test exercises image and video preview bytes across the native-window/embedded-web-view boundary. The whole-project reports include unrelated existing chat, voice, desktop, and general-purpose code; most migrated React screens remain untested.
