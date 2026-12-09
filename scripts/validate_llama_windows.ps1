@@ -77,10 +77,7 @@ try {
   if ([string]::IsNullOrWhiteSpace($chatText)) { throw "Text inference returned an empty answer." }
 
   $imagePath = Join-Path $repo "assets\tara-stars.iconset\icon_256x256.png"
-  if (-not (Test-Path $imagePath)) {
-    $imagePath = Join-Path $work "tara-stars-test.png"
-    Invoke-WebRequest -Uri "https://raw.githubusercontent.com/rajkumarsingh-hub/TaraSI/a8b98f7/assets/tara-stars.iconset/icon_256x256.png" -OutFile $imagePath
-  }
+if (-not (Test-Path $imagePath)) { throw "Expected Tara test image missing: $imagePath" }
   $imageData = [Convert]::ToBase64String([IO.File]::ReadAllBytes($imagePath))
   $visionBody = @{
     model = "smolvlm-256m-q8"
