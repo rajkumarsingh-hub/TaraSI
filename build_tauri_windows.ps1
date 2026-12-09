@@ -4,6 +4,12 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
+$RepoDriveLetter = [System.IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)
+$RepoDrive = Get-PSDrive -Name $RepoDriveLetter -ErrorAction SilentlyContinue
+if ($RepoDrive -and $RepoDrive.DisplayRoot -like "*DavWWWRoot*") {
+  throw "Build from a local NTFS copy; npm cannot reliably create native package files on the UTM WebDAV share."
+}
+
 $HostLine = (& rustc -vV | Select-String "^host: ").ToString()
 $Target = $HostLine.Substring(6).Trim()
 if ($Target -notin @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")) {
