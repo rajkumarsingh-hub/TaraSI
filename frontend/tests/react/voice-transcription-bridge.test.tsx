@@ -74,4 +74,32 @@ describe('voice transcription bridge capture lifecycle', () => {
     act(() => document.dispatchEvent(new CustomEvent('tara:voice-recording-stop-all')))
     document.removeEventListener('tara:voice-recording-complete', completed)
   })
+
+  it('forwards transcription requests to the local API and resolves the transcript', async () => {
+    const { mount } = setup()
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ transcript: 'hello Tara', user_id: 'profile-1' }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const resolve = vi.fn()
+    const reject = vi.fn()
+    act(() => document.dispatchEvent(new CustomEvent('tara:voice-transcription-request', { detail: { blob: new Blob(['audio'], { type: 'audio/webm' }), resolve, reject } })))
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(fetchMock).toHaveBeenCalledWith('/api/transcribe', expect.objectContaining({ method: 'POST', headers: { 'Content-Type': 'audio/webm' } }))
+    expect(resolve).toHaveBeenCalledWith({ transcript: 'hello Tara', user_id: 'profile-1' })
+    expect(reject).not.toHaveBeenCalled()
+    expect(mount.dataset.reactVoiceTranscription).toBe('true')
+  })
+
+  it('submits voice turns with conversation routing and hands-free metadata', async () => {
+    setup()
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ job_id: 'job-1' }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const resolve = vi.fn()
+    act(() => document.dispatchEvent(new CustomEvent('tara:voice-turn-request', { detail: { kind: 'voice', blob: new Blob(['audio']), conversationId: 'chat/one', handsFree: true, resolve } })))
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(fetchMock).toHaveBeenCalledWith('/api/voice?conversation_id=chat%2Fone', expect.objectContaining({
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/webm', 'X-Tara-Hands-Free': 'true' },
+    }))
+    expect(resolve).toHaveBeenCalledWith({ job_id: 'job-1', _responseOk: true, _responseError: '' })
+  })
 })
