@@ -2,6 +2,11 @@ import { dispatchBridgeEvent } from './bridgeEvent'
 
 let sequence = 2_000_000_000
 
+/** In the desktop app, Rust displays the one authoritative approval prompt for protected requests. */
+export function hasNativeRequestBroker(document: Document): boolean {
+  return Boolean((document.defaultView as (Window & { __TAURI_INTERNALS__?: unknown }) | null)?.__TAURI_INTERNALS__)
+}
+
 export function requestConfirmation(document: Document, message: string, detail = ''): Promise<boolean> {
   const mount = document.getElementById('confirmDialogMount')
   if (!mount) return Promise.resolve(false)

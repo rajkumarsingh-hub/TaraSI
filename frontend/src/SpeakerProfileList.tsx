@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
-import { requestConfirmation } from './confirmRequest'
+import { hasNativeRequestBroker, requestConfirmation } from './confirmRequest'
 import { requestAdminPassword, requestTextInput } from './adminRequests'
 
 type Person = {
@@ -89,7 +89,8 @@ export default function SpeakerProfileList({ mount, initialState }: Props) {
         notify(`${languageName} enrollment export started. Choose where to save it.`)
       } else {
         const languageName = state.languageNames[language || ''] || language || ''
-        if (!await requestConfirmation(mount.ownerDocument, `Delete only the ${languageName} enrollment for ${profile.name}? The profile and its other language enrollments will remain.`)) return
+        if (!hasNativeRequestBroker(mount.ownerDocument)
+          && !await requestConfirmation(mount.ownerDocument, `Delete only the ${languageName} enrollment for ${profile.name}? The profile and its other language enrollments will remain.`)) return
         const password = await requestAdminPassword(mount.ownerDocument, `Delete ${languageName} enrollment`)
         if (password === null) return
         const response = await fetch('/api/voice/enrollments/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ profile_id: profile.id, language, password }) })

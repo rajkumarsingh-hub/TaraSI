@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
-import { requestConfirmation } from './confirmRequest'
+import { hasNativeRequestBroker, requestConfirmation } from './confirmRequest'
 
 type Model = { name: string; status: string; disabled: boolean; title: string }
 type Props = { mount: HTMLElement; initialModels: Model[] }
@@ -24,7 +24,8 @@ export default function InstalledModelList({ mount, initialModels }: Props) {
   }, [mount])
 
   const remove = async (name: string) => {
-    if (!await requestConfirmation(mount.ownerDocument, `Remove ${name} and delete its local model files from Ollama? This cannot be undone.`)) return
+    if (!hasNativeRequestBroker(mount.ownerDocument)
+      && !await requestConfirmation(mount.ownerDocument, `Remove ${name} and delete its local model files from Ollama? This cannot be undone.`)) return
     setPending(name)
     try {
       const response = await fetch('/api/models/uninstall', {
