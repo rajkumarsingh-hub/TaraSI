@@ -7,7 +7,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -451,6 +451,14 @@ struct Inner {
     uploads: Mutex<HashMap<String, UploadEntry>>,
     responses: Mutex<std::collections::HashSet<String>>,
     authorizations: Mutex<HashMap<String, PendingAuthorization>>,
+    gguf_jobs: Mutex<HashMap<String, GgufJob>>,
+    gguf_children: Mutex<HashMap<String, Arc<Mutex<Child>>>>,
+}
+
+#[derive(Clone)]
+struct GgufJob {
+    state: Value,
+    plan: Value,
 }
 
 struct PendingAuthorization {
@@ -2321,16 +2329,61 @@ async fn legacy_api_request(
             && data.get("provider").and_then(Value::as_str) == Some("llama.cpp")
         {
             let plan = worker_request(&worker.0, "model.gguf.plan", data, 30).await?;
-            let result = download_and_register_gguf(&worker, plan).await?;
+            let job_id = Uuid::new_v4().simple().to_string();
+            let job = json!({"job_id":job_id,"model_id":plan.get("id"),"model_name":plan.get("name"),
+                "kind":"llama_cpp_pull","status":"queued","phase":"preflight","progress":"Preparing GGUF download…",
+                "progress_percent":2,"resumable":false});
+            worker
+                .0
+                .gguf_jobs
+                .lock()
+                .map_err(|_| "unavailable")?
+                .insert(
+                    job_id.clone(),
+                    GgufJob {
+                        state: job.clone(),
+                        plan: plan.clone(),
+                    },
+                );
+            start_gguf_download(worker.0.clone(), job_id, plan);
             return Ok(LegacyResponse {
-                status: 200,
+                status: 202,
                 headers: HashMap::from([(
                     "content-type".to_owned(),
                     "application/json".to_owned(),
                 )]),
-                body: result.to_string(),
+                body: job.to_string(),
                 body_handle: None,
             });
+        }
+    }
+    if let Some(job_id) = model_install_job_route(&path) {
+        let job = worker
+            .0
+            .gguf_jobs
+            .lock()
+            .map_err(|_| "unavailable")?
+            .get(job_id)
+            .map(|entry| entry.state.clone())
+            .ok_or("not_found")?;
+        return Ok(json_legacy_response(200, job));
+    }
+    if method == "POST" && (path.ends_with("/cancel") || path.ends_with("/resume")) {
+        if let Some(job_id) = model_install_job_route(&path) {
+            if path.ends_with("/cancel") {
+                cancel_gguf_download(&worker.0, job_id)?;
+            } else {
+                resume_gguf_download(&worker.0, job_id)?;
+            }
+            let job = worker
+                .0
+                .gguf_jobs
+                .lock()
+                .map_err(|_| "unavailable")?
+                .get(job_id)
+                .map(|entry| entry.state.clone())
+                .ok_or("not_found")?;
+            return Ok(json_legacy_response(200, job));
         }
     }
     if method == "POST" && path.split('?').next() == Some("/api/models/uninstall") {
@@ -2455,7 +2508,116 @@ async fn legacy_api_request(
     Ok(response)
 }
 
-async fn download_and_register_gguf(worker: &WorkerManager, plan: Value) -> Result<Value, String> {
+fn model_install_job_route(path: &str) -> Option<&str> {
+    let route = path.split('?').next()?;
+    let rest = route.strip_prefix("/api/models/install/")?;
+    let job_id = rest
+        .strip_suffix("/cancel")
+        .or_else(|| rest.strip_suffix("/resume"))
+        .unwrap_or(rest);
+    (job_id.len() == 32 && job_id.chars().all(|c| c.is_ascii_hexdigit())).then_some(job_id)
+}
+
+fn json_legacy_response(status: u16, value: Value) -> LegacyResponse {
+    LegacyResponse {
+        status,
+        headers: HashMap::from([("content-type".to_owned(), "application/json".to_owned())]),
+        body: value.to_string(),
+        body_handle: None,
+    }
+}
+
+fn update_gguf_job(inner: &Arc<Inner>, job_id: &str, fields: Value) {
+    if let Ok(mut jobs) = inner.gguf_jobs.lock() {
+        if let Some(job) = jobs.get_mut(job_id) {
+            if let (Some(current), Some(next)) = (job.state.as_object_mut(), fields.as_object()) {
+                current.extend(next.clone());
+            }
+        }
+    }
+}
+
+fn start_gguf_download(inner: Arc<Inner>, job_id: String, plan: Value) {
+    let worker_inner = inner.clone();
+    let failed_job_id = job_id.clone();
+    let spawn = std::thread::Builder::new().name("tara-gguf-download".into()).spawn(move || {
+        let should_run = worker_inner.gguf_jobs.lock().ok().and_then(|jobs| jobs.get(&job_id).map(|job| job.state["status"] == "queued")).unwrap_or(false);
+        if !should_run { return; }
+        update_gguf_job(&worker_inner, &job_id, json!({"status":"running","phase":"download","progress":"Downloading model files from Hugging Face…","progress_percent":5,"resumable":true}));
+        let result = download_gguf_files(&worker_inner, &job_id, &plan);
+        match result {
+            Ok(registration) => {
+                update_gguf_job(&worker_inner, &job_id, json!({"phase":"register","progress":"Registering checksum-verified model…","progress_percent":90}));
+                let worker = WorkerManager(worker_inner.clone());
+                match tauri::async_runtime::block_on(worker_request(&worker.0, "model.gguf.register", registration, 60)) {
+                    Ok(_) => update_gguf_job(&worker_inner, &job_id, json!({"status":"complete","phase":"ready","progress":"GGUF model is verified, registered, and ready for chat.","progress_percent":100,"resumable":false})),
+                    Err(_) => update_gguf_job(&worker_inner, &job_id, json!({"status":"failed","phase":"register","progress":"Files passed checksum verification, but model registration failed.","resumable":true})),
+                }
+            }
+            Err(code) => {
+                let cancelled = worker_inner.gguf_jobs.lock().ok().and_then(|jobs| jobs.get(&job_id).map(|job| job.state["status"] == "cancelling")).unwrap_or(false);
+                update_gguf_job(&worker_inner, &job_id, if cancelled { json!({"status":"cancelled","phase":"cancelled","progress":"Download cancelled. Partial files are retained and can be resumed.","resumable":true}) } else { json!({"status":"failed","phase":"download","progress":format!("GGUF download failed ({code}); verified partial files are retained.").chars().take(400).collect::<String>(),"resumable":true}) });
+            }
+        }
+        if let Ok(mut children) = worker_inner.gguf_children.lock() { children.remove(&job_id); }
+    });
+    if spawn.is_err() {
+        update_gguf_job(
+            &inner,
+            &failed_job_id,
+            json!({"status":"failed","phase":"download","progress":"Could not start the GGUF download worker; retry is available.","resumable":true}),
+        );
+    }
+}
+
+fn cancel_gguf_download(inner: &Arc<Inner>, job_id: &str) -> Result<(), String> {
+    {
+        let mut jobs = inner.gguf_jobs.lock().map_err(|_| "unavailable")?;
+        let job = jobs.get_mut(job_id).ok_or("not_found")?;
+        if job.state["status"] == "queued" {
+            job.state["status"] = json!("cancelled");
+            job.state["phase"] = json!("cancelled");
+            job.state["progress"] = json!("Download cancelled before it started. Partial files are retained and can be resumed.");
+            job.state["resumable"] = json!(true);
+            return Ok(());
+        }
+        if job.state["status"] != "running" || job.state["phase"] != "download" {
+            return Err("invalid_state".into());
+        }
+        job.state["status"] = json!("cancelling");
+        job.state["progress"] = json!("Cancellation requested; partial files will be retained.");
+    }
+    if let Some(child) = inner
+        .gguf_children
+        .lock()
+        .map_err(|_| "unavailable")?
+        .get(job_id)
+    {
+        let _ = child.lock().map_err(|_| "unavailable")?.kill();
+    }
+    Ok(())
+}
+
+fn resume_gguf_download(inner: &Arc<Inner>, job_id: &str) -> Result<(), String> {
+    let plan = {
+        let mut jobs = inner.gguf_jobs.lock().map_err(|_| "unavailable")?;
+        let job = jobs.get_mut(job_id).ok_or("not_found")?;
+        if !matches!(
+            job.state["status"].as_str(),
+            Some("cancelled" | "failed" | "interrupted")
+        ) {
+            return Err("invalid_state".into());
+        }
+        job.state["status"] = json!("queued");
+        job.state["phase"] = json!("preflight");
+        job.state["progress"] = json!("Resuming from retained partial files…");
+        job.plan.clone()
+    };
+    start_gguf_download(inner.clone(), job_id.to_owned(), plan);
+    Ok(())
+}
+
+fn download_gguf_files(inner: &Arc<Inner>, job_id: &str, plan: &Value) -> Result<Value, String> {
     let output = plan
         .get("output_dir")
         .and_then(Value::as_str)
@@ -2471,6 +2633,19 @@ async fn download_and_register_gguf(worker: &WorkerManager, plan: Value) -> Resu
     }
     let mut registered_files = Vec::new();
     let mut primary: Option<(PathBuf, String)> = None;
+    let total_bytes = files
+        .iter()
+        .filter_map(|item| item.get("size_bytes").and_then(Value::as_u64))
+        .sum::<u64>()
+        + plan
+            .get("vision_projector")
+            .and_then(|item| item.get("size_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+    let mut completed_bytes = 0u64;
+    let file_count =
+        files.len() + usize::from(plan.get("vision_projector").is_some_and(Value::is_object));
+    let mut completed_files = 0usize;
     for spec in files {
         let filename = spec
             .get("filename")
@@ -2499,35 +2674,28 @@ async fn download_and_register_gguf(worker: &WorkerManager, plan: Value) -> Resu
             filename
         );
         let temp = target.with_extension("gguf.partial");
-        let status = std::process::Command::new("curl")
-            .args([
-                "--fail",
-                "--location",
-                "--silent",
-                "--show-error",
-                "--connect-timeout",
-                "15",
-                "--retry",
-                "3",
-                "--retry-delay",
-                "2",
-                "--output",
-            ])
-            .arg(&temp)
-            .arg(&url)
-            .status()
-            .map_err(|_| "download_unavailable")?;
-        if !status.success() {
-            return Err("download_failed".into());
+        let already_verified = target.is_file()
+            && sha256_file(&target).is_ok_and(|digest| digest.eq_ignore_ascii_case(expected));
+        if !already_verified {
+            run_gguf_curl(inner, job_id, &temp, &url)?;
+            let digest = sha256_file(&temp)?;
+            if !digest.eq_ignore_ascii_case(expected) {
+                let _ = fs::remove_file(&temp);
+                return Err("checksum_mismatch".into());
+            }
+            fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
         }
-        let digest = sha256_file(&temp)?;
-        if !digest.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&temp);
-            return Err("checksum_mismatch".into());
-        }
-        fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
+        let digest = sha256_file(&target)?;
         let size_bytes = fs::metadata(&target).map_err(|_| "download_failed")?.len();
         registered_files.push(json!({"path":target,"sha256":digest,"size_bytes":size_bytes}));
+        completed_bytes = completed_bytes.saturating_add(size_bytes);
+        completed_files += 1;
+        update_gguf_job(
+            inner,
+            job_id,
+            json!({"progress":format!("Downloaded and verified file {completed_files} of {file_count}…"),
+            "progress_percent":if total_bytes>0 { 5 + ((completed_bytes*80/total_bytes).min(80)) as u8 } else { 5 + (completed_files*80/file_count.max(1)) as u8 }}),
+        );
         if primary.is_none() {
             primary = Some((target, digest));
         }
@@ -2561,42 +2729,103 @@ async fn download_and_register_gguf(worker: &WorkerManager, plan: Value) -> Resu
             filename
         );
         let temp = target.with_extension("gguf.partial");
-        let status = std::process::Command::new("curl")
-            .args([
-                "--fail",
-                "--location",
-                "--silent",
-                "--show-error",
-                "--connect-timeout",
-                "15",
-                "--retry",
-                "3",
-                "--retry-delay",
-                "2",
-                "--output",
-            ])
-            .arg(&temp)
-            .arg(&url)
-            .status()
-            .map_err(|_| "download_unavailable")?;
-        if !status.success() {
-            return Err("download_failed".into());
+        let already_verified = target.is_file()
+            && sha256_file(&target).is_ok_and(|digest| digest.eq_ignore_ascii_case(expected));
+        if !already_verified {
+            run_gguf_curl(inner, job_id, &temp, &url)?;
+            let digest = sha256_file(&temp)?;
+            if !digest.eq_ignore_ascii_case(expected) {
+                let _ = fs::remove_file(&temp);
+                return Err("checksum_mismatch".into());
+            }
+            fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
         }
-        let digest = sha256_file(&temp)?;
-        if !digest.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&temp);
-            return Err("checksum_mismatch".into());
-        }
-        fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
+        let digest = sha256_file(&target)?;
         projector_record = json!({"path":target,"sha256":digest});
+        completed_files += 1;
+        completed_bytes = completed_bytes
+            .saturating_add(fs::metadata(&target).map_err(|_| "download_failed")?.len());
+        update_gguf_job(
+            inner,
+            job_id,
+            json!({"progress":format!("Downloaded and verified file {completed_files} of {file_count}…"),
+            "progress_percent":if total_bytes>0 { 5 + ((completed_bytes*80/total_bytes).min(80)) as u8 } else { 5 + (completed_files*80/file_count.max(1)) as u8 }}),
+        );
     }
     let registration = json!({"id":plan.get("id"),"name":plan.get("name"),"model_dir":output_dir,
         "path":model_path,"sha256":model_sha,"files":registered_files,
         "vision_projector":if projector_record.is_null(){Value::Null}else{projector_record}});
-    let registered = worker_request(&worker.0, "model.gguf.register", registration, 30).await?;
-    Ok(
-        json!({"status":"complete","model_name":plan.get("name"),"model_id":plan.get("id"),"registered":registered}),
-    )
+    Ok(registration)
+}
+
+fn run_gguf_curl(
+    inner: &Arc<Inner>,
+    job_id: &str,
+    output: &std::path::Path,
+    url: &str,
+) -> Result<(), String> {
+    let child = Command::new("curl")
+        .args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--connect-timeout",
+            "15",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--continue-at",
+            "-",
+            "--output",
+        ])
+        .arg(output)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "download_unavailable")?;
+    let child = Arc::new(Mutex::new(child));
+    inner
+        .gguf_children
+        .lock()
+        .map_err(|_| "unavailable")?
+        .insert(job_id.to_owned(), child.clone());
+    loop {
+        let status = child
+            .lock()
+            .map_err(|_| "unavailable")?
+            .try_wait()
+            .map_err(|_| "download_failed")?;
+        if let Some(status) = status {
+            if !status.success() {
+                return Err(
+                    if status.code() == Some(143) || status.code() == Some(137) {
+                        "cancelled"
+                    } else {
+                        "download_failed"
+                    }
+                    .into(),
+                );
+            }
+            return Ok(());
+        }
+        let cancelling = inner
+            .gguf_jobs
+            .lock()
+            .ok()
+            .and_then(|jobs| {
+                jobs.get(job_id)
+                    .map(|job| job.state["status"] == "cancelling")
+            })
+            .unwrap_or(false);
+        if cancelling {
+            let _ = child.lock().map_err(|_| "unavailable")?.kill();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 fn sha256_file(path: &std::path::Path) -> Result<String, String> {
@@ -2893,6 +3122,8 @@ pub fn run() {
         uploads: Mutex::new(HashMap::new()),
         responses: Mutex::new(std::collections::HashSet::new()),
         authorizations: Mutex::new(HashMap::new()),
+        gguf_jobs: Mutex::new(HashMap::new()),
+        gguf_children: Mutex::new(HashMap::new()),
     }));
     let shutdown_worker = worker.clone();
     let startup_worker = worker.clone();
@@ -2955,7 +3186,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod api_permission_tests {
-    use super::{api_permission_intent, model_candidate};
+    use super::{api_permission_intent, model_candidate, model_install_job_route};
     use serde_json::json;
 
     #[test]
@@ -3005,6 +3236,31 @@ mod api_permission_tests {
         ] {
             assert!(api_permission_intent("POST", "/api/models/install", body).is_err());
         }
+    }
+
+    #[test]
+    fn gguf_job_routes_accept_status_cancel_and_resume_only_for_uuid_hex_ids() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            model_install_job_route(&format!("/api/models/install/{id}")),
+            Some(id)
+        );
+        assert_eq!(
+            model_install_job_route(&format!("/api/models/install/{id}/cancel")),
+            Some(id)
+        );
+        assert_eq!(
+            model_install_job_route(&format!("/api/models/install/{id}/resume?source=ui")),
+            Some(id)
+        );
+        assert_eq!(
+            model_install_job_route("/api/models/install/not-a-job"),
+            None
+        );
+        assert_eq!(
+            model_install_job_route("/api/models/install/0123456789abcdef0123456789abcdeg"),
+            None
+        );
     }
 
     #[test]

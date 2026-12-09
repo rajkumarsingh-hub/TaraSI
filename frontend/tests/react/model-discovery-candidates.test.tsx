@@ -16,7 +16,8 @@ function setup(overrides: Partial<ComponentProps<typeof ModelDiscoveryCandidates
   const mount = document.createElement('div'); mount.id = 'modelDiscoveryCandidates'
   const confirmation = document.createElement('div'); confirmation.id = 'confirmDialogMount'
   const toast = document.createElement('div'); toast.id = 'toast'
-  document.body.append(mount, confirmation, toast)
+  const progress = document.createElement('div'); progress.id = 'modelSetupProgress'
+  document.body.append(mount, confirmation, toast, progress)
   const initialState = {
     candidates: [candidate], installed_models: [], llama_cpp_models: [], llama_cpp_installed: true,
     specifications: { memory_gb: 16, free_disk_gb: 30 }, ollama_installed: true,
@@ -24,7 +25,7 @@ function setup(overrides: Partial<ComponentProps<typeof ModelDiscoveryCandidates
     ...overrides,
   }
   render(<ModelDiscoveryCandidates mount={mount} initialState={initialState} />, { container: mount })
-  return { mount, confirmation, toast }
+  return { mount, confirmation, toast, progress }
 }
 
 describe('React model discovery candidates', () => {
@@ -45,8 +46,8 @@ describe('React model discovery candidates', () => {
   })
 
   it('directly installs a reviewed GGUF with optional vision and requests a settings refresh', async () => {
-    const { mount, confirmation, toast } = setup()
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ status: 'complete', model_id: 'owner--tiny-model-q4_k_m', model_name: 'owner/tiny-model · Q4_K_M' }) })
+    const { mount, confirmation, toast, progress } = setup()
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ job_id: '0123456789abcdef0123456789abcdef', status: 'queued', phase: 'preflight', progress: 'Preparing', progress_percent: 2, resumable: false, model_id: 'owner--tiny-model-q4_k_m', model_name: 'owner/tiny-model · Q4_K_M' }) })
     vi.stubGlobal('fetch', fetchMock)
     let settingsRefreshed = false
     document.addEventListener('tara:settings-refresh-request', () => { settingsRefreshed = true }, { once: true })
@@ -61,8 +62,9 @@ describe('React model discovery candidates', () => {
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Download & use/ })); await Promise.resolve(); await Promise.resolve() })
     expect(prompt).toHaveBeenCalledOnce()
     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ provider: 'llama.cpp', vision: true, accepted_terms: true })
-    expect(toastMessage).toContain('checksum-verified')
-    expect(settingsRefreshed).toBe(true)
+    expect(toastMessage).toContain('download started in Tara')
+    expect(JSON.parse(progress.dataset.setupProgressState || '{}').active).toMatchObject({ job_id: '0123456789abcdef0123456789abcdef', kind: 'llama_cpp_pull', status: 'queued' })
+    expect(settingsRefreshed).toBe(false)
   })
 
   it('disables install when hardware or providers are unavailable', () => {

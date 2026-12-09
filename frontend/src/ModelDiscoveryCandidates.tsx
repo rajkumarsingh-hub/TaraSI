@@ -59,9 +59,14 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Could not start the model download.')
       if (provider === 'llama.cpp') {
-        setState((current) => ({ ...current, llama_cpp_models: [...(current.llama_cpp_models || []), { id: result.model_id, name: result.model_name }], operation_active: false }))
-        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${result.model_name} downloaded, checksum-verified, and registered.` })
-        dispatchBridgeEvent(mount.ownerDocument, 'tara:settings-refresh-request', {})
+        const progress = mount.ownerDocument.getElementById('modelSetupProgress')
+        const active = { job_id: result.job_id, model_name: result.model_name, kind: 'llama_cpp_pull', status: result.status || 'queued', phase: result.phase || 'preflight', progress: result.progress || 'Preparing download…', progress_percent: Number(result.progress_percent || 0), resumable: Boolean(result.resumable) }
+        if (progress) {
+          progress.dataset.setupProgressState = JSON.stringify({ active })
+          dispatchBridgeEvent(progress, 'tara:model-setup-progress-state', { active })
+        }
+        setState((current) => ({ ...current, operation_active: true }))
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${result.model_name} download started in Tara. You can cancel or resume it.` })
         return
       }
       const progress = mount.ownerDocument.getElementById('modelSetupProgress')
