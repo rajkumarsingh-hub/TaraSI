@@ -201,6 +201,24 @@ class CapabilityModelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"not recognized"):
             save_capability_models(settings,{"assignments":{"unknown":None}},[])
 
+    def test_registered_llama_model_is_discoverable_and_can_be_selected(self):
+        settings = self.settings({"llama_cpp_models": [{
+            "id": "gemma-vision-q4", "name": "Gemma Vision Q4", "context_length": 8192,
+            "capabilities": ["text_generation", "vision"],
+        }]})
+        catalog = capability_model_catalog(settings, [])
+        text = next(item for item in catalog["capabilities"] if item["id"] == "text_generation")
+        review = next(item for item in catalog["capabilities"] if item["id"] == "video_quality_review")
+        self.assertIn("llama.cpp:gemma-vision-q4", [item["id"] for item in text["compatible_models"]])
+        self.assertIn("llama.cpp:gemma-vision-q4", [item["id"] for item in review["compatible_models"]])
+
+        saved = save_capability_models(settings, {"assignments": {
+            "text_generation": "llama.cpp:gemma-vision-q4",
+            "video_quality_review": "llama.cpp:gemma-vision-q4",
+        }}, [])
+        self.assertEqual(saved["text_generation"], "llama.cpp:gemma-vision-q4")
+        self.assertEqual(settings.model, "llama.cpp:gemma-vision-q4")
+
     def test_restore_with_no_ollama_model_does_not_set_an_empty_text_model(self):
         settings=self.settings()
         assignments=save_capability_models(settings,{"restore_defaults":True},[])

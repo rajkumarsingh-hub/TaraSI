@@ -786,6 +786,38 @@ fn api_permission_intent(
     } else {
         serde_json::from_str(body).map_err(|_| "invalid_request")?
     };
+    if route == "/api/models/install"
+        && data.get("model_id").and_then(Value::as_str) == Some("hf_gguf")
+    {
+        let repo = data
+            .get("repo")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let quant = data
+            .get("quant")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let parts = repo.split('/').collect::<Vec<_>>();
+        let valid_repo = parts.len() == 2
+            && parts.iter().all(|part| {
+                !part.is_empty()
+                    && part.len() <= 96
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    && !part.starts_with('.')
+                    && !part.ends_with('.')
+            });
+        let valid_quant = regex::Regex::new(r"^(?:Q[2-8](?:_K_[SML]|_[0-9])|IQ[1-4]_[A-Z]{1,2})$")
+            .expect("static quantization expression")
+            .is_match(quant);
+        if !valid_repo
+            || !valid_quant
+            || data.get("accepted_terms").and_then(Value::as_bool) != Some(true)
+        {
+            return Err("invalid_request".into());
+        }
+    }
     let target = if method == "GET" && route.starts_with("/api/charts/download/") {
         let token = route.trim_start_matches("/api/charts/download/");
         if token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -835,7 +867,11 @@ fn api_permission_intent(
         if quant.is_empty() {
             model.to_owned()
         } else {
-            format!("{model} ({quant})")
+            if data.get("model_id").and_then(Value::as_str) == Some("hf_gguf") {
+                format!("Hugging Face GGUF {model} ({quant})")
+            } else {
+                format!("{model} ({quant})")
+            }
         }
     } else if route == "/api/settings/mcp" {
         data.get("url")
@@ -1044,7 +1080,11 @@ fn api_permission_intent(
     if target.chars().any(char::is_control) {
         return Err("invalid_request".into());
     }
-    let action = if route == "/api/models/install" {
+    let action = if route == "/api/models/install"
+        && data.get("model_id").and_then(Value::as_str) == Some("hf_gguf")
+    {
+        "download this reviewed GGUF model and select it for Tara"
+    } else if route == "/api/models/install" {
         "install the selected model"
     } else if route == "/api/models/uninstall" {
         "remove the selected model"
@@ -2405,5 +2445,27 @@ mod api_permission_tests {
             r#"{"title":"bad\ntitle"}"#,
         )
         .is_err());
+    }
+
+    #[test]
+    fn gguf_install_permission_requires_valid_repo_quant_and_explicit_terms() {
+        let (target, question) = api_permission_intent(
+            "POST",
+            "/api/models/install",
+            r#"{"model_id":"hf_gguf","repo":"owner/model-q4","quant":"Q4_K_M","accepted_terms":true}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(target, "Hugging Face GGUF owner/model-q4 (Q4_K_M)");
+        assert!(question.contains("Hugging Face GGUF"));
+        assert!(question.contains("download this reviewed GGUF model"));
+
+        for body in [
+            r#"{"model_id":"hf_gguf","repo":"../model","quant":"Q4_K_M","accepted_terms":true}"#,
+            r#"{"model_id":"hf_gguf","repo":"owner/model","quant":"Q9_K_M","accepted_terms":true}"#,
+            r#"{"model_id":"hf_gguf","repo":"owner/model","quant":"Q4_K_M","accepted_terms":false}"#,
+        ] {
+            assert!(api_permission_intent("POST", "/api/models/install", body).is_err());
+        }
     }
 }

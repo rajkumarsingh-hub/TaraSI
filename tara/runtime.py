@@ -55,6 +55,12 @@ class LlamaCppRuntime:
         return path
 
     def start(self, status) -> None:
+        port = int(self.settings.data.get("llama_cpp_port", 11435))
+        if not 1 <= port <= 65535:
+            raise RuntimeError("Tara's llama.cpp port must be between 1 and 65535.")
+        configured_port = urllib.parse.urlsplit(self.provider.host).port or 80
+        if configured_port != port:
+            raise RuntimeError("Tara's llama.cpp endpoint and supervised server port do not match.")
         model_id = self.settings.model.removeprefix("llama.cpp:")
         records = self.settings.data.get("llama_cpp_models", [])
         if isinstance(records, dict):
@@ -66,12 +72,6 @@ class LlamaCppRuntime:
         if not self.executable:
             raise RuntimeError("Install the llama.cpp server runtime, then return to Tara to use this model.")
         model_path = self._verified_model_path(record)
-        port = int(self.settings.data.get("llama_cpp_port", 11435))
-        if not 1 <= port <= 65535:
-            raise RuntimeError("Tara's llama.cpp port must be between 1 and 65535.")
-        configured_port = urllib.parse.urlsplit(self.provider.host).port or 80
-        if configured_port != port:
-            raise RuntimeError("Tara's llama.cpp endpoint and supervised server port do not match.")
         context = int(self.settings.context_window)
         if not 1 <= context <= 2_000_000:
             raise RuntimeError("Tara's llama.cpp context size is outside the supported range.")

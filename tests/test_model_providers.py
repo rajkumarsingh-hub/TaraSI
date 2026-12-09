@@ -155,6 +155,55 @@ class LlamaCppProviderTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "outside"):
                     LlamaCppRuntime._verified_model_path({"path": str(outside), "sha256": digest})
 
+    def test_runtime_starts_verified_model_on_loopback_and_stops_child(self):
+        class Settings:
+            model = "llama.cpp:tiny-q4"
+            context_window = 4096
+            data = {"llama_cpp_host": "http://127.0.0.1:11435", "llama_cpp_port": 11435}
+
+        class Status:
+            def __init__(self): self.messages = []
+            def emit(self, message): self.messages.append(message)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "library"
+            root.mkdir()
+            model = root / "tiny.gguf"
+            model.write_bytes(b"gguf-fixture")
+            Settings.data["llama_cpp_models"] = [{
+                "id": "tiny-q4", "path": str(model), "sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+            }]
+            with mock.patch("tara.runtime.TARA_MODEL_ROOT", root):
+                runtime = LlamaCppRuntime(Settings())
+                runtime.executable = "/opt/tara/llama-server"
+                process = mock.MagicMock()
+                process.poll.return_value = None
+                response = mock.MagicMock()
+                response.__enter__.return_value.status = 200
+                status = Status()
+                with mock.patch("tara.runtime.subprocess.Popen", return_value=process) as popen, \
+                     mock.patch("tara.runtime.urllib.request.urlopen", return_value=response):
+                    runtime.start(status)
+                    command = popen.call_args.args[0]
+                    self.assertEqual(command[command.index("--host") + 1], "127.0.0.1")
+                    self.assertEqual(command[command.index("--port") + 1], "11435")
+                    self.assertIn(str(model.resolve()), command)
+                    self.assertIn("Ready · llama.cpp · tiny-q4", status.messages)
+                    runtime.stop()
+                process.terminate.assert_called_once()
+
+    def test_runtime_rejects_endpoint_port_mismatch_before_launch(self):
+        class Settings:
+            model = "llama.cpp:tiny-q4"
+            context_window = 4096
+            data = {"llama_cpp_host": "http://127.0.0.1:9999", "llama_cpp_port": 11435,
+                    "llama_cpp_models": []}
+
+        runtime = LlamaCppRuntime(Settings())
+        runtime.executable = "/opt/tara/llama-server"
+        with self.assertRaisesRegex(RuntimeError, "do not match"):
+            runtime.start(mock.Mock())
+
 
 if __name__ == "__main__":
     unittest.main()
