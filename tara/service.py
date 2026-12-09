@@ -400,7 +400,7 @@ class ChatService:
         safe_report = {
             "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source": "Hugging Face Hub public model API (fetched through Tara's Rust broker)",
-            "source_urls": [url for url in report.get("source_urls", []) if isinstance(url, str) and url.startswith("https://huggingface.co/api/models?")][:7],
+            "source_urls": [url for url in report.get("source_urls", []) if isinstance(url, str) and url.startswith("https://huggingface.co/api/models?")][:9],
             "candidates": candidates,
             "errors": [item for item in report.get("errors", []) if isinstance(item, dict)][:7],
             "notice": "License tags, popularity, and recency are catalog metadata, not proof of quality or Tara compatibility. Verify each model card and license before use.",
@@ -433,7 +433,7 @@ class ChatService:
         if not re.fullmatch(r"(?:Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})", quant):
             raise ValueError("Choose a supported GGUF quantization from the catalog.")
         report = self.settings.data.get("model_discovery_report") or {}
-        candidate = next((item for item in report.get("candidates", []) if item.get("id") == repo and item.get("task") == "Text generation"), None)
+        candidate = next((item for item in report.get("candidates", []) if item.get("id") == repo and item.get("task") in {"Text generation", "Image-text-to-text"}), None)
         variant = next((item for item in (candidate or {}).get("gguf_variants", []) if item.get("quant") == quant), None)
         if not candidate or candidate.get("license") not in PERMISSIVE_LICENSES or not variant:
             raise ValueError("This model is not in Tara's latest verified, permissively licensed GGUF catalog. Refresh discovery and review its model card.")
@@ -900,9 +900,9 @@ class ChatService:
         if not re.fullmatch(r"(?:Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})", quant):
             raise ValueError("Choose a supported GGUF quantization from the catalog.")
         report = self.settings.data.get("model_discovery_report") or {}
-        candidate = next((item for item in report.get("candidates", []) if item.get("id") == repo and item.get("task") == "Text generation"), None)
+        candidate = next((item for item in report.get("candidates", []) if item.get("id") == repo and item.get("task") in {"Text generation", "Image-text-to-text"}), None)
         variant = next((item for item in (candidate or {}).get("gguf_variants", []) if item.get("quant") == quant), None)
-        if not candidate or candidate.get("task") != "Text generation" or not variant or candidate.get("license") not in PERMISSIVE_LICENSES:
+        if not candidate or candidate.get("task") not in {"Text generation", "Image-text-to-text"} or not variant or candidate.get("license") not in PERMISSIVE_LICENSES:
             raise ValueError("This GGUF is not in Tara’s verified open-model catalog. Refresh discovery and review its model card first.")
         if data.get("accepted_terms") is not True:
             raise ValueError("Review the model card and license, then confirm before downloading.")

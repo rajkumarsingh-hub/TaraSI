@@ -96,7 +96,7 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
     {candidates.map((candidate) => {
       const variantsList = candidate.gguf_variants || []
       const hasGguf = variantsList.length > 0
-      const installSupported = candidate.task === 'Text generation'
+      const installSupported = candidate.task === 'Text generation' || candidate.task === 'Image-text-to-text'
       const initialVariant = installSupported ? (variantsList.find((item) => item.quant === 'Q4_K_M') || variantsList[0]) : undefined
       const quant = variants[candidate.id] || initialVariant?.quant || ''
       const variant = variantsList.find((item) => item.quant === quant)

@@ -2312,7 +2312,7 @@
       for(const candidate of candidates){
         const card=document.createElement('article');card.className='model-catalog-card';
         const header=document.createElement('header');const title=document.createElement('h4');title.textContent=candidate.id;
-        const hasGguf=Boolean((candidate.gguf_variants||[]).length);const installSupported=candidate.task==='Text generation';
+        const hasGguf=Boolean((candidate.gguf_variants||[]).length);const installSupported=candidate.task==='Text generation'||candidate.task==='Image-text-to-text';
         const variant=installSupported?((candidate.gguf_variants||[]).find(item=>item.quant==='Q4_K_M')||(candidate.gguf_variants||[])[0]):null;
         const modelName=variant?`${candidate.id.replace('/','--')}-${variant.quant.toLowerCase()}`:'';
         const llamaInstalled=(data.llama_cpp_models||[]).find(item=>item.id===modelName);const ollamaModelName=variant?`hf.co/${candidate.id}:${variant.quant}`:'';const installed=Boolean(llamaInstalled)||(data.installed_models||[]).includes(ollamaModelName);

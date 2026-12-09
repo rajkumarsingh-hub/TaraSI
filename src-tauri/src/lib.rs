@@ -60,16 +60,15 @@ fn fetch_model_catalog() -> Value {
         ("Image to image / upscaling", "image-to-image"),
         ("Text to speech", "text-to-speech"),
         ("Speech recognition", "automatic-speech-recognition"),
+        ("Image-text-to-text", "image-text-to-text"),
         ("Text generation", "text-generation"),
+        ("Image-text-to-text", "image-text-to-text"),
     ];
     let mut source_urls = Vec::new();
     let mut errors = Vec::new();
     let mut candidates = BTreeMap::<String, Value>::new();
     for (index, (task_name, task_tag)) in tasks.iter().enumerate() {
-        let mut url = format!("https://huggingface.co/api/models?pipeline_tag={task_tag}&sort=downloads&direction=-1&limit=12");
-        if index == 6 {
-            url.push_str("&search=GGUF");
-        }
+        let mut url = model_catalog_query(index, tasks.len(), task_tag);
         for field in [
             "pipeline_tag",
             "downloads",
@@ -109,9 +108,14 @@ fn fetch_model_catalog() -> Value {
             continue;
         };
         for info in rows {
-            let Some(candidate) = model_candidate(&info, task_name, task_tag) else {
+            let Some(mut candidate) = model_candidate(&info, task_name, task_tag) else {
                 continue;
             };
+            if matches!(*task_tag, "text-generation" | "image-text-to-text")
+                && candidate["gguf_variants"].as_array().is_some_and(|rows| !rows.is_empty())
+            {
+                enrich_model_gguf_metadata(&mut candidate, task_name, task_tag);
+            }
             let key = format!("{}:{}", candidate["id"].as_str().unwrap_or(""), task_tag);
             candidates.entry(key).or_insert(candidate);
         }
@@ -131,6 +135,36 @@ fn fetch_model_catalog() -> Value {
         "errors": errors,
         "notice": "License tags, popularity, and recency are catalog metadata, not proof of quality or Tara compatibility. Verify each model card and license before use."
     })
+}
+
+fn model_catalog_query(index: usize, task_count: usize, task_tag: &str) -> String {
+    if index == task_count.saturating_sub(1) {
+        // GGUF conversion repositories often omit pipeline_tag, so a task
+        // filter silently hides the exact repository we need to inspect.
+        "https://huggingface.co/api/models?sort=downloads&direction=-1&limit=30&search=SmolVLM".to_owned()
+    } else {
+        let mut url = format!("https://huggingface.co/api/models?pipeline_tag={task_tag}&sort=downloads&direction=-1&limit=12");
+        if index == task_count.saturating_sub(2) {
+            url.push_str("&search=GGUF");
+        }
+        url
+    }
+}
+
+fn enrich_model_gguf_metadata(candidate: &mut Value, task_name: &str, task_tag: &str) {
+    let Some(repo) = candidate["id"].as_str() else { return; };
+    let url = format!("https://huggingface.co/api/models/{repo}?blobs=true");
+    let payload = Command::new("curl")
+        .args(["--silent", "--show-error", "--fail", "--location", "--connect-timeout", "3", "--max-time", "6", "--max-filesize", "4000000", "--user-agent", "Tara-Model-Discovery/1.0", &url])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok());
+    if let Some(detail) = payload.and_then(|info| model_candidate(&info, task_name, task_tag)) {
+        if detail["id"] == candidate["id"] && detail["license"] == candidate["license"] {
+            *candidate = detail;
+        }
+    }
 }
 
 fn model_candidate(info: &Value, task_name: &str, task_tag: &str) -> Option<Value> {
@@ -204,8 +238,10 @@ fn model_candidate(info: &Value, task_name: &str, task_tag: &str) -> Option<Valu
                 .unwrap_or("");
             let sha256 = oid
                 .strip_prefix("sha256:")
-                .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()));
+                .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+                .or_else(|| sibling.get("lfs").and_then(|v| v.get("sha256")).and_then(Value::as_str).filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())));
             vision_projectors.push(json!({"filename":filename,"size_bytes":size,"sha256":sha256}));
+            continue;
         }
         if !filename.to_ascii_lowercase().ends_with(".gguf")
             || filename.split('/').any(|part| part == "..")
@@ -237,7 +273,8 @@ fn model_candidate(info: &Value, task_name: &str, task_tag: &str) -> Option<Valu
             .unwrap_or("");
         let checksum = lfs_oid
             .strip_prefix("sha256:")
-            .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()));
+            .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+            .or_else(|| sibling.get("lfs").and_then(|v| v.get("sha256")).and_then(Value::as_str).filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())));
         files_by_quant
             .entry(quant)
             .or_default()
@@ -3293,5 +3330,37 @@ mod api_permission_tests {
         let restricted =
             json!({"id":"owner/restricted","gated":true,"cardData":{"license":"apache-2.0"}});
         assert!(model_candidate(&restricted, "Text generation", "text-generation").is_none());
+
+        let recent_hub_schema = json!({
+            "id":"ggml-org/SmolVLM-256M-Instruct-GGUF", "gated":false,
+            "cardData":{"license":"apache-2.0"},
+            "siblings":[
+                {"rfilename":"SmolVLM-Q8_0.gguf","size":175054528,
+                 "lfs":{"size":175054528,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+                {"rfilename":"mmproj-SmolVLM-Q8_0.gguf","size":103769856,
+                 "lfs":{"size":103769856,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
+            ]
+        });
+        let vision = model_candidate(&recent_hub_schema, "Image-text-to-text", "image-text-to-text").unwrap();
+        assert_eq!(vision["gguf_variants"][0]["quant"], "Q8_0");
+        assert_eq!(vision["gguf_variants"][0]["size_bytes"], 175054528);
+        assert_eq!(vision["gguf_variants"][0]["files"][0]["sha256"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(vision["vision_projectors"][0]["sha256"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_query_tests {
+    use super::model_catalog_query;
+
+    #[test]
+    fn smolvlm_search_does_not_filter_repositories_without_pipeline_tags() {
+        let query = model_catalog_query(8, 9, "image-text-to-text");
+        assert!(query.contains("search=SmolVLM"));
+        assert!(!query.contains("pipeline_tag="));
+        assert!(query.contains("limit=30"));
+
+        let vision_task = model_catalog_query(6, 9, "image-text-to-text");
+        assert!(vision_task.contains("pipeline_tag=image-text-to-text"));
     }
 }

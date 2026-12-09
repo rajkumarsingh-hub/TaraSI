@@ -39,6 +39,12 @@ describe('React model discovery candidates', () => {
     expect(screen.getByRole('option', { name: 'Ollama' })).toBeTruthy()
   })
 
+  it('offers image-text GGUFs for llama.cpp text and vision setup', () => {
+    setup({ candidates: [{ ...candidate, task: 'Image-text-to-text' }] })
+    expect(screen.getByRole('checkbox', { name: 'Include vision projector for owner/tiny-model' }).hasAttribute('disabled')).toBe(false)
+    expect(screen.getByRole('button', { name: /Download & use/ }).hasAttribute('disabled')).toBe(false)
+  })
+
   it('filters from the bridge and shows an accessible empty state', () => {
     const { mount } = setup()
     act(() => mount.dispatchEvent(new CustomEvent('tara:model-catalog-filter', { detail: { search: 'missing', task: '', sort: 'popular' } })))

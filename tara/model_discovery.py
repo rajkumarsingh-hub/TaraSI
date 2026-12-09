@@ -31,6 +31,7 @@ MODEL_TASKS = (
     ("Image to image / upscaling", "image-to-image"),
     ("Text to speech", "text-to-speech"),
     ("Speech recognition", "automatic-speech-recognition"),
+    ("Image-text-to-text", "image-text-to-text"),
 )
 MODEL_EXPANDS = ("pipeline_tag", "downloads", "lastModified", "cardData", "tags", "gated", "evalResults", "siblings")
 GGUF_QUANT = re.compile(r"(?:^|[-_.])(Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})(?:[-_.]|$)", re.IGNORECASE)

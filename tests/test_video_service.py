@@ -72,6 +72,27 @@ class VideoServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "checksum"):
                 self.service.register_llama_gguf_model(payload)
 
+    def test_image_text_gguf_install_plan_requires_verified_model_and_projector_hashes(self):
+        repo = "ggml-org/SmolVLM-256M-Instruct-GGUF"
+        model_hash = "a" * 64
+        projector_hash = "b" * 64
+        self.settings.data["model_discovery_report"] = {"candidates": [{
+            "id": repo, "task": "Image-text-to-text", "license": "apache-2.0",
+            "gguf_variants": [{"quant": "Q8_0", "size_bytes": 175_000_000,
+                                "files": [{"filename": "SmolVLM-Q8_0.gguf", "sha256": model_hash}]}],
+            "vision_projectors": [{"filename": "mmproj.gguf", "sha256": projector_hash,
+                                   "size_bytes": 103_000_000}],
+        }]}
+        runtime = self.root / "llama-server"
+        runtime.write_text("test runtime", encoding="utf-8")
+        with mock.patch.dict("os.environ", {"TARA_LLAMA_SERVER": str(runtime), "TARA_DATA_DIR": str(self.data_dir)}), \
+             mock.patch("tara.service.system_specifications", return_value={"memory_gb": 24, "free_disk_gb": 40}), \
+             mock.patch("tara.service.llama_cpp_models", return_value=[]):
+            plan = self.service.model_gguf_install_plan({"repo": repo, "quant": "Q8_0", "vision": True, "accepted_terms": True})
+        self.assertEqual(plan["files"][0]["sha256"], model_hash)
+        self.assertEqual(plan["vision_projector"]["sha256"], projector_hash)
+        self.assertEqual(plan["id"], "ggml-org--SmolVLM-256M-Instruct-GGUF-q8_0")
+
     def test_llama_cpp_removal_rejects_assigned_model(self):
         self.settings.data["llama_cpp_models"] = [{"id": "assigned", "path": "/tmp/model.gguf"}]
         self.settings.data["model"] = "llama.cpp:assigned"
