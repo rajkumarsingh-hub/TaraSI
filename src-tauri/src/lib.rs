@@ -13,7 +13,7 @@ use std::{
     },
     time::Instant,
 };
-use tauri::{Emitter, RunEvent};
+use tauri::{Emitter, Manager, RunEvent};
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
@@ -21,7 +21,115 @@ use tauri_plugin_shell::{
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
+use objc2::runtime::{AnyObject, NSObject};
+#[cfg(target_os = "macos")]
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+#[cfg(target_os = "macos")]
+use objc2_app_kit::{
+    NSAccessibility, NSButton, NSCellImagePosition, NSImage, NSLayoutAttribute,
+    NSTitlebarAccessoryViewController, NSView, NSViewController, NSWindow, NSWindowTitleVisibility,
+};
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSString;
+#[cfg(target_os = "macos")]
+use std::cell::{Cell, RefCell};
+
 mod storage;
+
+#[cfg(target_os = "macos")]
+struct SidebarTitlebarIvars {
+    window: tauri::WebviewWindow,
+    collapsed: Cell<bool>,
+}
+
+#[cfg(target_os = "macos")]
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = SidebarTitlebarIvars]
+    struct SidebarTitlebarTarget;
+
+    impl SidebarTitlebarTarget {
+        #[unsafe(method(toggleSidebar:))]
+        fn toggle_sidebar(&self, _sender: &NSButton) {
+            let collapsed = !self.ivars().collapsed.get();
+            self.ivars().collapsed.set(collapsed);
+            let script = sidebar_toggle_script(collapsed);
+            let _ = self.ivars().window.eval(&script);
+        }
+    }
+);
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    // NSControl keeps its target weakly. Retain it on the AppKit main thread for
+    // the lifetime of the window so the title bar button remains actionable.
+    static SIDEBAR_TITLEBAR_TARGETS: RefCell<Vec<Retained<SidebarTitlebarTarget>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_os = "macos")]
+fn sidebar_toggle_script(collapsed: bool) -> String {
+    format!(
+        "(() => {{ const frame = document.querySelector('iframe[data-tara-legacy]'); const target = frame?.contentDocument || document; target.dispatchEvent(new CustomEvent('tara:toggle-sidebar', {{ detail: {{ collapsed: {collapsed} }} }})); }})()"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn install_sidebar_titlebar_accessory(window: &tauri::WebviewWindow) -> Result<(), String> {
+    let mtm = MainThreadMarker::new().ok_or("title bar setup must run on the main thread")?;
+    let raw_window = window
+        .ns_window()
+        .map_err(|_| "native window is unavailable")?;
+    let native_window = unsafe { &*raw_window.cast::<NSWindow>() };
+
+    let allocated = SidebarTitlebarTarget::alloc(mtm).set_ivars(SidebarTitlebarIvars {
+        window: window.clone(),
+        collapsed: Cell::new(false),
+    });
+    let target: Retained<SidebarTitlebarTarget> = unsafe { msg_send![super(allocated), init] };
+    let title = NSString::from_str("Tara");
+    let tooltip = NSString::from_str("Toggle Sidebar");
+    let symbol_name = NSString::from_str("sidebar.left");
+    let image =
+        NSImage::imageWithSystemSymbolName_accessibilityDescription(&symbol_name, Some(&tooltip));
+    let button = if let Some(image) = image {
+        unsafe {
+            NSButton::buttonWithTitle_image_target_action(
+                &title,
+                &image,
+                Some(target.as_ref() as &AnyObject),
+                Some(sel!(toggleSidebar:)),
+                mtm,
+            )
+        }
+    } else {
+        unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &title,
+                Some(target.as_ref() as &AnyObject),
+                Some(sel!(toggleSidebar:)),
+                mtm,
+            )
+        }
+    };
+    button.setBordered(false);
+    button.setImagePosition(NSCellImagePosition::ImageRight);
+    button.setToolTip(Some(&tooltip));
+    button.setAccessibilityLabel(Some(&tooltip));
+
+    let accessory = NSTitlebarAccessoryViewController::new(mtm);
+    let accessory_view: &NSView = button.as_ref();
+    let accessory_controller: &NSViewController = accessory.as_ref();
+    accessory_controller.setView(accessory_view);
+    accessory.setLayoutAttribute(NSLayoutAttribute::Left);
+    native_window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    native_window.addTitlebarAccessoryViewController(&accessory);
+    SIDEBAR_TITLEBAR_TARGETS.with(|targets| targets.borrow_mut().push(target));
+    Ok(())
+}
 
 const PROTOCOL_VERSION: u64 = 1;
 const MAX_FRAME_BYTES: usize = 1_048_576;
@@ -1725,6 +1833,21 @@ mod worker_diagnostic_tests {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod sidebar_titlebar_tests {
+    use super::sidebar_toggle_script;
+
+    #[test]
+    fn titlebar_toggle_targets_the_react_hosted_legacy_sidebar() {
+        let expanded = sidebar_toggle_script(false);
+        let collapsed = sidebar_toggle_script(true);
+        assert!(expanded.contains("iframe[data-tara-legacy]"));
+        assert!(expanded.contains("'tara:toggle-sidebar'"));
+        assert!(expanded.contains("collapsed: false"));
+        assert!(collapsed.contains("collapsed: true"));
+    }
+}
+
 #[tauri::command]
 async fn worker_ping(worker: tauri::State<'_, WorkerManager>) -> Result<WorkerStatus, String> {
     let inner = worker.0.clone();
@@ -2215,6 +2338,10 @@ pub fn run() {
         .setup(move |app| {
             spawn_worker(app.handle().clone(), startup_worker.0.clone())
                 .map_err(std::io::Error::other)?;
+            #[cfg(target_os = "macos")]
+            if let Some(window) = app.get_webview_window("main") {
+                install_sidebar_titlebar_accessory(&window).map_err(std::io::Error::other)?;
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
