@@ -18,7 +18,7 @@ HOME="$TARA_TEST_HOME" TARA_DATA_DIR="$TARA_TEST_HOME/data" .venv/bin/coverage r
 HOME="$TARA_TEST_HOME" TARA_DATA_DIR="$TARA_TEST_HOME/data" .venv/bin/coverage report -m
 ```
 
-The latest isolated full Python suite passed 271 tests. Its package-wide coverage report was 46%; `tara.attachments` was 74% and `tara.video` was 73%. Eleven focused attachment tests cover validation, size bounds, text and image handling, DOCX/XLSX extraction, PDF fallback, and malformed or unsupported input. For whole-project backend coverage, run:
+The latest isolated full Python suite passed 275 tests. Its package-wide coverage report was 46%; `tara.attachments` was 74%, `tara.tools` was 40%, and `tara.video` was 73%. Eleven focused attachment tests cover validation, size bounds, text and image handling, DOCX/XLSX extraction, PDF fallback, and malformed or unsupported input. Four focused tool-security tests cover denied and allowed skill enablement, Tauri file-creation approval, and network authorization without side effects when blocked. For whole-project backend coverage, run:
 
 ```sh
 .venv/bin/coverage erase

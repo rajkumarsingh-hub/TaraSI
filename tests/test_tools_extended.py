@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,83 @@ class ToolboxExtendedTests(unittest.TestCase):
             self.assertEqual(self.box.dispatch("broken",{}),"Action failed: boom")
         self.assertIn("read-write",self.box.list_access({}))
         self.assertIn("Missing path",self.box.list_directory({}))
+
+    def test_enable_connected_tools_changes_skill_only_after_confirmation(self):
+        self.memory.set_skill_enabled("mcp_tools", False)
+        prompts = []
+        self.box.confirm = lambda *args: prompts.append(args) or False
+        cancelled = self.box.enable_connected_tools({})
+        self.assertIn("Cancelled", cancelled)
+        self.assertFalse(self.memory.skill_enabled("mcp_tools"))
+        self.assertEqual(prompts[0][1:], ("skill.enable.mcp_tools", "Enable connected tools"))
+
+        self.box.confirm = lambda *args: prompts.append(args) or True
+        enabled = self.box.enable_connected_tools({})
+        self.assertIn("enabled", enabled)
+        self.assertTrue(self.memory.skill_enabled("mcp_tools"))
+        prompt_count = len(prompts)
+        self.assertIn("already enabled", self.box.enable_connected_tools({}))
+        self.assertEqual(len(prompts), prompt_count)
+
+    def test_dispatch_skill_enable_denial_has_no_handler_side_effect(self):
+        self.memory.set_skill_enabled("internet_read", False)
+        handler = mock.Mock(return_value="ran the read")
+        with mock.patch.dict("tara.tools.HANDLERS", {"web_search": handler}):
+            self.box.confirm = lambda *_args: False
+            denied = self.box.dispatch("web_search", {"query": "local test"})
+            self.assertIn("remains disabled", denied)
+            self.assertFalse(self.memory.skill_enabled("internet_read"))
+            handler.assert_not_called()
+
+            prompts = []
+            self.box.confirm = lambda *args: prompts.append(args) or True
+            allowed = self.box.dispatch("web_search", {"query": "local test"})
+            self.assertEqual(allowed, "ran the read")
+            self.assertTrue(self.memory.skill_enabled("internet_read"))
+            handler.assert_called_once_with(self.box, {"query": "local test"})
+            self.assertEqual(prompts[0][1:], ("skill.enable.internet_read", "Enable internet read skill"))
+
+    def test_tauri_confirmation_gates_file_creation_and_keeps_image_endpoint_local(self):
+        file_handler = mock.Mock(return_value="staged artifact")
+        arguments = {"filename": "notes.txt", "content": "private text"}
+        with mock.patch.dict(os.environ, {"TARA_TAURI_WORKER": "1"}), \
+             mock.patch("tara.broker_client.request_authorization", return_value={"ok": False, "message": "Cancelled by user."}) as authorize, \
+             mock.patch.dict("tara.tools.HANDLERS", {"create_file": file_handler}):
+            denied = self.box.dispatch("create_file", arguments)
+            self.assertEqual(denied, "Cancelled by user.")
+            file_handler.assert_not_called()
+            authorize.assert_called_once_with("authorization.confirm_once", {
+                "question": "Allow Tara to prepare notes.txt (12 bytes) for local download?",
+                "scope": "tool.create_file",
+                "label": "Allow create file",
+            })
+
+            authorize.reset_mock()
+            authorize.return_value = {"ok": True}
+            self.assertEqual(self.box.dispatch("create_file", arguments), "staged artifact")
+            file_handler.assert_called_once_with(self.box, arguments)
+            authorize.assert_called_once()
+
+            authorize.reset_mock()
+            self.settings.data["image_generation_url"] = "https://remote.example/generate"
+            image_handler = mock.Mock(return_value="generated")
+            with mock.patch.dict("tara.tools.HANDLERS", {"create_image": image_handler}):
+                blocked = self.box.dispatch("create_image", {"prompt": "test"})
+            self.assertIn("not a local loopback address", blocked)
+            image_handler.assert_not_called()
+            authorize.assert_not_called()
+
+    def test_tauri_worker_blocks_unbrokered_network_dispatch_before_skill_prompt(self):
+        self.memory.set_skill_enabled("internet_read", False)
+        handler = mock.Mock(return_value="network result")
+        with mock.patch.dict(os.environ, {"TARA_TAURI_WORKER": "1"}), \
+             mock.patch.dict("tara.tools.HANDLERS", {"web_search": handler}):
+            self.box.confirm = mock.Mock(return_value=True)
+            result = self.box.dispatch("web_search", {"query": "should not run"})
+        self.assertIn("unavailable until its Rust permission broker", result)
+        self.box.confirm.assert_not_called()
+        handler.assert_not_called()
+        self.assertFalse(self.memory.skill_enabled("internet_read"))
 
     def test_list_read_write_search_and_directory_operations(self):
         source=self.folder/"notes.txt";source.write_text("First line\nFox family\n")
