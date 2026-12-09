@@ -11,7 +11,8 @@ import AttachmentTray from './AttachmentTray'
 import VoiceHint from './VoiceHint'
 import WelcomeScreen from './WelcomeScreen'
 import WorkspaceTopbar from './WorkspaceTopbar'
-import ConversationList, { ConversationListErrorBoundary } from './ConversationList'
+import { ConversationListErrorBoundary } from './ConversationList'
+import ChatSidebarContent from './ChatSidebarContent'
 import MicButtonContent from './MicButtonContent'
 import HandsFreeButtonContent from './HandsFreeButtonContent'
 import SendButtonContent from './SendButtonContent'
@@ -138,7 +139,7 @@ function App() {
     let welcomeRoot: Root | undefined
     let workspaceTopbarRoot: Root | undefined
     let conversationListRoot: Root | undefined
-    let mountedConversationList: HTMLElement | null = null
+    let mountedChatSidebarContent: HTMLElement | null = null
     let micButtonRoot: Root | undefined
     let handsFreeButtonRoot: Root | undefined
     let sendButtonRoot: Root | undefined
@@ -956,12 +957,18 @@ function App() {
         voiceHintRoot.render(<VoiceHint element={voiceHint} initialText={voiceHint.textContent || ''} />)
       }
 
-      const conversationList = legacyDocument.getElementById('conversationList')
-      if (conversationList && conversationList !== mountedConversationList) {
+      const chatSidebarContent = legacyDocument.getElementById('chatSidebarContent')
+      if (chatSidebarContent && chatSidebarContent !== mountedChatSidebarContent) {
+        let initialConversationState = { conversations: [] as Array<{ id: string; title?: string; kind?: string; message_count?: number }>, activeId: '', workingIds: [] as string[] }
+        try {
+          const existingList = legacyDocument.getElementById('conversationList')
+          const parsed = JSON.parse(existingList?.dataset.conversationState || '{}')
+          if (Array.isArray(parsed.conversations) && Array.isArray(parsed.workingIds)) initialConversationState = parsed
+        } catch { /* the legacy loader may not have populated the list yet */ }
         conversationListRoot?.unmount()
-        conversationListRoot = createRoot(conversationList)
-        mountedConversationList = conversationList
-        conversationListRoot.render(<ConversationListErrorBoundary><ConversationList mount={conversationList} /></ConversationListErrorBoundary>)
+        conversationListRoot = createRoot(chatSidebarContent)
+        mountedChatSidebarContent = chatSidebarContent
+        conversationListRoot.render(<ConversationListErrorBoundary><ChatSidebarContent initialState={initialConversationState} /></ConversationListErrorBoundary>)
       }
 
       const welcome = legacyDocument.getElementById('welcome')
@@ -1275,7 +1282,7 @@ function App() {
       modelSetupMachineStatusRoot?.unmount()
       modelCapabilityFeedbackRoot?.unmount()
       conversationListRoot?.unmount()
-      mountedConversationList = null
+      mountedChatSidebarContent = null
       welcomeRoot?.unmount()
       brandHeadingRoot?.unmount()
       videoSidebarContentRoot?.unmount()

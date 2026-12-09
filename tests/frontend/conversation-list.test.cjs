@@ -5,14 +5,16 @@ const path = require('node:path');
 
 const app = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/App.tsx'), 'utf8');
 const list = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/ConversationList.tsx'), 'utf8');
+const progress = fs.readFileSync(path.resolve(__dirname, '../../frontend/src/MessageWorkProgress.tsx'), 'utf8');
+const legacy = fs.readFileSync(path.resolve(__dirname, '../../tara/web/index.html'), 'utf8');
 
-test('packaged chat sidebar mounts the React list directly on its existing list element', () => {
-  assert.match(app, /const conversationList = legacyDocument\.getElementById\('conversationList'\)/);
-  assert.match(app, /conversationList && conversationList !== mountedConversationList/);
-  assert.match(app, /mountedConversationList = conversationList/);
-  assert.match(app, /conversationListRoot = createRoot\(conversationList\)/);
-  assert.match(app, /conversationListRoot\.render\(<ConversationListErrorBoundary><ConversationList mount=\{conversationList\} \/><\/ConversationListErrorBoundary>\)/);
-  assert.doesNotMatch(app, /ChatSidebarContent/);
+test('packaged chat sidebar is rendered through its React-owned parent component', () => {
+  assert.match(app, /const chatSidebarContent = legacyDocument\.getElementById\('chatSidebarContent'\)/);
+  assert.match(app, /chatSidebarContent && chatSidebarContent !== mountedChatSidebarContent/);
+  assert.match(app, /conversationListRoot = createRoot\(chatSidebarContent\)/);
+  assert.match(app, /JSON\.parse\(existingList\?\.dataset\.conversationState/);
+  assert.match(app, /<ConversationListErrorBoundary><ChatSidebarContent initialState=\{initialConversationState\} \/><\/ConversationListErrorBoundary>/);
+  assert.match(list, /export function ConversationListMount/);
 });
 
 test('conversation records render as accessible, selectable title rows', () => {
@@ -26,8 +28,21 @@ test('conversation loading accepts only the conversations array and reports its 
   assert.match(list, /normalizeListState\(\{ conversations: data\.conversations \}\)\.conversations/);
   assert.match(list, /setState\(normalizeListState\(\(event as CustomEvent<unknown>\)\.detail\)\)/);
   assert.match(list, /Array\.isArray\(candidate\.workingIds\)/);
-  assert.match(list, /mount\.setAttribute\('aria-label', `Conversations \(\$\{conversations\.length\}\)`\)/);
+  assert.match(list, /aria-label=\{ariaLabel\}/);
   assert.match(list, /setState\(current => \(\{ \.\.\.current, conversations \}\)\)/);
+});
+
+test('conversation list loads after preferences settle and rejects stale responses', () => {
+  assert.match(legacy, /await loadPreferences\(\);\s*await loadSettings\(\);\s*await refreshConversations\(\);/);
+  assert.doesNotMatch(legacy, /tara:conversation-list-react-ready/);
+  assert.match(list, /const generation = \+\+loadGeneration\.current/);
+  assert.match(list, /generation === loadGeneration\.current/);
+  assert.doesNotMatch(list, /void loadConversations\(\)/);
+});
+
+test('chat and video lists ignore each other’s bubbled state events', () => {
+  assert.match(list, /if \(event\.target !== mount\) return/);
+  assert.match(legacy, /list\.dispatchEvent\(new CustomEvent\('tara:conversation-list-state'/);
 });
 
 test('a React row-render failure is reported without rendering conversation contents into logs', () => {
@@ -36,10 +51,14 @@ test('a React row-render failure is reported without rendering conversation cont
   assert.match(list, /role="alert">Couldn’t display saved conversations/);
 });
 
-test('loaded titles get an accessible DOM fallback when React leaves the row host empty', () => {
-  assert.match(list, /function appendDomFallback\(mount: HTMLElement, conversations: Conversation\[\]\)/);
-  assert.match(list, /if \(appendDomFallback\(mount, conversations\)\)/);
-  assert.match(list, /button\.textContent = button\.title/);
-  assert.match(list, /dispatchBridgeEvent\(doc, 'tara:conversation-row-open'/);
-  assert.match(list, /rendered .* title rows with the DOM fallback/);
+test('conversation rows have one React owner and are never appended imperatively', () => {
+  assert.match(list, /setState\(current => \(\{ \.\.\.current, conversations \}\)\)/);
+  assert.match(list, /state\.conversations\.map\(conversation =>/);
+  assert.doesNotMatch(list, /appendDomFallback|mount\.append\(/);
+});
+
+test('saved progress displays recorded actions and never labels a completed history turn as starting', () => {
+  assert.match(progress, /items: actions\.flatMap\(historyActionText\)/);
+  assert.match(progress, /status: actions\.length \? 'Completed actions' : 'No actions recorded'/);
+  assert.match(progress, /status: historyActions\.length \? 'Completed actions' : 'No actions recorded'/);
 });

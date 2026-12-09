@@ -21,30 +21,6 @@ function normalizeListState(value: unknown): ListState {
   }
 }
 
-function appendDomFallback(mount: HTMLElement, conversations: Conversation[]): boolean {
-  if (!conversations.length || mount.querySelector('.conversation-row')) return false
-  const doc = mount.ownerDocument
-  const fragment = doc.createDocumentFragment()
-  for (const conversation of conversations) {
-    const row = doc.createElement('div')
-    row.className = 'conversation-row'
-    row.setAttribute('role', 'listitem')
-    row.dataset.conversationId = conversation.id
-    const button = doc.createElement('button')
-    button.type = 'button'
-    button.className = 'conversation-link'
-    button.title = conversation.title || 'New Chat'
-    button.textContent = button.title
-    button.addEventListener('click', () => {
-      dispatchBridgeEvent(doc, 'tara:conversation-row-open', { id: conversation.id })
-    })
-    row.append(button)
-    fragment.append(row)
-  }
-  mount.append(fragment)
-  return true
-}
-
 function fetchFromMount(mount: HTMLElement, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   // React runs in the shell document even though this component owns an iframe
   // node. In Tauri, use the shell fetch shim so API requests reach the worker
@@ -54,18 +30,27 @@ function fetchFromMount(mount: HTMLElement, input: RequestInfo | URL, init?: Req
   return frame ? frame.fetch(input, init) : window.fetch(input, init)
 }
 
-export default function ConversationList({ mount }: { mount: HTMLElement }) {
+export default function ConversationList({ mount, initialState }: { mount: HTMLElement; initialState?: ListState }) {
   const [state, setState] = useState<ListState>(() => {
+    if (initialState) return initialState
     try { return normalizeListState(JSON.parse(mount.dataset.conversationState || '')) }
     catch { return { conversations: [], activeId: '', workingIds: [] } }
   })
   const [loadError, setLoadError] = useState(false)
   const [reloadToken, setReloadToken] = useState(0)
+  const loadGeneration = useRef(0)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
   useEffect(() => {
+    if (!initialState) return
+    setState(current => JSON.stringify(current) === JSON.stringify(initialState) ? current : initialState)
+  }, [initialState])
+  useEffect(() => {
     const doc = mount.ownerDocument
     const onState = (event: Event) => {
+      // The legacy controller dispatches one bubbled state event per list.
+      // Ignore sibling list events so an empty video list cannot clear chat rows.
+      if (event.target !== mount) return
       setState(normalizeListState((event as CustomEvent<unknown>).detail))
       setRenamingId(null)
     }
@@ -110,47 +95,31 @@ export default function ConversationList({ mount }: { mount: HTMLElement }) {
     const loadConversations = async (event?: Event) => {
       event?.stopImmediatePropagation()
       const detail = (event as CustomEvent<{ resolve?: (data: unknown) => void; reject?: (error: Error) => void }>).detail
+      const generation = ++loadGeneration.current
       try {
         const response = await fetchFromMount(mount, '/api/conversations', { cache: 'no-store' })
         const data = await response.json()
         if (!response.ok) throw new Error(data.error || 'Could not load saved conversations.')
         const conversations = normalizeListState({ conversations: data.conversations }).conversations
-        mount.setAttribute('aria-label', `Conversations (${conversations.length})`)
-        setState(current => ({ ...current, conversations }))
-        // Also populate the host from the successful response itself. This is
-        // safe when this request completes after an iframe root has been
-        // replaced and React can no longer apply its state update.
-        if (appendDomFallback(mount, conversations)) {
-          console.error(`Tara conversation list rendered ${conversations.length} title rows with the DOM fallback`)
+        if (generation === loadGeneration.current) {
+          setState(current => ({ ...current, conversations }))
+          setLoadError(false)
         }
-        setLoadError(false)
         detail?.resolve?.(data)
       } catch (error) {
-        setLoadError(true)
+        if (generation === loadGeneration.current) setLoadError(true)
         detail?.reject?.(error instanceof Error ? error : new Error(String(error)))
       }
     }
     doc.addEventListener('tara:conversation-history-load-request', loadHistory)
     doc.addEventListener('tara:conversation-list-load-request', loadConversations)
     mount.dataset.reactConversationList = 'true'
-    // Load the visible rows directly after the React listener is mounted. The
-    // legacy controller also refreshes its own state through the readiness
-    // event below, but that refresh must not be the only source of React state:
-    // the iframe can finish its initial refresh before this mount exists.
-    void loadConversations()
-    doc.dispatchEvent(new CustomEvent('tara:conversation-list-react-ready'))
     return () => {
       doc.removeEventListener('tara:conversation-history-load-request', loadHistory)
       doc.removeEventListener('tara:conversation-list-load-request', loadConversations)
       delete mount.dataset.reactConversationList
     }
   }, [mount, reloadToken])
-
-  useEffect(() => {
-    if (appendDomFallback(mount, state.conversations)) {
-      console.error(`Tara conversation list rendered ${state.conversations.length} title rows with the DOM fallback`)
-    }
-  }, [mount, state.conversations])
 
   const request = (name: string, id: string, extra: Record<string, unknown> = {}) =>
     dispatchBridgeEvent(mount.ownerDocument, name, { id, ...extra })
@@ -272,7 +241,7 @@ export function ConversationListMount({ id, ariaLabel, initialState }: {
 }) {
   const [mount, setMount] = useState<HTMLDivElement | null>(null)
   return <div ref={setMount} className="conversation-list" id={id} role="list" aria-label={ariaLabel} data-conversation-state={JSON.stringify(initialState)}>
-    {mount && <ConversationList mount={mount} />}
+    {mount && <ConversationList mount={mount} initialState={initialState} />}
   </div>
 }
 
