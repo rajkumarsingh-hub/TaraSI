@@ -9,6 +9,11 @@ $Target = $HostLine.Substring(6).Trim()
 if ($Target -notin @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")) {
   throw "Run this script on supported Windows x64 or arm64."
 }
+$NodeCommand = Get-Command node.exe -ErrorAction SilentlyContinue
+$NpmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+if (-not $NodeCommand -or -not $NpmCommand) {
+  throw "Install Node.js LTS, reopen PowerShell, then rerun this script."
+}
 if (-not (Test-Path $Python)) {
   $BasePython = Get-Command python -ErrorAction SilentlyContinue
   if (-not $BasePython) { throw "Install native Windows Python 3.14, reopen PowerShell, then rerun this script." }
@@ -47,7 +52,8 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to stage the verified llama.cpp runtime
   --distpath $SidecarOutput
 if ($LASTEXITCODE -ne 0) { throw "Failed to build the Tara worker sidecar." }
 Push-Location frontend
-npm ci --no-audit --no-fund
+& $NpmCommand.Source ci --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw "Failed to install Tara's frontend dependencies." }
 Pop-Location
 Push-Location src-tauri
 ..\frontend\node_modules\.bin\tauri.cmd build
