@@ -90,14 +90,23 @@ export default function VoiceTranscriptionBridge({ mount }: { mount: HTMLElement
             current.ondataavailable = event => { if (event.data.size) chunks.push(event.data) }
             current.onstop = () => {
               if (recorder === current) recorder = null
+              if (captureMode === 'handsfree') captureMode = null
               const discard = discardCurrent
               discardCurrent = false
               if (handsFreeActive) reportState({ mode: 'handsfree', active: true, recording: false, processing })
+              else {
+                stream?.getTracks().forEach(track => track.stop())
+                stream = null
+              }
               if (!discard && chunks.length) mount.ownerDocument.dispatchEvent(new (mount.ownerDocument.defaultView?.CustomEvent || CustomEvent)('tara:voice-recording-complete', { detail: { mode: 'handsfree', blob: new Blob(chunks, { type: current.mimeType || 'audio/webm' }) } }))
             }
             current.start()
             reportState({ mode: 'handsfree', active: true, recording: true })
-          } catch (error) { reportState({ mode: 'handsfree', active: true, recording: false, error: error instanceof Error ? error.message : String(error) }) }
+          } catch (error) {
+            if (recorder && recorder.state !== 'recording') recorder = null
+            if (captureMode === 'handsfree') captureMode = null
+            reportState({ mode: 'handsfree', active: true, recording: false, error: error instanceof Error ? error.message : String(error) })
+          }
         }
         handsFreeTimer = win.setInterval(() => {
           if (!handsFreeActive || processing || !analyser) return
