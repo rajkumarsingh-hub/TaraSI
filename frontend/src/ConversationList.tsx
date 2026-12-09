@@ -1,10 +1,49 @@
-import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { Component, useEffect, useRef, useState, type ReactNode } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
 
 type Conversation = { id: string; title?: string; kind?: string; message_count?: number; _workingPlaceholder?: boolean }
 type ListState = { conversations: Conversation[]; activeId: string; workingIds: string[] }
+
+function normalizeListState(value: unknown): ListState {
+  if (!value || typeof value !== 'object') return { conversations: [], activeId: '', workingIds: [] }
+  const candidate = value as Partial<ListState>
+  const conversations = Array.isArray(candidate.conversations)
+    ? candidate.conversations.filter((item): item is Conversation =>
+      !!item && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0)
+    : []
+  return {
+    conversations,
+    activeId: typeof candidate.activeId === 'string' ? candidate.activeId : '',
+    workingIds: Array.isArray(candidate.workingIds)
+      ? candidate.workingIds.filter((id): id is string => typeof id === 'string')
+      : [],
+  }
+}
+
+function appendDomFallback(mount: HTMLElement, conversations: Conversation[]): boolean {
+  if (!conversations.length || mount.querySelector('.conversation-row')) return false
+  const doc = mount.ownerDocument
+  const fragment = doc.createDocumentFragment()
+  for (const conversation of conversations) {
+    const row = doc.createElement('div')
+    row.className = 'conversation-row'
+    row.setAttribute('role', 'listitem')
+    row.dataset.conversationId = conversation.id
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.className = 'conversation-link'
+    button.title = conversation.title || 'New Chat'
+    button.textContent = button.title
+    button.addEventListener('click', () => {
+      dispatchBridgeEvent(doc, 'tara:conversation-row-open', { id: conversation.id })
+    })
+    row.append(button)
+    fragment.append(row)
+  }
+  mount.append(fragment)
+  return true
+}
 
 function fetchFromMount(mount: HTMLElement, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   // React runs in the shell document even though this component owns an iframe
@@ -17,15 +56,17 @@ function fetchFromMount(mount: HTMLElement, input: RequestInfo | URL, init?: Req
 
 export default function ConversationList({ mount }: { mount: HTMLElement }) {
   const [state, setState] = useState<ListState>(() => {
-    try { return JSON.parse(mount.dataset.conversationState || '') as ListState }
+    try { return normalizeListState(JSON.parse(mount.dataset.conversationState || '')) }
     catch { return { conversations: [], activeId: '', workingIds: [] } }
   })
+  const [loadError, setLoadError] = useState(false)
+  const [reloadToken, setReloadToken] = useState(0)
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [deletingId, setDeletingId] = useState<string | null>(null)
   useEffect(() => {
     const doc = mount.ownerDocument
     const onState = (event: Event) => {
-      setState((event as CustomEvent<ListState>).detail || { conversations: [], activeId: '', workingIds: [] })
+      setState(normalizeListState((event as CustomEvent<unknown>).detail))
       setRenamingId(null)
     }
     doc.addEventListener('tara:conversation-list-state', onState)
@@ -73,9 +114,21 @@ export default function ConversationList({ mount }: { mount: HTMLElement }) {
         const response = await fetchFromMount(mount, '/api/conversations', { cache: 'no-store' })
         const data = await response.json()
         if (!response.ok) throw new Error(data.error || 'Could not load saved conversations.')
-        setState(current => ({ ...current, conversations: data.conversations || [] }))
+        const conversations = normalizeListState({ conversations: data.conversations }).conversations
+        mount.setAttribute('aria-label', `Conversations (${conversations.length})`)
+        setState(current => ({ ...current, conversations }))
+        // Also populate the host from the successful response itself. This is
+        // safe when this request completes after an iframe root has been
+        // replaced and React can no longer apply its state update.
+        if (appendDomFallback(mount, conversations)) {
+          console.error(`Tara conversation list rendered ${conversations.length} title rows with the DOM fallback`)
+        }
+        setLoadError(false)
         detail?.resolve?.(data)
-      } catch (error) { detail?.reject?.(error instanceof Error ? error : new Error(String(error))) }
+      } catch (error) {
+        setLoadError(true)
+        detail?.reject?.(error instanceof Error ? error : new Error(String(error)))
+      }
     }
     doc.addEventListener('tara:conversation-history-load-request', loadHistory)
     doc.addEventListener('tara:conversation-list-load-request', loadConversations)
@@ -91,7 +144,13 @@ export default function ConversationList({ mount }: { mount: HTMLElement }) {
       doc.removeEventListener('tara:conversation-list-load-request', loadConversations)
       delete mount.dataset.reactConversationList
     }
-  }, [mount])
+  }, [mount, reloadToken])
+
+  useEffect(() => {
+    if (appendDomFallback(mount, state.conversations)) {
+      console.error(`Tara conversation list rendered ${state.conversations.length} title rows with the DOM fallback`)
+    }
+  }, [mount, state.conversations])
 
   const request = (name: string, id: string, extra: Record<string, unknown> = {}) =>
     dispatchBridgeEvent(mount.ownerDocument, name, { id, ...extra })
@@ -167,7 +226,7 @@ export default function ConversationList({ mount }: { mount: HTMLElement }) {
     }
   }
 
-  return createPortal(<>{state.conversations.map(conversation => {
+  return <>{state.conversations.map(conversation => {
     const title = conversation.title || 'New Chat'
     const active = conversation.id === state.activeId
     const working = state.workingIds.includes(conversation.id)
@@ -185,7 +244,36 @@ export default function ConversationList({ mount }: { mount: HTMLElement }) {
       }}><RenameIcon /></button>
       <button type="button" className="conversation-action conversation-delete" title="Delete conversation" aria-label={`Delete conversation: ${title}`} disabled={deletingId === conversation.id} onClick={() => void deleteConversation(conversation)}><DeleteIcon /></button>
     </div>
-  })}</>, mount)
+  })}{loadError && <div className="conversation-list-error" role="note">Couldn’t load saved conversations. <button type="button" onClick={() => setReloadToken(value => value + 1)}>Retry</button></div>}</>
+}
+
+export class ConversationListErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+
+  static getDerivedStateFromError() { return { failed: true } }
+
+  componentDidCatch(error: Error) {
+    // React render failures are distinct from API failures; keep the diagnostic
+    // useful without putting conversation titles or contents in the log.
+    console.error('Tara conversation list render failed', error)
+  }
+
+  render() {
+    return this.state.failed
+      ? <div className="conversation-list-error" role="alert">Couldn’t display saved conversations.</div>
+      : this.props.children
+  }
+}
+
+export function ConversationListMount({ id, ariaLabel, initialState }: {
+  id: string
+  ariaLabel: string
+  initialState: ListState
+}) {
+  const [mount, setMount] = useState<HTMLDivElement | null>(null)
+  return <div ref={setMount} className="conversation-list" id={id} role="list" aria-label={ariaLabel} data-conversation-state={JSON.stringify(initialState)}>
+    {mount && <ConversationList mount={mount} />}
+  </div>
 }
 
 function ConversationRename({ id, title, onSave, onCancel }: { id: string; title: string; onSave: (id: string, title: string, input: HTMLInputElement, save: HTMLButtonElement) => void; onCancel: () => void }) {

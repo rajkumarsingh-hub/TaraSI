@@ -11,7 +11,7 @@ import AttachmentTray from './AttachmentTray'
 import VoiceHint from './VoiceHint'
 import WelcomeScreen from './WelcomeScreen'
 import WorkspaceTopbar from './WorkspaceTopbar'
-import ChatSidebarContent from './ChatSidebarContent'
+import ConversationList, { ConversationListErrorBoundary } from './ConversationList'
 import MicButtonContent from './MicButtonContent'
 import HandsFreeButtonContent from './HandsFreeButtonContent'
 import SendButtonContent from './SendButtonContent'
@@ -137,7 +137,8 @@ function App() {
     let voiceHintRoot: Root | undefined
     let welcomeRoot: Root | undefined
     let workspaceTopbarRoot: Root | undefined
-    let chatSidebarContentRoot: Root | undefined
+    let conversationListRoot: Root | undefined
+    let mountedConversationList: HTMLElement | null = null
     let micButtonRoot: Root | undefined
     let handsFreeButtonRoot: Root | undefined
     let sendButtonRoot: Root | undefined
@@ -955,11 +956,12 @@ function App() {
         voiceHintRoot.render(<VoiceHint element={voiceHint} initialText={voiceHint.textContent || ''} />)
       }
 
-      const chatSidebarContent = legacyDocument.getElementById('chatSidebarContent')
-      if (chatSidebarContent) {
-        chatSidebarContentRoot?.unmount()
-        chatSidebarContentRoot = createRoot(chatSidebarContent)
-        chatSidebarContentRoot.render(<ChatSidebarContent mount={chatSidebarContent} />)
+      const conversationList = legacyDocument.getElementById('conversationList')
+      if (conversationList && conversationList !== mountedConversationList) {
+        conversationListRoot?.unmount()
+        conversationListRoot = createRoot(conversationList)
+        mountedConversationList = conversationList
+        conversationListRoot.render(<ConversationListErrorBoundary><ConversationList mount={conversationList} /></ConversationListErrorBoundary>)
       }
 
       const welcome = legacyDocument.getElementById('welcome')
@@ -1272,7 +1274,8 @@ function App() {
       videoFeedbackRoot?.unmount()
       modelSetupMachineStatusRoot?.unmount()
       modelCapabilityFeedbackRoot?.unmount()
-      chatSidebarContentRoot?.unmount()
+      conversationListRoot?.unmount()
+      mountedConversationList = null
       welcomeRoot?.unmount()
       brandHeadingRoot?.unmount()
       videoSidebarContentRoot?.unmount()
