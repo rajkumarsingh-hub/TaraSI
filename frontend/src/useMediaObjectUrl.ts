@@ -1,0 +1,83 @@
+import { useEffect, useState } from 'react'
+import { dispatchBridgeEvent } from './bridgeEvent'
+
+const liveUrls = new Map<string, number>()
+
+export function createMediaObjectUrl(blob: Blob): string {
+  const url = URL.createObjectURL(blob)
+  liveUrls.set(url, 1)
+  return url
+}
+
+export function retainMediaObjectUrl(url: string): void {
+  if (liveUrls.has(url)) liveUrls.set(url, (liveUrls.get(url) || 0) + 1)
+}
+
+export function releaseMediaObjectUrl(url: string): void {
+  const references = liveUrls.get(url)
+  if (references === undefined) return
+  if (references > 1) { liveUrls.set(url, references - 1); return }
+  liveUrls.delete(url)
+  URL.revokeObjectURL(url)
+}
+
+export function mediaDownloadHref(resolvedUrl: string | undefined, sourceUrl?: string): string | undefined {
+  if (!resolvedUrl) return undefined
+  if (resolvedUrl.startsWith('blob:')) return resolvedUrl
+  return `${sourceUrl || resolvedUrl}${(sourceUrl || resolvedUrl).includes('?') ? '&' : '?'}download=1`
+}
+
+export async function downloadMediaFile(doc: Document, source: string, filename?: string): Promise<void> {
+  const response = await fetch(source)
+  if (!response.ok) {
+    let message = `Could not download media (${response.status}).`
+    try { const body = await response.clone().json(); if (body.error) message = body.error } catch { /* media bodies are usually binary */ }
+    throw new Error(message)
+  }
+  const url = createMediaObjectUrl(await response.blob())
+  const link = doc.createElement('a')
+  link.href = url
+  link.download = filename || 'media'
+  link.click()
+  doc.defaultView?.setTimeout(() => releaseMediaObjectUrl(url), 1000)
+}
+
+/** Resolve API media through the desktop fetch bridge before assigning it to a native media element. */
+export function useMediaObjectUrl(source?: string, enabled = true): string | undefined {
+  const isDesktop = typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__)
+  const [resolved, setResolved] = useState<string | undefined>(() => isDesktop ? undefined : source)
+
+  useEffect(() => {
+    if (!source) { setResolved(undefined); return }
+    if (!isDesktop) { setResolved(source); return }
+    if (!enabled) { setResolved(undefined); return }
+
+    const controller = new AbortController()
+    let objectUrl: string | undefined
+    setResolved(undefined)
+    void fetch(source, { signal: controller.signal }).then(async response => {
+      if (!response.ok) {
+        let message = `Could not load media (${response.status}).`
+        try { const body = await response.clone().json(); if (body.error) message = body.error } catch { /* media bodies are usually binary */ }
+        throw new Error(message)
+      }
+      return response.blob()
+    }).then(blob => {
+      if (controller.signal.aborted) return
+      objectUrl = createMediaObjectUrl(blob)
+      setResolved(objectUrl)
+    }).catch(error => {
+      if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return
+      const doc = typeof document === 'undefined' ? null : document
+      if (doc) dispatchBridgeEvent(doc.getElementById('toast') || doc, 'tara:toast-show', {
+        message: error instanceof Error ? error.message : 'Could not load media.',
+      })
+    })
+    return () => {
+      controller.abort()
+      if (objectUrl) releaseMediaObjectUrl(objectUrl)
+    }
+  }, [source, isDesktop, enabled])
+
+  return resolved
+}

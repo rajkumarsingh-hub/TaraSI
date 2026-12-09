@@ -1,6 +1,7 @@
 import { useEffect, useState, type CSSProperties, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestTextInput } from './adminRequests'
+import { downloadMediaFile, mediaDownloadHref, useMediaObjectUrl } from './useMediaObjectUrl'
 
 type MediaItem = {
   id: string
@@ -93,13 +94,14 @@ export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
     return () => input.removeEventListener('change', upload)
   }, [mount, kind, source])
 
-  const request = async (name: string, item?: MediaItem, action?: string) => {
+  const request = async (name: string, item?: MediaItem, action?: string, mediaUrl?: string) => {
     if (name === 'tara:studio-media-open' && item) {
+      if (!mediaUrl) return
       const doc = mount.ownerDocument
       const viewer = doc.createElement('div')
       viewer.className = 'studio-original-viewer'
       const media = doc.createElement(item.kind === 'video' ? 'video' : 'img')
-      media.src = item.url
+      media.src = mediaUrl
       media.className = 'studio-original-media'
       if (item.kind === 'video') { (media as HTMLVideoElement).controls = true; (media as HTMLVideoElement).playsInline = true; (media as HTMLVideoElement).preload = 'metadata' }
       else { (media as HTMLImageElement).alt = item.filename; media.addEventListener('click', event => event.stopPropagation()) }
@@ -140,22 +142,45 @@ export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
     {source === 'uploaded' && <button type="button" className="studio-upload-tile" aria-label={`Upload ${kind === 'image' ? 'an image' : 'a video'}`} title={`Upload ${kind === 'image' ? 'an image' : 'a video'}`} onClick={upload}>
       <span>+</span><small>Upload</small>
     </button>}
-    {items.map((item) => <MediaCard key={item.id} item={{ ...item, kind }} onOpen={() => request('tara:studio-media-open', item)} onAction={(action) => request('tara:studio-media-action', item, action)} />)}
+    {items.map((item) => <MediaCard key={item.id} item={{ ...item, kind }} onOpen={(mediaUrl) => request('tara:studio-media-open', item, undefined, mediaUrl)} onAction={(action) => request('tara:studio-media-action', item, action)} />)}
     {!items.length && <p className="studio-library-empty">{source === 'uploaded' ? `No uploaded ${kind === 'image' ? 'images' : 'videos'} yet.` : `No generated ${kind === 'image' ? 'images' : 'videos'} yet.`}</p>}
   </>
 }
 
-function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: () => void; onAction: (action: string) => void }) {
+function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (mediaUrl?: string) => void; onAction: (action: string) => void }) {
+  const [loadOriginal, setLoadOriginal] = useState(false)
+  const [openPending, setOpenPending] = useState(false)
+  const previewSource = item.thumbnail_url || (item.kind === 'image' ? item.url : undefined)
+  const thumbnailUrl = useMediaObjectUrl(previewSource)
+  const originalUrl = useMediaObjectUrl(item.url, loadOriginal) || (!item.thumbnail_url && item.kind === 'image' ? thumbnailUrl : undefined)
   const [dimensions, setDimensions] = useState({ width: item.width || 0, height: item.height || 0 })
   const portrait = item.kind === 'image' ? dimensions.height > dimensions.width : item.aspect_ratio === '9:16'
   const style = { '--media-ratio': item.kind === 'image' && dimensions.width && dimensions.height ? `${dimensions.width} / ${dimensions.height}` : portrait ? '9 / 16' : '16 / 9' } as CSSProperties
   const className = `studio-media-card ${portrait ? 'studio-media-portrait' : 'studio-media-landscape'}`
   const action = (event: MouseEvent, name: string) => { event.stopPropagation(); onAction(name) }
+  const open = () => {
+    if (originalUrl) onOpen(originalUrl)
+    else { setOpenPending(true); setLoadOriginal(true) }
+  }
+  useEffect(() => {
+    if (!openPending || !originalUrl) return
+    setOpenPending(false)
+    onOpen(originalUrl)
+  }, [openPending, originalUrl, onOpen])
+  const download = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!window.__TAURI_INTERNALS__) return
+    event.preventDefault()
+    const doc = event.currentTarget.ownerDocument
+    const source = `${item.url}${item.url.includes('?') ? '&' : '?'}download=1`
+    void downloadMediaFile(doc, source, item.filename).catch(error => {
+      dispatchBridgeEvent(doc.getElementById('toast') || doc, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+    })
+  }
 
   return <div className={className}>
-    <button type="button" className={`studio-media-tile ${item.kind === 'image' ? 'studio-image-tile' : 'studio-video-tile'}`} style={style} title={`Open ${item.filename}`} aria-label={`Open ${item.kind} ${item.filename}`} onClick={onOpen}>
+    <button type="button" className={`studio-media-tile ${item.kind === 'image' ? 'studio-image-tile' : 'studio-video-tile'}`} style={style} title={`Open ${item.filename}`} aria-label={`Open ${item.kind} ${item.filename}`} onClick={open}>
       {item.kind === 'image' || item.thumbnail_url
-        ? <img src={item.thumbnail_url || item.url} alt={item.kind === 'image' ? item.filename : ''} loading="lazy" onLoad={(event) => setDimensions({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />
+        ? thumbnailUrl ? <img src={thumbnailUrl} alt={item.kind === 'image' ? item.filename : ''} loading="lazy" onLoad={(event) => setDimensions({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} /> : <span className="studio-video-placeholder" aria-label="Loading media">…</span>
         : <span className="studio-video-placeholder">▶</span>}
       <span className="studio-media-name">{item.filename}</span>
     </button>
@@ -163,7 +188,7 @@ function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: () => 
       <summary title="More actions" aria-label={`More actions for ${item.filename}`}>⋮</summary>
       <div className="studio-media-actions" onClick={(event) => event.stopPropagation()}>
         <button type="button" onClick={(event) => action(event, 'rename')}>Rename</button>
-        <a href={`${item.url}?download=1`} download={item.filename}>Download</a>
+        <a href={mediaDownloadHref(originalUrl, item.url)} download={item.filename} onClick={download}>Download</a>
         <button type="button" onClick={(event) => action(event, 'trash')}>Move to Bin</button>
       </div>
     </details>

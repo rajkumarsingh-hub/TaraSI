@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
+import { downloadMediaFile } from './useMediaObjectUrl'
 
 type BinItem = {
   id: string
@@ -94,17 +95,30 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
   }
 
   if (!items.length) return <p className="studio-library-empty">The Temporary Bin is empty.</p>
-  return <>{items.map((item) => {
-    const label = item.filename || item.name || 'Unnamed item'
-    return <div className="studio-bin-item" key={`${item._type}-${item.id}`}>
-      <div>{label}<small>{item._type} · moved {new Date((item.deleted_at || 0) * 1000).toLocaleString()}</small></div>
-      <div className="studio-bin-actions">
-        {item._type === 'Character'
-          ? <button type="button" onClick={() => void action('download', item)}>Download JSON</button>
-          : <a href={`${item.url}?download=1`} download={item.filename}>Download</a>}
-        <button type="button" disabled={pending === `${item._type}-${item.id}`} onClick={() => void action('restore', item)}>Restore</button>
-        <button type="button" disabled={pending === `${item._type}-${item.id}`} onClick={() => void action('delete', item)}>Delete permanently</button>
-      </div>
+  return <>{items.map((item) => <BinEntry key={`${item._type}-${item.id}`} item={item} pending={pending === `${item._type}-${item.id}`} onAction={(name) => action(name, item)} />)}</>
+}
+
+function BinEntry({ item, pending, onAction }: { item: BinItem; pending: boolean; onAction: (name: string) => void }) {
+  const label = item.filename || item.name || 'Unnamed item'
+  const download = (event: MouseEvent<HTMLElement>) => {
+    if (!window.__TAURI_INTERNALS__ || !item.url) return
+    event.preventDefault()
+    const doc = event.currentTarget.ownerDocument
+    const source = `${item.url}${item.url.includes('?') ? '&' : '?'}download=1`
+    void downloadMediaFile(doc, source, item.filename).catch(error => {
+      dispatchBridgeEvent(doc.getElementById('toast') || doc, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+    })
+  }
+  return <div className="studio-bin-item">
+    <div>{label}<small>{item._type} · moved {new Date((item.deleted_at || 0) * 1000).toLocaleString()}</small></div>
+    <div className="studio-bin-actions">
+      {item._type === 'Character'
+        ? <button type="button" onClick={() => onAction('download')}>Download JSON</button>
+        : window.__TAURI_INTERNALS__
+          ? <button type="button" onClick={download}>Download</button>
+          : <a href={`${item.url}${item.url?.includes('?') ? '&' : '?'}download=1`} download={item.filename}>Download</a>}
+      <button type="button" disabled={pending} onClick={() => onAction('restore')}>Restore</button>
+      <button type="button" disabled={pending} onClick={() => onAction('delete')}>Delete permanently</button>
     </div>
-  })}</>
+  </div>
 }

@@ -41,6 +41,7 @@ export default function VideoCharacterChoices({ mount }: { mount: HTMLElement })
         dispatchBridgeEvent(doc, 'tara:video-character-data', { characters: next })
       } catch (error) {
         setCharacters([])
+        dispatchBridgeEvent(doc, 'tara:video-character-data', { characters: [] })
         dispatchBridgeEvent(doc.getElementById('toast') || doc, 'tara:toast-show', { message: error instanceof Error ? error.message : 'Could not load character configurations.' })
       }
     }

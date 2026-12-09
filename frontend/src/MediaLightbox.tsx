@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { releaseMediaObjectUrl, retainMediaObjectUrl } from './useMediaObjectUrl'
 
 type LightboxRequest = { content?: Node }
 
@@ -7,17 +8,33 @@ export default function MediaLightbox({ mount }: { mount: HTMLElement }) {
   const contentHost = useRef<HTMLDivElement>(null)
   const dialog = useRef<HTMLDivElement>(null)
   const previousFocus = useRef<HTMLElement | null>(null)
+  const retainedUrls = useRef<string[]>([])
 
   useEffect(() => {
     const doc = mount.ownerDocument
+    const releaseContent = () => {
+      for (const url of retainedUrls.current) releaseMediaObjectUrl(url)
+      retainedUrls.current = []
+    }
     const onOpen = (event: Event) => {
       const detail = (event as CustomEvent<LightboxRequest>).detail
+      releaseContent()
       previousFocus.current = doc.activeElement instanceof HTMLElement ? doc.activeElement : null
+      const content = detail?.content
+      if (content instanceof doc.defaultView!.Element) {
+        const nodes = [content, ...Array.from(content.querySelectorAll('[src^="blob:"]'))]
+        retainedUrls.current = Array.from(new Set(nodes.flatMap(node => {
+          const url = (node as Element).getAttribute('src')
+          if (!url?.startsWith('blob:')) return []
+          retainMediaObjectUrl(url)
+          return [url]
+        })))
+      }
       setContent(detail?.content ?? null)
     }
-    const onClose = () => setContent(null)
+    const onClose = () => { releaseContent(); setContent(null) }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') { setContent(null); return }
+      if (event.key === 'Escape') { releaseContent(); setContent(null); return }
       if (event.key !== 'Tab' || !dialog.current) return
       const focusable = Array.from(dialog.current.querySelectorAll<HTMLElement>('button:not([disabled]),a[href],input:not([disabled]),video[controls],audio[controls],[tabindex]:not([tabindex="-1"])'))
       if (!focusable.length) { event.preventDefault(); dialog.current.focus(); return }
@@ -30,6 +47,7 @@ export default function MediaLightbox({ mount }: { mount: HTMLElement }) {
     doc.addEventListener('tara:media-lightbox-close', onClose)
     doc.addEventListener('keydown', onKeyDown)
     return () => {
+      releaseContent()
       doc.removeEventListener('tara:media-lightbox-open', onOpen)
       doc.removeEventListener('tara:media-lightbox-close', onClose)
       doc.removeEventListener('keydown', onKeyDown)
@@ -52,7 +70,7 @@ export default function MediaLightbox({ mount }: { mount: HTMLElement }) {
   }, [content])
 
   if (!content) return null
-  return <div ref={dialog} className="media-lightbox" id="mediaLightbox" aria-label="Enlarged media" role="dialog" aria-modal="true" tabIndex={-1} onClick={(event) => { if (event.target === event.currentTarget) setContent(null) }}>
+  return <div ref={dialog} className="media-lightbox" id="mediaLightbox" aria-label="Enlarged media" role="dialog" aria-modal="true" tabIndex={-1} onClick={(event) => { if (event.target === event.currentTarget) { for (const url of retainedUrls.current) releaseMediaObjectUrl(url); retainedUrls.current = []; setContent(null) } }}>
     <div ref={contentHost} />
   </div>
 }

@@ -1,9 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import VideoCharacterGallery from '../../src/VideoCharacterGallery'
+import VideoCharacterChoices from '../../src/VideoCharacterChoices'
 import { VideoCharacterDetails, VideoCharacterEditor } from '../../src/VideoCharacterScreens'
 import VideoMediaGroup from '../../src/VideoMediaGroup'
 import VideoStudioBin from '../../src/VideoStudioBin'
+import MediaLightbox from '../../src/MediaLightbox'
 
 const reply = (value: unknown, ok = true) => ({ ok, json: async () => value })
 const media = { id: 'media-1', kind: 'image' as const, filename: 'portrait.png', url: '/media/full', thumbnail_url: '/media/thumb', width: 600, height: 900 }
@@ -18,7 +20,17 @@ afterEach(() => {
   cleanup()
   document.body.replaceChildren()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
 })
+
+function useDesktopMediaBridge() {
+  Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} })
+  let serial = 0
+  const create = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => `blob:tara-${++serial}`)
+  const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  return { create, revoke }
+}
 
 function mediaMount(kind: 'image' | 'video', source = 'uploaded') {
   const mount = document.createElement('div')
@@ -30,6 +42,104 @@ function mediaMount(kind: 'image' | 'video', source = 'uploaded') {
 }
 
 describe('React media library', () => {
+  it('loads desktop image previews through fetch, lazily opens originals, and revokes URLs on unmount', async () => {
+    const { create, revoke } = useDesktopMediaBridge()
+    const desktopMedia = { ...media, url: '/api/media/media-1/content', thumbnail_url: '/api/media/media-1/content?thumbnail=1' }
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      requests.push(url)
+      return new Response(new Blob(['image-bytes'], { type: 'image/png' }), { status: 200 })
+    }))
+    const mount = mediaMount('image')
+    mount.dataset.items = JSON.stringify([desktopMedia])
+    const view = render(<VideoMediaGroup mount={mount} />, { container: mount })
+    const card = await screen.findByRole('button', { name: 'Open image portrait.png' })
+    await waitFor(() => expect(card.querySelector('img')?.getAttribute('src')).toMatch(/^blob:tara-/))
+    expect(requests).toContain('/api/media/media-1/content?thumbnail=1')
+    expect(requests).not.toContain('/api/media/media-1/content')
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(1))
+    const opened = vi.fn()
+    document.addEventListener('tara:media-lightbox-open', opened)
+    fireEvent.click(card)
+    await waitFor(() => expect(opened).toHaveBeenCalledOnce())
+    expect(requests).toContain('/api/media/media-1/content')
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2))
+    expect((opened.mock.calls[0][0] as CustomEvent<{ content: HTMLElement }>).detail.content.querySelector('img')?.getAttribute('src')).toMatch(/^blob:tara-/)
+    document.removeEventListener('tara:media-lightbox-open', opened)
+    view.unmount()
+    expect(revoke).toHaveBeenCalledTimes(2)
+  })
+
+  it('loads desktop video thumbnails first and lazily fetches originals when opening playback', async () => {
+    useDesktopMediaBridge()
+    const clip = { ...media, kind: 'video' as const, filename: 'clip.mp4', url: '/api/media/video-1/content', thumbnail_url: '/api/media/video-1/content?thumbnail=1', aspect_ratio: '9:16' }
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      requests.push(url)
+      return new Response(new Blob(['video-bytes'], { type: 'video/mp4' }), { status: 200 })
+    }))
+    const mount = mediaMount('video')
+    mount.dataset.items = JSON.stringify([clip])
+    render(<VideoMediaGroup mount={mount} />, { container: mount })
+    const card = await screen.findByRole('button', { name: 'Open video clip.mp4' })
+    await waitFor(() => expect(card.querySelector('img')?.getAttribute('src')).toMatch(/^blob:tara-/))
+    await waitFor(() => expect(requests).toContain('/api/media/video-1/content?thumbnail=1'))
+    expect(requests).not.toContain('/api/media/video-1/content')
+    const opened = vi.fn()
+    document.addEventListener('tara:media-lightbox-open', opened)
+    fireEvent.click(card)
+    await waitFor(() => expect(opened).toHaveBeenCalledOnce())
+    expect(requests).toContain('/api/media/video-1/content')
+    const detail = (opened.mock.calls[0][0] as CustomEvent<{ content: HTMLElement }>).detail
+    expect(detail.content.querySelector('video')?.getAttribute('src')).toMatch(/^blob:tara-/)
+    document.removeEventListener('tara:media-lightbox-open', opened)
+  })
+
+  it('keeps a desktop video without a thumbnail as a placeholder until opened', async () => {
+    useDesktopMediaBridge()
+    const clip = { ...media, kind: 'video' as const, filename: 'no-thumb.mp4', url: '/api/media/video-no-thumb/content', thumbnail_url: '', aspect_ratio: '16:9' }
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      requests.push(url)
+      return new Response(new Blob(['video-bytes'], { type: 'video/mp4' }), { status: 200 })
+    }))
+    const mount = mediaMount('video')
+    mount.dataset.items = JSON.stringify([clip])
+    render(<VideoMediaGroup mount={mount} />, { container: mount })
+    const card = await screen.findByRole('button', { name: 'Open video no-thumb.mp4' })
+    expect(card.querySelector('.studio-video-placeholder')?.textContent).toBe('▶')
+    expect(requests).toEqual([])
+    const opened = vi.fn()
+    document.addEventListener('tara:media-lightbox-open', opened)
+    fireEvent.click(card)
+    await waitFor(() => expect(opened).toHaveBeenCalledOnce())
+    expect(requests).toEqual(['/api/media/video-no-thumb/content'])
+    expect((opened.mock.calls[0][0] as CustomEvent<{ content: HTMLElement }>).detail.content.querySelector('video')?.getAttribute('src')).toMatch(/^blob:tara-/)
+    document.removeEventListener('tara:media-lightbox-open', opened)
+  })
+
+  it('keeps an opened original alive after its card disappears, then revokes on Escape', async () => {
+    const { revoke } = useDesktopMediaBridge()
+    const desktopMedia = { ...media, url: '/api/media/media-1/content', thumbnail_url: '/api/media/media-1/content?thumbnail=1' }
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(new Blob(['image-bytes'], { type: 'image/png' }), { status: 200 })))
+    const lightbox = document.createElement('div'); lightbox.id = 'mediaLightboxMount'
+    const mount = mediaMount('image')
+    mount.dataset.items = JSON.stringify([desktopMedia])
+    document.body.append(lightbox)
+    render(<MediaLightbox mount={lightbox} />, { container: lightbox })
+    render(<VideoMediaGroup mount={mount} />, { container: mount })
+    fireEvent.click(await screen.findByRole('button', { name: 'Open image portrait.png' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Enlarged media' })
+    expect(dialog.querySelector('img')?.getAttribute('src')).toMatch(/^blob:tara-/)
+
+    mount.dispatchEvent(new CustomEvent('tara:studio-media-group-update', { detail: { items: [] } }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Open image portrait.png' })).toBeNull())
+    expect(revoke).toHaveBeenCalledOnce() // The thumbnail URL is released; the lightbox still owns the original.
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Enlarged media' })).toBeNull())
+    expect(revoke).toHaveBeenCalledTimes(2)
+  })
+
   it('renders uploaded image cards, opens the original, and moves an item to the Bin', async () => {
     let listed = [media]
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
@@ -46,6 +156,7 @@ describe('React media library', () => {
     const card = await screen.findByRole('button', { name: 'Open image portrait.png' })
     expect(card.querySelector('img')?.src).toContain('/media/thumb')
     expect(card.parentElement?.className).toContain('studio-media-portrait')
+    expect(screen.getByRole('link', { name: 'Download' }).getAttribute('href')).toBe('/media/full?download=1')
     fireEvent.click(card)
     expect(opened).toHaveBeenCalledOnce()
     const viewer = (opened.mock.calls[0][0] as CustomEvent<{ content: HTMLElement }>).detail.content
@@ -94,6 +205,23 @@ describe('React media library', () => {
     expect(((requests.find(([url]) => url === '/api/media/upload')?.[1]?.body as FormData).get('file') as File).name).toBe('new.png')
   })
 
+  it('opens the picker and reports upload errors while clearing the selected files', async () => {
+    const mount = mediaMount('video')
+    const input = document.createElement('input')
+    input.id = 'studioVideoUpload'; input.type = 'file'; document.body.append(input)
+    const click = vi.spyOn(input, 'click')
+    vi.stubGlobal('fetch', vi.fn(async () => reply({ error: 'Unsupported video format.' }, false)))
+    const toasted = vi.fn()
+    mount.addEventListener('tara:toast-show', toasted)
+    render(<VideoMediaGroup mount={mount} />, { container: mount })
+    fireEvent.click(screen.getByRole('button', { name: 'Upload a video' }))
+    expect(click).toHaveBeenCalledOnce()
+    fireEvent.change(input, { target: { files: [new File(['bad'], 'bad.txt', { type: 'text/plain' })] } })
+    await waitFor(() => expect(input.value).toBe(''))
+    await waitFor(() => expect(toasted).toHaveBeenCalledWith(expect.objectContaining({ detail: { message: 'Unsupported video format.' } })))
+    mount.removeEventListener('tara:toast-show', toasted)
+  })
+
   it('loads Uploaded and Generated image groups when the Images menu opens', async () => {
     const generated = { ...media, id: 'generated-1', filename: 'generated.png' }
     vi.stubGlobal('fetch', vi.fn(async () => reply({ uploaded: [media], generated: [generated] })))
@@ -137,6 +265,27 @@ describe('React media library', () => {
 })
 
 describe('React character library', () => {
+  it('clears stale gallery cards when the character refresh fails', async () => {
+    const gallery = document.createElement('div')
+    gallery.dataset.characters = JSON.stringify([character])
+    const choices = document.createElement('div')
+    choices.id = 'videoCharacterChoiceControl'
+    document.body.append(gallery, choices)
+    vi.stubGlobal('fetch', vi.fn(async () => reply({ error: 'Storage is locked.' }, false)))
+    const toasted = vi.fn()
+    document.addEventListener('tara:toast-show', toasted)
+    render(<VideoCharacterGallery mount={gallery} />, { container: gallery })
+    render(<VideoCharacterChoices mount={choices} />, { container: choices })
+    expect(await screen.findByRole('button', { name: 'View Mina character details' })).toBeTruthy()
+
+    await act(async () => {
+      document.dispatchEvent(new CustomEvent('tara:open-video-studio', { detail: { view: 'library', section: 'characters' } }))
+    })
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'View Mina character details' })).toBeNull())
+    expect(toasted).toHaveBeenCalledOnce()
+    document.removeEventListener('tara:toast-show', toasted)
+  })
+
   it('opens character details and the add/edit screens from the card and menu', async () => {
     const mount = document.createElement('div')
     mount.dataset.characters = JSON.stringify([character])
@@ -256,6 +405,30 @@ describe('React character library', () => {
 })
 
 describe('React Temporary Bin', () => {
+  it('loads desktop Bin downloads through the fetch bridge only after click', async () => {
+    const { create, revoke } = useDesktopMediaBridge()
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const url = '/api/media/bin-media/content'
+    const mount = document.createElement('div')
+    mount.dataset.items = JSON.stringify([{ id: 'bin-media', _type: 'Image', kind: 'image', filename: 'stored.png', url, deleted_at: 1 }])
+    document.body.append(mount)
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (requestUrl: string) => {
+      requests.push(requestUrl)
+      if (requestUrl.includes('kind=bin')) return reply({ items: [] })
+      if (requestUrl.endsWith('/characters/bin')) return reply({ characters: [] })
+      return new Response(new Blob(['media-bytes'], { type: 'image/png' }), { status: 200 })
+    }))
+    render(<VideoStudioBin mount={mount} />, { container: mount })
+    const download = await screen.findByRole('button', { name: 'Download' })
+    expect(requests).not.toContain(`${url}?download=1`)
+    expect(create).not.toHaveBeenCalled()
+    fireEvent.click(download)
+    await waitFor(() => expect(requests).toContain(`${url}?download=1`))
+    await waitFor(() => expect(create).toHaveBeenCalledOnce())
+    await waitFor(() => expect(revoke).toHaveBeenCalledOnce(), { timeout: 2000 })
+  })
+
   it('restores and permanently deletes media items through their API actions', async () => {
     const items = [
       { ...media, id: 'restore-me', filename: 'restore.png', _type: 'Image' as const, deleted_at: 1 },
@@ -280,6 +453,7 @@ describe('React Temporary Bin', () => {
       return reply({})
     }))
     render(<VideoStudioBin mount={mount} />, { container: mount })
+    expect(screen.getAllByRole('link', { name: 'Download' })[0].getAttribute('href')).toBe('/media/full?download=1')
 
     fireEvent.click(screen.getAllByRole('button', { name: 'Restore' })[0])
     await waitFor(() => expect(calls).toContainEqual(['/api/media/restore-me/restore', 'POST']))
