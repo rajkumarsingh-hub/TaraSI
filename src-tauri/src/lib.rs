@@ -1196,6 +1196,32 @@ fn fail_pending(inner: &Inner, reason: &str) {
     }
 }
 
+fn safe_worker_diagnostic(line: &str) -> Option<String> {
+    let line = line.trim();
+    if line.starts_with("Tara worker API:")
+        || line.starts_with("Tara worker API rejected:")
+        || line.starts_with("Tara worker API failed:")
+        || line.starts_with("Tara runtime startup failed:")
+    {
+        return Some(line.chars().take(512).collect());
+    }
+    if line.starts_with("Tara Keychain credential read failed") {
+        return Some("Tara worker diagnostic: Keychain credential read failed.".into());
+    }
+    if line.starts_with("Tara Keychain credential write failed") {
+        return Some("Tara worker diagnostic: Keychain credential write failed.".into());
+    }
+    None
+}
+
+fn relay_worker_stderr(bytes: &[u8]) {
+    for line in String::from_utf8_lossy(bytes).lines() {
+        if let Some(diagnostic) = safe_worker_diagnostic(line) {
+            eprintln!("{diagnostic}");
+        }
+    }
+}
+
 fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> {
     let generation = inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let sidecar = app
@@ -1578,7 +1604,13 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                     should_restart = true;
                     break;
                 }
-                CommandEvent::Error(_) => {}
+                CommandEvent::Stderr(bytes) => relay_worker_stderr(&bytes),
+                CommandEvent::Error(error) => {
+                    eprintln!(
+                        "Tara worker process error: {}",
+                        error.to_string().chars().take(240).collect::<String>()
+                    );
+                }
                 _ => {}
             }
         }
@@ -1595,6 +1627,34 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod worker_diagnostic_tests {
+    use super::safe_worker_diagnostic;
+
+    #[test]
+    fn relays_only_bounded_worker_diagnostics_without_request_content() {
+        assert_eq!(
+            safe_worker_diagnostic(
+                "Tara worker API: method=GET route=/api/health status=200 elapsed_ms=5"
+            ),
+            Some("Tara worker API: method=GET route=/api/health status=200 elapsed_ms=5".into())
+        );
+        assert_eq!(
+            safe_worker_diagnostic(
+                "Tara Keychain credential read failed for memory: secret details"
+            ),
+            Some("Tara worker diagnostic: Keychain credential read failed.".into())
+        );
+        assert!(safe_worker_diagnostic("user message: please send my key").is_none());
+        assert!(
+            safe_worker_diagnostic(&format!("Tara worker API failed: {}", "x".repeat(600)))
+                .unwrap()
+                .len()
+                <= 512
+        );
+    }
 }
 
 #[tauri::command]

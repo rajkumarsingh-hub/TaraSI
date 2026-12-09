@@ -282,7 +282,8 @@ def _run_api_request(request_id: str, payload: dict, cancelled: threading.Event)
                     detail = f" rows={len(conversations)}"
                 except (AttributeError, TypeError, json.JSONDecodeError):
                     detail = " rows=invalid-response"
-            print(f"Tara worker API: method=GET route={route} elapsed_ms={elapsed_ms}{detail}", file=sys.stderr, flush=True)
+            status = result.get("status", 0)
+            print(f"Tara worker API: method=GET route={route} status={status} elapsed_ms={elapsed_ms}{detail}", file=sys.stderr, flush=True)
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": result})
     except OverflowError as exc:
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": str(exc), "retryable": False})

@@ -1,6 +1,5 @@
 import { useEffect, useState, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
-import { requestConfirmation } from './confirmRequest'
 
 type Character = { id: string; name: string; description: string; [key: string]: unknown }
 
@@ -36,7 +35,6 @@ export default function VideoCharacterGallery({ mount }: { mount: HTMLElement })
       return
     }
     if (action === 'trash' && character) {
-      if (!await requestConfirmation(mount.ownerDocument, 'Move this character to the Bin?', `“${character.name}” will be removed from the active character gallery. Existing project snapshots are preserved.`)) return
       if (pending) return
       setPending(character.id)
       if (button) button.disabled = true

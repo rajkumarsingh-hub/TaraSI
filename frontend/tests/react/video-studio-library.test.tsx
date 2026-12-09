@@ -238,15 +238,10 @@ describe('React character library', () => {
     document.removeEventListener('tara:video-character-list-refresh-request', refresh)
   })
 
-  it('moves a character to the Bin only after confirmation and updates the gallery', async () => {
+  it('moves a character to the Bin directly and updates the gallery, matching the Python gallery action', async () => {
     const mount = document.createElement('div')
     mount.dataset.characters = JSON.stringify([character])
-    const confirm = document.createElement('div'); confirm.id = 'confirmDialogMount'
-    confirm.addEventListener('tara:confirm-dialog-open', (event) => {
-      const id = (event as CustomEvent<{ id: number }>).detail.id
-      confirm.dispatchEvent(new CustomEvent('tara:confirm-dialog-result', { detail: { id, value: true } }))
-    })
-    document.body.append(mount, confirm)
+    document.body.append(mount)
     vi.stubGlobal('fetch', vi.fn(async () => reply({ character })))
     const refresh = vi.fn(); document.addEventListener('tara:video-character-list-refresh-request', refresh)
     render(<VideoCharacterGallery mount={mount} />, { container: mount })
@@ -254,6 +249,7 @@ describe('React character library', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Move to Bin' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'View Mina character details' })).toBeNull())
     expect(fetch).toHaveBeenCalledWith('/api/video/characters/trash', expect.objectContaining({ method: 'POST' }))
+    expect(document.querySelector('#confirmDialogMount')).toBeNull()
     expect(refresh).toHaveBeenCalledOnce()
     document.removeEventListener('tara:video-character-list-refresh-request', refresh)
   })

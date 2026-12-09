@@ -109,7 +109,7 @@ describe('React saved video projects', () => {
     render(<VideoProjectDeleteConfirmation mount={mount} title="Draft" generated={false} projectId="p2" />)
     await act(async () => mount.dispatchEvent(new CustomEvent('tara:video-project-delete-open')))
     fireEvent.click(screen.getByRole('button', { name: 'Delete draft' }))
-    expect((await screen.findByRole('status')).textContent).toContain('Project was not deleted. Storage is locked.')
+    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Project was not deleted. Storage is locked.'))
     expect(mount.hidden).toBe(false)
   })
 })
