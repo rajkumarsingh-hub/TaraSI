@@ -33,7 +33,8 @@ class LlamaCppRuntime:
 
     def _executable(self) -> str | None:
         configured = str(self.settings.data.get("llama_server_path") or "").strip()
-        candidates = [configured, shutil.which("llama-server")]
+        packaged = str(os.environ.get("TARA_LLAMA_SERVER") or "").strip()
+        candidates = [configured, packaged, shutil.which("llama-server")]
         return next((str(Path(path).expanduser()) for path in candidates
                      if path and Path(path).expanduser().is_file()), None)
 

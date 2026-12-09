@@ -9,6 +9,7 @@ esac
 
 mkdir -p src-tauri/binaries
 PYTHON=${TARA_PYTHON:-.venv/bin/python}
+"$PYTHON" scripts/fetch_llama_runtime.py
 "$PYTHON" -m PyInstaller --noconfirm --clean --onefile --console \
   --add-data "../config.example.json:." \
   --add-data "../scripts:scripts" \

@@ -17,7 +17,7 @@ PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 1_048_576
 MAX_HTTP_BODY_BYTES = 540_000_000
 WORKER_VERSION = "0.1.0"
-OPERATIONS = ["worker.ping", "legacy.api_request", "runtime.start"]
+OPERATIONS = ["worker.ping", "legacy.api_request", "runtime.start", "model.discovery.store", "model.gguf.plan", "model.gguf.register", "model.gguf.remove_plan", "model.gguf.unregister"]
 _service: Any = None
 _handler_type: Any = None
 _settings: Any = None
@@ -342,6 +342,30 @@ def main() -> int:
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": {"status": "ready", "worker_version": WORKER_VERSION}})
             elif operation == "runtime.start":
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": _start_runtime()})
+            elif operation == "model.discovery.store":
+                report = request.get("payload", {}).get("report")
+                if not isinstance(report, dict):
+                    send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "invalid_request", "message": "Invalid model catalog response.", "retryable": False})
+                    continue
+                _get_handler()
+                payload = _service.store_model_discovery_report(report)
+                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
+            elif operation == "model.gguf.plan":
+                _get_handler()
+                payload = _service.model_gguf_install_plan(request.get("payload", {}))
+                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
+            elif operation == "model.gguf.register":
+                _get_handler()
+                payload = _service.register_llama_gguf_model(request.get("payload", {}))
+                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
+            elif operation == "model.gguf.remove_plan":
+                _get_handler()
+                payload = _service.llama_gguf_removal_plan(request.get("payload", {}))
+                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
+            elif operation == "model.gguf.unregister":
+                _get_handler()
+                payload = _service.unregister_llama_gguf_model(request.get("payload", {}))
+                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
             elif operation == "legacy.api_request":
                 payload = request.get("payload")
                 if not isinstance(payload, dict):

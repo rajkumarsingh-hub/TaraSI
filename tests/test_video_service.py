@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 import io
+import hashlib
 import json
 import shutil
 import subprocess
@@ -47,6 +48,35 @@ class VideoServiceTests(unittest.TestCase):
             self.assertEqual(self.service._adapt_context_window_to_active_model(),65536)
             self.assertEqual(self.settings.context_window,65536)
             self.assertEqual(self.settings.data["context_window_preference"],262144)
+
+    def test_llama_cpp_registration_verifies_paths_and_hashes_before_selecting_model(self):
+        model_root = self.data_dir / "models" / "llama_cpp"
+        model_dir = model_root / "demo-q4_k_m"
+        model_dir.mkdir(parents=True)
+        model_path = model_dir / "model.gguf"
+        model_path.write_bytes(b"small test GGUF payload")
+        digest = hashlib.sha256(model_path.read_bytes()).hexdigest()
+        payload = {
+            "id": "demo-q4_k_m", "name": "owner/demo · Q4_K_M",
+            "model_dir": str(model_dir), "path": str(model_path), "sha256": digest,
+            "files": [{"path": str(model_path), "sha256": digest}],
+        }
+        original_model = self.settings.model
+        with mock.patch.dict("os.environ", {"TARA_DATA_DIR": str(self.data_dir)}):
+            registered = self.service.register_llama_gguf_model(payload)
+            self.assertTrue(registered["registered"])
+            self.assertEqual(self.settings.model, "llama.cpp:demo-q4_k_m")
+            self.assertEqual(self.settings.data["model_default"], original_model)
+
+            payload["sha256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                self.service.register_llama_gguf_model(payload)
+
+    def test_llama_cpp_removal_rejects_assigned_model(self):
+        self.settings.data["llama_cpp_models"] = [{"id": "assigned", "path": "/tmp/model.gguf"}]
+        self.settings.data["model"] = "llama.cpp:assigned"
+        with self.assertRaisesRegex(ValueError, "assigned to a Tara capability"):
+            self.service.llama_gguf_removal_plan({"model_id": "assigned"})
             self.assertEqual(self.service._adapt_context_window_to_active_model(),262144)
             self.assertEqual(self.settings.context_window,262144)
 
@@ -524,6 +554,24 @@ class VideoServiceTests(unittest.TestCase):
         self.assertEqual(self.settings.data["model_discovery_status"],"partial")
         self.assertTrue(self.settings.data["model_discovery_last_checked_at"])
         self.assertFalse(self.service._model_discovery_running)
+
+    def test_rust_fetched_model_report_is_persisted_with_safe_catalog_metadata(self):
+        report = {"source_urls": [
+            "https://huggingface.co/api/models?pipeline_tag=text-generation",
+            "https://evil.example/payload",
+        ], "candidates": [{"id": "owner/model", "task": "Text generation", "license": "apache-2.0",
+                            "gguf_variants": [{"quant": "Q4_K_M", "size_bytes": 2 * 1024 ** 3}]}],
+            "errors": [{"task": "text-generation", "error": "offline"}]}
+        snapshot = self.service.store_model_discovery_report(report)
+        saved = self.settings.data["model_discovery_report"]
+        self.assertEqual(self.settings.data["model_discovery_schema"], 3)
+        self.assertEqual(snapshot["status"], "partial")
+        self.assertEqual(saved["candidates"][0]["gguf_variants"][0]["minimum_memory_gb"], 5)
+        self.assertEqual(saved["source_urls"], ["https://huggingface.co/api/models?pipeline_tag=text-generation"])
+
+    def test_model_report_rejects_invalid_shape(self):
+        with self.assertRaisesRegex(ValueError, "invalid model catalog"):
+            self.service.store_model_discovery_report({"candidates": "not-a-list"})
 
     def test_model_discovery_worker_records_failure_and_releases_guard(self):
         with mock.patch("tara.service.discover_open_model_candidates",side_effect=RuntimeError("offline")):

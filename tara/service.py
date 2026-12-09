@@ -358,6 +358,8 @@ class ChatService:
             "specifications": system_specifications(),
             "installed_models": available_ollama_models(self.settings),
             "ollama_installed": bool(shutil.which("ollama") or Path("/opt/homebrew/bin/ollama").is_file() or Path("/usr/local/bin/ollama").is_file() or Path("/Applications/Ollama.app/Contents/Resources/ollama").is_file()),
+            "llama_cpp_installed": bool((os.environ.get("TARA_LLAMA_SERVER") and Path(os.environ["TARA_LLAMA_SERVER"]).is_file()) or shutil.which("llama-server")),
+            "llama_cpp_models": llama_cpp_models(self.settings),
             "running": self._model_discovery_running,
         }
 
@@ -387,6 +389,150 @@ class ChatService:
         else:
             raise ValueError("Choose check_now, pause, resume, skip, or set_interval.")
         return self.model_discovery_snapshot()
+
+    def store_model_discovery_report(self, report: dict) -> dict:
+        """Persist a catalog report fetched by the Rust network broker."""
+        if not isinstance(report, dict) or not isinstance(report.get("candidates"), list):
+            raise ValueError("Tara received an invalid model catalog report.")
+        candidates = [item for item in report["candidates"] if isinstance(item, dict)]
+        if len(candidates) > 500:
+            raise ValueError("Tara received too many model catalog results.")
+        safe_report = {
+            "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "source": "Hugging Face Hub public model API (fetched through Tara's Rust broker)",
+            "source_urls": [url for url in report.get("source_urls", []) if isinstance(url, str) and url.startswith("https://huggingface.co/api/models?")][:7],
+            "candidates": candidates,
+            "errors": [item for item in report.get("errors", []) if isinstance(item, dict)][:7],
+            "notice": "License tags, popularity, and recency are catalog metadata, not proof of quality or Tara compatibility. Verify each model card and license before use.",
+        }
+        for candidate in safe_report["candidates"]:
+            for variant in candidate.get("gguf_variants", []):
+                if not isinstance(variant, dict):
+                    continue
+                size = max(0, int(variant.get("size_bytes") or candidate.get("estimated_storage_bytes") or 0))
+                variant["size_bytes"] = size
+                variant["download_gb"] = round(size / (1024 ** 3), 1) if size else None
+                variant["minimum_memory_gb"] = max(4, int(size / (1024 ** 3) * 1.25 + 2.99)) if size else None
+        with self.lock:
+            self.settings.data["model_discovery_report"] = safe_report
+            self.settings.data["model_discovery_schema"] = 3
+            self.settings.data["model_discovery_last_checked_at"] = safe_report["checked_at"]
+            self.settings.data["model_discovery_status"] = "partial" if safe_report["errors"] else "complete"
+            self.settings.data.pop("model_discovery_error", None)
+            self.settings.save()
+        return self.model_discovery_snapshot()
+
+    def model_gguf_install_plan(self, data: dict) -> dict:
+        """Resolve an install request against the last Rust-fetched Hub report."""
+        if not isinstance(data, dict) or data.get("accepted_terms") is not True:
+            raise ValueError("Review the model card and license and confirm before downloading.")
+        repo = str(data.get("repo") or "").strip()
+        quant = str(data.get("quant") or "").upper()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise ValueError("Choose a valid Hugging Face model repository.")
+        if not re.fullmatch(r"(?:Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})", quant):
+            raise ValueError("Choose a supported GGUF quantization from the catalog.")
+        report = self.settings.data.get("model_discovery_report") or {}
+        candidate = next((item for item in report.get("candidates", []) if item.get("id") == repo and item.get("task") == "Text generation"), None)
+        variant = next((item for item in (candidate or {}).get("gguf_variants", []) if item.get("quant") == quant), None)
+        if not candidate or candidate.get("license") not in PERMISSIVE_LICENSES or not variant:
+            raise ValueError("This model is not in Tara's latest verified, permissively licensed GGUF catalog. Refresh discovery and review its model card.")
+        files = variant.get("files") if isinstance(variant.get("files"), list) else []
+        if not files or any(not isinstance(item, dict) or not item.get("sha256") for item in files):
+            raise ValueError("The Hub did not publish SHA-256 metadata for every GGUF file, so Tara cannot verify this download.")
+        vision = data.get("vision") is True
+        projectors = candidate.get("vision_projectors") if isinstance(candidate.get("vision_projectors"), list) else []
+        projector = next((item for item in projectors if isinstance(item, dict) and item.get("sha256")), None) if vision else None
+        if vision and not projector:
+            raise ValueError("This repository does not include a verified llama.cpp vision projector.")
+        specs = system_specifications()
+        size_bytes = int(variant.get("size_bytes") or 0) + int((projector or {}).get("size_bytes") or 0)
+        size_gb = max(0.1, round(size_bytes / (1024 ** 3), 1))
+        minimum_memory = max(4, int(size_gb * 1.25 + 2.99))
+        if specs["memory_gb"] < minimum_memory:
+            raise ValueError(f"This model needs about {minimum_memory} GB memory; this device has {specs['memory_gb']} GB.")
+        if specs["free_disk_gb"] < size_gb + 2:
+            raise ValueError(f"This model needs about {size_gb + 2} GB free disk space.")
+        if not (os.environ.get("TARA_LLAMA_SERVER") and Path(os.environ["TARA_LLAMA_SERVER"]).is_file()) and not shutil.which("llama-server"):
+            raise ValueError("Tara's bundled llama.cpp runtime is missing. Reinstall the current Tara build and try again.")
+        model_id = f"{repo.replace('/', '--')}-{quant.lower()}"
+        if any(item.get("id") == model_id for item in llama_cpp_models(self.settings)):
+            raise ValueError("This GGUF model is already installed in llama.cpp.")
+        output = Path.home() / ".tara" / "models" / "llama_cpp" / model_id
+        if os.environ.get("TARA_DATA_DIR"):
+            output = Path(os.environ["TARA_DATA_DIR"]).expanduser() / "models" / "llama_cpp" / model_id
+        return {"id": model_id, "repo": repo, "quant": quant, "name": f"{repo} · {quant}",
+                "output_dir": str(output), "files": files, "vision_projector": projector,
+                "size_bytes": size_bytes, "size_gb": size_gb, "minimum_memory_gb": minimum_memory}
+
+    def register_llama_gguf_model(self, data: dict) -> dict:
+        if not isinstance(data, dict) or not isinstance(data.get("id"), str):
+            raise ValueError("Tara received invalid GGUF model registration data.")
+        root = (Path(os.environ.get("TARA_DATA_DIR", Path.home() / ".tara")).expanduser() / "models" / "llama_cpp").resolve()
+        model_dir = Path(str(data.get("model_dir") or "")).expanduser().resolve()
+        if root not in model_dir.parents or not model_dir.is_dir():
+            raise ValueError("The downloaded GGUF model directory is outside Tara's local model library.")
+        files = data.get("files")
+        if not isinstance(files, list) or not files:
+            raise ValueError("The downloaded GGUF model has no verified files to register.")
+        record = {"id": data["id"], "name": str(data.get("name") or data["id"]),
+                  "path": str(data.get("path") or ""), "sha256": str(data.get("sha256") or ""),
+                  "files": files, "capabilities": ["text_generation"], "context_length": None}
+        model_path = Path(record["path"]).resolve()
+        if model_dir not in model_path.parents or not model_path.is_file() or len(record["sha256"]) != 64:
+            raise ValueError("The downloaded GGUF model did not pass path and checksum validation.")
+        with model_path.open("rb") as model_file:
+            if hashlib.file_digest(model_file, "sha256").hexdigest() != record["sha256"].lower():
+                raise ValueError("The downloaded GGUF model checksum did not match its registration data.")
+        for item in files:
+            if not isinstance(item, dict):
+                raise ValueError("The downloaded GGUF file list is invalid.")
+            verified_path = Path(str(item.get("path") or "")).resolve()
+            expected_hash = str(item.get("sha256") or "").lower()
+            if model_dir not in verified_path.parents or not verified_path.is_file() or not re.fullmatch(r"[0-9a-f]{64}", expected_hash):
+                raise ValueError("A downloaded GGUF shard failed path validation.")
+            with verified_path.open("rb") as shard_file:
+                if hashlib.file_digest(shard_file, "sha256").hexdigest() != expected_hash:
+                    raise ValueError("A downloaded GGUF shard failed checksum validation.")
+        projector = data.get("vision_projector")
+        if isinstance(projector, dict):
+            record["mmproj_path"] = str(projector.get("path") or "")
+            record["mmproj_sha256"] = str(projector.get("sha256") or "")
+            projector_path = Path(record["mmproj_path"]).resolve()
+            if model_dir not in projector_path.parents or not projector_path.is_file():
+                raise ValueError("The vision projector failed path and checksum validation.")
+            with projector_path.open("rb") as projector_file:
+                if hashlib.file_digest(projector_file, "sha256").hexdigest() != record["mmproj_sha256"].lower():
+                    raise ValueError("The vision projector failed path and checksum validation.")
+            record["capabilities"].append("vision")
+        models = llama_cpp_models(self.settings)
+        models = [item for item in models if item.get("id") != record["id"]]
+        models.append(record)
+        self.settings.data.setdefault("model_default", self.settings.model)
+        self.settings.data["llama_cpp_models"] = models
+        self.settings.data["model"] = f"llama.cpp:{record['id']}"
+        self.settings.data.setdefault("model_capabilities", {})["text_generation"] = f"llama.cpp:{record['id']}"
+        if "vision" in record["capabilities"]:
+            self.settings.data["model_capabilities"]["video_quality_review"] = f"llama.cpp:{record['id']}"
+        self.settings.save()
+        return {"registered": True, "model_id": record["id"], "model": record}
+
+    def llama_gguf_removal_plan(self, data: dict) -> dict:
+        model_id = str((data or {}).get("model_id") or "")
+        model = next((item for item in llama_cpp_models(self.settings) if item.get("id") == model_id), None)
+        if not model:
+            raise ValueError("Choose an installed llama.cpp GGUF model to remove.")
+        assignments = [self.settings.model, *(str(value) for value in (self.settings.data.get("model_capabilities") or {}).values())]
+        if f"llama.cpp:{model_id}" in assignments:
+            raise ValueError("This model is assigned to a Tara capability. Select another model before removing it.")
+        return {"model": model, "model_id": model_id, "model_dir": str(Path(model["path"]).resolve().parent)}
+
+    def unregister_llama_gguf_model(self, data: dict) -> dict:
+        model_id = str((data or {}).get("model_id") or "")
+        plan = self.llama_gguf_removal_plan({"model_id": model_id})
+        self.settings.data["llama_cpp_models"] = [item for item in llama_cpp_models(self.settings) if item.get("id") != model_id]
+        self.settings.save()
+        return {"removed": True, "model_id": model_id, "model": plan["model"]}
 
     def _start_model_discovery(self, force: bool = False) -> bool:
         with self.lock:
@@ -751,7 +897,7 @@ class ChatService:
         quant = str(data.get("quant") or "").upper()
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise ValueError("Choose a valid Hugging Face model repository.")
-        if not re.fullmatch(r"(?:Q[2-8](?:_K_[SML]|_[0-9])|IQ[1-4]_[A-Z]{1,2})", quant):
+        if not re.fullmatch(r"(?:Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})", quant):
             raise ValueError("Choose a supported GGUF quantization from the catalog.")
         report = self.settings.data.get("model_discovery_report") or {}
         candidate = next((item for item in report.get("candidates", []) if item.get("id") == repo and item.get("task") == "Text generation"), None)

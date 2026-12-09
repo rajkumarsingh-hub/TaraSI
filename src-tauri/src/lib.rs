@@ -1,10 +1,11 @@
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -38,6 +39,263 @@ use objc2_foundation::NSString;
 use std::cell::{Cell, RefCell};
 
 mod storage;
+
+const MODEL_PERMISSIVE_LICENSES: &[&str] = &[
+    "apache-2.0",
+    "mit",
+    "bsd-2-clause",
+    "bsd-3-clause",
+    "isc",
+    "mpl-2.0",
+    "cc0-1.0",
+    "unlicense",
+    "zlib",
+];
+
+fn fetch_model_catalog() -> Value {
+    let tasks = [
+        ("Text generation", "text-generation"),
+        ("Text to video", "text-to-video"),
+        ("Text to image", "text-to-image"),
+        ("Image to image / upscaling", "image-to-image"),
+        ("Text to speech", "text-to-speech"),
+        ("Speech recognition", "automatic-speech-recognition"),
+        ("Text generation", "text-generation"),
+    ];
+    let mut source_urls = Vec::new();
+    let mut errors = Vec::new();
+    let mut candidates = BTreeMap::<String, Value>::new();
+    for (index, (task_name, task_tag)) in tasks.iter().enumerate() {
+        let mut url = format!("https://huggingface.co/api/models?pipeline_tag={task_tag}&sort=downloads&direction=-1&limit=12");
+        if index == 6 {
+            url.push_str("&search=GGUF");
+        }
+        for field in [
+            "pipeline_tag",
+            "downloads",
+            "lastModified",
+            "cardData",
+            "tags",
+            "gated",
+            "evalResults",
+            "siblings",
+        ] {
+            url.push_str(&format!("&expand%5B%5D={field}"));
+        }
+        source_urls.push(url.clone());
+        let mut command = Command::new("curl");
+        command.args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--location",
+            "--connect-timeout",
+            "4",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "4000000",
+            "--user-agent",
+            "Tara-Model-Discovery/1.0",
+            &url,
+        ]);
+        let payload = command
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok());
+        let Some(rows) = payload.and_then(|value| value.as_array().cloned()) else {
+            errors.push(json!({"task": if index == 6 {"text-generation GGUF"} else {task_tag}, "error": "The public model catalog could not be checked."}));
+            continue;
+        };
+        for info in rows {
+            let Some(candidate) = model_candidate(&info, task_name, task_tag) else {
+                continue;
+            };
+            let key = format!("{}:{}", candidate["id"].as_str().unwrap_or(""), task_tag);
+            candidates.entry(key).or_insert(candidate);
+        }
+    }
+    let mut values = candidates.into_values().collect::<Vec<_>>();
+    values.sort_by(|left, right| {
+        left["task"]
+            .as_str()
+            .cmp(&right["task"].as_str())
+            .then_with(|| right["downloads"].as_u64().cmp(&left["downloads"].as_u64()))
+            .then_with(|| left["id"].as_str().cmp(&right["id"].as_str()))
+    });
+    json!({
+        "source": "Hugging Face Hub public model API",
+        "source_urls": source_urls,
+        "candidates": values,
+        "errors": errors,
+        "notice": "License tags, popularity, and recency are catalog metadata, not proof of quality or Tara compatibility. Verify each model card and license before use."
+    })
+}
+
+fn model_candidate(info: &Value, task_name: &str, task_tag: &str) -> Option<Value> {
+    let id = info
+        .get("modelId")
+        .and_then(Value::as_str)
+        .or_else(|| info.get("id").and_then(Value::as_str))?;
+    let parts = id.split('/').collect::<Vec<_>>();
+    if parts.len() != 2
+        || parts.iter().any(|part| {
+            part.is_empty() || part.contains("..") || part.chars().any(char::is_control)
+        })
+    {
+        return None;
+    }
+    let license = info
+        .get("cardData")
+        .and_then(|v| v.get("license"))
+        .and_then(Value::as_str)
+        .map(str::to_lowercase)
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| {
+            info.get("tags").and_then(Value::as_array).and_then(|tags| {
+                tags.iter()
+                    .filter_map(Value::as_str)
+                    .find_map(|tag| tag.strip_prefix("license:").map(str::to_lowercase))
+            })
+        })?;
+    if !MODEL_PERMISSIVE_LICENSES.contains(&license.as_str()) {
+        return None;
+    }
+    let gated = info
+        .get("gated")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false) && *v != "false");
+    if gated {
+        return None;
+    }
+    let quant_pattern = regex::Regex::new(
+        r"(?i)(?:^|[-_.])(Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})(?:[-_.]|$)",
+    )
+    .ok()?;
+    let mut files_by_quant = BTreeMap::<String, Vec<Value>>::new();
+    let mut vision_projectors = Vec::new();
+    for sibling in info
+        .get("siblings")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let filename = sibling
+            .as_str()
+            .or_else(|| sibling.get("rfilename").and_then(Value::as_str))?;
+        if filename.to_ascii_lowercase().contains("mmproj")
+            && filename.to_ascii_lowercase().ends_with(".gguf")
+            && !filename.split('/').any(|part| part == "..")
+        {
+            let size = sibling
+                .get("size")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    sibling
+                        .get("lfs")
+                        .and_then(|v| v.get("size"))
+                        .and_then(Value::as_u64)
+                })
+                .unwrap_or(0);
+            let oid = sibling
+                .get("lfs")
+                .and_then(|v| v.get("oid"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let sha256 = oid
+                .strip_prefix("sha256:")
+                .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()));
+            vision_projectors.push(json!({"filename":filename,"size_bytes":size,"sha256":sha256}));
+        }
+        if !filename.to_ascii_lowercase().ends_with(".gguf")
+            || filename.split('/').any(|part| part == "..")
+        {
+            continue;
+        }
+        let leaf = filename.rsplit('/').next().unwrap_or(filename);
+        let Some(capture) = quant_pattern
+            .captures(leaf)
+            .and_then(|capture| capture.get(1))
+        else {
+            continue;
+        };
+        let quant = capture.as_str().to_ascii_uppercase().replace('-', "_");
+        let size = sibling
+            .get("size")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                sibling
+                    .get("lfs")
+                    .and_then(|v| v.get("size"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
+        let lfs_oid = sibling
+            .get("lfs")
+            .and_then(|v| v.get("oid"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let checksum = lfs_oid
+            .strip_prefix("sha256:")
+            .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()));
+        files_by_quant
+            .entry(quant)
+            .or_default()
+            .push(json!({"filename":filename,"size_bytes":size,"sha256":checksum}));
+    }
+    let mut variants = files_by_quant.into_iter().map(|(quant, files)| {
+        let total = files.iter().filter_map(|file| file["size_bytes"].as_u64()).sum::<u64>();
+        let names = files.iter().filter_map(|file| file["filename"].as_str()).collect::<Vec<_>>();
+        json!({"quant":quant,"filename":names.first().copied().unwrap_or(""),"files":files,"size_bytes":total})
+    }).collect::<Vec<_>>();
+    variants.sort_by(|left, right| {
+        let rank = |value: &Value| match value["quant"].as_str().unwrap_or("") {
+            "Q4_K_M" => 0,
+            "Q4_K_S" => 1,
+            "Q4_0" => 2,
+            _ => 3,
+        };
+        rank(left)
+            .cmp(&rank(right))
+            .then_with(|| left["quant"].as_str().cmp(&right["quant"].as_str()))
+    });
+    let evaluations = info
+        .get("evalResults")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| {
+            let mut output = serde_json::Map::new();
+            for key in [
+                "task_type",
+                "dataset",
+                "dataset_type",
+                "metric_type",
+                "metric_name",
+                "metric_value",
+            ] {
+                if let Some(value) = row
+                    .get(key)
+                    .filter(|value| value.is_string() || value.is_number())
+                {
+                    output.insert(key.into(), value.clone());
+                }
+            }
+            (!output.is_empty()).then_some(Value::Object(output))
+        })
+        .collect::<Vec<_>>();
+    let downloads = info.get("downloads").and_then(Value::as_u64).unwrap_or(0);
+    let storage = info.get("usedStorage").and_then(Value::as_u64).unwrap_or(0);
+    let encoded_id = id.replace(' ', "%20");
+    Some(json!({
+        "id":id,"task":task_name,"pipeline_tag":task_tag,"license":license,"downloads":downloads,
+        "last_modified":info.get("lastModified").and_then(Value::as_str).unwrap_or(""),
+        "estimated_storage_bytes":storage,"gguf_variants":variants,"vision_projectors":vision_projectors,"evaluations":evaluations,
+        "url":format!("https://huggingface.co/{encoded_id}"),
+        "compatibility":"Needs local runtime, hardware, and quality validation."
+    }))
+}
 
 #[cfg(target_os = "macos")]
 struct SidebarTitlebarIvars {
@@ -625,12 +883,6 @@ fn api_permission_intent(
     ) {
         return Err("This action is not available until its Rust broker is implemented.".into());
     }
-    if route == "/api/settings/model-discovery" && method == "POST" {
-        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
-        if data.get("action").and_then(Value::as_str) == Some("check_now") {
-            return Err("Model discovery is paused until its network request is handled by the Rust broker.".into());
-        }
-    }
     if route == "/api/preferences" && method == "POST" {
         let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
         let values = data
@@ -808,9 +1060,10 @@ fn api_permission_intent(
                     && !part.starts_with('.')
                     && !part.ends_with('.')
             });
-        let valid_quant = regex::Regex::new(r"^(?:Q[2-8](?:_K_[SML]|_[0-9])|IQ[1-4]_[A-Z]{1,2})$")
-            .expect("static quantization expression")
-            .is_match(quant);
+        let valid_quant =
+            regex::Regex::new(r"^(?:Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})$")
+                .expect("static quantization expression")
+                .is_match(quant);
         if !valid_repo
             || !valid_quant
             || data.get("accepted_terms").and_then(Value::as_bool) != Some(true)
@@ -1386,6 +1639,22 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
         .env("TARA_TAURI_WORKER", "1")
         .set_process_group(true)
         .kill_on_drop(true);
+    let runtime_name = if cfg!(target_os = "windows") {
+        "llama-server.exe"
+    } else {
+        "llama-server"
+    };
+    let sidecar = match app.path().resource_dir() {
+        Ok(resources) => sidecar.env(
+            "TARA_LLAMA_SERVER",
+            resources
+                .join("llama")
+                .join(runtime_name)
+                .to_string_lossy()
+                .to_string(),
+        ),
+        Err(_) => sidecar,
+    };
     let (mut events, child) = sidecar.spawn().map_err(|e| e.to_string())?;
     {
         let mut slot = inner.child.lock().map_err(|_| "worker lock unavailable")?;
@@ -1431,6 +1700,17 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                 && frame.operations.contains(&"worker.ping".to_owned())
                                 && frame.operations.contains(&"legacy.api_request".to_owned())
                                 && frame.operations.contains(&"runtime.start".to_owned())
+                                && frame
+                                    .operations
+                                    .contains(&"model.discovery.store".to_owned())
+                                && frame.operations.contains(&"model.gguf.plan".to_owned())
+                                && frame.operations.contains(&"model.gguf.register".to_owned())
+                                && frame
+                                    .operations
+                                    .contains(&"model.gguf.remove_plan".to_owned())
+                                && frame
+                                    .operations
+                                    .contains(&"model.gguf.unregister".to_owned())
                             {
                                 *inner.ready.lock().unwrap() = Some(frame.worker_version);
                                 let startup_inner = inner.clone();
@@ -2035,6 +2315,105 @@ async fn legacy_api_request(
             return Err("cancelled".into());
         }
     }
+    if method == "POST" && path.split('?').next() == Some("/api/models/install") {
+        let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        if data.get("model_id").and_then(Value::as_str) == Some("hf_gguf")
+            && data.get("provider").and_then(Value::as_str) == Some("llama.cpp")
+        {
+            let plan = worker_request(&worker.0, "model.gguf.plan", data, 30).await?;
+            let result = download_and_register_gguf(&worker, plan).await?;
+            return Ok(LegacyResponse {
+                status: 200,
+                headers: HashMap::from([(
+                    "content-type".to_owned(),
+                    "application/json".to_owned(),
+                )]),
+                body: result.to_string(),
+                body_handle: None,
+            });
+        }
+    }
+    if method == "POST" && path.split('?').next() == Some("/api/models/uninstall") {
+        let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        let model = data.get("model_id").and_then(Value::as_str).unwrap_or("");
+        if let Some(model_id) = model.strip_prefix("llama.cpp:") {
+            if model_id.is_empty()
+                || model_id.len() > 180
+                || !model_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Err("invalid_request".into());
+            }
+            let plan = worker_request(
+                &worker.0,
+                "model.gguf.remove_plan",
+                json!({"model_id":model_id}),
+                30,
+            )
+            .await?;
+            let dir = PathBuf::from(
+                plan.get("model_dir")
+                    .and_then(Value::as_str)
+                    .ok_or("invalid_request")?,
+            )
+            .canonicalize()
+            .map_err(|_| "invalid_request")?;
+            let root = dirs::home_dir()
+                .ok_or("unavailable")?
+                .join(".tara")
+                .join("models")
+                .join("llama_cpp");
+            let allowed_root = if let Ok(custom) = std::env::var("TARA_DATA_DIR") {
+                PathBuf::from(custom).join("models").join("llama_cpp")
+            } else {
+                root
+            };
+            let allowed_root = allowed_root.canonicalize().map_err(|_| "invalid_request")?;
+            if !dir.starts_with(&allowed_root) || dir == allowed_root {
+                return Err("invalid_request".into());
+            }
+            fs::remove_dir_all(&dir).map_err(|_| "model_storage_error")?;
+            let result = worker_request(
+                &worker.0,
+                "model.gguf.unregister",
+                json!({"model_id":model_id}),
+                30,
+            )
+            .await?;
+            return Ok(LegacyResponse {
+                status: 200,
+                headers: HashMap::from([(
+                    "content-type".to_owned(),
+                    "application/json".to_owned(),
+                )]),
+                body: json!({"removed":true,"model_id":model_id,"result":result}).to_string(),
+                body_handle: None,
+            });
+        }
+    }
+    if method == "POST" && path.split('?').next() == Some("/api/settings/model-discovery") {
+        let request_data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        if request_data.get("action").and_then(Value::as_str) == Some("check_now") {
+            let report = fetch_model_catalog();
+            let stored = worker_request(
+                &worker.0,
+                "model.discovery.store",
+                json!({"report": report}),
+                30,
+            )
+            .await?;
+            return Ok(LegacyResponse {
+                status: 200,
+                headers: HashMap::from([(
+                    "content-type".to_owned(),
+                    "application/json".to_owned(),
+                )]),
+                body: stored.to_string(),
+                body_handle: None,
+            });
+        }
+    }
     let mut safe_headers = HashMap::new();
     for (key, value) in headers {
         if matches!(
@@ -2074,6 +2453,164 @@ async fn legacy_api_request(
         );
     }
     Ok(response)
+}
+
+async fn download_and_register_gguf(worker: &WorkerManager, plan: Value) -> Result<Value, String> {
+    let output = plan
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    let output_dir = PathBuf::from(output);
+    fs::create_dir_all(&output_dir).map_err(|_| "model_storage_error")?;
+    let files = plan
+        .get("files")
+        .and_then(Value::as_array)
+        .ok_or("invalid_request")?;
+    if files.is_empty() || files.len() > 64 {
+        return Err("invalid_request".into());
+    }
+    let mut registered_files = Vec::new();
+    let mut primary: Option<(PathBuf, String)> = None;
+    for spec in files {
+        let filename = spec
+            .get("filename")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let expected = spec
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or("checksum_unavailable")?;
+        if filename.is_empty()
+            || !filename
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+            || !filename.to_ascii_lowercase().ends_with(".gguf")
+            || expected.len() != 64
+            || !expected.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("invalid_request".into());
+        }
+        let target = output_dir.join(filename);
+        let url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            plan.get("repo")
+                .and_then(Value::as_str)
+                .ok_or("invalid_request")?,
+            filename
+        );
+        let temp = target.with_extension("gguf.partial");
+        let status = std::process::Command::new("curl")
+            .args([
+                "--fail",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--connect-timeout",
+                "15",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--output",
+            ])
+            .arg(&temp)
+            .arg(&url)
+            .status()
+            .map_err(|_| "download_unavailable")?;
+        if !status.success() {
+            return Err("download_failed".into());
+        }
+        let digest = sha256_file(&temp)?;
+        if !digest.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&temp);
+            return Err("checksum_mismatch".into());
+        }
+        fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
+        let size_bytes = fs::metadata(&target).map_err(|_| "download_failed")?.len();
+        registered_files.push(json!({"path":target,"sha256":digest,"size_bytes":size_bytes}));
+        if primary.is_none() {
+            primary = Some((target, digest));
+        }
+    }
+    let (model_path, model_sha) = primary.ok_or("invalid_request")?;
+    let mut projector_record = Value::Null;
+    if let Some(projector) = plan.get("vision_projector").filter(|v| v.is_object()) {
+        let filename = projector
+            .get("filename")
+            .and_then(Value::as_str)
+            .ok_or("invalid_request")?;
+        let expected = projector
+            .get("sha256")
+            .and_then(Value::as_str)
+            .ok_or("checksum_unavailable")?;
+        if filename.is_empty()
+            || !filename
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+            || !filename.to_ascii_lowercase().ends_with(".gguf")
+            || expected.len() != 64
+        {
+            return Err("invalid_request".into());
+        }
+        let target = output_dir.join(filename);
+        let url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            plan.get("repo")
+                .and_then(Value::as_str)
+                .ok_or("invalid_request")?,
+            filename
+        );
+        let temp = target.with_extension("gguf.partial");
+        let status = std::process::Command::new("curl")
+            .args([
+                "--fail",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--connect-timeout",
+                "15",
+                "--retry",
+                "3",
+                "--retry-delay",
+                "2",
+                "--output",
+            ])
+            .arg(&temp)
+            .arg(&url)
+            .status()
+            .map_err(|_| "download_unavailable")?;
+        if !status.success() {
+            return Err("download_failed".into());
+        }
+        let digest = sha256_file(&temp)?;
+        if !digest.eq_ignore_ascii_case(expected) {
+            let _ = fs::remove_file(&temp);
+            return Err("checksum_mismatch".into());
+        }
+        fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
+        projector_record = json!({"path":target,"sha256":digest});
+    }
+    let registration = json!({"id":plan.get("id"),"name":plan.get("name"),"model_dir":output_dir,
+        "path":model_path,"sha256":model_sha,"files":registered_files,
+        "vision_projector":if projector_record.is_null(){Value::Null}else{projector_record}});
+    let registered = worker_request(&worker.0, "model.gguf.register", registration, 30).await?;
+    Ok(
+        json!({"status":"complete","model_name":plan.get("name"),"model_id":plan.get("id"),"registered":registered}),
+    )
+}
+
+fn sha256_file(path: &std::path::Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|_| "download_failed")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| "download_failed")?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[tauri::command]
@@ -2418,7 +2955,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod api_permission_tests {
-    use super::api_permission_intent;
+    use super::{api_permission_intent, model_candidate};
+    use serde_json::json;
 
     #[test]
     fn conversation_delete_permission_names_the_saved_chat() {
@@ -2467,5 +3005,37 @@ mod api_permission_tests {
         ] {
             assert!(api_permission_intent("POST", "/api/models/install", body).is_err());
         }
+    }
+
+    #[test]
+    fn rust_catalog_keeps_permissive_license_and_gguf_integrity_metadata() {
+        let info = json!({
+            "id":"owner/model-q4", "pipeline_tag":"text-generation", "downloads":42,
+            "lastModified":"2026-12-01T00:00:00Z", "usedStorage":1234, "gated":false,
+            "cardData":{"license":"apache-2.0"}, "tags":["license:apache-2.0"],
+            "siblings":[{"rfilename":"model-Q4_K_M.gguf","size":1000,
+                "lfs":{"size":1000,"oid":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
+                {"rfilename":"mmproj-model-f16.gguf","size":500,
+                "lfs":{"size":500,"oid":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}]
+        });
+        let candidate = model_candidate(&info, "Text generation", "text-generation").unwrap();
+        assert_eq!(candidate["license"], "apache-2.0");
+        assert_eq!(candidate["gguf_variants"][0]["quant"], "Q4_K_M");
+        assert_eq!(
+            candidate["gguf_variants"][0]["files"][0]["sha256"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            candidate["vision_projectors"][0]["filename"],
+            "mmproj-model-f16.gguf"
+        );
+        assert_eq!(
+            candidate["vision_projectors"][0]["sha256"],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+
+        let restricted =
+            json!({"id":"owner/restricted","gated":true,"cardData":{"license":"apache-2.0"}});
+        assert!(model_candidate(&restricted, "Text generation", "text-generation").is_none());
     }
 }

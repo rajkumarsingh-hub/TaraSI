@@ -30,6 +30,7 @@
     "category": "Productivity",
     "shortDescription": "Local-first AI assistant",
     "externalBin": ["binaries/tara-worker"],
+    "resources": { "resources/llama/*": "llama/" },
     "macOS": { "infoPlist": "Info.plist" }
   }
 }

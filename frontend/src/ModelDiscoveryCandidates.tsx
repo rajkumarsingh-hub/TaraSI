@@ -6,9 +6,11 @@ type Variant = { quant: string; size_bytes?: number; download_gb?: number; minim
 type Candidate = {
   id: string; task: string; downloads?: number; license?: string; last_modified?: string; url: string
   gguf_variants?: Variant[]; estimated_storage_bytes?: number
+  vision_projectors?: Array<{ filename: string; size_bytes?: number; sha256?: string }>
   evaluations?: Array<{ dataset?: string; task_type?: string; metric_name?: string; metric_type?: string; metric_value?: string | number }>
 }
-type CatalogState = { candidates: Candidate[]; installed_models: string[]; specifications: { memory_gb?: number; free_disk_gb?: number }; ollama_installed: boolean; running: boolean; operation_active: boolean; empty_message: string; errors_message: string; notice: string }
+type InstalledLlamaModel = { id: string; name?: string }
+type CatalogState = { candidates: Candidate[]; installed_models: string[]; llama_cpp_models?: InstalledLlamaModel[]; llama_cpp_installed?: boolean; specifications: { memory_gb?: number; free_disk_gb?: number }; ollama_installed: boolean; running: boolean; operation_active: boolean; empty_message: string; errors_message: string; notice: string }
 type Props = { mount: HTMLElement; initialState: CatalogState }
 
 const gbFor = (variant?: Variant) => Number(variant?.download_gb || (Number(variant?.size_bytes || 0) / 1024 ** 3).toFixed(1) || 0)
@@ -40,10 +42,11 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
     }
   }, [mount])
 
-  const install = async (candidate: Candidate, quant: string) => {
+  const install = async (candidate: Candidate, quant: string, provider: 'llama.cpp' | 'ollama', vision: boolean) => {
     const variant = (candidate.gguf_variants || []).find((item) => item.quant === quant)
     if (!variant) return
-    const sizeGb = Number(variant.size_bytes || 0) / 1024 ** 3
+    const projector = vision ? candidate.vision_projectors?.find((item) => item.sha256) : undefined
+    const sizeGb = (Number(variant.size_bytes || 0) + Number(projector?.size_bytes || 0)) / 1024 ** 3
     const minimumMemory = variant.minimum_memory_gb || Math.max(4, Math.floor(sizeGb * 1.25 + 3))
     const yes = await requestConfirmation(mount.ownerDocument, `Tara checked this device: ${state.specifications.memory_gb} GB unified memory and ${state.specifications.free_disk_gb} GB free. ${candidate.id} (${quant}) needs about ${sizeGb.toFixed(1)} GB to download and around ${minimumMemory} GB memory. Review the model card and license first. Download and select it for Tara chat?`)
     if (!yes) return
@@ -51,10 +54,16 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
     try {
       const response = await fetch('/api/models/install', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model_id: 'hf_gguf', repo: candidate.id, quant, accepted_terms: true }),
+        body: JSON.stringify({ model_id: 'hf_gguf', provider, repo: candidate.id, quant, vision, accepted_terms: true }),
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Could not start the model download.')
+      if (provider === 'llama.cpp') {
+        setState((current) => ({ ...current, llama_cpp_models: [...(current.llama_cpp_models || []), { id: result.model_id, name: result.model_name }], operation_active: false }))
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${result.model_name} downloaded, checksum-verified, and registered.` })
+        dispatchBridgeEvent(mount.ownerDocument, 'tara:settings-refresh-request', {})
+        return
+      }
       const progress = mount.ownerDocument.getElementById('modelSetupProgress')
       if (progress) {
         const active = { job_id: result.job_id, model_name: result.model_name, kind: result.kind || 'ollama_pull', status: result.status || 'queued', phase: result.phase || 'preflight', progress: result.progress || 'Preparing download…', progress_percent: Number(result.progress_percent || 0), resumable: Boolean(result.resumable) }
@@ -62,7 +71,7 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
         dispatchBridgeEvent(progress, 'tara:model-setup-progress-state', { active })
       }
       setState((current) => ({ ...current, operation_active: true }))
-      dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${result.model_name} download started. It will resume from retained Ollama data after a restart.` })
+      dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${result.model_name} download started through Ollama.` })
     } catch (error) {
       dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : 'Could not start the model download.' })
     } finally {
@@ -87,11 +96,14 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
       const quant = variants[candidate.id] || initialVariant?.quant || ''
       const variant = variantsList.find((item) => item.quant === quant)
       const modelName = variant ? `hf.co/${candidate.id}:${variant.quant}` : ''
-      const installed = state.installed_models.includes(modelName)
+      const llamaModelId = variant ? `${candidate.id.replace('/', '--')}-${variant.quant.toLowerCase()}` : ''
+      const llamaModel = (state.llama_cpp_models || []).find((item) => item.id === llamaModelId)
+      const installed = state.installed_models.includes(modelName) || Boolean(llamaModel)
       const sizeGb = gbFor(variant)
       const neededMemory = memoryFor(variant, candidate)
-      const fits = Boolean(variant && state.ollama_installed && Number(state.specifications.memory_gb || 0) >= neededMemory && Number(state.specifications.free_disk_gb || 0) >= sizeGb + 2)
-      const badge = installed ? 'Installed' : !variant ? 'Review model' : !state.ollama_installed ? 'Ollama needed' : fits ? 'Fits this device' : 'May not fit'
+      const providerReady = Boolean(state.llama_cpp_installed || state.ollama_installed)
+      const fits = Boolean(variant && providerReady && Number(state.specifications.memory_gb || 0) >= neededMemory && Number(state.specifications.free_disk_gb || 0) >= sizeGb + 2)
+      const badge = installed ? 'Installed' : !variant ? 'Review model' : !providerReady ? 'Install llama.cpp or Ollama' : fits ? 'Fits this device' : 'May not fit'
       const evaluations = (candidate.evaluations || []).slice(0, 2).map((row) => `${row.dataset || row.task_type || 'evaluation'} ${row.metric_name || row.metric_type || 'score'} ${row.metric_value ?? ''}`).join(' · ')
       const detail = variant
         ? `GGUF available · ${variant.quant} · about ${sizeGb} GB download · around ${neededMemory} GB memory minimum.${evaluations ? ` Published evaluations: ${evaluations}.` : ''} Popularity is based on Hugging Face downloads.`
@@ -110,9 +122,31 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
             <select className="catalog-variant" aria-label={`Quantization for ${candidate.id}`} value={quant} onChange={(event) => setVariants((current) => ({ ...current, [candidate.id]: event.currentTarget.value }))}>
               {variantsList.map((item) => <option key={item.quant} value={item.quant}>{item.quant} · {item.size_bytes ? (item.size_bytes / 1024 ** 3).toFixed(1) : '?'} GB</option>)}
             </select>
-            <button type="button" className="model-install-button" disabled={installed || !state.ollama_installed || state.running || state.operation_active || !fits || pending === candidate.id} onClick={() => void install(candidate, quant)}>
+            <label><select aria-label={`Provider for ${candidate.id}`} value={state.llama_cpp_installed ? 'llama.cpp' : 'ollama'} onChange={(event) => { const select = event.currentTarget; select.dataset.provider = select.value }}>
+              <option value="llama.cpp" disabled={!state.llama_cpp_installed}>llama.cpp</option><option value="ollama" disabled={!state.ollama_installed}>Ollama</option>
+            </select></label>
+            <label><input type="checkbox" aria-label={`Include vision projector for ${candidate.id}`} disabled={!(candidate.vision_projectors || []).some((item) => item.sha256)} /> Include verified vision projector</label>
+            <button type="button" className="model-install-button" disabled={installed || !providerReady || state.running || state.operation_active || !fits || pending === candidate.id} onClick={(event) => {
+              const actions = event.currentTarget.parentElement
+              const provider = actions?.querySelector<HTMLSelectElement>('select[aria-label^="Provider for"]')?.value === 'ollama' ? 'ollama' : 'llama.cpp'
+              const vision = Boolean(actions?.querySelector<HTMLInputElement>('input[type=checkbox]')?.checked)
+              void install(candidate, quant, provider, vision)
+            }}>
               {installed ? 'Installed' : pending === candidate.id ? 'Starting download…' : `Download & use · ${sizeGb} GB`}
             </button>
+            {llamaModel && <button type="button" className="model-install-button" onClick={async () => {
+              const yes = await requestConfirmation(mount.ownerDocument, `Remove ${candidate.id} (${quant}) and delete its local llama.cpp files?`)
+              if (!yes) return
+              try {
+                const response = await fetch('/api/models/uninstall', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model_id: `llama.cpp:${llamaModelId}` }) })
+                const result = await response.json()
+                if (!response.ok) throw new Error(result.error || 'Could not remove the GGUF model.')
+                dispatchBridgeEvent(mount.ownerDocument, 'tara:settings-refresh-request', {})
+                dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'GGUF model removed.' })
+              } catch (error) {
+                dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : 'Could not remove the GGUF model.' })
+              }
+            }}>Remove llama.cpp model</button>}
           </>}
         </div>
       </article>
