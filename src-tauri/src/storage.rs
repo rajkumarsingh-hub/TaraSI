@@ -5,6 +5,7 @@
 
 use fs2::FileExt;
 use getrandom::getrandom;
+#[cfg(not(target_os = "macos"))]
 use keyring::Entry;
 use pbkdf2::pbkdf2_hmac;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -22,6 +23,58 @@ use std::{
 use subtle::ConstantTimeEq;
 
 const KEY_SERVICE: &str = "com.tara.desktop.database";
+
+#[cfg(target_os = "macos")]
+fn read_secure_credential(account: &str) -> Result<Option<String>, String> {
+    match security_framework::passwords::get_generic_password(KEY_SERVICE, account) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| "invalid_database_key_in_secure_store".to_owned()),
+        // errSecItemNotFound: preserve the existing stable-key recovery rule.
+        Err(error) if error.code() == -25300 => Ok(None),
+        Err(error) => {
+            eprintln!("Tara Keychain credential read failed for {account}: {error}");
+            Err("secure_credential_store_unavailable".to_owned())
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_secure_credential(account: &str) -> Result<Option<String>, String> {
+    let entry = Entry::new(KEY_SERVICE, account).map_err(|error| {
+        eprintln!("Tara credential entry setup failed for {account}: {error}");
+        "secure_credential_store_unavailable".to_owned()
+    })?;
+    match entry.get_password() {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => {
+            eprintln!("Tara credential read failed for {account}: {error}");
+            Err("secure_credential_store_unavailable".to_owned())
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_secure_credential(account: &str, value: &str) -> Result<(), String> {
+    security_framework::passwords::set_generic_password(KEY_SERVICE, account, value.as_bytes())
+        .map_err(|error| {
+            eprintln!("Tara Keychain credential write failed for {account}: {error}");
+            "secure_credential_store_unavailable".to_owned()
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_secure_credential(account: &str, value: &str) -> Result<(), String> {
+    let entry = Entry::new(KEY_SERVICE, account).map_err(|error| {
+        eprintln!("Tara credential entry setup failed for {account}: {error}");
+        "secure_credential_store_unavailable".to_owned()
+    })?;
+    entry.set_password(value).map_err(|error| {
+        eprintln!("Tara credential write failed for {account}: {error}");
+        "secure_credential_store_unavailable".to_owned()
+    })
+}
 
 static DATABASE_KEY_CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
 
@@ -2510,38 +2563,18 @@ fn database_key(database: Database, allow_create: bool) -> Result<String, String
     }
     let cache = DATABASE_KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     cached_database_key(cache, database.key_id(), || {
-        let entry = Entry::new(KEY_SERVICE, database.key_id()).map_err(|error| {
-            eprintln!(
-                "Tara Keychain entry setup failed for {}: {error}",
-                database.key_id()
-            );
-            "secure_credential_store_unavailable".to_owned()
-        })?;
-        match entry.get_password() {
-            Ok(key) if valid_key(&key) => Ok(key),
-            Ok(_) => Err("invalid_database_key_in_secure_store".to_owned()),
-            Err(keyring::Error::NoEntry) => {
+        match read_secure_credential(database.key_id())? {
+            Some(key) if valid_key(&key) => Ok(key),
+            Some(_) => Err("invalid_database_key_in_secure_store".to_owned()),
+            None => {
                 if !allow_create {
                     return Err("database_key_missing_recovery_required".to_owned());
                 }
                 let mut bytes = [0_u8; 32];
                 getrandom(&mut bytes).map_err(|_| "secure_random_unavailable".to_owned())?;
                 let key = encode_hex(&bytes);
-                entry.set_password(&key).map_err(|error| {
-                    eprintln!(
-                        "Tara Keychain credential creation failed for {}: {error}",
-                        database.key_id()
-                    );
-                    "secure_credential_store_unavailable".to_owned()
-                })?;
+                write_secure_credential(database.key_id(), &key)?;
                 Ok(key)
-            }
-            Err(error) => {
-                eprintln!(
-                    "Tara Keychain credential read failed for {}: {error}",
-                    database.key_id()
-                );
-                Err("secure_credential_store_unavailable".to_owned())
             }
         }
     })
@@ -3397,12 +3430,16 @@ mod storage_tests {
     #[test]
     fn macos_keychain_round_trip() {
         let service = format!("com.tara.desktop.step7-test.{}", uuid::Uuid::new_v4());
-        let entry = Entry::new(&service, "database-key-probe").unwrap();
+        let account = "database-key-probe";
         let secret = "ab".repeat(32);
-        entry.set_password(&secret).unwrap();
-        assert_eq!(entry.get_password().unwrap(), secret);
-        entry.delete_credential().unwrap();
-        assert!(matches!(entry.get_password(), Err(keyring::Error::NoEntry)));
+        security_framework::passwords::set_generic_password(&service, account, secret.as_bytes())
+            .unwrap();
+        assert_eq!(
+            security_framework::passwords::get_generic_password(&service, account).unwrap(),
+            secret.as_bytes()
+        );
+        security_framework::passwords::delete_generic_password(&service, account).unwrap();
+        assert!(security_framework::passwords::get_generic_password(&service, account).is_err());
     }
 
     #[cfg(windows)]

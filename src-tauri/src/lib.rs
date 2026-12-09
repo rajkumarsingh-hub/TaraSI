@@ -1736,7 +1736,18 @@ async fn legacy_api_request(
         300,
     )
     .await?;
-    parse_legacy_response(&worker, payload)
+    let response = parse_legacy_response(&worker, payload)?;
+    if method == "GET" && path.split('?').next() == Some("/api/conversations") {
+        let count = serde_json::from_str::<Value>(&response.body)
+            .ok()
+            .and_then(|body| body.get("conversations").and_then(Value::as_array).map(Vec::len));
+        eprintln!(
+            "Tara conversation list API: status={} rows={}",
+            response.status,
+            count.map_or_else(|| "invalid-response".to_owned(), |rows| rows.to_string())
+        );
+    }
+    Ok(response)
 }
 
 #[tauri::command]
