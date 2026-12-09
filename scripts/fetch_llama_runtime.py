@@ -12,9 +12,12 @@ import subprocess
 import tempfile
 import zipfile
 import tarfile
+import urllib.request
 
 VERSION = "b13098"
 RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{VERSION}"
+UPSTREAM_LICENSE_URL = f"https://raw.githubusercontent.com/ggml-org/llama.cpp/{VERSION}/LICENSE"
+UPSTREAM_LICENSE_SHA256 = "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
 ASSETS = {
     ("Darwin", "arm64"): ("llama-b13098-bin-macos-arm64.tar.gz", "2a67bba7a36e5be7a5ce371c7b78e6825ea11fc65e5c6d660bc57e7b8e4a087c", "tar.gz"),
     ("Darwin", "x86_64"): ("llama-b13098-bin-macos-x64.tar.gz", "4c7a54face5d5a35f72b16c0b99ecd2acc711cd92da7057f0969540b98c9cb04", "tar.gz"),
@@ -52,8 +55,6 @@ def fetch_runtime(repo: Path) -> Path:
         archive.unlink(missing_ok=True)
         raise RuntimeError(f"The pinned llama.cpp runtime archive failed SHA-256 verification: {digest}")
 
-    if resource_root.exists():
-        shutil.rmtree(resource_root)
     with tempfile.TemporaryDirectory(prefix="tara-llama-runtime-") as temporary:
         stage = Path(temporary)
         if archive_type == "zip":
@@ -70,8 +71,19 @@ def fetch_runtime(repo: Path) -> Path:
         if len(candidates) != 1:
             raise RuntimeError("The verified llama.cpp archive did not contain exactly one server executable.")
         source = candidates[0].parent
-        if not (source / "LICENSE").is_file():
-            raise RuntimeError("The llama.cpp runtime archive is missing its license file.")
+        license_path = source / "LICENSE"
+        if license_path.is_file():
+            if hashlib.sha256(license_path.read_bytes()).hexdigest() != UPSTREAM_LICENSE_SHA256:
+                raise RuntimeError("The packaged llama.cpp MIT license failed SHA-256 verification.")
+        else:
+            with urllib.request.urlopen(UPSTREAM_LICENSE_URL, timeout=30) as response:
+                license_bytes = response.read()
+            if hashlib.sha256(license_bytes).hexdigest() != UPSTREAM_LICENSE_SHA256:
+                raise RuntimeError("The pinned llama.cpp MIT license failed SHA-256 verification.")
+            license_path = stage / "LICENSE"
+            license_path.write_bytes(license_bytes)
+        if resource_root.exists():
+            shutil.rmtree(resource_root)
         resource_root.mkdir(parents=True, exist_ok=True)
         for item in source.iterdir():
             destination = resource_root / item.name
@@ -81,6 +93,8 @@ def fetch_runtime(repo: Path) -> Path:
                 destination.symlink_to(os.readlink(item))
             else:
                 shutil.copy2(item, destination)
+        if not (resource_root / "LICENSE").is_file():
+            shutil.copy2(license_path, resource_root / "LICENSE")
     if not executable.is_file():
         raise RuntimeError("Tara failed to stage the llama.cpp server executable.")
     if key[0] != "Windows":

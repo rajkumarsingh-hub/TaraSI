@@ -8,6 +8,9 @@ $null = New-Item -ItemType Directory -Force $work
 $runtimeArchive = Join-Path $work "llama-b13098-bin-win-cpu-arm64.zip"
 $runtimeHash = "8e8131c5b144923c0365bd4df0ce2eb5d4b7a274904196e2a6108f2940180b69"
 $runtimeUrl = "https://github.com/ggml-org/llama.cpp/releases/download/b13098/llama-b13098-bin-win-cpu-arm64.zip"
+$licensePath = Join-Path $work "LICENSE"
+$licenseSha = "94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d"
+$licenseUrl = "https://raw.githubusercontent.com/ggml-org/llama.cpp/b13098/LICENSE"
 $downloadDir = Join-Path $work "downloads"
 $null = New-Item -ItemType Directory -Force $downloadDir
 $modelPath = Join-Path $downloadDir "SmolVLM-256M-Instruct-Q8_0.gguf"
@@ -40,10 +43,17 @@ $null = New-Item -ItemType Directory -Force $extract
 Expand-Archive -LiteralPath $runtimeArchive -DestinationPath $extract
 $serverSource = Get-ChildItem -Path $extract -Filter "llama-server.exe" -File -Recurse | Select-Object -First 1
 if (-not $serverSource) { throw "llama-server.exe was not found in the verified archive." }
-if (-not (Test-Path (Join-Path $serverSource.DirectoryName "LICENSE"))) { throw "Runtime license file is missing." }
+if (-not (Test-Path $licensePath) -or (Get-Sha256 $licensePath) -ne $licenseSha) {
+  Invoke-WebRequest -Uri $licenseUrl -OutFile $licensePath
+}
+if ((Get-Sha256 $licensePath) -ne $licenseSha) { throw "Pinned llama.cpp MIT license SHA-256 mismatch." }
+if (-not (Test-Path (Join-Path $serverSource.DirectoryName "LICENSE-LLVM-OpenMP"))) {
+  throw "The runtime archive's LLVM OpenMP license notice is missing."
+}
 $serverDir = Join-Path $work "runtime"
 $null = New-Item -ItemType Directory -Force $serverDir
 Copy-Item -Path (Join-Path $serverSource.DirectoryName "*") -Destination $serverDir -Recurse -Force
+Copy-Item -LiteralPath $licensePath -Destination (Join-Path $serverDir "LICENSE") -Force
 $serverExe = Join-Path $serverDir "llama-server.exe"
 if (-not (Test-Path $serverExe)) { throw "Could not stage llama-server.exe and its runtime libraries." }
 
