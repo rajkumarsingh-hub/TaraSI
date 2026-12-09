@@ -9,7 +9,24 @@ $Target = $HostLine.Substring(6).Trim()
 if ($Target -notin @("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")) {
   throw "Run this script on supported Windows x64 or arm64."
 }
-if (-not (Test-Path $Python)) { $Python = "python" }
+if (-not (Test-Path $Python)) {
+  $BasePython = Get-Command python -ErrorAction SilentlyContinue
+  if (-not $BasePython) { throw "Install native Windows Python 3.14, reopen PowerShell, then rerun this script." }
+  $VenvRoot = Join-Path $env:LOCALAPPDATA "TaraSI\windows-build-venv"
+  $Python = Join-Path $VenvRoot "Scripts\python.exe"
+  if (-not (Test-Path $Python)) {
+    New-Item -ItemType Directory -Force (Split-Path $VenvRoot -Parent) | Out-Null
+    & $BasePython.Source -m venv $VenvRoot
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create the local Windows build environment." }
+  }
+}
+$PythonArch = (& $Python -c "import platform; print(platform.machine().lower())").Trim()
+if ($LASTEXITCODE -ne 0) { throw "The configured Python interpreter could not start." }
+if ($Target -eq "aarch64-pc-windows-msvc" -and $PythonArch -notin @("arm64", "aarch64")) {
+  throw "Tara's ARM64 worker requires native ARM64 Python; detected $PythonArch."
+}
+& $Python -m pip install --disable-pip-version-check -r (Join-Path $PSScriptRoot "requirements-dev.txt")
+if ($LASTEXITCODE -ne 0) { throw "Failed to install Tara's Windows build dependencies." }
 New-Item -ItemType Directory -Force src-tauri\binaries | Out-Null
 & $Python scripts/fetch_llama_runtime.py
 if ($LASTEXITCODE -ne 0) { throw "Failed to stage the verified llama.cpp runtime." }
