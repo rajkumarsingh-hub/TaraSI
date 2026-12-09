@@ -40,7 +40,8 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
   const [reloadToken, setReloadToken] = useState(0)
   const loadGeneration = useRef(0)
   const [renamingId, setRenamingId] = useState<string | null>(null)
-  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const deletingIdsRef = useRef(new Set<string>())
+  const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set())
   useEffect(() => {
     if (!initialState) return
     setState(current => JSON.stringify(current) === JSON.stringify(initialState) ? current : initialState)
@@ -125,24 +126,43 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
     dispatchBridgeEvent(mount.ownerDocument, name, { id, ...extra })
 
   const deleteConversation = async (conversation: Conversation) => {
-    if (deletingId) return
+    if (deletingIdsRef.current.has(conversation.id)) return
     if (state.workingIds.length) {
       dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Wait for the current reply to finish before deleting a chat.' })
       return
     }
     const title = conversation.title || 'New Chat'
     if (!await requestConfirmation(mount.ownerDocument, 'Delete this conversation?', 'Any generated file in this conversation, if not downloaded already, will also be removed from storage.')) return
-    setDeletingId(conversation.id)
+    deletingIdsRef.current.add(conversation.id)
+    setDeletingIds(new Set(deletingIdsRef.current))
+    let deleted = false
     try {
       const response = await fetchFromMount(mount, `/api/conversations/${encodeURIComponent(conversation.id)}`, { method: 'DELETE' })
       const data = await response.json()
       if (!response.ok) throw new Error(data.error || 'Could not delete the saved conversation.')
+      deleted = true
       setState((current) => ({ ...current, conversations: current.conversations.filter((item) => item.id !== conversation.id) }))
-      request('tara:conversation-deleted', conversation.id, { wasActive: conversation.id === state.activeId, temporaryArtifactsRemoved: data.temporary_artifacts_removed || 0, title })
+      await new Promise<void>((resolve, reject) => {
+        const timeout = window.setTimeout(() => reject(new Error('The conversation was deleted, but the sidebar refresh did not finish.')), 15_000)
+        request('tara:conversation-deleted', conversation.id, {
+          wasActive: conversation.id === state.activeId,
+          temporaryArtifactsRemoved: data.temporary_artifacts_removed || 0,
+          title,
+          refreshComplete: {
+            resolve: () => { window.clearTimeout(timeout); resolve() },
+            reject: (error: Error) => { window.clearTimeout(timeout); reject(error) },
+          },
+        })
+      })
     } catch (error) {
-      dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+      if (deleted) setLoadError(true)
+      const message = error instanceof Error ? error.message : String(error)
+      dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', {
+        message: deleted ? `Conversation deleted, but the sidebar could not refresh: ${message}` : message,
+      })
     } finally {
-      setDeletingId(null)
+      deletingIdsRef.current.delete(conversation.id)
+      setDeletingIds(new Set(deletingIdsRef.current))
     }
   }
 
@@ -211,7 +231,7 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
         if (state.workingIds.length) dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Wait for Tara to finish before renaming a conversation.' })
         else setRenamingId(conversation.id)
       }}><RenameIcon /></button>
-      <button type="button" className="conversation-action conversation-delete" title="Delete conversation" aria-label={`Delete conversation: ${title}`} disabled={deletingId === conversation.id} onClick={() => void deleteConversation(conversation)}><DeleteIcon /></button>
+      <button type="button" className="conversation-action conversation-delete" title="Delete conversation" aria-label={`Delete conversation: ${title}`} disabled={deletingIds.has(conversation.id)} onClick={() => void deleteConversation(conversation)}><DeleteIcon /></button>
     </div>
   })}{loadError && <div className="conversation-list-error" role="note">Couldn’t load saved conversations. <button type="button" onClick={() => setReloadToken(value => value + 1)}>Retry</button></div>}</>
 }

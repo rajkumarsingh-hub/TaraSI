@@ -1685,11 +1685,12 @@
     function findConversation(id){return conversationItems.find(item=>item.id===String(id||''));}
     document.addEventListener('tara:conversation-row-open',event=>{const conversation=findConversation(event.detail?.id);if(conversation)activateConversation(conversation.id);});
     document.addEventListener('tara:conversation-deleted',async event=>{
-      const {id,wasActive,temporaryArtifactsRemoved,title}=event.detail||{};
+      const {id,wasActive,temporaryArtifactsRemoved,title,refreshComplete}=event.detail||{};
       if(!id)return;
       window.videoProjectController?.forgetConversation(id);
       if(wasActive){activeConversationId=crypto.randomUUID().replaceAll('-','');renderConversationList();showChatWorkspace();clearChatMessages();inputEl.focus();}
-      try{await refreshConversations();}catch{}
+      try{await refreshConversations();refreshComplete?.resolve?.();}
+      catch(error){refreshComplete?.reject?.(error instanceof Error?error:new Error(String(error)));return;}
       toast(temporaryArtifactsRemoved?`Deleted “${title}”. Removed ${temporaryArtifactsRemoved} temporary file${temporaryArtifactsRemoved===1?'':'s'}.`:`Deleted “${title}”.`);
     });
     document.addEventListener('tara:conversation-renamed',event=>{

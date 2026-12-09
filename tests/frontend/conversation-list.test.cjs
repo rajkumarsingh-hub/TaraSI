@@ -45,6 +45,15 @@ test('chat and video lists ignore each other’s bubbled state events', () => {
   assert.match(legacy, /list\.dispatchEvent\(new CustomEvent\('tara:conversation-list-state'/);
 });
 
+test('conversation deletion releases a per-row lock and waits for sidebar refresh', () => {
+  assert.match(list, /deletingIdsRef\.current\.has\(conversation\.id\)/);
+  assert.match(list, /deletingIdsRef\.current\.delete\(conversation\.id\)/);
+  assert.match(list, /await new Promise<void>\(\(resolve, reject\)/);
+  assert.match(list, /refreshComplete:\s*\{/);
+  assert.match(legacy, /await refreshConversations\(\);refreshComplete\?\.resolve\?\.\(\)/);
+  assert.match(legacy, /refreshComplete\?\.reject\?\.\(error instanceof Error\?error:new Error\(String\(error\)\)\)/);
+});
+
 test('a React row-render failure is reported without rendering conversation contents into logs', () => {
   assert.match(list, /export class ConversationListErrorBoundary/);
   assert.match(list, /Tara conversation list render failed/);
