@@ -83,9 +83,17 @@ def fetch_runtime(repo: Path) -> Path:
             license_path = stage / "LICENSE"
             license_path.write_bytes(license_bytes)
         if resource_root.exists():
-            shutil.rmtree(resource_root)
+            for existing in resource_root.iterdir():
+                if existing.name == "README.txt":
+                    continue
+                if existing.is_dir() and not existing.is_symlink():
+                    shutil.rmtree(existing)
+                else:
+                    existing.unlink()
         resource_root.mkdir(parents=True, exist_ok=True)
         for item in source.iterdir():
+            if item.name == "README.txt":
+                continue
             destination = resource_root / item.name
             if item.is_dir():
                 shutil.copytree(item, destination, dirs_exist_ok=True)

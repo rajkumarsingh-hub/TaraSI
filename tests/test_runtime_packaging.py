@@ -28,6 +28,10 @@ class RuntimePackagingTests(unittest.TestCase):
             cache.mkdir(parents=True)
             filename = "llama-b13098-bin-win-cpu-arm64.zip"
             (cache / filename).write_bytes(archive_bytes.getvalue())
+            resource_root = repo / "src-tauri" / "resources" / "llama"
+            resource_root.mkdir(parents=True)
+            (resource_root / "README.txt").write_text("Tara resource marker", encoding="utf-8")
+            (resource_root / "stale-runtime-file").write_text("stale", encoding="utf-8")
             archive_hash = hashlib.sha256(archive_bytes.getvalue()).hexdigest()
             license_hash = hashlib.sha256(license_bytes).hexdigest()
             with mock.patch.dict(RUNTIME.ASSETS, {("Windows", "ARM64"): (filename, archive_hash, "zip")}), \
@@ -41,6 +45,8 @@ class RuntimePackagingTests(unittest.TestCase):
             resource_root = executable.parent
             self.assertEqual((resource_root / "LICENSE").read_bytes(), license_bytes)
             self.assertEqual((resource_root / "LICENSE-LLVM-OpenMP").read_bytes(), b"openmp notice")
+            self.assertEqual((resource_root / "README.txt").read_text(encoding="utf-8"), "Tara resource marker")
+            self.assertFalse((resource_root / "stale-runtime-file").exists())
             self.assertTrue((resource_root / ".tara-runtime-sha256").is_file())
 
 

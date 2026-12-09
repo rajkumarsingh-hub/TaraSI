@@ -27,18 +27,24 @@ if ($Target -eq "aarch64-pc-windows-msvc" -and $PythonArch -notin @("arm64", "aa
 }
 & $Python -m pip install --disable-pip-version-check -r (Join-Path $PSScriptRoot "requirements-dev.txt")
 if ($LASTEXITCODE -ne 0) { throw "Failed to install Tara's Windows build dependencies." }
+$ConfigExample = Join-Path $PSScriptRoot "config.example.json"
+$ScriptsDirectory = Join-Path $PSScriptRoot "scripts"
+$ModelAdaptersDirectory = Join-Path $PSScriptRoot "tara\model_adapters"
+$SpecDirectory = Join-Path $PSScriptRoot "src-tauri"
+$PyInstallerWork = Join-Path $SpecDirectory "target\pyinstaller"
+$SidecarOutput = Join-Path $SpecDirectory "binaries"
 New-Item -ItemType Directory -Force src-tauri\binaries | Out-Null
 & $Python scripts/fetch_llama_runtime.py
 if ($LASTEXITCODE -ne 0) { throw "Failed to stage the verified llama.cpp runtime." }
 & $Python -m PyInstaller --noconfirm --clean --onefile --console `
-  --add-data "config.example.json;." `
-  --add-data "scripts;scripts" `
-  --add-data "tara/model_adapters;tara/model_adapters" `
+  --add-data "$ConfigExample;." `
+  --add-data "$ScriptsDirectory;scripts" `
+  --add-data "$ModelAdaptersDirectory;tara/model_adapters" `
   --collect-data certifi `
-  --specpath src-tauri `
-  --workpath src-tauri/target/pyinstaller `
+  --specpath $SpecDirectory `
+  --workpath $PyInstallerWork `
   --name "tara-worker-$Target" scripts/tara-worker.py `
-  --distpath src-tauri/binaries
+  --distpath $SidecarOutput
 if ($LASTEXITCODE -ne 0) { throw "Failed to build the Tara worker sidecar." }
 Push-Location frontend
 npm ci --no-audit --no-fund
