@@ -35,5 +35,5 @@ jobs:
       - name: Compile and exercise SQLCipher migration
         env:
           # Storage unit tests do not package or launch the Python worker.
-          TAURI_CONFIG: '{"bundle":{"externalBin":[]}}'
+          TAURI_CONFIG: '{"bundle":{"externalBin":[],"resources":{}}}'
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib storage_tests
