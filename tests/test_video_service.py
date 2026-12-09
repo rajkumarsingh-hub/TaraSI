@@ -85,6 +85,9 @@ class VideoServiceTests(unittest.TestCase):
             self.assertTrue(registered["registered"])
             self.assertEqual(self.settings.model, "llama.cpp:demo-q4_k_m")
             self.assertEqual(self.settings.data["model_default"], original_model)
+            self.assertEqual(self.service.model_provider.provider_id, "llama.cpp")
+            with mock.patch.object(self.service.model_provider, "running_models", return_value={"demo-q4_k_m"}):
+                self.assertTrue(self.service.health()["llama_cpp_ready"])
 
             payload["sha256"] = "0" * 64
             with self.assertRaisesRegex(ValueError, "checksum"):

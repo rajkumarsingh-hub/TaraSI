@@ -533,6 +533,11 @@ class ChatService:
         if "vision" in record["capabilities"]:
             self.settings.data["model_capabilities"]["video_quality_review"] = f"llama.cpp:{record['id']}"
         self.settings.save()
+        # Registration can change the active provider while this ChatService
+        # instance is already alive. Refresh the provider used by health and
+        # runtime checks so the UI moves from Loading to Ready when the server
+        # has loaded the newly selected GGUF.
+        self.model_provider = provider_for_model(self.settings)
         return {"registered": True, "model_id": record["id"], "model": record}
 
     def llama_gguf_removal_plan(self, data: dict) -> dict:
