@@ -2547,27 +2547,6 @@ fn database_key(database: Database, allow_create: bool) -> Result<String, String
     })
 }
 
-/// Read each database key before background worker requests begin. On macOS,
-/// the first Keychain access may require user interaction; priming from Tauri's
-/// setup callback keeps that interaction on the app's main thread.
-pub(crate) fn prime_database_keys() -> Result<(), String> {
-    let root = data_root()?;
-    for (database, path) in [
-        (Database::Memory, root.join("secure/memory.sqlite")),
-        (
-            Database::VideoProjects,
-            root.join("secure/video-projects.sqlite"),
-        ),
-        (
-            Database::MediaLibrary,
-            root.join("secure/media-library/library.sqlite3"),
-        ),
-    ] {
-        database_key(database, !path.exists())?;
-    }
-    Ok(())
-}
-
 fn cached_database_key(
     cache: &Mutex<HashMap<&'static str, String>>,
     key_id: &'static str,

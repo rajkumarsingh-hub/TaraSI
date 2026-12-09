@@ -2039,7 +2039,6 @@ pub fn run() {
             legacy_api_upload_abort
         ])
         .setup(move |app| {
-            storage::prime_database_keys().map_err(std::io::Error::other)?;
             spawn_worker(app.handle().clone(), startup_worker.0.clone())
                 .map_err(std::io::Error::other)?;
             Ok(())
