@@ -130,6 +130,24 @@ def _application_location() -> Path:
     return executable.parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[1]
 
 
+def _llama_server_executable(settings: Settings | None = None) -> Path | None:
+    """Resolve the configured, Tauri-packaged, or PATH llama.cpp server."""
+    binary = "llama-server.exe" if os.name == "nt" else "llama-server"
+    configured = str((settings.data.get("llama_server_path") if settings else "") or "").strip()
+    candidates = [configured, os.environ.get("TARA_LLAMA_SERVER", ""), shutil.which("llama-server") or ""]
+    if getattr(sys, "frozen", False):
+        app = _application_location()
+        resources = app / "Contents" / "Resources" if app.suffix.lower() == ".app" else app / "resources"
+        candidates.append(str(resources / "llama" / binary))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        path = Path(candidate).expanduser()
+        if path.is_file():
+            return path
+    return None
+
+
 class ChatService:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -358,7 +376,7 @@ class ChatService:
             "specifications": system_specifications(),
             "installed_models": available_ollama_models(self.settings),
             "ollama_installed": bool(shutil.which("ollama") or Path("/opt/homebrew/bin/ollama").is_file() or Path("/usr/local/bin/ollama").is_file() or Path("/Applications/Ollama.app/Contents/Resources/ollama").is_file()),
-            "llama_cpp_installed": bool((os.environ.get("TARA_LLAMA_SERVER") and Path(os.environ["TARA_LLAMA_SERVER"]).is_file()) or shutil.which("llama-server")),
+            "llama_cpp_installed": _llama_server_executable(self.settings) is not None,
             "llama_cpp_models": llama_cpp_models(self.settings),
             "running": self._model_discovery_running,
         }
@@ -2580,7 +2598,7 @@ class ChatService:
             "model": self.settings.model,
             "ollama_ready": model_ready,
             "ollama_installed": bool(ollama_for(self.settings).executable),
-            "llama_cpp_installed": bool(shutil.which("llama-server") or self.settings.data.get("llama_server_path")),
+            "llama_cpp_installed": _llama_server_executable(self.settings) is not None,
             "model_provider": "llama.cpp" if self.settings.model.startswith("llama.cpp:") else "ollama",
         }
 

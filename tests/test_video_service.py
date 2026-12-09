@@ -552,6 +552,15 @@ class VideoServiceTests(unittest.TestCase):
         self.assertFalse(snapshot["enabled"])
         self.assertEqual(snapshot["interval_days"],30)
 
+    def test_packaged_llama_server_is_available_to_catalog_and_health(self):
+        server = self.root / "llama-server"
+        server.write_text("test runtime", encoding="utf-8")
+        with mock.patch.dict("os.environ", {"TARA_LLAMA_SERVER": str(server)}), \
+             mock.patch.object(self.service,"_start_model_discovery"), \
+             mock.patch("tara.service.available_ollama_models",return_value=[self.settings.model]):
+            self.assertTrue(self.service.model_discovery_snapshot()["llama_cpp_installed"])
+            self.assertTrue(self.service.health()["llama_cpp_installed"])
+
     def test_model_discovery_actions_pause_resume_skip_and_set_interval(self):
         with mock.patch.object(self.service,"_start_model_discovery",return_value=False):
             self.assertFalse(self.service.set_model_discovery({"action":"pause"})["enabled"])
