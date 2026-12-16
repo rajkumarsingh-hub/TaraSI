@@ -2,6 +2,24 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import re
+import sys
+
+# Dispatch frozen multiprocessing helpers before initializing the Tara worker.
+if __name__ == "__main__":
+    # Some embedded Python builds report different interpreter flags than those
+    # passed to the resource tracker, so PyInstaller's flag check can miss it.
+    if "-c" in sys.argv:
+        command_index = sys.argv.index("-c") + 1
+        command = sys.argv[command_index] if command_index < len(sys.argv) else ""
+        tracker = re.fullmatch(r"from multiprocessing\.resource_tracker import main;main\((\d+)\)", command)
+        if tracker:
+            from multiprocessing.resource_tracker import main as tracker_main
+            tracker_main(int(tracker.group(1)))
+            raise SystemExit(0)
+    multiprocessing.freeze_support()
+
 from tara.diagnostics import log_event, log_exception
 
 import io

@@ -2962,8 +2962,9 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
                         "status":quality_status,"approved":review["approved"],"review_available":review["review_available"],"score":review["score"],"prompt_match_score":review["prompt_match_score"],
                         "prompt_match_threshold":review["prompt_match_threshold"],"approval_percent":review["approval_percent"],
                         "transitions_checked":review["transitions_checked"],"repair":reviewed["repair"],"continuity":reviewed["continuity"],
+                        "object_provenance_status":review["object_provenance_status"],
                         "frame_rate":fps,"adjusted_timestamps":adjusted_timestamps,"unapproved_timestamps":unapproved_timestamps,"audio_score":export["audio_score"],
-                        "subtitle_score":export["subtitle_score"],"audio_review":{"status":export["audio_status"],"track_source":export["audio_source"]},
+                        "subtitle_score":export["subtitle_score"],"audio_review":{"status":export["audio_status"],"track_source":export["audio_source"],"speech_status":export["speech_status"]},
                         "embedded_tracks":if export["subtitle_source"] == "embedded" { json!(["video","audio","subtitle"]) } else { json!(["video","audio"]) },
                         "single_file_export":path
                     },"subtitle_track":export["subtitle_track"],"subtitle_path":subtitle_path

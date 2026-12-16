@@ -1435,6 +1435,11 @@ pub(crate) fn accept_task_result(result: Value) -> Result<Value, String> {
                     .and_then(Value::as_str)
                     .filter(|status| matches!(*status, "passed" | "attention"))
                     .ok_or("parallel_result_review_invalid")?;
+                let object_status = review["object_provenance_status"].as_str()
+                    .filter(|s| matches!(*s, "reviewed" | "unverified"));
+                if approved && object_status == Some("unverified") {
+                    return Err("parallel_result_review_invalid".to_owned());
+                }
                 if approved
                     != (status == "passed"
                         && score >= approval_percent
@@ -1442,7 +1447,7 @@ pub(crate) fn accept_task_result(result: Value) -> Result<Value, String> {
                 {
                     return Err("parallel_result_review_invalid".to_owned());
                 }
-                normalized["review"] = json!({"score":score,"prompt_match_score":prompt_match_score,"approval_percent":approval_percent,"prompt_match_threshold":prompt_match_threshold,"transitions_checked":transitions_checked,"review_mode":review_mode,"planned_pairs":planned_pairs,"review_available":review_available,"approved":approved,"status":status});
+                normalized["review"] = json!({"score":score,"prompt_match_score":prompt_match_score,"approval_percent":approval_percent,"prompt_match_threshold":prompt_match_threshold,"transitions_checked":transitions_checked,"review_mode":review_mode,"planned_pairs":planned_pairs,"review_available":review_available,"approved":approved,"status":status,"object_provenance_status":object_status});
                 if result.get("output_refs").is_some() {
                     let outputs = safe_output_refs(&result)?;
                     verify_task_artifact(run_id, task_id, "reviewed", &outputs)?;
@@ -1556,6 +1561,9 @@ pub(crate) fn accept_task_result(result: Value) -> Result<Value, String> {
                     .ok_or("parallel_export_invalid")?;
                 let audio_score = export["audio_score"].as_u64().filter(|n| *n <= 100);
                 let subtitle_score = export["subtitle_score"].as_u64().filter(|n| *n <= 100);
+                let speech_status = export["speech_status"].as_str().filter(|s| matches!(*s,
+                    "verified" | "timing_mismatch" | "mismatch" | "duplicate" | "extraneous" | "unavailable" | "not_requested"))
+                    .ok_or("parallel_export_invalid")?;
                 let plan_ref = &task["plan_ref"];
                 let plan = get_plan(
                     plan_ref["plan_id"]
@@ -1588,7 +1596,7 @@ pub(crate) fn accept_task_result(result: Value) -> Result<Value, String> {
                 normalized["output_refs"] = json!(outputs);
                 normalized["export"] = json!({"subtitle_track":track,"subtitle_source":subtitle_source,
                     "audio_source":audio_source,"audio_status":audio_status,"audio_score":audio_score,"audio_requested":audio_requested,
-                    "subtitle_score":subtitle_score});
+                    "subtitle_score":subtitle_score,"speech_status":speech_status});
                 let snapshot = &brief["content"]["project"];
                 let review_ref = &plan["review_policy_ref"];
                 let review_policy = get_asset(

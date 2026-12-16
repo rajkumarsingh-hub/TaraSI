@@ -146,6 +146,7 @@ export default function CategoryVideosPage({ mount }: Props) {
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('current')
   const [comparisonMode, setComparisonMode] = useState<ExecutionMode>('parallel')
   const [comparisonRunning, setComparisonRunning] = useState(false)
+  const [comparisonStarted, setComparisonStarted] = useState(false)
   const [phase, setPhase] = useState<Phase>('brief')
   const [generationStatus, setGenerationStatus] = useState<GenerationStatus>('idle')
   const [plan, setPlan] = useState<StoryPlan | null>(null)
@@ -309,6 +310,7 @@ export default function CategoryVideosPage({ mount }: Props) {
   }
 
   const resetToNewProject = (libraryId = 'recent') => {
+    setComparisonStarted(false)
     setExecutionMode('current')
     conversationLoadGeneration.current += 1
     promptRequest.current?.abort()
@@ -360,6 +362,7 @@ export default function CategoryVideosPage({ mount }: Props) {
   }
 
   const loadConversationProject = async (id: string, conversationTitle = '') => {
+    setComparisonStarted(false)
     const generation = ++conversationLoadGeneration.current
     promptRequest.current?.abort()
     promptRequest.current = null
@@ -805,6 +808,7 @@ export default function CategoryVideosPage({ mount }: Props) {
   }
 
   const generateVideo = async () => {
+    setComparisonStarted(false)
     if (qualificationRequest.current) return
     if (busy || !plan) return
     setBusy(true); setError(''); setNotice('')
@@ -857,22 +861,22 @@ export default function CategoryVideosPage({ mount }: Props) {
   }
 
   const prepareShortSample = () => {
-    const sampleTitle = `${title || projectTitle()} · 5s comparison`.slice(0, 120)
-    const sampleBrief = `Create a five second excerpt with one clear visual action from this story: ${brief || title || projectTitle()}`
+    const sampleTitle = `${title || projectTitle()} · 10s comparison`.slice(0, 120)
+    const sampleBrief = `Create a ten second excerpt with a clear visual action and continuous objects from this story: ${brief || title || projectTitle()}`
     const settings = { category, selectedIds, aspect, fps, resolution, narrationEnabled, ambientSoundEnabled,
       subtitlesEnabled, lipSyncEnabled, selectedVideoLanguages }
     resetToNewProject()
-    setTitle(sampleTitle); setBrief(sampleBrief); setDuration('5')
+    setTitle(sampleTitle); setBrief(sampleBrief); setDuration('10')
     setCategory(settings.category); setSelectedIds(settings.selectedIds); setAspect(settings.aspect)
     setFps(settings.fps); setResolution(settings.resolution); setNarrationEnabled(settings.narrationEnabled)
     setAmbientSoundEnabled(settings.ambientSoundEnabled); setSubtitlesEnabled(settings.subtitlesEnabled)
     setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages)
     publishProjectHeader(sampleTitle)
-    setNotice('Review this 5 second brief, then generate its prompt. Use the same saved sample for both flows.')
+    setNotice('Review this 10 second brief, then generate its prompt. Use the same saved sample for both flows.')
   }
 
   const generateComparison = async () => {
-    if (!projectId || Number(duration) > 6 || busy || comparisonRunning) return
+    if (!projectId || Number(duration) > 15 || busy || comparisonRunning) return
     setBusy(true); setError('')
     try {
       const result = await readResponse(await fetch('/api/video/generate', {
@@ -1068,7 +1072,7 @@ export default function CategoryVideosPage({ mount }: Props) {
       </div>
     </div>}
 
-    {phase === 'complete' && generationStatus !== 'complete' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'idle' ? 'Ready to generate' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={generationStatus === 'running' ? pipelineSteps.find(step => step.status === 'active')?.id || '' : ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : generationStatus !== 'idle' && <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={busy || qualifying || !editablePrompt.trim()}>Retry generation</button>}{generationStatus === 'idle' && <button className="cat-video-primary" type="button" onClick={() => setPhase('review')}>Review prompt</button>}<button className="cat-video-text-button" type="button" onClick={openSavedProjects}>Open saved projects</button></div></section>}
+    {phase === 'complete' && !comparisonStarted && generationStatus !== 'complete' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'idle' ? 'Ready to generate' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={generationStatus === 'running' ? pipelineSteps.find(step => step.status === 'active')?.id || '' : ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : generationStatus !== 'idle' && <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={busy || qualifying || !editablePrompt.trim()}>Retry generation</button>}{generationStatus === 'idle' && <button className="cat-video-primary" type="button" onClick={() => setPhase('review')}>Review prompt</button>}<button className="cat-video-text-button" type="button" onClick={openSavedProjects}>Open saved projects</button></div></section>}
 
     {phase === 'complete' && generationStatus === 'complete' && <section className="cat-video-video-result">
       <header><div><p className="cat-video-eyebrow">VIDEO</p><h2>{title || projectTitle()}</h2><p>Your generated video and project settings are saved in Recent.</p></div><button className="cat-video-secondary" type="button" onClick={() => setPhase('review')}>← Prompt review</button></header>
@@ -1076,7 +1080,7 @@ export default function CategoryVideosPage({ mount }: Props) {
       {videoUrl ? <video className="cat-video-result-player" src={videoUrl} controls playsInline preload="metadata" aria-label={title || 'Generated video'} /> : <div className="cat-video-result-unavailable">{videoPath ? 'Video generated: ' + videoPath : progress}</div>}
       <div ref={setSectionMount} data-project-id={projectId} />
       {sectionMount && savedExports.length > 0 && <VideoProjectSectionUpdate mount={sectionMount} exportsData={savedExports} onUpdated={() => void reloadExports()} />}
-      {Number(duration) <= 6 ? <>
+      {Number(duration) <= 15 ? <>
         <section className="cat-video-card">
           <h3>Run a flow comparison</h3>
           <p>Generate another version of this saved sample. Use LTX-2.5 for both flows.</p>
@@ -1087,11 +1091,11 @@ export default function CategoryVideosPage({ mount }: Props) {
           {error && <p role="alert">{error}</p>}
         </section>
         <VideoFlowComparison key={projectId} projectId={projectId} revision={savedExports.length}
-          onRunningChange={setComparisonRunning} onVersionSaved={() => void reloadExports()} />
+          onRunningChange={running => { setComparisonRunning(running); if (running) setComparisonStarted(true) }} onVersionSaved={() => void reloadExports()} />
       </> : <section className="cat-video-card">
         <h3>Compare flows with a short sample</h3>
-        <p>Prepare a 5 second Category Videos brief for comparison.</p>
-        <button className="cat-video-secondary" type="button" onClick={prepareShortSample}>Prepare 5 second sample</button>
+        <p>Prepare a 10 second Category Videos brief for comparison.</p>
+        <button className="cat-video-secondary" type="button" onClick={prepareShortSample}>Prepare 10 second sample</button>
       </section>}
       <div className="cat-video-result-details"><div><span>Category</span><strong>{category === 'cinematic' ? 'Cinematic' : 'Narration'}</strong></div><div><span>Format</span><strong>{aspect} · {resolution}</strong></div><div><span>Length</span><strong>{duration} seconds</strong></div><div><span>Frame rate</span><strong>{fps} fps</strong></div><div><span>Cast</span><strong>{plan?.characters.map(character => character.name).join(', ') || 'Story-specific cast'}</strong></div><div><span>Project</span><strong>{title || projectTitle()}</strong></div></div>
       <div className="cat-video-complete-actions"><button className="cat-video-primary" type="button" onClick={openSavedProjects}>View saved project<span aria-hidden="true">→</span></button><button className="cat-video-secondary" type="button" onClick={() => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'category-videos', newProject: true })}>Start another video</button></div>

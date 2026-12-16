@@ -661,6 +661,60 @@ def video_dimensions(project: dict) -> tuple[int, int]:
     return (long, short) if project["aspect_ratio"] == "16:9" else (short, long)
 
 
+def _ltx_scene_description(project: dict, manifest: dict) -> str | None:
+    """Translate the validated plan into scene prose for the visual encoder.
+
+    Policy blocks and document headings are useful to the planner, but feeding
+    them to the renderer can produce pages of visible text in the video.
+    """
+    plan = manifest.get("story_plan") or {}
+    if not isinstance(plan, dict) or not plan.get("shots") or manifest.get("story_plan_text_edited"):
+        return None
+    parts = []
+    for character in plan.get("characters") or []:
+        if isinstance(character, dict):
+            parts.append(f"{character.get('name', '')} looks like this: {character.get('visual_identity', '')}.")
+    for shot in plan["shots"]:
+        if not isinstance(shot, dict):
+            continue
+        description = " ".join(str(shot.get(key) or "").strip() for key in
+                               ("action", "staging", "camera", "lighting")).strip()
+        if description:
+            action = str(shot.get("action") or "").lower()
+            if "water" in action and "watering can" in description.lower() and any(word in action for word in ("plant", "flower")):
+                description += " Water visibly streams from the tipped watering can onto the soil."
+            parts.append(f"From {shot.get('start_seconds', 0)} to {shot.get('end_seconds', '')} seconds: {description}")
+    if not parts:
+        return None
+    # The validated shots already contain the story action. Repeating the full
+    # brief here can make the renderer perform that action a second time.
+    if manifest.get("lip_synced_requested"):
+        for line in plan.get("dialogues") or []:
+            if isinstance(line, dict) and line.get("text"):
+                parts.append(f"At {line.get('time_seconds', 0)} seconds, {line.get('speaker', 'the character')} speaks aloud, "
+                             f"mouth moving with the words: {line['text']}")
+    if manifest.get("narration_requested"):
+        for line in plan.get("narration") or []:
+            if isinstance(line, dict) and line.get("text"):
+                parts.append(f"Off screen, at {line.get('time_seconds', 0)} seconds, a narrator says: {line['text']}")
+    if manifest.get("lip_synced_requested") or manifest.get("narration_requested"):
+        languages = [str(row.get("name") or row.get("code")) for row in manifest.get("video_languages") or []
+                     if isinstance(row, dict) and row.get("code")]
+        if languages:
+            parts.append("Speech language: " + ", ".join(languages) + ".")
+        for profile in manifest.get("character_profiles") or []:
+            if isinstance(profile, dict) and profile.get("voice_description"):
+                parts.append(f"{profile.get('name', 'Character')} speaks in a {profile['voice_description']} voice.")
+    if manifest.get("ambience_requested"):
+        parts.append("Include natural ambient sounds from the scene.")
+    parts.append("Keep the same identities and props throughout. Perform each shot action once, continuing "
+                 "from the previous shot's final state. Each prop starts at its described location and moves "
+                 "only along its visible path. Objects stay at their last location until visibly moved. "
+                 "The image contains only the scene, "
+                 "with no lettering, documents, captions or graphics.")
+    return "\n".join(parts)
+
+
 def video_generation_command(settings: dict, project: dict, output_path: Path) -> list[str]:
     """Validate a local draft and return the bounded local-render CLI command."""
     model = selected_video_model(settings)
@@ -743,6 +797,8 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
         "Scene description:\n" + scene_prompt
     )
     generation_prompt = enforce_rule_block(generation_prompt, rule_type_for_manifest(manifest))
+    if model["id"] == "ltx25_mlx_q8":
+        generation_prompt = _ltx_scene_description(project, manifest) or generation_prompt
     command = [str(cli_path), "generate", "--prompt", generation_prompt, "--model", str(model_path)]
     reference_images = manifest.get("reference_image_paths", [])
     if isinstance(reference_images, str):
@@ -836,7 +892,8 @@ def video_retake_command(settings: dict, source: Path, start_frame: int, end_fra
     if not str(prompt).strip() or len(prompt) > 20_000:
         raise ValueError("The retake prompt must contain up to 20,000 characters.")
     prompt = _without_caption_instructions(prompt)[:19_940] + "\nNo on-screen text or caption graphics."
-    prompt = enforce_rule_block(prompt, video_type)
+    if model["id"] != "ltx25_mlx_q8":
+        prompt = enforce_rule_block(prompt, video_type)
     model_path = Path(str(model["model_path"] or (settings.get("ltx25_model_path") if model["id"] == "ltx25_mlx_q8" else settings.get("ltx_model_path") or DEFAULT_LTX_MODEL))).expanduser()
     gemma_path = Path(str(settings.get("ltx_text_encoder_path") or DEFAULT_GEMMA_MODEL)).expanduser()
     cli_path = Path(str(settings.get("ltx_runtime_path") or DEFAULT_LTX_CLI)).expanduser()
@@ -1735,12 +1792,12 @@ def _normalize_video_story_plan(
             if abs(end - duration_seconds) > 0.05:
                 raise RuntimeError(f"Tara's timeline ends at {end:g}s; the requested end is {duration_seconds:g}s.")
             end = duration_seconds
-        scene_id = str(item.get("scene_id", "")).strip()[:80]
-        scene_title = str(item.get("scene_title", "")).strip()[:160]
-        action = str(item.get("action", "")).strip()[:1200]
-        staging = str(item.get("staging", "")).strip()[:800]
-        camera = str(item.get("camera", "")).strip()[:500]
-        lighting = str(item.get("lighting", "")).strip()[:500]
+        scene_id = str(item.get("scene_id") or (scenes[-1]["id"] if scenes else "scene_1")).strip()[:80]
+        scene_title = str(item.get("scene_title") or (scenes[-1]["title"] if scenes and scenes[-1]["id"] == scene_id else f"Scene {index}")).strip()[:160]
+        action = str(item.get("action") or "").strip()[:1200]
+        staging = str(item.get("staging") or ("Stage the subjects and objects so the action remains visible: " + action if action else "")).strip()[:800]
+        camera = str(item.get("camera") or "Stable medium shot with the action and its props in view.").strip()[:500]
+        lighting = str(item.get("lighting") or "Consistent natural lighting throughout the shot.").strip()[:500]
         shot_characters = item.get("characters", [])
         raw_dialogue = item.get("dialogue", [])
         if not scene_id or not scene_title or not action or not staging or not camera or not lighting:

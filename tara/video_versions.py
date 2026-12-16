@@ -7,6 +7,17 @@ from tara.diagnostics import log_exception
 from tara.video_review import VideoReviewError, summarize_review, transition_passes_approval
 
 
+def conform_retake(path, baseline):
+    """Align the model's 8n+1 output with the original pixel timeline."""
+    from tara.video_tracks import VideoTrackError, conform_video_length
+    try:
+        resolution = baseline["resolution"]
+        conform_video_length(path, int(baseline["frame_count"]), int(baseline["frame_rate"]),
+                             width=int(resolution["width"]), height=int(resolution["height"]))
+    except (KeyError, ValueError, OSError, subprocess.SubprocessError, VideoTrackError) as exc:
+        raise VideoReviewError("The retake could not be aligned to the original timeline.") from exc
+
+
 def select_scored_versions(source, initial, threshold, max_versions, generate, score, check_cancel):
     """Generate from the original source; score each new version once, stopping on approval.
 

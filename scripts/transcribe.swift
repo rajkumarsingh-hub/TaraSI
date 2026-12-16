@@ -28,6 +28,11 @@ func pump(_ body: (@escaping () -> Void) -> Void) {
 }
 
 let status = SFSpeechRecognizer.authorizationStatus()
+let segmentsOnly = arguments.count >= 5 && arguments[4] == "--segments-authorized"
+if segmentsOnly && status != .authorized {
+    report("On-device speech review has not been authorized.")
+    exit(3)
+}
 if status == .notDetermined {
     pump { done in
         SFSpeechRecognizer.requestAuthorization { _ in done() }
@@ -56,6 +61,7 @@ request.shouldReportPartialResults = false
 request.requiresOnDeviceRecognition = true
 
 var transcript = ""
+var segments: [[String: Any]] = []
 var failure = ""
 let group = DispatchGroup()
 group.enter()
@@ -65,6 +71,11 @@ recognizer.recognitionTask(with: request) { result, error in
     if finished { return }
     if let result = result {
         transcript = result.bestTranscription.formattedString
+        if segmentsOnly && result.isFinal {
+            segments = result.bestTranscription.segments.map {
+                ["text": $0.substring, "start": $0.timestamp, "duration": $0.duration]
+            }
+        }
         if result.isFinal {
             finished = true
             group.leave()
@@ -89,7 +100,12 @@ if transcript.isEmpty {
 }
 
 if let resultURL {
-    try transcript.write(to: resultURL, atomically: true, encoding: .utf8)
+    if segmentsOnly {
+        let data = try JSONSerialization.data(withJSONObject: ["text": transcript, "segments": segments])
+        try data.write(to: resultURL, options: .atomic)
+    } else {
+        try transcript.write(to: resultURL, atomically: true, encoding: .utf8)
+    }
 } else {
     print(transcript)
 }

@@ -514,6 +514,7 @@ def execute_review(payload: dict, settings, cancelled: threading.Event) -> dict:
                              "approval_percent": threshold, "prompt_match_threshold": threshold,
                              "review_mode": review.get("review_mode", "full"),
                              "planned_pairs": len(review.get("planned_pair_indices") or []),
+                             "object_provenance_status": review.get("object_provenance_status"),
                              "transitions_checked": review["transitions_checked"], "review_available": review_available, "approved": approved,
                              "status": "passed" if approved else "attention"},
                   "repair": {"attempts": used, "seam_history": seam_history, "adjusted_ranges": adjustments, "unresolved_ranges": ([{"start": 0, "end": frames}] if not review_available else []) + [
@@ -560,7 +561,7 @@ def execute_review(payload: dict, settings, cancelled: threading.Event) -> dict:
 def _repair_reviewed_clip(source, review, project, settings, model, host, threshold,
                           max_attempts, work, check_cancel, stage, adjustments, seam_frames=None):
     """Score each version once; every retake starts from the original clip."""
-    from tara.video import video_retake_command, video_cast_context
+    from tara.video import video_retake_command, video_cast_context, _ltx_scene_description
     from tara.video_review import review_video_file, stitch_best_regions
     from tara.video_versions import select_scored_versions
 
@@ -580,8 +581,9 @@ def _repair_reviewed_clip(source, review, project, settings, model, host, thresh
             "Repair only this temporal window. Review evidence: " + evidence + "\n\n"
         )
         from tara.video_rules import rule_type_for_manifest
+        scene = _ltx_scene_description(project, project.get("manifest") or {})
         command = video_retake_command(local, base, int(window["start_frame"]), int(window["end_frame"]),
-                                       directive + project["prompt"][:20000 - len(directive)], output,
+                                       directive + (scene or project["prompt"])[:20000 - len(directive)], output,
                                        rule_type_for_manifest(project.get("manifest") or {}))
         command.extend(["--seed", str(4100 + version)])
         stage("retake", version - 1, 65, {"frame_detail": {
@@ -599,6 +601,9 @@ def _repair_reviewed_clip(source, review, project, settings, model, host, thresh
         return output if process.returncode == 0 and output.is_file() and output.stat().st_size else None
 
     def score(path, window, baseline, version):
+        from tara.video_versions import conform_retake
+        conform_retake(path, baseline)
+        check_cancel()
         start, end = int(window["start_pixel_frame"]), int(window["end_pixel_frame"])
         def progress(message):
             check_cancel()
@@ -695,6 +700,11 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
         report(10)
         shutil.copyfile(candidate["file_path"], output)
         check_cancel()
+        from tara.video_speech_review import aligned_subtitles, repair_duplicate_speech, review_video_speech
+        speech_review = review_video_speech(output, manifest, float(project["target_duration"]))
+        speech_review = repair_duplicate_speech(output, manifest, float(project["target_duration"]), speech_review)
+        if track and speech_review["status"] != "not_requested":
+            track = aligned_subtitles(manifest, speech_review, float(project["target_duration"]))
         report(40)
         try:
             tracks = ensure_selectable_tracks(output, track or None, audio_requested)
@@ -708,6 +718,8 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
         check_cancel()
         report(75)
         audio_score, audio_review = score_video_audio(output, audio_requested or tracks["audio_source"] == "rendered")
+        if speech_review["status"] in {"unavailable", "mismatch", "timing_mismatch", "duplicate", "extraneous"}:
+            audio_review["status"] = "unavailable"
         check_cancel()
         committed = _broker("artifact_commit", scope)
         reference = committed["asset_ref"]
@@ -718,7 +730,8 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
                   "export": {"subtitle_track": track, "subtitle_source": tracks["subtitle_source"],
                              "audio_source": tracks["audio_source"], "audio_score": audio_score,
                              "audio_status": audio_review["status"],
-                             "subtitle_score": subtitle_track_score(project, track) if track else None}}
+                             "speech_status": speech_review["status"],
+                             "subtitle_score": subtitle_track_score(project, track) if track and speech_review["status"] in {"verified", "timing_mismatch"} else None}}
         _broker("result_submit", result)
         # The project is already registered atomically. Index its exported
         # export for the media player without loading the whole video into RAM.

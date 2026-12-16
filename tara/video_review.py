@@ -342,8 +342,11 @@ def _request_pairwise_review(host: str, model: str, prompt: str, frame_indices: 
         "plausible pickup, handoff or continuous occlusion path. A prop already visible in the first frame is allowed. "
         "Otherwise set it false; describe the observed path in object_source_evidence. "
         "Judge only visible evidence, never invent defects. For every pair, explicitly check for subtitle or caption text burned into the pixels. "
-        "A subtitle is text overlaid as a caption (especially lower-screen dialogue text), not ordinary text that is physically part of a sign, label, or scene prop. "
-        "Set burned_subtitles=true if any subtitle-like overlay is visible in either frame of the pair, and explain its location in text_overlay_evidence; otherwise set false and say none. "
+        "Check the entire frame, including the opening, for caption overlays, floating letters, "
+        "pages of text or document graphics fading over the scene. These are defects even when not subtitles. "
+        "Ordinary text physically attached to a requested sign or prop is allowed. "
+        "Set burned_subtitles=true if an unintended text overlay or document is visible in either frame, "
+        "and explain its location in text_overlay_evidence; otherwise set false and say none. "
         "Check each frame independently against the closed cast rules in the brief: count visible character instances, identify only listed characters, and flag extras, duplicates, or unlisted people/animals/creatures. If cast identity or count cannot be verified confidently, report cast_check_confident=false. "
         "Count the characters yourself; all numeric sample values in the schema are placeholders. Use observed_character_count for the larger of the two per-frame counts and explain any mismatch in cast_evidence. Keep each evidence note to eight words or fewer and the JSON compact. "
         "Return JSON only with this exact shape: "
@@ -746,9 +749,15 @@ def summarize_review(template: dict, transitions: list[dict], approval_percent: 
     ], fps, frame_count)
     overall_score = min((item["score"] for item in transitions), default=0)
     prompt_match_score = min((item["prompt_match_score"] for item in transitions), default=0)
+    checks = template.get("object_provenance_checks")
+    object_unverified = isinstance(checks, list) and any(
+        check.get("verdict") in {"uncertain", "violation"} and not check.get("confirmed")
+        for check in checks if isinstance(check, dict))
     return {
         **template,
-        "status": "attention" if anomalies else "passed",
+        **({"object_provenance_status": "unverified" if object_unverified else "reviewed"}
+           if isinstance(checks, list) and checks else {}),
+        "status": "attention" if anomalies or object_unverified else "passed",
         "score": overall_score,
         "prompt_match_score": prompt_match_score,
         "prompt_match_threshold": approval_percent,

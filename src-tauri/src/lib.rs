@@ -2836,15 +2836,15 @@ async fn start_parallel_job(
         && (project["status"] != "generated"
             || !project["target_duration"]
                 .as_f64()
-                .is_some_and(|n| n <= 6.0))
+                .is_some_and(|n| n <= 15.0))
     {
-        return Err("Comparison runs require a generated project of at most 6 seconds.".to_owned());
+        return Err("Comparison runs require a generated project of at most 15 seconds.".to_owned());
     }
     let restore_status = if comparison
         && project["status"] == "generated"
         && project["target_duration"]
             .as_f64()
-            .is_some_and(|n| n <= 6.0)
+            .is_some_and(|n| n <= 15.0)
     {
         "generated"
     } else {

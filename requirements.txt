@@ -1,1 +1,2 @@
 certifi>=2026.11.20
+faster-whisper==1.2.1

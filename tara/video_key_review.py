@@ -106,7 +106,12 @@ def _story_check(host, model, prompt, shot, indices, images, target):
             "messages": [{"role": "user", "content": (
                 f"Compare the ordered frames {indices} of one shot against its intended action: "
                 f"{json.dumps(shot, ensure_ascii=False)[:5000]}. "
-                "Check that the required action progresses, and recurring characters and props remain consistent. "
+                "For each required action, identify its visible movement and result across the frames. "
+                + ("A watering can near a flower is not evidence of watering: look for a stream reaching the soil. "
+                   if "water" in str(shot.get("action", "")).lower() and
+                   any(word in str(shot).lower() for word in ("plant", "flower", "sunflower")) else "") +
+                "Mark a clear missing or substituted action as a defect; use uncertain when sampling cannot establish it. "
+                "Check that recurring characters and props remain consistent. "
                 "Allow natural movement and occlusion. Return JSON with verdict (coherent, defect, uncertain) "
                 "and evidence describing only visible differences. Do not require every detail in every frame. "
                 "Overall story context: " + prompt[:5000]
@@ -118,6 +123,47 @@ def _story_check(host, model, prompt, shot, indices, images, target):
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return {"verdict": "uncertain", "evidence": "Shot comparison was unavailable."}
+
+
+def _object_repair_windows(anomalies, story, fps, count):
+    from tara.video_review import failed_unit_windows
+    repair_rows = list(anomalies)
+    for row in anomalies:
+        if not row.get("object_source_violation"):
+            continue
+        frame = int(row["frame"])
+        for shot in story.get("shots") or []:
+            try:
+                start = round(float(shot["start_seconds"]) * fps)
+                end = min(count, round(float(shot["end_seconds"]) * fps))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if start <= frame < end - 1:
+                evidence = row.get("object_source_evidence", "Object continuity violation.")
+                repair_rows.extend({"frame": i, "confidence": 1, "evidence": evidence}
+                                   for i in range(frame + 8, end - 1, 8))
+                repair_rows.append({"frame": end - 2, "confidence": 1, "evidence": evidence})
+                break
+    return failed_unit_windows(repair_rows, fps, count)
+
+
+def _prop_windows(story, fps, count, ranges=None):
+    """Overlapping context windows stay within a shot, never across a cut."""
+    windows = []
+    if not isinstance(story, dict):
+        return windows
+    for shot in story.get("shots") or []:
+        try:
+            start = max(0, round(float(shot["start_seconds"]) * fps))
+            end = min(count - 1, round(float(shot["end_seconds"]) * fps) - 1)
+            for first in range(start, end, max(3, fps)):
+                last = min(end, first + max(3, fps * 2))
+                indices = sorted({first, round((2 * first + last) / 3), round((first + 2 * last) / 3), last})
+                if len(indices) >= 3 and (ranges is None or any(first < b and last >= a for a, b in ranges)):
+                    windows.append((shot, indices))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return windows
 
 
 def context_review(video, prompt, model, host, fps, stream, metadata, threshold, cast, story,
@@ -167,15 +213,19 @@ def context_review(video, prompt, model, host, fps, stream, metadata, threshold,
     radius = max(2, fps // 3)
     needed = {j for i in selected for j in (max(0, i - radius), i, i + 1, min(count - 1, i + 1 + radius))}
     story_checks = []
+    prop_checks = []
+    prop_windows = _prop_windows(story, fps, count, ranges)
+    for _, indices in prop_windows:
+        needed.update(indices)
     if mode == "targeted" and isinstance(story, dict):
         for shot in story.get("shots", []):
             try:
                 start = max(0, min(count - 2, round(float(shot["start_seconds"]) * fps)))
                 end = max(start + 1, min(count - 1, round(float(shot["end_seconds"]) * fps) - 1))
-                anchors = sorted({start, (start + end) // 2, end})
+                anchors = sorted({start + round((end - start) * fraction / 4) for fraction in range(5)})
                 targets = [i for i in selected if start <= i < end]
                 if len(anchors) >= 2 and targets:
-                    target = max(targets)
+                    target = min(targets, key=lambda i: abs(i - (start + (end - start) / 3)))
                     story_checks.append((shot, anchors, target))
                     needed.update(anchors)
             except (KeyError, TypeError, ValueError, OverflowError):
@@ -265,6 +315,49 @@ def context_review(video, prompt, model, host, fps, stream, metadata, threshold,
             row["review_confirmation"] = verdict["verdict"]
             row["confirmation_evidence"] = str(verdict["evidence"])[:300]
             row["evidence"] = "Shot continuity: " + str(check["evidence"])[:200]
+        # Adjacent frames alone can miss a prop that fades into existence over
+        # several frames. Inspect wider, ordered context and confirm a suspected
+        # appearance at finer time resolution before changing approval.
+        from tara.object_continuity import assess_object_path
+        for shot, indices in prop_windows:
+            if cancel:
+                cancel()
+            check = assess_object_path(host, model, prompt + "\nShot: " + json.dumps(shot, ensure_ascii=False),
+                                       indices, [images[i] for i in indices])
+            prop_checks.append({"frames": indices, "verdict": check["verdict"],
+                                "score": check.get("continuity_score"), "confirmed": False})
+            if check["verdict"] != "violation":
+                continue
+            first = check["first_visible_frame"]
+            source = check["source_frame"]
+            dense = sorted({source, max(source, first - max(1, fps // 4)), max(source, first - 1), first})
+            if len(dense) < 3:
+                continue
+            extra = _extract(video, dense, root, "prop-confirm-" + str(first))
+            if original and ranges:
+                outside = [i for i in dense if not any(a <= i < b for a, b in ranges)]
+                extra.update(_extract(original, outside, root, "prop-original-" + str(first)))
+            confirmation = assess_object_path(host, model, prompt + "\nShot: " + json.dumps(shot, ensure_ascii=False),
+                                              dense, [extra[i] for i in dense])
+            def object_name(value):
+                return str(value or "").casefold().strip().split()[-1:]
+            if confirmation["verdict"] != "violation" or object_name(confirmation.get("object")) != object_name(check.get("object")):
+                continue
+            prop_checks[-1]["confirmed"] = True
+            target = max(0, min(count - 2, first - 1))
+            if ranges is not None and not any(a - 1 <= target < b for a, b in ranges):
+                continue
+            if target not in reviewed:
+                if not reviewed:
+                    continue
+                template = reviewed[min(reviewed, key=lambda i: abs(i - target))]
+                reviewed[target] = {**template, "frame": target}
+                planned = sorted(set(planned) | {target})
+            row = reviewed[target]
+            row.update(score=0, prompt_match_score=0, object_source_violation=True,
+                       review_confirmation="confirmed",
+                       object_source_evidence=str(confirmation["evidence"])[:300],
+                       confirmation_evidence=str(confirmation["evidence"])[:300])
     if not set(planned).issubset(reviewed):
         raise VideoReviewError("The reviewer did not cover every planned key moment.")
     template = {"model": model, "review_mode": mode, "review_strategy": "context_confirmed",
@@ -273,6 +366,16 @@ def context_review(video, prompt, model, host, fps, stream, metadata, threshold,
                 "frame_rate": fps, "resolution": {"width": int(stream["width"]), "height": int(stream["height"])},
                 "duration_seconds": float(metadata.get("format", {}).get("duration") or 0)}
     result = summarize_review(template, list(reviewed.values()), threshold)
+    result["object_provenance_checks"] = prop_checks
+    if prop_checks:
+        unverified = any(c["verdict"] in {"uncertain", "violation"} and not c["confirmed"] for c in prop_checks)
+        result["object_provenance_status"] = "unverified" if unverified else "reviewed"
+        if unverified:
+            result["status"] = "attention"
+    # A newly duplicated prop can persist long after its first bad frame.
+    # Repair through the end of that shot so later frames do not reintroduce it.
+    if isinstance(story, dict) and any(r.get("object_source_violation") for r in result["anomalies"]):
+        result["repair_windows"] = _object_repair_windows(result["anomalies"], story, fps, count)
     # Widespread uncertainty warrants a full review rather than a speculative retake.
     if mode == "targeted" and ranges is None and sum(r.get("review_confirmation") == "uncertain"
             for r in reviewed.values()) >= max(3, math.ceil(len(planned) * 0.4)):

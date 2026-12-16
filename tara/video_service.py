@@ -323,8 +323,8 @@ class VideoServiceMixin:
         if project["manifest"].get("character_video"):
             fast = True
             execution_mode = "fast"
-        if comparison and (project["status"] != "generated" or float(project["target_duration"]) > 6):
-            raise ValueError("Comparison runs require a generated project of at most 6 seconds.")
+        if comparison and (project["status"] != "generated" or float(project["target_duration"]) > 15):
+            raise ValueError("Comparison runs require a generated project of at most 15 seconds.")
         if project["status"] != "draft" and not comparison:
             raise ValueError("Only a saved draft can be generated.")
         output_directory = self.settings.output_directories.get("videos", "")
@@ -812,8 +812,10 @@ class VideoServiceMixin:
                 "Repair only this temporal window. Review evidence: " + evidence[:1800] + "\n\n"
             )
             from tara.video_rules import rule_type_for_manifest
+            from tara.video import _ltx_scene_description
+            scene = _ltx_scene_description(project, project.get("manifest") or {})
             command = svc.video_retake_command(self.settings.data, base, int(window["start_frame"]),
-                                           int(window["end_frame"]), directive + prompt[:20000 - len(directive)], dest,
+                                           int(window["end_frame"]), directive + (scene or prompt)[:20000 - len(directive)], dest,
                                            svc.rule_type_for_manifest(project.get("manifest") or {}))
             command.extend(["--seed", str(4100 + version)])
             progress(f"Generating version {version} of the flagged video section…")
@@ -843,6 +845,9 @@ class VideoServiceMixin:
             return dest if process.returncode == 0 and dest.is_file() and dest.stat().st_size else None
 
         def score(path, window, baseline, version):
+            check_cancel()
+            from tara.video_versions import conform_retake
+            conform_retake(path, baseline)
             check_cancel()
             progress("Scoring the new version of the flagged section once…")
             unit_action("Reviewing", window, version, {"completed": 0, "total": 0, "unit": "pairs",
@@ -1028,7 +1033,7 @@ class VideoServiceMixin:
                             quality_review["status"] = "attention"
                             if quality_review["repair_attempts"] >= max_iterations and not quality_review.get("repair_error"):
                                 quality_review["repair_error"] = f"The clip still scored below the approval requirements after {max_iterations} versions; best-scoring frames were retained."
-                        elif quality_review["repair_attempts"]:
+                        elif quality_review["repair_attempts"] and quality_review.get("object_provenance_status") != "unverified":
                             quality_review["status"] = "repaired"
                     except (svc.VideoReviewError, OSError, ValueError, svc.subprocess.SubprocessError) as review_exc:
                         svc.log_exception("service", "_run_video_generation:except:2256")
@@ -1060,6 +1065,12 @@ class VideoServiceMixin:
                         svc._record_subtitle_review(quality_review)
             from tara.video_rules import requested_video_audio
             audio_requested = requested_video_audio(project["manifest"])
+            from tara.video_speech_review import aligned_subtitles, repair_duplicate_speech, review_video_speech
+            speech_review = ({"status": "not_requested"} if fast else review_video_speech(
+                output_path, project["manifest"], float(project["target_duration"])))
+            speech_review = repair_duplicate_speech(output_path, project["manifest"], float(project["target_duration"]), speech_review)
+            if subtitle_track and speech_review["status"] != "not_requested":
+                subtitle_track = aligned_subtitles(project["manifest"], speech_review, float(project["target_duration"]))
             self._video_run_stage(job_id, "final_export", "start")
             self._set_video_progress(job_id, "export", 92, "Finalizing the video and selectable tracks…")
             self._video_run_stage(job_id, "mux_tracks", "start", subtitle_requested=bool(subtitle_track))
@@ -1077,13 +1088,17 @@ class VideoServiceMixin:
             self._set_video_progress(job_id, "export", 96, "Checking audio and subtitle tracks…")
             audio_review["track_source"] = track_result["audio_source"]
             audio_review["single_file"] = True
+            audio_review["speech_status"] = speech_review["status"]
+            if speech_review["status"] in {"unavailable", "mismatch", "timing_mismatch", "duplicate", "extraneous"}:
+                quality_review["status"] = "attention"
             quality_review["embedded_tracks"] = ["video"] + (["audio"] if track_result["audio_source"] in {"rendered", "silent_fallback"} else []) + (["subtitle"] if track_result["subtitle_source"] == "embedded" else [])
             quality_review["single_file_export"] = str(output_path)
             quality_review["burned_subtitles_detected"] = None if fast else False
-            subtitle_score = svc.subtitle_track_score(project, subtitle_track) if subtitle_track else None
+            subtitle_score = (svc.subtitle_track_score(project, subtitle_track)
+                              if subtitle_track and speech_review["status"] in {"verified", "timing_mismatch"} else None)
             quality_review.update(audio_score=audio_score, audio_review=audio_review,
                                   subtitle_score=subtitle_score,
-                                  subtitle_review_method="SRT cue timing and planned dialogue coverage" if subtitle_track else "No subtitle cues were requested or available for this video.")
+                                  subtitle_review_method="On-device speech alignment" if subtitle_score is not None else "Speech alignment unverified or no subtitles requested.")
             self._begin_video_commit(job_id)
             if subtitle_track and track_result.get("subtitle_source") == "embedded":
                 subtitle_path = str(output_path)
@@ -1118,6 +1133,8 @@ class VideoServiceMixin:
                 score_text = f" Continuity {quality_review['score']}/100 (threshold {quality_review['approval_percent']}%)." if isinstance(quality_review.get("score"), int) else ""
                 prompt_text = f" Prompt match {quality_review['prompt_match_score']}% (required {approval_percent}%; model estimate)." if isinstance(quality_review.get("prompt_match_score"), int) else ""
                 status_text = {"passed": "Frame review passed.", "repaired": f"Frame review passed after {quality_review.get('repair_attempts', 0)} retake(s).", "attention": "Frame review is still below the approval threshold; inspect the saved clip.", "unavailable": "Local frame review was unavailable; inspect the saved clip.", "not_requested": "Fast mode: visual review and retakes skipped."}.get(quality_review.get("status"), "Frame review completed.")
+                if quality_review.get("object_provenance_status") == "unverified":
+                    status_text = "Object continuity could not be verified in every checked window; inspect the saved clip."
                 track_scores = f" Audio {quality_review['audio_score']}/100." if isinstance(quality_review.get("audio_score"), int) else ""
                 track_scores += f" Subtitles {quality_review['subtitle_score']}/100." if isinstance(quality_review.get("subtitle_score"), int) else ""
                 status_text += score_text + prompt_text + track_scores

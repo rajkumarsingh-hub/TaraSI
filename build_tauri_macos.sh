@@ -18,12 +18,17 @@ mkdir -p src-tauri/binaries
 node scripts/update-csp.mjs
 PYTHON=${TARA_PYTHON:-.venv/bin/python}
 "$PYTHON" scripts/fetch_llama_runtime.py
+"$PYTHON" scripts/fetch_speech_model.py
 "$PYTHON" -m PyInstaller --noconfirm --clean --onefile --console \
   --add-data "../config.example.json:." \
   --add-data "../scripts:scripts" \
   --add-data "../tara/model_adapters:tara/model_adapters" \
   --add-data "../tara/video_rules_data:tara/video_rules_data" \
   --collect-data certifi \
+  --collect-data faster_whisper \
+  --collect-binaries ctranslate2 \
+  --collect-binaries av \
+  --collect-binaries onnxruntime \
   --specpath src-tauri \
   --workpath src-tauri/target/pyinstaller \
   --name "tara-worker-$target" scripts/tara-worker.py \
