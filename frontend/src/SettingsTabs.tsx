@@ -29,9 +29,16 @@ export default function SettingsTabs({ nav, initialTab }: Props) {
       const overviewNav = nav.ownerDocument.getElementById('overviewSettingsNav')
       if (overviewNav && CustomEventInFrame) overviewNav.dispatchEvent(new CustomEventInFrame('tara:settings-open-pane', { detail: { pane } }))
     }
+    const shortcut = nav.ownerDocument.getElementById('openProfilesTab')
+    const openProfiles = () => {
+      const EventInFrame = nav.ownerDocument.defaultView?.CustomEvent
+      if (EventInFrame) nav.dispatchEvent(new EventInFrame('tara:settings-open-pane', { detail: { pane: 'speaker-profiles' } }))
+    }
+    shortcut?.addEventListener('click', openProfiles)
     nav.addEventListener('tara:settings-tab-state', syncTab)
     nav.addEventListener('tara:settings-open-pane', openPane)
     return () => {
+      shortcut?.removeEventListener('click', openProfiles)
       nav.removeEventListener('tara:settings-tab-state', syncTab)
       nav.removeEventListener('tara:settings-open-pane', openPane)
     }

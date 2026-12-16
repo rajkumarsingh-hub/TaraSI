@@ -2,7 +2,7 @@
 
 **Purpose:** track responsibilities to move out of Python as Tara’s React + Rust + Python migration continues. Update the status and evidence here when a work item changes. This is an ownership tracker, not a claim that every listed path is currently exposed in the packaged app.
 
-**Last source review:** 2026-12-10. **Scope:** source-level review of the standard Tauri app, worker, legacy UI/API paths, and Python services. No code was changed for this audit and no runtime tests were run.
+**Last source review:** 2026-12-16. **Scope:** standard Tauri app and its Python worker; legacy standalone paths remain available separately.
 
 ## Agreed boundary
 
@@ -15,12 +15,11 @@
 | Status | Priority | Responsibility still in Python | Evidence and target |
 |---|---|---|---|
 | In progress (Step 11) | High | Agent orchestration, tool schemas/selection, and tool dispatch. `Agent.handle` assembles the model request and chooses available tools; `Toolbox.dispatch` executes them. | [agent.py](tara/agent.py:134), [tools.py](tara/tools.py:189). Move policy, schema selection, and dispatch authority to Rust. Python should receive one bounded operation to perform. |
-| Open | High | Authorization policy still partly comes from Python. Python checks skill state, builds some confirmation prompts, then executes handlers after a generic Rust one-time confirmation. | [tools.py](tara/tools.py:202), [service.py](tara/service.py:2742), [lib.rs](src-tauri/src/lib.rs:2540). Rust should map a typed operation and its canonical resource/arguments to an explicit decision; Python should not define the scope of its own grant. |
-| Open | High | Settings/config are read and persisted by Python even in the worker path. | [config.py](tara/config.py:76), [service.py](tara/service.py:200). Move typed settings reads/writes and validation to Rust so folder grants and runtime configuration share one authority. |
-| Open | High | Durable media-library bytes and thumbnails are written/deleted by Python; Rust owns the media metadata database in Tauri mode. | [media_library.py](tara/media_library.py:180). Rust should own file grants and lifecycle, passing Python only scoped handles needed for transformation. |
-| Open | Medium | Python owns long-running chat, video, and model-install job registries, threads, process launch/termination, and parts of cancellation/restart state. | [service.py](tara/service.py:2618), [service.py](tara/service.py:1578). Rust should own request identity, deadlines, authorization, and app-level lifecycle; Python may report progress and stop its delegated task. |
-| Open | Medium | Model install policy and execution remain split. Rust handles llama.cpp GGUF downloads, but Python validates and runs Ollama and LTX/Hugging Face installs, persists some terms/source/settings, and manages their jobs. | [service.py](tara/service.py:843). Rust should own source/license acceptance, hardware/destination checks, install records, and job lifecycle. Python adapters may execute the approved provider-specific transfer or setup operation. |
-| In progress (Steps 4/14) | Medium | React and the legacy UI share the same iframe document. React mounts into legacy DOM nodes; legacy JavaScript still owns unmigrated screens/controllers and calls the compatibility API. | [App.tsx](frontend/src/App.tsx:113), [tauriBridge.ts](frontend/src/tauriBridge.ts:84). Move remaining screens and behavior to React, then retire the iframe/API bridge when parity gates pass. Python serves/handles compatibility routes but does not render React components directly. |
+| Complete in packaged mode | High | Authorization and settings authority | [authority.rs](src-tauri/src/authority.rs) owns the settings store, allowed tool catalog and permission checks; [lib.rs](src-tauri/src/lib.rs) handles confirmations and protected settings changes. Python proposes settings and executes bounded handlers. |
+| Complete in packaged mode | High | Durable media library files | [media_library.py](tara/media_library.py) stages transformations; Rust imports and deletes durable files and metadata through the host broker. |
+| Complete for app job control | Medium | Chat, video and model job identity and lifecycle | Rust allocates IDs, persists lifecycle state, checks transitions and marks active jobs interrupted on restart. [host_jobs.py](tara/host_jobs.py) connects the Python execution adapters. Python still owns the threads and provider processes it runs. |
+| Complete for host authorization | Medium | Model installation policy | Rust issues short lived, single use approvals after checking the request, catalog, terms and hardware resources. Python runs the approved provider operation and reports progress; provider specific checks remain in the adapter. |
+| Packaged UI migrated (Steps 4/14) | Medium | React renders the workspace directly. Workspace controllers still coordinate asynchronous operations and view events. | [App.tsx](frontend/src/App.tsx), [WorkspaceMarkup.tsx](frontend/src/WorkspaceMarkup.tsx), [workspaceController.ts](frontend/src/workspaceController.ts). The standalone HTML and scripts are no longer packaged as UI dependencies. Compatibility API requests still pass over private worker pipes. See [UI_BASELINE.md](UI_BASELINE.md) for parity limits. |
 
 ## Already moved or currently blocked in the standard Tauri app
 

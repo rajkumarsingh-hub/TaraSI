@@ -53,6 +53,9 @@ export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
           if (group) dispatchBridgeEvent(group, 'tara:studio-media-group-update', { items: result[groupSource] || [] })
         }
       } catch (error) {
+        setItems([])
+        const generated = doc.getElementById(kind === 'image' ? 'studioImagesGenerated' : 'studioVideosGenerated')
+        if (generated) dispatchBridgeEvent(generated, 'tara:studio-media-group-update', { items: [] })
         dispatchBridgeEvent(doc.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : `Could not load ${kind}s.` })
       }
     }

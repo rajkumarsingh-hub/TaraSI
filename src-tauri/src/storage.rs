@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::{Read, Write},
+    io::Read,
     sync::{Mutex, OnceLock, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -676,6 +676,11 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
         .map_err(|_| "storage_transition_unavailable".to_owned())?;
     let protection = configured_protection()?.ok_or("storage_mode_choice_required")?;
     let data_root = data_root()?;
+    if operation == "initialize" {
+        for directory in ["media-library/files", "media-library/thumbnails"] {
+            fs::create_dir_all(data_root.join(directory)).map_err(|_| "media_directory_unavailable")?;
+        }
+    }
     let plaintext = data_root.join("media-library/library.sqlite3");
     let encrypted = data_root.join("secure/media-library/library.sqlite3");
     let recovery = data_root.join("backups/step7/media-library.library.sqlite3");
@@ -2949,20 +2954,7 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
                     "attention"
                 };
                 let subtitle_path = if export["subtitle_source"] == "embedded" {
-                    let sidecar = Path::new(path).with_extension("srt");
-                    let track = export["subtitle_track"].as_str().unwrap_or("");
-                    let written = (|| -> std::io::Result<()> {
-                        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&sidecar)?;
-                        file.write_all(track.as_bytes())?;
-                        file.sync_all()
-                    })();
-                    match written {
-                        Ok(()) => sidecar.to_string_lossy().into_owned(),
-                        Err(error) => {
-                            database_error("subtitle_sidecar_write_failed", error);
-                            String::new()
-                        }
-                    }
+                    path.to_owned()
                 } else { String::new() };
                 let entry = json!({
                     "path":path,"created_at":now,"created_by":"tara",
@@ -4086,8 +4078,8 @@ fn memory_operation_with_mode_lock(operation: &str, payload: &Value) -> Result<V
                     .clamp(1, 20_000)
             };
             let (sql, values) = match (conversation, operation == "similar_candidates") {
-                (Some(_), true) => ("SELECT user_text,actions,outcome FROM episodes WHERE user_id=?1 AND conversation_id=?2 ORDER BY id DESC LIMIT 200", vec![user.to_owned(),conversation.unwrap().to_owned()]),
-                (Some(_), false) => ("SELECT user_text,actions,outcome FROM episodes WHERE user_id=?1 AND conversation_id=?2 ORDER BY id DESC LIMIT ?3", vec![user.to_owned(),conversation.unwrap().to_owned(),limit.to_string()]),
+                (Some(id), true) => ("SELECT user_text,actions,outcome FROM episodes WHERE user_id=?1 AND conversation_id=?2 ORDER BY id DESC LIMIT 200", vec![user.to_owned(),id.to_owned()]),
+                (Some(id), false) => ("SELECT user_text,actions,outcome FROM episodes WHERE user_id=?1 AND conversation_id=?2 ORDER BY id DESC LIMIT ?3", vec![user.to_owned(),id.to_owned(),limit.to_string()]),
                 (None, true) => ("SELECT user_text,actions,outcome FROM episodes WHERE user_id=?1 ORDER BY id DESC LIMIT 200", vec![user.to_owned()]),
                 (None, false) => ("SELECT user_text,actions,outcome FROM episodes WHERE user_id=?1 ORDER BY id DESC LIMIT ?2", vec![user.to_owned(),limit.to_string()]),
             };
@@ -4884,7 +4876,7 @@ fn delete_speaker_enrollment(db: &Connection, payload: &Value) -> Result<Value, 
     .map_err(|_| "memory_write_failed")?;
     let remaining = profile["languages"]
         .as_array()
-        .unwrap()
+        .ok_or("invalid_profile_languages")?
         .iter()
         .filter_map(Value::as_str)
         .filter(|item| *item != language)

@@ -38,6 +38,7 @@ use objc2_foundation::NSString;
 #[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 
+mod authority;
 mod parallel_video;
 mod storage;
 
@@ -442,7 +443,7 @@ thread_local! {
 #[cfg(target_os = "macos")]
 fn sidebar_toggle_script(collapsed: bool) -> String {
     format!(
-        "(() => {{ const frame = document.querySelector('iframe[data-tara-legacy]'); const target = frame?.contentDocument || document; target.dispatchEvent(new CustomEvent('tara:toggle-sidebar', {{ detail: {{ collapsed: {collapsed} }} }})); }})()"
+        "(() => {{ document.dispatchEvent(new CustomEvent('tara:toggle-sidebar', {{ detail: {{ collapsed: {collapsed} }} }})); }})()"
     )
 }
 
@@ -747,16 +748,7 @@ fn validate_write_target(payload: &Value) -> Result<(PathBuf, bool), String> {
 }
 
 fn configured_access_for(target: &PathBuf) -> Result<Option<String>, String> {
-    let config = std::env::var_os("TARA_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".tara/config.json")
-        });
-    let data: Value =
-        serde_json::from_slice(&fs::read(config).map_err(|_| "settings_unavailable")?)
-            .map_err(|_| "settings_unavailable")?;
+    let data = authority::read_settings()?;
     let folders = data
         .get("folders")
         .and_then(Value::as_array)
@@ -1230,6 +1222,11 @@ fn api_permission_intent(
     } else {
         serde_json::from_str(body).map_err(|_| "invalid_request")?
     };
+    if method == "DELETE" && route.starts_with("/api/conversations/")
+        && !is_conversation_delete_route(route) && !is_message_pair_delete_route(route)
+    {
+        return Err("invalid_request".into());
+    }
     if route == "/api/models/install"
         && data.get("model_id").and_then(Value::as_str) == Some("hf_gguf")
     {
@@ -1626,7 +1623,7 @@ fn api_permission_intent(
     } else {
         "change this local item"
     };
-    Ok(Some((target.clone(), format!("Allow Tara to {action}?"))))
+    Ok(Some((target.clone(), format!("Allow Tara to {action} ({target})?"))))
 }
 
 fn is_conversation_delete_route(route: &str) -> bool {
@@ -1803,10 +1800,20 @@ async fn permission_decide(
                     }
                 }
             }
+            "tool.confirm" => {
+                let name = pending.payload.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                let allowed = tokio::task::spawn_blocking(move || authority::tool_allowed(&name))
+                    .await.ok().and_then(Result::ok).unwrap_or(false);
+                payload = if allowed {
+                    json!({"ok":true,"message":"Approved for this action."})
+                } else {
+                    json!({"ok":false,"message":"This skill is disabled or unavailable."})
+                };
+            }
             "conversation.delete"
             | "conversation.merge"
             | "conversation.rename"
-            | "authorization.confirm_once" => {
+            => {
                 payload = json!({"ok": true, "message": "Approved once for this exact conversation operation."});
             }
             _ => {
@@ -1952,7 +1959,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                     .operations
                                     .contains(&"model.gguf.unregister".to_owned())
                             {
-                                *inner.ready.lock().unwrap() = Some(frame.worker_version);
+                                *inner.ready.lock().unwrap_or_else(|error| error.into_inner()) = Some(frame.worker_version);
                                 let startup_inner = inner.clone();
                                 tauri::async_runtime::spawn(async move {
                                     let _ = worker_request(
@@ -1969,6 +1976,42 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                             }
                         } else if frame.kind == "broker_request" {
                             let request_id = frame.request_id.clone();
+                            if frame.operation.starts_with("settings.") || frame.operation.starts_with("job.") || matches!(frame.operation.as_str(), "tool.catalog" | "tool.check" | "media.import" | "media.delete") {
+                                let operation = frame.operation.clone();
+                                let payload = frame.payload;
+                                let broker_inner = inner.clone();
+                                let broker_id = request_id.clone();
+                                let fallback_id = request_id.clone();
+                                let dispatched = dispatch_storage_broker(move || {
+                                    let result = if Uuid::parse_str(&broker_id).is_err() {
+                                        Err("invalid_request".to_owned())
+                                    } else {
+                                        match operation.as_str() {
+                                            op if op.starts_with("job.") => authority::job_operation(&op[4..], &payload),
+                                            "settings.load" => authority::settings_operation("load", &payload),
+                                            "settings.update" => authority::settings_operation("update", &payload),
+                                            "settings.voice_mode" => authority::settings_operation("voice_mode", &payload),
+                                            "media.import" => authority::import_media(&payload),
+                                            "media.delete" => authority::delete_media(&payload),
+                                            "tool.catalog" => authority::tool_catalog(),
+                                            "tool.check" => payload.get("name").and_then(Value::as_str)
+                                                .ok_or("invalid_request".to_owned())
+                                                .and_then(authority::tool_allowed)
+                                                .map(|allowed| json!({"ok":allowed})),
+                                            _ => Err("unsupported_operation".to_owned()),
+                                        }
+                                    };
+                                    let response = result.unwrap_or_else(|_| json!({"ok":false,"message":"The host denied this request."}));
+                                    let _ = write_worker_frame(&broker_inner, json!({
+                                        "version":PROTOCOL_VERSION,"request_id":broker_id,"type":"broker_result","payload":response
+                                    }));
+                                });
+                                if dispatched.is_err() {
+                                    let _ = write_worker_frame(&inner, json!({"version":PROTOCOL_VERSION,
+                                        "request_id":fallback_id,"type":"broker_result","payload":{"ok":false,"message":"Host unavailable."}}));
+                                }
+                                continue;
+                            }
                             if let Some(storage_operation) =
                                 frame.operation.strip_prefix("storage.")
                             {
@@ -1987,7 +2030,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                     } else {
                                         match storage_operation.split_once('.') {
                                             Some(("media", operation))
-                                                if !operation.starts_with("parallel_") =>
+                                                if !operation.starts_with("parallel_") && !matches!(operation, "add" | "delete_permanently") =>
                                             {
                                                 storage::media_operation(
                                                     operation,
@@ -2002,7 +2045,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                                     &storage_payload,
                                                 )
                                             }
-                                            Some(("memory", operation)) => {
+                                            Some(("memory", operation)) if !matches!(operation, "set_skill_enabled" | "set_web_permission" | "set_approval" | "add_skill") => {
                                                 storage::memory_operation(
                                                     operation,
                                                     &storage_payload,
@@ -2317,39 +2360,26 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                         None
                                     }
                                 }
-                                "authorization.confirm_once" => {
-                                    let question = frame
-                                        .payload
-                                        .get("question")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let label = frame
-                                        .payload
-                                        .get("label")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    let scope = frame
-                                        .payload
-                                        .get("scope")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("");
-                                    if !question.trim().is_empty()
-                                        && question.len() <= 6000
-                                        && !label.trim().is_empty()
-                                        && label.len() <= 240
-                                        && !scope.is_empty()
-                                        && scope.len() <= 256
-                                        && !question.chars().any(|c| c == '\0')
-                                        && !label.chars().any(char::is_control)
-                                    {
-                                        Some((label.to_owned(), question.to_owned()))
-                                    } else {
+                                "tool.confirm" => {
+                                    let name = frame.payload.get("name").and_then(Value::as_str).unwrap_or("");
+                                    let args = &frame.payload["arguments"];
+                                    let (label, detail) = match name {
+                                        "create_image" => ("generate a local image", args.get("prompt").and_then(Value::as_str).unwrap_or("").chars().take(1000).collect::<String>()),
+                                        "create_audio_file" => ("create local audio", args.get("text").and_then(Value::as_str).unwrap_or("").chars().take(1000).collect()),
+                                        "remember" => ("save this fact in local memory", args.get("fact").and_then(Value::as_str).unwrap_or("").chars().take(1000).collect()),
+                                        "create_file" => ("prepare a local text file", args.get("filename").and_then(Value::as_str).unwrap_or("generated.txt").chars().take(160).collect()),
+                                        "create_lipsync_video" => ("create a local lip sync video", args.get("text").and_then(Value::as_str).unwrap_or("").chars().take(1000).collect()),
+                                        _ => ("", String::new()),
+                                    };
+                                    if label.is_empty() || !authority::tool_skill(name).is_some() {
                                         None
+                                    } else {
+                                        Some((name.to_owned(), format!("Allow Tara to {label}?\n\n{detail}")))
                                     }
                                 }
                                 _ => None,
                             };
-                            if Uuid::parse_str(&request_id).is_err() || prompt.is_none() {
+                            let Some((target, question)) = prompt.filter(|_| Uuid::parse_str(&request_id).is_ok()) else {
                                 let _ = write_worker_frame(
                                     &inner,
                                     json!({
@@ -2358,8 +2388,8 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                     }),
                                 );
                                 continue;
-                            }
-                            let mut pending = inner.authorizations.lock().unwrap();
+                            };
+                            let mut pending = inner.authorizations.lock().unwrap_or_else(|error| error.into_inner());
                             pending.retain(|_, item| {
                                 item.created.elapsed() < std::time::Duration::from_secs(300)
                             });
@@ -2385,7 +2415,6 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                 },
                             );
                             drop(pending);
-                            let (target, question) = prompt.unwrap();
                             let _ = progress_app.emit(
                                 "permission-request",
                                 json!({
@@ -2409,7 +2438,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                 },
                             );
                         } else if let Some(sender) =
-                            inner.pending.lock().unwrap().remove(&frame.request_id)
+                            inner.pending.lock().unwrap_or_else(|error| error.into_inner()).remove(&frame.request_id)
                         {
                             let completed_id = frame.request_id.clone();
                             let result = if frame.kind == "error" {
@@ -2449,8 +2478,8 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
             }
         }
         if inner.generation.load(Ordering::SeqCst) == generation && should_restart {
-            *inner.alive.lock().unwrap() = false;
-            *inner.ready.lock().unwrap() = None;
+            *inner.alive.lock().unwrap_or_else(|error| error.into_inner()) = false;
+            *inner.ready.lock().unwrap_or_else(|error| error.into_inner()) = None;
             fail_pending(&inner, "worker_crashed");
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -2521,10 +2550,10 @@ mod sidebar_titlebar_tests {
     use super::sidebar_toggle_script;
 
     #[test]
-    fn titlebar_toggle_targets_the_react_hosted_legacy_sidebar() {
+    fn titlebar_toggle_targets_the_workspace_sidebar() {
         let expanded = sidebar_toggle_script(false);
         let collapsed = sidebar_toggle_script(true);
-        assert!(expanded.contains("iframe[data-tara-legacy]"));
+        assert!(expanded.contains("document.dispatchEvent"));
         assert!(expanded.contains("'tara:toggle-sidebar'"));
         assert!(expanded.contains("collapsed: false"));
         assert!(collapsed.contains("collapsed: true"));
@@ -3943,7 +3972,7 @@ fn finish_media_download(
     transfer_id: String,
     transfers: tauri::State<'_, MediaDownloadTransfers>,
 ) -> Result<Value, String> {
-    let mut transfer = transfers
+    let transfer = transfers
         .0
         .lock()
         .map_err(|_| "media_download_write_failed")?
@@ -4044,7 +4073,7 @@ async fn legacy_api_request(
     {
         return Err("invalid_request".into());
     }
-    let body = body.unwrap_or_default();
+    let mut body = body.unwrap_or_default();
     if body.len() > 700_000 {
         return Err("resource_limit".into());
     }
@@ -4069,6 +4098,22 @@ async fn legacy_api_request(
         if !request_user_authorization(&app, &worker.0, "api.request", &target, &question).await? {
             return Err("cancelled".into());
         }
+    }
+    if method == "POST" && matches!(path.split('?').next(), Some("/api/settings/skill" | "/api/settings/web-permission")) {
+        let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        let operation = if path.split('?').next() == Some("/api/settings/skill") {
+            let id = data.get("id").and_then(Value::as_str).filter(|s| !s.is_empty() && s.len() <= 128).ok_or("invalid_request")?;
+            let enabled = data.get("enabled").and_then(Value::as_bool).ok_or("invalid_request")?;
+            ("set_skill_enabled", json!({"skill_id":id,"enabled":enabled}))
+        } else {
+            let permission = data.get("permission").and_then(Value::as_str).ok_or("invalid_request")?;
+            let enabled = data.get("enabled").and_then(Value::as_bool).ok_or("invalid_request")?;
+            ("set_web_permission", json!({"permission":permission,"enabled":enabled}))
+        };
+        tokio::task::spawn_blocking(move || storage::memory_operation(operation.0, &operation.1))
+            .await.map_err(|_| "settings_unavailable")??;
+        return Ok(LegacyResponse { status:200, headers:HashMap::from([("content-type".to_owned(),"application/json".to_owned())]),
+            body:json!({"saved":true}).to_string(), body_handle:None });
     }
     let route = path.split('?').next().unwrap_or("");
     if method == "POST" && route == "/api/video/generate" {
@@ -4156,7 +4201,7 @@ async fn legacy_api_request(
             });
         }
     }
-    if let Some(job_id) = model_install_job_route(&path) {
+    if let Some(job_id) = model_install_job_route(&path).filter(|id| worker.0.gguf_jobs.lock().ok().is_some_and(|jobs| jobs.contains_key(*id))) {
         let job = worker
             .0
             .gguf_jobs
@@ -4168,7 +4213,7 @@ async fn legacy_api_request(
         return Ok(json_legacy_response(200, job));
     }
     if method == "POST" && (path.ends_with("/cancel") || path.ends_with("/resume")) {
-        if let Some(job_id) = model_install_job_route(&path) {
+        if let Some(job_id) = model_install_job_route(&path).filter(|id| worker.0.gguf_jobs.lock().ok().is_some_and(|jobs| jobs.contains_key(*id))) {
             if path.ends_with("/cancel") {
                 cancel_gguf_download(&worker.0, job_id)?;
             } else {
@@ -4265,6 +4310,18 @@ async fn legacy_api_request(
                 body_handle: None,
             });
         }
+    }
+    // Bind model operations to the exact request approved in the host UI.
+    if method == "POST" && matches!(route, "/api/models/install" | "/api/models/uninstall") {
+        let mut data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        let ticket = authority::issue_model_ticket(&data, route == "/api/models/uninstall")?;
+        data["_host_ticket"] = json!(ticket);
+        body = data.to_string();
+    } else if method == "POST" && route.starts_with("/api/models/install/") && route.ends_with("/resume") {
+        let id = route.trim_start_matches("/api/models/install/").trim_end_matches("/resume");
+        let request = authority::model_retry_request(id)?;
+        let ticket = authority::issue_model_ticket(&request, false)?;
+        body = json!({"_host_ticket":ticket}).to_string();
     }
     let mut safe_headers = HashMap::new();
     for (key, value) in headers {

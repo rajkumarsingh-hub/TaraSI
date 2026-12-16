@@ -69,10 +69,10 @@ class PairwiseReviewerTests(unittest.TestCase):
             paths=[Path(temporary)/"0.jpg",Path(temporary)/"1.jpg",Path(temporary)/"2.jpg"]
             for path in paths: path.write_bytes(b"frame")
             content={"transitions":[
-                {"pair":4,"character_score":70,"background_score":90,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible","prompt_match_score":100,"prompt_match_evidence":"No prompt-match detail supplied.","kind":" limb loss ","character_evidence":"foreleg disappears","background_evidence":"sofa remains fixed"},
-                {"pair":5,"character_score":98,"background_score":96,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible","prompt_match_score":100,"prompt_match_evidence":"No prompt-match detail supplied.","kind":"consistent_motion"},
-                {"pair":99,"character_score":100,"background_score":100,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
-                {"pair":3,"character_score":100,"background_score":100,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
+                {"pair":4,"character_score":70,"background_score":90,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible","prompt_match_score":100,"prompt_match_evidence":"No prompt-match detail supplied.","kind":" limb loss ","character_evidence":"foreleg disappears","background_evidence":"sofa remains fixed"},
+                {"pair":5,"character_score":98,"background_score":96,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible","prompt_match_score":100,"prompt_match_evidence":"No prompt-match detail supplied.","kind":"consistent_motion"},
+                {"pair":99,"character_score":100,"background_score":100,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"},
+                {"pair":3,"character_score":100,"background_score":100,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"},
                 {"pair":"bad","score":100},
                 {"pair":6,"score":101},
                 None,
@@ -97,8 +97,8 @@ class PairwiseReviewerTests(unittest.TestCase):
             paths=[Path(temporary)/f"{index}.jpg" for index in range(3)]
             for path in paths:path.write_bytes(b"frame")
             payloads=[
-                {"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":98,"background_score":98,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"}]})}},
-                {"message":{"content":json.dumps({"transitions":[{"pair":1,"character_score":72,"background_score":72,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible","character_evidence":"A paw vanishes."}]})}},
+                {"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":98,"background_score":98,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"}]})}},
+                {"message":{"content":json.dumps({"transitions":[{"pair":1,"character_score":72,"background_score":72,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible","character_evidence":"A paw vanishes."}]})}},
             ]
             responses=[]
             for payload in payloads:
@@ -115,7 +115,7 @@ class PairwiseReviewerTests(unittest.TestCase):
             paths=[Path(temporary)/f"{index}.jpg" for index in range(3)]
             for path in paths:path.write_bytes(b"frame")
             response=mock.MagicMock()
-            response.__enter__.return_value.read.return_value=json.dumps({"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":96,"background_score":96,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},{"pair":1,"character_score":94,"background_score":94,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"}]})}}).encode()
+            response.__enter__.return_value.read.return_value=json.dumps({"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":96,"background_score":96,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"},{"pair":1,"character_score":94,"background_score":94,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"}]})}}).encode()
             with mock.patch("tara.model_providers.urllib.request.urlopen",return_value=response):
                 result=_request_pairwise_review("http://localhost","vision","fox",[4,5,6],paths)
             self.assertEqual([(item["frame"],item["score"]) for item in result],[(4,96),(5,94)])
@@ -126,7 +126,7 @@ class PairwiseReviewerTests(unittest.TestCase):
             for path in paths:
                 path.write_bytes(b"frame")
             transitions = [{"pair": i, "character_score": 96, "background_score": 96,
-                            "prompt_match_score": 100, "burned_subtitles": False,
+                            "prompt_match_score": 100, "burned_subtitles": False, "object_source_violation": False, "object_source_evidence": "prop path coherent",
                             "text_overlay_evidence": "none"} for i in (0, 1, 2, 2)]
             response = mock.MagicMock()
             response.__enter__.return_value.read.return_value = json.dumps(
@@ -142,8 +142,8 @@ class PairwiseReviewerTests(unittest.TestCase):
             for path in paths:path.write_bytes(b"frame")
             payloads=[
                 {"message":{"content":"{\"transitions\":[truncated"}},
-                {"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":96,"background_score":98,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"}]})}},
-                {"message":{"content":json.dumps({"transitions":[{"pair":1,"character_score":94,"background_score":96,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"}]})}},
+                {"message":{"content":json.dumps({"transitions":[{"pair":0,"character_score":96,"background_score":98,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"}]})}},
+                {"message":{"content":json.dumps({"transitions":[{"pair":1,"character_score":94,"background_score":96,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"}]})}},
             ]
             responses=[]
             for payload in payloads:
@@ -223,10 +223,10 @@ class ReviewVideoFileTests(unittest.TestCase):
             with mock.patch("tara.video_review.subprocess.run", side_effect=fake_run), mock.patch(
                 "tara.video_review._request_pairwise_review",
                 return_value=[
-                    {"frame": 0, "score": 99, "kind": "normal_motion", "evidence": "Coherent.", "character_score":99,"background_score":99,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
-                    {"frame": 1, "score": 94, "kind": "limb_loss", "evidence": "A front leg disappears.", "character_score":90,"background_score":100,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
-                    {"frame": 2, "score": 97, "kind": "normal_motion", "evidence": "Coherent.", "character_score":97,"background_score":97,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
-                    {"frame": 2, "score": 100, "kind": "normal_motion", "evidence": "Duplicate, higher score must not weaken the conservative result.", "character_score":100,"background_score":100,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
+                    {"frame": 0, "score": 99, "kind": "normal_motion", "evidence": "Coherent.", "character_score":99,"background_score":99,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"},
+                    {"frame": 1, "score": 94, "kind": "limb_loss", "evidence": "A front leg disappears.", "character_score":90,"background_score":100,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"},
+                    {"frame": 2, "score": 97, "kind": "normal_motion", "evidence": "Coherent.", "character_score":97,"background_score":97,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"},
+                    {"frame": 2, "score": 100, "kind": "normal_motion", "evidence": "Duplicate, higher score must not weaken the conservative result.", "character_score":100,"background_score":100,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible"},
                 ],
             ) as reviewer:
                 result = review_video_file(video, "A fox walking", "qwen3.5:4b", "http://127.0.0.1:11434", progress.append, 95)
@@ -253,7 +253,7 @@ class ReviewVideoFileTests(unittest.TestCase):
                 Path(args[-1]).parent.joinpath("frame-000001.jpg").write_bytes(b"1")
                 Path(args[-1]).parent.joinpath("frame-000002.jpg").write_bytes(b"2")
                 return mock.Mock(returncode=0, stderr="")
-            with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[{"frame":0,"score":96,"character_score":96,"background_score":96,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible","evidence":"Coherent"}]):
+            with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[{"frame":0,"score":96,"character_score":96,"background_score":96,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent","text_overlay_evidence":"none visible","evidence":"Coherent"}]):
                 result=review_video_file(video,"fox","model","http://localhost",approval_percent=95)
             self.assertEqual(result["status"],"passed")
             self.assertEqual(result["score"],96)
@@ -282,7 +282,7 @@ class ReviewVideoFileTests(unittest.TestCase):
                 Path(args[-1]).parent.joinpath("frame-000001.jpg").write_bytes(b"1")
                 Path(args[-1]).parent.joinpath("frame-000002.jpg").write_bytes(b"2")
                 return mock.Mock(returncode=0, stderr="")
-            with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[{"frame":0,"score":99,"prompt_match_score":100,"burned_subtitles":False}]):
+            with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[{"frame":0,"score":99,"prompt_match_score":100,"burned_subtitles":False, "object_source_violation": False, "object_source_evidence": "prop path coherent"}]):
                 result=review_video_file(video,"bird","vision-model","http://localhost")
             self.assertEqual(result["status"],"passed")
             self.assertEqual(result["transitions_checked"],1)

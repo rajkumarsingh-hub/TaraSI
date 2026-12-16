@@ -93,8 +93,8 @@ def select_scored_versions(source, initial, threshold, max_versions, generate, s
                 versions.append({"version": version, "status": "review_unavailable"})
                 continue
             versions.append({"version": version, "approved": rating[0], "score": rating[2]})
-                if rating > best_quality:
-                    best_rows, best_path, best_version, best_quality = rows + joins, path, version, rating
+            if rating > best_quality:
+                best_rows, best_path, best_version, best_quality = rows + joins, path, version, rating
         check_cancel()
         for row in best_rows:
             final[int(row["frame"])] = row

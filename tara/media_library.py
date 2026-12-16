@@ -74,14 +74,15 @@ class MediaLibrary:
         self.root = Path(root).expanduser()
         self.files = self.root / "files"
         self.thumbnails = self.root / "thumbnails"
-        self.files.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.thumbnails.mkdir(parents=True, exist_ok=True, mode=0o700)
-        for directory in (self.root, self.files, self.thumbnails):
-            try:
-                directory.chmod(0o700)
-            except OSError:
-                pass
         self._rust_storage = os.environ.get("TARA_TAURI_WORKER") == "1"
+        if not self._rust_storage:
+            self.files.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.thumbnails.mkdir(parents=True, exist_ok=True, mode=0o700)
+            for directory in (self.root, self.files, self.thumbnails):
+                try:
+                    directory.chmod(0o700)
+                except OSError:
+                    pass
         self.lock = threading.RLock()
         if self._rust_storage:
             self.db = None
@@ -183,6 +184,42 @@ class MediaLibrary:
         return added
 
     def _store(self, data: bytes | Path, name: str, kind: str, source: str, mime: str, thumbnail_name: str, width, height, thumb: bytes) -> dict:
+        if self._rust_storage:
+            import tempfile
+            from tara.broker_client import request_authorization
+            from tara.config import DATA_DIR
+            stage_root = DATA_DIR / "temp" / "media-staging"
+            stage_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with tempfile.TemporaryDirectory(prefix="import-", dir=stage_root) as directory:
+                stage = Path(directory) / "source.bin"
+                if isinstance(data, Path):
+                    shutil.copyfile(data, stage)
+                else:
+                    stage.write_bytes(data)
+                if kind == "video":
+                    ratio, width, height, thumb = self._video_metadata(stage, Path(directory) / "preview.jpg")
+                else:
+                    ratio = f"{width}:{height}" if width and height else "1:1"
+                # The host accepts flat staging names only.
+                token = uuid.uuid4().hex
+                flat = stage_root / (token + ".bin")
+                preview = stage_root / (token + ".jpg")
+                try:
+                    stage.replace(flat)
+                    if thumb:
+                        preview.write_bytes(thumb)
+                    result = request_authorization("media.import", {
+                        "stage": flat.name, "thumbnail_stage": preview.name if thumb else "",
+                        "filename": name, "kind": kind, "source": source, "mime_type": mime,
+                        "width": width, "height": height, "aspect_ratio": ratio,
+                    })
+                    if result.get("ok") is not True:
+                        raise RuntimeError("The host could not import this media.")
+                    row = result["media"]
+                    return self._public(row)
+                finally:
+                    flat.unlink(missing_ok=True)
+                    preview.unlink(missing_ok=True)
         item_id = uuid.uuid4().hex
         suffix = Path(name).suffix.lower()
         file_name = f"{item_id}{suffix}"
@@ -317,10 +354,10 @@ class MediaLibrary:
 
     def delete_permanently(self, item_id: str) -> dict:
         if self._rust_storage:
-            result = self._rust("delete_permanently", {"id": item_id})
-            (self.files / result["file_name"]).unlink(missing_ok=True)
-            if result.get("thumbnail_name"):
-                (self.thumbnails / result["thumbnail_name"]).unlink(missing_ok=True)
+            from tara.broker_client import request_authorization
+            result = request_authorization("media.delete", {"id": item_id})
+            if result.get("ok") is not True:
+                raise ValueError("Move the media item to the Temporary Bin before deleting it permanently.")
             return {"deleted": True, "id": item_id}
         with self.lock:
             row = self.db.execute("SELECT * FROM media WHERE id=? AND deleted_at IS NOT NULL", (item_id,)).fetchone()

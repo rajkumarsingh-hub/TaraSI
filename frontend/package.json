@@ -4,9 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "predev": "node ../scripts/copy-legacy-web.mjs",
     "dev": "vite",
-    "prebuild": "node ../scripts/copy-legacy-web.mjs",
     "build": "tsc -b && vite build",
     "test:react": "vitest run --config vitest.config.ts",
     "coverage:react": "vitest run --coverage --config vitest.config.ts",

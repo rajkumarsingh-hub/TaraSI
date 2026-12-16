@@ -11,9 +11,10 @@ function setup() {
   for (const id of ['overview', 'models', 'skills', 'storage', 'tools']) {
     const panel = document.createElement('section'); panel.id = `tab-${id}`; document.body.append(panel)
   }
-  const speakerPane = document.createElement('details'); speakerPane.dataset.settingsPane = 'speaker-profiles'; document.body.append(speakerPane)
+  const speakerPane = document.createElement('section'); speakerPane.dataset.settingsPane = 'speaker-profiles'; document.body.append(speakerPane)
   const profilesShortcut = document.createElement('button'); profilesShortcut.id = 'openProfilesTab'
-  document.body.append(nav, title, subtitle, profilesShortcut)
+  const overviewNav = document.createElement('nav'); overviewNav.id = 'overviewSettingsNav'
+  document.body.append(nav, title, subtitle, profilesShortcut, overviewNav)
   return { nav, title, subtitle, profilesShortcut }
 }
 
@@ -39,9 +40,10 @@ describe('React Settings navigation', () => {
     render(<SettingsTabs nav={nav} initialTab="overview" />, { container: nav })
     fireEvent.keyDown(screen.getByRole('tab', { name: 'Overview' }), { key: 'ArrowRight' })
     expect(nav.dataset.activeTab).toBe('models')
+    const opened = vi.fn(); document.getElementById('overviewSettingsNav')!.addEventListener('tara:settings-open-pane', opened)
     fireEvent.click(profilesShortcut)
     expect(nav.dataset.activeTab).toBe('overview')
-    expect(document.querySelector<HTMLDetailsElement>('details[data-settings-pane="speaker-profiles"]')?.open).toBe(true)
+    expect(opened).toHaveBeenCalledWith(expect.objectContaining({ detail: { pane: 'speaker-profiles' } }))
   })
 
   it('accepts valid tab-state bridge events and ignores invalid section names', () => {

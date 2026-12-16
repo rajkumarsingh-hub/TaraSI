@@ -34,3 +34,4 @@ For frontend-only development, see [frontend/README.md](frontend/README.md). Tes
 - [Python UI behavior baseline](UI_BASELINE.md)
 - [Model runtime adapters](MODEL_ADAPTERS.md)
 - [Video workflow and remaining checks](VIDEO_WORKFLOW_PROGRESS.md)
+- [Parallel video roadmap](PARALLEL_VIDEO_GENERATION_STRATEGY.md)

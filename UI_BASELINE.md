@@ -26,3 +26,9 @@ Screenshot payloads are in the chat record, not checked into this repository. Ca
 ## Known capture gaps
 
 Only the shared shell, Settings Overview, and Video Studio Create have screenshot references. Populated chat, attachments, errors/cancellation, settings workflows, populated library/Bin, story plan, saved projects, generation/review/export states, dark theme, narrow window, keyboard focus, and enrollment need equivalent captures before their respective parity sign-off. Do not change text, spacing, colors, controls, or interaction order during architecture-only work.
+
+## React workspace migration
+
+The packaged app renders the workspace directly in React. It no longer loads the standalone HTML document, its scripts, or an iframe for navigation. The standalone files remain available to the separate Python rollback app.
+
+The React suite covers the workspace mount and reply-style initialization, utility navigation, studio panes, conversation controls, settings, media and individual workflow components. The original screenshot payloads are not in the repository; full visual comparison against those captures remains a manual parity gate.

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +26,8 @@ class Settings:
     def __init__(self, path: Path, data: dict):
         self.path = path
         self.data = data
+        self._saved = copy.deepcopy(data)
+        self._save_lock = threading.RLock()
 
     @property
     def name(self) -> str:
@@ -74,7 +78,31 @@ class Settings:
         return Path(directory) / filename if directory else None
 
     def save(self) -> None:
-        self.path.write_text(json.dumps(self.data, indent=2) + "\n")
+        if os.environ.get("TARA_TAURI_WORKER") != "1":
+            self.path.write_text(json.dumps(self.data, indent=2) + "\n")
+            return
+        from tara.broker_client import request_authorization
+        with self._save_lock:
+            changes = {key: value for key, value in self.data.items()
+                       if key not in self._saved or self._saved[key] != value}
+            if not changes:
+                return
+            expected = {key: self._saved.get(key) for key in changes}
+            result = request_authorization("settings.update", {"changes": changes, "expected": expected})
+            if result.get("ok") is not True:
+                self.data.clear()
+                self.data.update(copy.deepcopy(self._saved))
+                raise RuntimeError("The host could not save these settings.")
+            self._saved.update(copy.deepcopy(changes))
+
+    def authorize_voice_mode(self, mode: str, password: str) -> None:
+        from tara.broker_client import request_authorization
+        result = request_authorization("settings.voice_mode", {"mode": mode, "password": password})
+        if result.get("ok") is not True:
+            raise ValueError("The admin password is incorrect or settings are unavailable.")
+        with self._save_lock:
+            self.data["voice_input_mode"] = mode
+            self._saved["voice_input_mode"] = mode
 
     def set_folder(self, path: str, access: str) -> str:
         if access not in {"read-only", "read-write"}:
@@ -93,6 +121,12 @@ class Settings:
 
 
 def load() -> Settings:
+    if os.environ.get("TARA_TAURI_WORKER") == "1":
+        from tara.broker_client import request_authorization
+        result = request_authorization("settings.load", {})
+        if result.get("ok") is not True or not isinstance(result.get("settings"), dict):
+            raise RuntimeError("The host settings service is unavailable.")
+        return Settings(DATA_DIR / "config.json", result["settings"])
     override = os.environ.get("TARA_CONFIG")
     if override:
         path = Path(override).expanduser()

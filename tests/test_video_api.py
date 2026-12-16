@@ -1,4 +1,5 @@
 import http.client
+from http_client import session_cookie
 import json
 import tempfile
 import threading
@@ -75,7 +76,7 @@ class VideoApiStub:
         self.license_ack = data
         return {"acknowledged": True}
 
-    def start_video_generation(self, project_id):
+    def start_video_generation(self, project_id, **_kwargs):
         return {"job_id": "job-1", "status": "queued", "project_id": project_id}
 
     def start_video_section_update(self, data):
@@ -106,7 +107,10 @@ class VideoApiTests(unittest.TestCase):
     def request(self, method, path, data=None):
         connection = http.client.HTTPConnection(self.host, self.port)
         body = json.dumps(data) if data is not None else None
-        connection.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
+        headers = {"Cookie": session_cookie(self.host, self.port)}
+        if body:
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         result = response.status, response.getheader("Content-Type"), response.read()
         connection.close()
@@ -282,7 +286,10 @@ class ThreadedProjectApiRegressionTests(unittest.TestCase):
     def request(self, method, path, data=None):
         connection = http.client.HTTPConnection(self.host, self.port)
         body = json.dumps(data) if data is not None else None
-        connection.request(method, path, body=body, headers={"Content-Type": "application/json"} if body else {})
+        headers = {"Cookie": session_cookie(self.host, self.port)}
+        if body:
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         result = response.status, response.read()
         connection.close()

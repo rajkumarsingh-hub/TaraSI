@@ -37,7 +37,7 @@ class ToolboxExtendedTests(unittest.TestCase):
         self.assertIn("Missing path",self.box.list_directory({}))
 
     def test_web_search_reports_secure_permission_store_failure_as_search_failure(self):
-        with mock.patch.object(self.box, "_authorize_web_request", side_effect=ValueError(
+        with mock.patch.object(self.memory, "web_search_credentials", return_value={"key": "test"}), mock.patch.dict(self.settings.data, {"web_search_google_cx":"test"}), mock.patch.object(self.box, "_authorize_web_request", side_effect=ValueError(
             "The local encrypted storage request could not be completed. (storage error: invalid_request)"
         )), mock.patch("tara.tools._read_public_url") as read:
             result = self.box.dispatch("web_search", {"query": "find today's public results"})
@@ -231,8 +231,10 @@ class ToolboxExtendedTests(unittest.TestCase):
         self.assertIn("working directory",self.box.run_command({"command":"echo hi"}))
         self.box.confirm=lambda *_args:True
         with mock.patch("tara.tools.subprocess.run",return_value=mock.Mock(stdout="ok",stderr="",returncode=0)) as run:
-            self.assertIn("exit 0",self.box.run_command({"command":"echo hi","cwd":str(self.folder)}))
-        self.assertEqual(run.call_args.kwargs["cwd"],self.folder)
+            self.assertIn("exit 0",self.box.run_command({"command":"ls","cwd":str(self.folder)}))
+        self.assertEqual(run.call_args.kwargs["cwd"],self.folder.resolve())
+        self.assertFalse(run.call_args.kwargs["shell"])
+        self.assertIn("Only pwd", self.box.run_command({"command":"python -c evil","cwd":str(self.folder)}))
 
     def test_project_creation_memory_recall_and_folder_updates(self):
         self.assertIn("plain project name",self.box.create_project({"parent":str(self.folder),"name":"../bad"}))

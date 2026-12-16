@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: Object.fromEntries(
-      ['/legacy', '/api', '/video-projects.js', '/studio-library.js', '/tara-logo.svg', '/tara-logo.png'].map((path) => [
+      ['/api'].map((path) => [
         path,
         'http://127.0.0.1:8765',
       ]),

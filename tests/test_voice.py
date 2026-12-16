@@ -87,10 +87,10 @@ class VoiceTests(unittest.TestCase):
             def error_run(command,**_kwargs):Path(command[command.index("--args")+2]).write_text("ERROR: not recognized")
             with mock.patch("tara.voice.subprocess.run",side_effect=error_run),mock.patch("builtins.print") as output:
                 self.assertEqual(voice.transcribe(wav),"")
-                output.assert_called_once_with("not recognized")
+                output.assert_called_once_with("not recognized", file=__import__("sys").stderr)
             with mock.patch("tara.voice.subprocess.run",return_value=mock.Mock(stderr="failed")),mock.patch("builtins.print") as output:
                 self.assertEqual(voice.transcribe(wav),"")
-                output.assert_called_once_with("failed")
+                output.assert_called_once_with("failed", file=__import__("sys").stderr)
 
     def test_transcriber_reports_unavailable_compiler_or_resources(self):
         voice=Voice("Tara",178)

@@ -155,17 +155,12 @@ class Toolbox:
         self.merged_current_into: str | None = None
 
     def available_tool_schemas(self) -> list[dict]:
-        schemas = [
-            schema for schema in TOOL_SCHEMAS
-            if not (
-                os.environ.get("TARA_TAURI_WORKER") == "1"
-                and schema.get("function", {}).get("name") in (
-                    TAURI_UNBROKERED_PROCESS_TOOLS
-                    | TAURI_UNBROKERED_MUTATION_TOOLS
-                    | TAURI_UNBROKERED_NETWORK_TOOLS
-                )
-            )
-        ]
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
+            from tara.broker_client import request_authorization
+            result = request_authorization("tool.catalog", {})
+            allowed = set(result.get("names") or []) if result.get("ok") else set()
+            return [schema for schema in TOOL_SCHEMAS if schema.get("function", {}).get("name") in allowed]
+        schemas = list(TOOL_SCHEMAS)
         if self.memory.skill_enabled("mcp_tools") and os.environ.get("TARA_TAURI_WORKER") != "1":
             schemas.extend(self.mcp.tool_schemas())
         return schemas
@@ -183,60 +178,28 @@ class Toolbox:
         return path
 
     def dispatch(self, name: str, arguments: dict) -> str:
-        if (
-            (
-                name in (
-                    TAURI_UNBROKERED_PROCESS_TOOLS
-                    | TAURI_UNBROKERED_MUTATION_TOOLS
-                    | TAURI_UNBROKERED_NETWORK_TOOLS
-                )
-                or name.startswith("mcp_")
-            )
-            and os.environ.get("TARA_TAURI_WORKER") == "1"
-        ):
-            return "This action is unavailable until its Rust permission broker is enabled."
-        required_skill = self.memory.required_skill_for_tool(name)
-        if required_skill and not self.memory.skill_enabled(required_skill):
-            label = required_skill.replace("_", " ")
-            if not self._confirm(
-                f"This action needs the {label} skill. Enable it so Tara can continue?",
-                f"skill.enable.{required_skill}", f"Enable {label} skill",
-            ):
-                return f"Cancelled. The {label} skill remains disabled."
-            try:
-                self.memory.set_skill_enabled(required_skill, True)
-            except ValueError:
-                return f"The {label} skill is unavailable in Tara's library. Add it in Settings before using it."
-        if os.environ.get("TARA_TAURI_WORKER") == "1" and name in TAURI_CONFIRM_EACH_USE_TOOLS:
-            if name == "create_image":
-                image_url = urlparse(self.settings.image_generation_url)
-                hostname = (image_url.hostname or "").lower()
-                try:
-                    local_host = hostname in {"localhost", "::1"} or ipaddress.ip_address(hostname).is_loopback
-                except ValueError:
-                    local_host = False
-                if image_url.scheme not in {"http", "https"} or not local_host:
-                    return "Image generation is paused because its configured endpoint is not a local loopback address."
-                subject = str((arguments or {}).get("prompt") or "").strip()[:1000]
-                question = f"Allow Tara to generate this image with the local image runtime?\n\n{subject}"
-            elif name == "create_audio_file":
-                filename = Path(str((arguments or {}).get("path") or "Tara Audio output")).name
-                script = str((arguments or {}).get("text") or "")[:1000]
-                question = f"Allow Tara to create audio locally as {filename}?\n\n{script}"
-            elif name == "create_file":
-                filename = Path(str((arguments or {}).get("filename") or "generated file")).name
-                size = len(str((arguments or {}).get("content") or "").encode("utf-8"))
-                question = f"Allow Tara to prepare {filename} ({size} bytes) for local download?"
-            else:
-                question = "Allow Tara to create the requested lip-sync video using local media and model files?"
+        if os.environ.get("TARA_TAURI_WORKER") == "1":
             from tara.broker_client import request_authorization
-            authorization = request_authorization("authorization.confirm_once", {
-                "question": question[:6000],
-                "scope": f"tool.{name}",
-                "label": f"Allow {name.replace('_', ' ')}",
-            })
-            if not authorization.get("ok"):
-                return str(authorization.get("message") or "Cancelled. No media was generated.")
+            decision = request_authorization("tool.check", {"name": name})
+            if decision.get("ok") is not True:
+                return "This action is unavailable or its required skill is disabled in Settings."
+            if name in TAURI_CONFIRM_EACH_USE_TOOLS or name == "remember":
+                authorization = request_authorization("tool.confirm", {"name": name, "arguments": arguments or {}})
+                if not authorization.get("ok"):
+                    return str(authorization.get("message") or "Cancelled. No action was taken.")
+        else:
+            required_skill = self.memory.required_skill_for_tool(name)
+            if required_skill and not self.memory.skill_enabled(required_skill):
+                label = required_skill.replace("_", " ")
+                if not self._confirm(
+                    f"This action needs the {label} skill. Enable it so Tara can continue?",
+                    f"skill.enable.{required_skill}", f"Enable {label} skill",
+                ):
+                    return f"Cancelled. The {label} skill remains disabled."
+                try:
+                    self.memory.set_skill_enabled(required_skill, True)
+                except ValueError:
+                    return f"The {label} skill is unavailable in Tara's library. Add it in Settings before using it."
         if name.startswith("mcp_"):
             if not self.memory.skill_enabled("mcp_tools"):
                 return "Connected tools are disabled. Ask to enable connected tools, then try again."
@@ -504,12 +467,6 @@ class Toolbox:
         fact = _need(arguments, "fact")
         if fact.startswith("Missing "):
             return fact
-        if os.environ.get("TARA_TAURI_WORKER") == "1" and not self._confirm(
-            f"Save this fact in Tara's local memory?\n\n{fact[:1000]}",
-            _approval_id("memory.remember", fact),
-            "Save a fact in Tara's memory",
-        ):
-            return "Memory save cancelled."
         row_id = self.memory.remember(fact)
         return f"Remembered ({row_id})."
 

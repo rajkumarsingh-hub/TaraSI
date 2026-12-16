@@ -833,7 +833,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     job_id = parsed.path[len("/api/models/install/"):-len("/resume")].strip("/")
                     if not job_id or "/" in job_id:
                         raise ValueError("Choose a saved model download to resume.")
-                    self._json(202, service.resume_model_install(job_id))
+                    data = json.loads(self._body(10_000) or b"{}")
+                    self._json(202, service.resume_model_install(job_id, data.get("_host_ticket")))
                     return
                 if parsed.path.startswith("/api/models/install/") and parsed.path.endswith("/cancel"):
                     job_id = parsed.path[len("/api/models/install/"):-len("/cancel")].strip("/")

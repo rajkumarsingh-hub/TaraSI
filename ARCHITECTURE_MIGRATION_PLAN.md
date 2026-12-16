@@ -20,7 +20,7 @@ The security and IPC invariants live in [ARCHITECTURE_CONTRACTS.md](ARCHITECTURE
 | 1 | Capture existing UI and behavior | Complete for primary Home, Settings Overview, and Video Studio Create layouts. Populated, narrow, dark, and error-state captures remain parity references to add as needed. |
 | 2 | Agree architecture/security contracts | Complete; see [contracts](ARCHITECTURE_CONTRACTS.md). |
 | 3 | Establish React + TypeScript | Complete as foundation. Vite/React hosts the app; compatibility routes remain during migration. |
-| 4 | Port UI and behavior | In progress. React owns migrated chat, settings, model, voice/profile, memory, and Video Studio controls. Recent fixes cover conversation refresh/history, deletion, rename, approvals, media loading, and voice capture. Broad parity review and whole-app React coverage remain incomplete; see capture gaps in [UI_BASELINE.md](UI_BASELINE.md). |
+| 4 | Port UI and behavior | The packaged workspace now renders directly in React, including shell, chat, settings, memory and Video Studio. React integration and component checks cover navigation and startup. Full visual comparison remains gated by the missing reference captures listed in [UI_BASELINE.md](UI_BASELINE.md). |
 | 5 | Tauri/Rust shell and supervised worker | Complete for macOS standard build. Worker uses private pipes, typed/versioned protocol, health/restart handling, and graceful shutdown. |
 | 6 | Rust permission broker | Complete for the standard Tauri build’s migrated operations. Unbrokered network/MCP, skill downloads, and unsupported paths remain blocked pending Rust ownership. Python-only rollback has a separate policy path. |
 | 7 | Database protection and recovery | Complete for protected-copy migration and macOS restart gate. Existing records were readable, encrypted files were verified, recovery exports retained, and restart persistence checked. Users may choose SQLCipher encryption or plaintext; switching mode warns about any required Keychain unlocks. Keys are stable in v1; key rotation is unsupported. Protect recovery data and original OS credentials. |
@@ -30,7 +30,7 @@ The security and IPC invariants live in [ARCHITECTURE_CONTRACTS.md](ARCHITECTURE
 | 11 | Move agent policy/control into Rust | In progress. Rust owns tool-to-required-skill mapping and encrypted skill/approval persistence; Python still owns enabled-skill decisions, tool schemas, and orchestration/dispatch. |
 | 12 | Windows model/video support | Deferred by user direction. |
 | 13 | Windows build and verification | Deferred by user direction. |
-| 14 | Retire legacy code | In progress. Qt is removed from the packaged worker; packaged conversation list/history use typed IPC. React still hosts legacy routes, some APIs use compatibility HTTP over private pipes, and the separate PySide rollback app remains. |
+| 14 | Retire legacy code | The packaged frontend no longer loads the legacy HTML, scripts or workspace iframe. Some APIs still use compatibility requests over private pipes; the separate PySide rollback app remains. |
 
 The latest documented packaged macOS run reached Ready and restored four conversation titles after restart. A prior Keychain wait during storage initialization was unusually long; treat startup latency as a separate issue to validate. A local self-signed signing identity supports this Mac’s Keychain trust setup but does not provide Developer ID distribution or notarization.
 

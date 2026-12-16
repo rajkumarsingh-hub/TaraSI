@@ -18,6 +18,11 @@ function mountList() {
   return mount
 }
 
+function conversationAction(title: string, action: string) {
+  fireEvent.click(screen.getByRole('button', { name: `Options for ${title}` }))
+  return screen.getByRole('menuitem', { name: action })
+}
+
 function stubWindowFetch(fetch: typeof window.fetch) {
   Object.defineProperty(window, 'fetch', { configurable: true, value: fetch })
 }
@@ -170,7 +175,7 @@ describe('React conversation sidebar', () => {
       detail.refreshComplete.resolve()
     }
     document.addEventListener('tara:conversation-deleted', onDeleted)
-    fireEvent.click(screen.getByRole('button', { name: 'Delete conversation: Remove me' }))
+    fireEvent.click(conversationAction('Remove me', 'Permanently delete'))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove me' })).toBeNull())
     expect(fetch).toHaveBeenCalledWith('/api/conversations/x', {
       method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: 'Remove me' }),
@@ -189,10 +194,10 @@ describe('React conversation sidebar', () => {
     const onDeleted = (event: Event) => (event as CustomEvent<{ refreshComplete: { resolve: () => void } }>).detail.refreshComplete.resolve()
     document.addEventListener('tara:conversation-deleted', onDeleted)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete conversation: Retry delete' }))
+    fireEvent.click(conversationAction('Retry delete', 'Permanently delete'))
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect((screen.getByRole('button', { name: 'Delete conversation: Retry delete' }) as HTMLButtonElement).disabled).toBe(false))
-    fireEvent.click(screen.getByRole('button', { name: 'Delete conversation: Retry delete' }))
+    await waitFor(() => expect((screen.getByRole('button', { name: 'Options for Retry delete' }) as HTMLButtonElement).disabled).toBe(false))
+    fireEvent.click(conversationAction('Retry delete', 'Permanently delete'))
     await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry delete' })).toBeNull())
   })
@@ -203,7 +208,7 @@ describe('React conversation sidebar', () => {
     vi.stubGlobal('fetch', fetch)
     stubWindowFetch(fetch as typeof window.fetch)
     render(<ConversationList mount={mount} initialState={{ conversations: [{ id: 'r', title: 'Original' }], activeId: '', workingIds: [] }} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Rename conversation: Original' }))
+    fireEvent.click(conversationAction('Original', 'Rename'))
     const input = screen.getByRole('textbox') as HTMLInputElement
     input.value = ''
     fireEvent.submit(input.closest('form')!)
@@ -223,7 +228,7 @@ describe('React conversation sidebar', () => {
     stubWindowFetch(fetch as typeof window.fetch)
     const toast = document.createElement('div'); toast.id = 'toast'; document.body.append(toast)
     render(<ConversationList mount={mount} initialState={{ conversations: [{ id: 'c', title: 'Copy source' }], activeId: '', workingIds: [] }} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Copy conversation: Copy source' }))
+    fireEvent.click(conversationAction('Copy source', 'Copy'))
     await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/clipboard', expect.objectContaining({ method: 'POST' })))
     expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toEqual({ text: 'You: Hi\n\nTara: Hello' })
   })

@@ -65,17 +65,6 @@ def _get_settings():
     if _settings is None:
         from tara.config import DATA_DIR, load
 
-        if getattr(sys, "frozen", False) and not (DATA_DIR / "config.json").exists():
-            bundled_example = Path(sys._MEIPASS) / "config.example.json"
-            if bundled_example.is_file():
-                DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-                config_path = DATA_DIR / "config.json"
-                config_path.write_bytes(bundled_example.read_bytes())
-                try:
-                    config_path.chmod(0o600)
-                except OSError:
-                    log_exception("tara-worker", "_get_settings:except:74")
-                    pass
         _settings = load()
     return _settings
 
@@ -481,6 +470,35 @@ def _start_conversation_history(request_id: str, conversation_id: str) -> thread
     return thread
 
 
+def _run_control_request(request_id: str, operation: str, request: dict) -> None:
+    try:
+        if operation == "runtime.start":
+            payload = _start_runtime()
+        elif operation == "model.discovery.store":
+            report = request.get("payload", {}).get("report")
+            if not isinstance(report, dict):
+                raise ValueError("Invalid model catalog response.")
+            _get_handler()
+            payload = _service.store_model_discovery_report(report)
+        else:
+            _get_handler()
+            data = request.get("payload", {})
+            if operation == "model.gguf.plan":
+                payload = _service.model_gguf_install_plan(data)
+            elif operation == "model.gguf.register":
+                payload = _service.register_llama_gguf_model(data)
+                payload["runtime"] = _restart_runtime_for_selected_model()
+            elif operation == "model.gguf.remove_plan":
+                payload = _service.llama_gguf_removal_plan(data)
+            else:
+                payload = _service.unregister_llama_gguf_model(data)
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
+    except Exception:
+        log_exception("tara-worker", "control_request")
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "internal",
+              "message": "The local control request could not be completed.", "retryable": False})
+
+
 def main() -> int:
     def thread_exception(args):
         log_exception("tara-worker", "uncaught_thread", args.exc_value,
@@ -566,33 +584,8 @@ def main() -> int:
                     continue
                 # History reads also access encrypted storage through Rust.
                 _start_conversation_history(request_id, conversation_id)
-            elif operation == "runtime.start":
-                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": _start_runtime()})
-            elif operation == "model.discovery.store":
-                report = request.get("payload", {}).get("report")
-                if not isinstance(report, dict):
-                    send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "invalid_request", "message": "Invalid model catalog response.", "retryable": False})
-                    continue
-                _get_handler()
-                payload = _service.store_model_discovery_report(report)
-                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
-            elif operation == "model.gguf.plan":
-                _get_handler()
-                payload = _service.model_gguf_install_plan(request.get("payload", {}))
-                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
-            elif operation == "model.gguf.register":
-                _get_handler()
-                payload = _service.register_llama_gguf_model(request.get("payload", {}))
-                payload["runtime"] = _restart_runtime_for_selected_model()
-                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
-            elif operation == "model.gguf.remove_plan":
-                _get_handler()
-                payload = _service.llama_gguf_removal_plan(request.get("payload", {}))
-                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
-            elif operation == "model.gguf.unregister":
-                _get_handler()
-                payload = _service.unregister_llama_gguf_model(request.get("payload", {}))
-                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": payload})
+            elif operation in {"runtime.start", "model.discovery.store", "model.gguf.plan", "model.gguf.register", "model.gguf.remove_plan", "model.gguf.unregister"}:
+                threading.Thread(target=_run_control_request, args=(request_id, operation, request), daemon=True).start()
             elif operation == "legacy.api_request":
                 payload = request.get("payload")
                 if not isinstance(payload, dict):

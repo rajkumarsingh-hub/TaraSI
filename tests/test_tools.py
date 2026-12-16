@@ -12,8 +12,8 @@ class ToolTests(unittest.TestCase):
     def test_search_request_preserves_topic_and_requested_period(self):
         query, provider, url = web_search_request("latest Bollywood songs from 2024")
         self.assertEqual(query, "latest Bollywood songs from 2024")
-        self.assertEqual(provider, "Bing RSS")
-        self.assertIn("latest+Bollywood+songs+from+2024", url)
+        self.assertEqual(provider, "Google Custom Search")
+        self.assertEqual(url, "https://www.googleapis.com/customsearch/v1")
 
     def test_read_only_folder_cannot_be_written(self):
         with tempfile.TemporaryDirectory() as tmp:

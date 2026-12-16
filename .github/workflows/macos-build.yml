@@ -19,6 +19,8 @@ jobs:
         with:
           python-version: '3.14'
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Python test dependencies
+        run: python -m pip install -r requirements-dev.txt
       - name: Compile Python sources
         run: python -m compileall -q tara scripts/tara-worker.py
       - name: Build frontend
@@ -31,3 +33,17 @@ jobs:
           # This check does not package the Python worker or llama runtime.
           TAURI_CONFIG: '{"bundle":{"externalBin":[],"resources":{}}}'
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+      - name: Run Python tests with isolated data
+        run: |
+          export HOME="$RUNNER_TEMP/tara-test-home"
+          export TARA_DATA_DIR="$HOME/data"
+          mkdir -p "$TARA_DATA_DIR"
+          coverage run --branch --source=tara -m unittest discover -s tests
+          coverage report
+      - name: Run React coverage checks
+        run: npm --prefix frontend run coverage:react
+      - name: Run Rust tests
+        env:
+          TAURI_CONFIG: '{"bundle":{"externalBin":[],"resources":{}}}'
+          TARA_DATA_DIR: ${{ runner.temp }}/tara-rust-test-data
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib -- --skip macos_keychain_round_trip

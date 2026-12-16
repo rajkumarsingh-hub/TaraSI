@@ -1,5 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 import VideoCharacterGallery from '../../src/VideoCharacterGallery'
 import VideoCharacterChoices from '../../src/VideoCharacterChoices'
 import { VideoCharacterDetails, VideoCharacterEditor } from '../../src/VideoCharacterScreens'
@@ -305,7 +308,8 @@ describe('React character library', () => {
     expect(details.hidden).toBe(false)
     expect(gallery.hidden).toBe(true)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Rename' }))
+    fireEvent.click(screen.getByLabelText('More actions for Mina'))
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit Configuration' }))
     expect(setup).toHaveBeenCalledOnce()
     expect((setup.mock.calls[0][0] as CustomEvent<{ character: typeof character }>).detail.character).toEqual(character)
     expect(form.hidden).toBe(false)
@@ -330,7 +334,7 @@ describe('React character library', () => {
     fireEvent.submit(screen.getByRole('button', { name: 'Save character configuration' }).closest('form')!)
 
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Character configuration saved.'))
-    const [, options] = (fetch as ReturnType<typeof vi.fn>).mock.calls[0] as [string, RequestInit]
+    const [, options] = (fetch as ReturnType<typeof vi.fn>).mock.calls.find(([url, init]) => url === '/api/video/characters' && init?.method === 'POST') as [string, RequestInit]
     const payload = JSON.parse(String(options.body))
     expect(payload).toMatchObject({ name: 'Mina', description: 'A curious inventor', video_specs: { aspect_ratio: '9:16' } })
     expect(details.hidden).toBe(false)
@@ -352,7 +356,7 @@ describe('React character library', () => {
 
     editor.dispatchEvent(new CustomEvent('tara:video-character-editor-setup', { detail: { character } }))
     fireEvent.change(screen.getByLabelText('Character name'), { target: { value: 'Mina Updated' } })
-    fireEvent.submit(screen.getByRole('button', { name: 'Update character configuration' }).closest('form')!)
+    fireEvent.submit(screen.getByRole('button', { name: 'Save character configuration' }).closest('form')!)
     expect((await screen.findByRole('status')).textContent).toContain('Character was not saved. Storage is locked.')
     expect(form.hidden).toBe(false)
     fireEvent.click(screen.getByRole('button', { name: '← Cancel' }))
@@ -360,31 +364,17 @@ describe('React character library', () => {
     expect(display).toHaveBeenCalledOnce()
   })
 
-  it('shows character details and moves the selected character to the recoverable Bin', async () => {
+  it('shows character details and opens the selected configuration for editing', async () => {
     const detailMount = document.createElement('div'); detailMount.id = 'videoCharacterDetailsMount'
     const editor = document.createElement('div'); editor.id = 'videoCharacterEditorMount'
-    const gallery = document.createElement('section'); gallery.id = 'studioCharactersContent'
-    const details = document.createElement('section'); details.id = 'videoCharacterDetailsContent'; details.hidden = false
-    const form = document.createElement('section'); form.id = 'videoCharacterFormContent'; form.hidden = true
-    document.body.append(detailMount, editor, gallery, details, form)
-    const confirm = document.createElement('div'); confirm.id = 'confirmDialogMount'
-    document.body.append(confirm)
-    confirm.addEventListener('tara:confirm-dialog-open', event => {
-      const id = (event as CustomEvent<{ id: number }>).detail.id
-      confirm.dispatchEvent(new CustomEvent('tara:confirm-dialog-result', { detail: { id, value: true } }))
-    })
-    vi.stubGlobal('fetch', vi.fn(async () => reply({ character })))
-    const refresh = vi.fn(); document.addEventListener('tara:video-character-list-refresh-request', refresh)
+    document.body.append(detailMount, editor)
+    const setup = vi.fn(); editor.addEventListener('tara:video-character-editor-setup', setup)
     render(<VideoCharacterDetails mount={detailMount} />, { container: detailMount })
-    detailMount.dispatchEvent(new CustomEvent('tara:video-character-display', { detail: { character } }))
-
+    act(() => detailMount.dispatchEvent(new CustomEvent('tara:video-character-display', { detail: { character } })))
     expect(await screen.findByText('A curious inventor')).toBeTruthy()
     expect(screen.getByText('Aspect ratio').nextElementSibling?.textContent).toBe('9:16')
-    fireEvent.click(screen.getByRole('button', { name: 'Move to Temporary Bin' }))
-    await waitFor(() => expect(gallery.hidden).toBe(false))
-    expect(fetch).toHaveBeenCalledWith('/api/video/characters/trash', expect.objectContaining({ method: 'POST' }))
-    expect(refresh).toHaveBeenCalledOnce()
-    document.removeEventListener('tara:video-character-list-refresh-request', refresh)
+    fireEvent.click(screen.getByRole('button', { name: 'Edit Configuration' }))
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ detail: { character } }))
   })
 
   it('moves a character to the Bin directly and updates the gallery, matching the Python gallery action', async () => {
@@ -395,6 +385,7 @@ describe('React character library', () => {
     const refresh = vi.fn(); document.addEventListener('tara:video-character-list-refresh-request', refresh)
     render(<VideoCharacterGallery mount={mount} />, { container: mount })
 
+    fireEvent.click(screen.getByLabelText('More actions for Mina'))
     fireEvent.click(await screen.findByRole('button', { name: 'Move to Bin' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'View Mina character details' })).toBeNull())
     expect(fetch).toHaveBeenCalledWith('/api/video/characters/trash', expect.objectContaining({ method: 'POST' }))
@@ -406,8 +397,8 @@ describe('React character library', () => {
 
 describe('React Temporary Bin', () => {
   it('loads desktop Bin downloads through the fetch bridge only after click', async () => {
-    const { create, revoke } = useDesktopMediaBridge()
-    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    useDesktopMediaBridge()
+    vi.mocked(invoke).mockReset().mockImplementation(async (command) => command === 'begin_media_download' ? { transfer_id: 'transfer-1' } : { saved: true })
     const url = '/api/media/bin-media/content'
     const mount = document.createElement('div')
     mount.dataset.items = JSON.stringify([{ id: 'bin-media', _type: 'Image', kind: 'image', filename: 'stored.png', url, deleted_at: 1 }])
@@ -422,11 +413,11 @@ describe('React Temporary Bin', () => {
     render(<VideoStudioBin mount={mount} />, { container: mount })
     const download = await screen.findByRole('button', { name: 'Download' })
     expect(requests).not.toContain(`${url}?download=1`)
-    expect(create).not.toHaveBeenCalled()
+    expect(invoke).not.toHaveBeenCalled()
     fireEvent.click(download)
     await waitFor(() => expect(requests).toContain(`${url}?download=1`))
-    await waitFor(() => expect(create).toHaveBeenCalledOnce())
-    await waitFor(() => expect(revoke).toHaveBeenCalledOnce(), { timeout: 2000 })
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('finish_media_download', { transferId: 'transfer-1' }))
+    expect(invoke).toHaveBeenCalledWith('write_media_download_chunk', expect.objectContaining({ transferId: 'transfer-1' }))
   })
 
   it('restores and permanently deletes media items through their API actions', async () => {

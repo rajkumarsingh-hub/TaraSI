@@ -1,8 +1,6 @@
-/* Video project dialog controller. Kept separate for focused browser tests. */
-(function exposeVideoProjects(root, factory) {
-  if (typeof module === 'object' && module.exports) module.exports = factory;
-  root.TaraVideoProjects = factory;
-})(globalThis, function createVideoProjectsUI({ document, fetch, postJSON, ensureConversation, confirmAction = message => globalThis.confirm(message), setTimeoutImpl = (...args) => globalThis.setTimeout(...args) }) {
+// @ts-nocheck
+// Workspace controller migrated from the standalone UI.
+export default function createVideoProjectsUI({ document, fetch, postJSON, ensureConversation, confirmAction = message => globalThis.confirm(message), setTimeoutImpl = (...args) => globalThis.setTimeout(...args) }) {
   let videoMode = 'script';
   let currentCategory = '';
   let activeProjectId = null;
@@ -620,4 +618,4 @@
   }
 
   return { bind, loadVideoProjects, loadVideoCharacters, showCharacterGallery, showCharacterForm, cancelCharacterForm, setVideoMode, setVideoFeedback, videoProjectNode, resetProjectForm, setPane };
-});
+}

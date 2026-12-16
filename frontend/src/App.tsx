@@ -1,5 +1,8 @@
-import { useEffect, useRef } from 'react'
-import { createRoot, type Root } from 'react-dom/client'
+import { useEffect, useState } from 'react'
+import WorkspaceMarkup from './WorkspaceMarkup'
+import { startWorkspaceController } from './workspaceController'
+import './workspace.css'
+import { createWorkspacePortals, WorkspacePortals, type WorkspaceRoot as Root } from './WorkspacePortals'
 import GlobalToast from './GlobalToast'
 import ConfirmDialog from './ConfirmDialog'
 import AdminPasswordDialog from './AdminPasswordDialog'
@@ -113,19 +116,12 @@ import ComposerSubmitBridge from './ComposerSubmitBridge'
 import VoiceTranscriptionBridge from './VoiceTranscriptionBridge'
 import StorageProtectionSettings, { StorageProtectionGate } from './StorageProtection'
 
-/**
- * Temporary compatibility surface for the phased migration.
- *
- * Keeping the existing UI document in the local app shell preserves its
- * appearance and Python API behavior while React becomes the application
- * entry point. Step 4 will replace this bridge area by area with React views.
- */
+// React owns the workspace document. Views attach to stable workspace slots.
 function App() {
-  const legacyFrame = useRef<HTMLIFrameElement>(null)
-
+  const [portals] = useState(createWorkspacePortals)
   useEffect(() => {
-    const frame = legacyFrame.current
-    if (!frame) return
+    const { createRoot } = portals
+    let stopController: () => void = () => {}
 
     let globalToastRoot: Root | undefined
     let confirmDialogRoot: Root | undefined
@@ -248,87 +244,87 @@ function App() {
     const studioLibraryHeadingRoots = new Map<HTMLElement, Root>()
     const utilityNavigationIconRoots = new Map<HTMLElement, Root>()
     const mountStatus = () => {
-      const legacyDocument = frame.contentDocument
-      const connection = legacyDocument?.getElementById('connection')
-      if (!legacyDocument || !connection) return
+      const workspaceDocument = document
+      const connection = workspaceDocument?.getElementById('connection')
+      if (!workspaceDocument || !connection) return
 
-      if (storageProtectionGateElement?.ownerDocument !== legacyDocument) {
+      if (storageProtectionGateElement?.ownerDocument !== workspaceDocument) {
         storageProtectionGateRoot?.unmount()
         storageProtectionGateElement?.remove()
         storageProtectionGateElement = null
         storageProtectionGateRoot = undefined
       }
 
-      const storageSettings = legacyDocument.getElementById('storageProtectionSettingsMount')
+      const storageSettings = workspaceDocument.getElementById('storageProtectionSettingsMount')
       if (storageSettings) {
         storageProtectionRoot?.unmount()
         storageProtectionRoot = createRoot(storageSettings)
         storageProtectionRoot.render(<StorageProtectionSettings mount={storageSettings} />)
       }
       if (!storageProtectionGateElement) {
-        storageProtectionGateElement = legacyDocument.createElement('div')
+        storageProtectionGateElement = workspaceDocument.createElement('div')
         storageProtectionGateElement.id = 'storageProtectionGateMount'
-        legacyDocument.body.append(storageProtectionGateElement)
+        workspaceDocument.body.append(storageProtectionGateElement)
         storageProtectionGateRoot = createRoot(storageProtectionGateElement)
       }
       storageProtectionGateRoot?.render(<StorageProtectionGate mount={storageProtectionGateElement} />)
 
-      const toast = legacyDocument.getElementById('toast')
+      const toast = workspaceDocument.getElementById('toast')
       if (toast) {
         globalToastRoot?.unmount()
         globalToastRoot = createRoot(toast)
         globalToastRoot.render(<GlobalToast mount={toast} />)
       }
-      const confirmDialog = legacyDocument.getElementById('confirmDialogMount')
+      const confirmDialog = workspaceDocument.getElementById('confirmDialogMount')
       if (confirmDialog) {
         confirmDialogRoot?.unmount()
         confirmDialogRoot = createRoot(confirmDialog)
         confirmDialogRoot.render(<ConfirmDialog mount={confirmDialog} />)
       }
-      const adminPasswordDialog = legacyDocument.getElementById('adminPasswordDialogMount')
+      const adminPasswordDialog = workspaceDocument.getElementById('adminPasswordDialogMount')
       if (adminPasswordDialog) {
         adminPasswordDialogRoot?.unmount()
         adminPasswordDialogRoot = createRoot(adminPasswordDialog)
         adminPasswordDialogRoot.render(<AdminPasswordDialog mount={adminPasswordDialog} />)
       }
-      const textPromptDialog = legacyDocument.getElementById('textPromptDialogMount')
+      const textPromptDialog = workspaceDocument.getElementById('textPromptDialogMount')
       if (textPromptDialog) {
         textPromptDialogRoot?.unmount()
         textPromptDialogRoot = createRoot(textPromptDialog)
         textPromptDialogRoot.render(<TextPromptDialog mount={textPromptDialog} />)
       }
-      const mediaLightbox = legacyDocument.getElementById('mediaLightboxMount')
+      const mediaLightbox = workspaceDocument.getElementById('mediaLightboxMount')
       if (mediaLightbox) {
         mediaLightboxRoot?.unmount()
         mediaLightboxRoot = createRoot(mediaLightbox)
         mediaLightboxRoot.render(<MediaLightbox mount={mediaLightbox} />)
       }
-      const toolApprovalPrompt = legacyDocument.getElementById('toolApprovalPromptMount')
+      const toolApprovalPrompt = workspaceDocument.getElementById('toolApprovalPromptMount')
       if (toolApprovalPrompt) {
         toolApprovalPromptRoot?.unmount()
         toolApprovalPromptRoot = createRoot(toolApprovalPrompt)
         toolApprovalPromptRoot.render(<ToolApprovalPrompt mount={toolApprovalPrompt} />)
       }
-      const videoFeedback = legacyDocument.getElementById('videoSaveFeedback')
+      const videoFeedback = workspaceDocument.getElementById('videoSaveFeedback')
       if (videoFeedback) {
         videoFeedbackRoot?.unmount()
         videoFeedback.dataset.reactVideoFeedback = 'true'
         videoFeedbackRoot = createRoot(videoFeedback)
         videoFeedbackRoot.render(<VideoFeedback mount={videoFeedback} />)
       }
-      const chatJobPoller = legacyDocument.getElementById('chatJobPollerMount')
+      const chatJobPoller = workspaceDocument.getElementById('chatJobPollerMount')
       if (chatJobPoller) {
         chatJobPollerRoot?.unmount()
         chatJobPollerRoot = createRoot(chatJobPoller)
         chatJobPollerRoot.render(<ChatJobPoller mount={chatJobPoller} />)
       }
-      const voiceTranscription = legacyDocument.getElementById('voiceTranscriptionMount')
+      const voiceTranscription = workspaceDocument.getElementById('voiceTranscriptionMount')
       if (voiceTranscription) {
         voiceTranscriptionRoot?.unmount()
         voiceTranscriptionRoot = createRoot(voiceTranscription)
         voiceTranscriptionRoot.render(<VoiceTranscriptionBridge mount={voiceTranscription} />)
       }
-      const settingsTabs = legacyDocument.querySelector<HTMLElement>('.settings-tabs[role="tablist"]')
+      const settingsTabs = workspaceDocument.querySelector<HTMLElement>('.settings-tabs[role="tablist"]')
       if (settingsTabs) {
         settingsTabsRoot?.unmount()
         const selectedTab = settingsTabs.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.dataset.tab
@@ -337,28 +333,28 @@ function App() {
         settingsTabsRoot = createRoot(settingsTabs)
         settingsTabsRoot.render(<SettingsTabs nav={settingsTabs} initialTab={initialTab} />)
       }
-      const overviewSettingsNav = legacyDocument.getElementById('overviewSettingsNav')
+      const overviewSettingsNav = workspaceDocument.getElementById('overviewSettingsNav')
       if (overviewSettingsNav) {
         overviewSettingsTabsRoot?.unmount()
         overviewSettingsTabsRoot = createRoot(overviewSettingsNav)
         overviewSettingsTabsRoot.render(<OverviewSettingsTabs nav={overviewSettingsNav} />)
       }
-      const modelSetupMachineStatus = legacyDocument.getElementById('modelSetupMachine')
+      const modelSetupMachineStatus = workspaceDocument.getElementById('modelSetupMachine')
       if (modelSetupMachineStatus) {
         modelSetupMachineStatusRoot?.unmount()
         modelSetupMachineStatusRoot = createRoot(modelSetupMachineStatus)
         modelSetupMachineStatusRoot.render(<ModelStatusText mount={modelSetupMachineStatus} />)
       }
-      const modelCapabilityFeedback = legacyDocument.getElementById('modelCapabilityFeedback')
+      const modelCapabilityFeedback = workspaceDocument.getElementById('modelCapabilityFeedback')
       if (modelCapabilityFeedback) {
         modelCapabilityFeedbackRoot?.unmount()
         modelCapabilityFeedbackRoot = createRoot(modelCapabilityFeedback)
         modelCapabilityFeedbackRoot.render(<ModelStatusText mount={modelCapabilityFeedback} />)
       }
 
-      const conversationBookmarkList = legacyDocument.getElementById('conversationBookmarkList')
+      const conversationBookmarkList = workspaceDocument.getElementById('conversationBookmarkList')
       if (conversationBookmarkList) {
-        const navigator = legacyDocument.getElementById('conversationNavigator')
+        const navigator = workspaceDocument.getElementById('conversationNavigator')
         let initialItems: ConversationBookmark[] = []
         try {
           const parsed = JSON.parse(conversationBookmarkList.dataset.bookmarkState || '{}')
@@ -370,21 +366,21 @@ function App() {
         if (navigator) conversationBookmarksRoot.render(<ConversationBookmarks mount={conversationBookmarkList} navigator={navigator} initialItems={initialItems} />)
       }
 
-      const memoryHeader = legacyDocument.querySelector<HTMLElement>('#memoryDialog .memory-head')
-      const memoryDialog = legacyDocument.getElementById('memoryDialog')
-      if (memoryHeader && memoryDialog instanceof legacyDocument.defaultView!.HTMLDialogElement) {
+      const memoryHeader = workspaceDocument.querySelector<HTMLElement>('#memoryDialog .memory-head')
+      const memoryDialog = workspaceDocument.getElementById('memoryDialog')
+      if (memoryHeader && memoryDialog instanceof workspaceDocument.defaultView!.HTMLDialogElement) {
         memoryHeaderRoot?.unmount()
         memoryHeaderRoot = createRoot(memoryHeader)
         memoryHeaderRoot.render(<MemoryDialogHeader dialog={memoryDialog} />)
       }
-      const memoryComposer = legacyDocument.getElementById('memoryComposer')
+      const memoryComposer = workspaceDocument.getElementById('memoryComposer')
       if (memoryComposer) {
         memoryComposerRoot?.unmount()
         memoryComposerRoot = createRoot(memoryComposer)
         memoryComposerRoot.render(<MemoryComposer mount={memoryComposer} />)
       }
 
-      const memoryRecords = legacyDocument.getElementById('memoryRecords')
+      const memoryRecords = workspaceDocument.getElementById('memoryRecords')
       if (memoryRecords) {
         let initialData: MemoryData = {facts:[],recent_actions:[]}
         try {
@@ -396,27 +392,27 @@ function App() {
         memoryRecordsRoot.render(<MemoryRecords mount={memoryRecords} initialData={initialData} />)
       }
 
-      const responseLanguageSettings = legacyDocument.getElementById('responseLanguageSettings')
+      const responseLanguageSettings = workspaceDocument.getElementById('responseLanguageSettings')
       if (responseLanguageSettings) {
         responseLanguageInfoRoot?.unmount()
         responseLanguageInfoRoot = createRoot(responseLanguageSettings)
         responseLanguageInfoRoot.render(<ResponseLanguageInfo />)
       }
 
-      const composerInput = legacyDocument.getElementById('composerInputMount')
+      const composerInput = workspaceDocument.getElementById('composerInputMount')
       if (composerInput) {
         composerInputRoot?.unmount()
         composerInputRoot = createRoot(composerInput)
         composerInputRoot.render(<ComposerInput mount={composerInput} />)
       }
-      const composerSubmitBridge = legacyDocument.getElementById('composerSubmitBridgeMount')
+      const composerSubmitBridge = workspaceDocument.getElementById('composerSubmitBridgeMount')
       if (composerSubmitBridge) {
         composerSubmitBridge.dataset.reactComposerSubmit = 'true'
         composerSubmitBridgeRoot?.unmount()
         composerSubmitBridgeRoot = createRoot(composerSubmitBridge)
         composerSubmitBridgeRoot.render(<ComposerSubmitBridge mount={composerSubmitBridge} />)
       }
-      const videoProjectSubmitBridge = legacyDocument.getElementById('videoProjectSubmitBridgeMount')
+      const videoProjectSubmitBridge = workspaceDocument.getElementById('videoProjectSubmitBridgeMount')
       if (videoProjectSubmitBridge) {
         videoProjectSubmitBridge.dataset.reactVideoProjectSubmit = 'true'
         videoProjectSubmitBridgeRoot?.unmount()
@@ -424,7 +420,7 @@ function App() {
         videoProjectSubmitBridgeRoot.render(<VideoProjectFormSubmit mount={videoProjectSubmitBridge} />)
       }
 
-      const videoStudioTabs = legacyDocument.querySelector<HTMLElement>('.video-tabs[role="tablist"]')
+      const videoStudioTabs = workspaceDocument.querySelector<HTMLElement>('.video-tabs[role="tablist"]')
       if (videoStudioTabs) {
         const selectedVideoTab = videoStudioTabs.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.id
         const initialVideoTab = selectedVideoTab === 'videoUpdatedPromptTab' ? 'prompt'
@@ -432,18 +428,18 @@ function App() {
             : selectedVideoTab === 'videoSetupTab' ? 'setup' : 'projects'
         videoStudioTabsRoot?.unmount()
         videoStudioTabsRoot = createRoot(videoStudioTabs)
-        videoStudioTabsRoot.render(<VideoStudioTabs nav={videoStudioTabs} projectList={legacyDocument.getElementById('videoProjects')} initialTab={initialVideoTab} />)
+        videoStudioTabsRoot.render(<VideoStudioTabs nav={videoStudioTabs} projectList={workspaceDocument.getElementById('videoProjects')} initialTab={initialVideoTab} />)
       }
 
-      const videoSetupContent = legacyDocument.getElementById('videoSetupContentMount')
+      const videoSetupContent = workspaceDocument.getElementById('videoSetupContentMount')
       if (videoSetupContent) {
         videoSetupContentRoot?.unmount()
         videoSetupContentRoot = createRoot(videoSetupContent)
         videoSetupContentRoot.render(<VideoSetupContent mount={videoSetupContent} />)
       }
 
-      const videoModeControl = legacyDocument.getElementById('videoModeControl')
-      const categoryVideosPageMount = legacyDocument.getElementById('categoryVideosPageMount')
+      const videoModeControl = workspaceDocument.getElementById('videoModeControl')
+      const categoryVideosPageMount = workspaceDocument.getElementById('categoryVideosPageMount')
       if (categoryVideosPageMount) {
         categoryVideosPageRoot?.unmount()
         categoryVideosPageRoot = createRoot(categoryVideosPageMount)
@@ -456,13 +452,13 @@ function App() {
           mount={videoModeControl}
           initialMode={videoModeControl.dataset.videoMode === 'prompt' ? 'prompt' : 'script'}
         />)
-        const videoModeLabel = legacyDocument.getElementById('videoPromptLabelText')
+        const videoModeLabel = workspaceDocument.getElementById('videoPromptLabelText')
         if (videoModeLabel) {
           videoModeLabelRoot?.unmount()
           videoModeLabelRoot = createRoot(videoModeLabel)
           videoModeLabelRoot.render(<VideoModeCopy modeControl={videoModeControl} kind="label" />)
         }
-        const videoModeHint = legacyDocument.getElementById('videoModeHint')
+        const videoModeHint = workspaceDocument.getElementById('videoModeHint')
         if (videoModeHint) {
           videoModeHintRoot?.unmount()
           videoModeHintRoot = createRoot(videoModeHint)
@@ -470,7 +466,7 @@ function App() {
         }
       }
 
-      const videoDestination = legacyDocument.getElementById('videoDestination')
+      const videoDestination = workspaceDocument.getElementById('videoDestination')
       if (videoDestination) {
         videoDestination.dataset.reactVideoDestination = 'true'
         videoDestinationRoot?.unmount()
@@ -478,27 +474,27 @@ function App() {
         videoDestinationRoot.render(<VideoDestination mount={videoDestination} />)
       }
 
-      const videoOutputControls = legacyDocument.getElementById('videoOutputControls')
+      const videoOutputControls = workspaceDocument.getElementById('videoOutputControls')
       if (videoOutputControls) {
         videoOutputControlsRoot?.unmount()
         videoOutputControlsRoot = createRoot(videoOutputControls)
         videoOutputControlsRoot.render(<VideoOutputControls />)
       }
 
-      const videoAudioOptions = legacyDocument.getElementById('videoAudioOptions')
+      const videoAudioOptions = workspaceDocument.getElementById('videoAudioOptions')
       if (videoAudioOptions) {
         videoAudioOptionsRoot?.unmount()
         videoAudioOptionsRoot = createRoot(videoAudioOptions)
         videoAudioOptionsRoot.render(<VideoAudioOptions />)
       }
-      const videoAudioNote = legacyDocument.getElementById('videoAudioNote')
+      const videoAudioNote = workspaceDocument.getElementById('videoAudioNote')
       if (videoAudioNote) {
         videoAudioNoteRoot?.unmount()
         videoAudioNoteRoot = createRoot(videoAudioNote)
         videoAudioNoteRoot.render('Audio options follow the project type and are saved with the draft. Subtitles are saved as a separate editable track.')
       }
 
-      const videoCharacterChoiceControl = legacyDocument.getElementById('videoCharacterChoiceControl')
+      const videoCharacterChoiceControl = workspaceDocument.getElementById('videoCharacterChoiceControl')
       if (videoCharacterChoiceControl) {
         videoCharacterChoiceControl.dataset.reactVideoCharacterChoices = 'true'
         videoCharacterChoicesRoot?.unmount()
@@ -506,117 +502,117 @@ function App() {
         videoCharacterChoicesRoot.render(<VideoCharacterChoices mount={videoCharacterChoiceControl} />)
       }
 
-      const videoProjectNameControl = legacyDocument.getElementById('videoProjectNameControl')
+      const videoProjectNameControl = workspaceDocument.getElementById('videoProjectNameControl')
       if (videoProjectNameControl) {
         videoProjectNameRoot?.unmount()
         videoProjectNameRoot = createRoot(videoProjectNameControl)
         videoProjectNameRoot.render(<VideoProjectName mount={videoProjectNameControl} />)
       }
 
-      const videoPromptInputMount = legacyDocument.getElementById('videoPromptInputMount')
+      const videoPromptInputMount = workspaceDocument.getElementById('videoPromptInputMount')
       if (videoPromptInputMount) {
         videoPromptInputRoot?.unmount()
         videoPromptInputRoot = createRoot(videoPromptInputMount)
         videoPromptInputRoot.render(<VideoPromptInput mount={videoPromptInputMount} />)
       }
 
-      const videoCreateButtonLabel = legacyDocument.getElementById('videoCreateButtonLabel')
+      const videoCreateButtonLabel = workspaceDocument.getElementById('videoCreateButtonLabel')
       if (videoCreateButtonLabel) {
         videoCreateButtonLabelRoot?.unmount()
         videoCreateButtonLabelRoot = createRoot(videoCreateButtonLabel)
         videoCreateButtonLabelRoot.render(<VideoCreateButtonLabel mount={videoCreateButtonLabel} />)
       }
 
-      const videoPromptPreviewMount = legacyDocument.getElementById('videoPromptPreviewMount')
+      const videoPromptPreviewMount = workspaceDocument.getElementById('videoPromptPreviewMount')
       if (videoPromptPreviewMount) {
         videoPromptPreviewRoot?.unmount()
         videoPromptPreviewRoot = createRoot(videoPromptPreviewMount)
         videoPromptPreviewRoot.render(<VideoPromptPreview mount={videoPromptPreviewMount} />)
       }
 
-      const videoStoryPlanActions = legacyDocument.getElementById('videoStoryPlanActionsMount')
+      const videoStoryPlanActions = workspaceDocument.getElementById('videoStoryPlanActionsMount')
       if (videoStoryPlanActions) {
         videoStoryPlanActionsRoot?.unmount()
         videoStoryPlanActionsRoot = createRoot(videoStoryPlanActions)
         videoStoryPlanActionsRoot.render(<VideoStoryPlanActions mount={videoStoryPlanActions} />)
       }
 
-      const videoStoryPlanContent = legacyDocument.getElementById('videoStoryPlanContentMount')
+      const videoStoryPlanContent = workspaceDocument.getElementById('videoStoryPlanContentMount')
       if (videoStoryPlanContent) {
         videoStoryPlanContentRoot?.unmount()
         videoStoryPlanContentRoot = createRoot(videoStoryPlanContent)
         videoStoryPlanContentRoot.render(<VideoStoryPlanContent mount={videoStoryPlanContent} />)
       }
-      const videoProjectsEmpty = legacyDocument.getElementById('videoProjectsEmpty')
+      const videoProjectsEmpty = workspaceDocument.getElementById('videoProjectsEmpty')
       if (videoProjectsEmpty) {
         videoProjectsEmptyRoot?.unmount()
         videoProjectsEmptyRoot = createRoot(videoProjectsEmpty)
         videoProjectsEmptyRoot.render(<VideoProjectsEmptyState mount={videoProjectsEmpty} />)
       }
 
-      legacyDocument.querySelectorAll<HTMLElement>('[data-react-studio-media-group="true"]').forEach((mount) => {
+      workspaceDocument.querySelectorAll<HTMLElement>('[data-react-studio-media-group="true"]').forEach((mount) => {
         const root = createRoot(mount)
         studioMediaGroupRoots.set(mount, root)
         root.render(<VideoMediaGroup mount={mount} />)
       })
-      const studioBin = legacyDocument.getElementById('studioBinItems')
+      const studioBin = workspaceDocument.getElementById('studioBinItems')
       if (studioBin) {
         studioBinRoot?.unmount()
         studioBinRoot = createRoot(studioBin)
         studioBinRoot.render(<VideoStudioBin mount={studioBin} />)
       }
-      const videoCharacterGallery = legacyDocument.getElementById('videoCharacterList')
+      const videoCharacterGallery = workspaceDocument.getElementById('videoCharacterList')
       if (videoCharacterGallery) {
         videoCharacterGalleryRoot?.unmount()
         videoCharacterGalleryRoot = createRoot(videoCharacterGallery)
         videoCharacterGalleryRoot.render(<VideoCharacterGallery mount={videoCharacterGallery} />)
       }
-      const videoCharacterDetails = legacyDocument.getElementById('videoCharacterDetailsMount')
+      const videoCharacterDetails = workspaceDocument.getElementById('videoCharacterDetailsMount')
       if (videoCharacterDetails) {
         videoCharacterDetailsRoot = createRoot(videoCharacterDetails)
         videoCharacterDetailsRoot.render(<VideoCharacterDetails mount={videoCharacterDetails} />)
       }
-      const videoCharacterEditor = legacyDocument.getElementById('videoCharacterEditorMount')
+      const videoCharacterEditor = workspaceDocument.getElementById('videoCharacterEditorMount')
       if (videoCharacterEditor) {
         videoCharacterEditorRoot = createRoot(videoCharacterEditor)
         videoCharacterEditorRoot.render(<VideoCharacterEditor mount={videoCharacterEditor} />)
       }
-      legacyDocument.querySelectorAll<HTMLElement>('[data-react-studio-heading="true"]').forEach((mount) => {
+      workspaceDocument.querySelectorAll<HTMLElement>('[data-react-studio-heading="true"]').forEach((mount) => {
         const root = createRoot(mount)
         studioLibraryHeadingRoots.set(mount, root)
         root.render(<VideoStudioSectionHeading mount={mount} />)
       })
-      legacyDocument.querySelectorAll<HTMLElement>('[data-react-settings-heading="true"]').forEach((mount) => {
+      workspaceDocument.querySelectorAll<HTMLElement>('[data-react-settings-heading="true"]').forEach((mount) => {
         const root = createRoot(mount)
         settingsSectionHeadingRoots.set(mount, root)
         root.render(<SettingsSectionHeading mount={mount} />)
       })
-      const enrollmentPrompt = legacyDocument.getElementById('enrollmentPrompt')
+      const enrollmentPrompt = workspaceDocument.getElementById('enrollmentPrompt')
       if (enrollmentPrompt) {
         speakerEnrollmentPromptRoot?.unmount()
         speakerEnrollmentPromptRoot = createRoot(enrollmentPrompt)
         speakerEnrollmentPromptRoot.render(<SpeakerEnrollmentPrompt mount={enrollmentPrompt} />)
       }
-      const enrollmentHint = legacyDocument.getElementById('enrollHint')
+      const enrollmentHint = workspaceDocument.getElementById('enrollHint')
       if (enrollmentHint) {
         speakerEnrollmentHintRoot?.unmount()
         speakerEnrollmentHintRoot = createRoot(enrollmentHint)
         speakerEnrollmentHintRoot.render(<SpeakerEnrollmentHint mount={enrollmentHint} />)
       }
-      const profileAdminActions = legacyDocument.getElementById('profileAdminActionsMount')
+      const profileAdminActions = workspaceDocument.getElementById('profileAdminActionsMount')
       if (profileAdminActions) {
         profileAdminActionsRoot?.unmount()
         profileAdminActionsRoot = createRoot(profileAdminActions)
         profileAdminActionsRoot.render(<ProfileAdminActions mount={profileAdminActions} />)
       }
-      const enrollmentToggle = legacyDocument.getElementById('startEnrollmentMount')
+      const enrollmentToggle = workspaceDocument.getElementById('startEnrollmentMount')
       if (enrollmentToggle) {
-        const flow = legacyDocument.getElementById('enrollmentFlow')
+        const flow = workspaceDocument.getElementById('enrollmentFlow')
         speakerEnrollmentToggleRoot?.unmount()
         speakerEnrollmentToggleRoot = createRoot(enrollmentToggle)
         if (flow) speakerEnrollmentToggleRoot.render(<SpeakerEnrollmentToggle mount={enrollmentToggle} flow={flow} />)
       }
-      const enrollmentSelectors = legacyDocument.getElementById('enrollmentSelectorsMount')
+      const enrollmentSelectors = workspaceDocument.getElementById('enrollmentSelectorsMount')
       if (enrollmentSelectors) {
         speakerEnrollmentSelectorsRoot?.unmount()
         let initialState: EnrollmentSelectorState = { profiles:[], languages:[], profileId:'', language:'en', profileDisabled:false, languageDisabled:false }
@@ -627,9 +623,9 @@ function App() {
         speakerEnrollmentSelectorsRoot = createRoot(enrollmentSelectors)
         speakerEnrollmentSelectorsRoot.render(<SpeakerEnrollmentSelectors mount={enrollmentSelectors} initialState={initialState} />)
       }
-      const profileNameAfterMount = legacyDocument.getElementById('profileNameAfterMount')
+      const profileNameAfterMount = workspaceDocument.getElementById('profileNameAfterMount')
       if (profileNameAfterMount) {
-        const panel = legacyDocument.getElementById('profileNameAfter')
+        const panel = workspaceDocument.getElementById('profileNameAfter')
         profileNameAfterRoot?.unmount()
         let initialState: ProfileNameAfterState = { label:'Save profile', showProfileName:true, showInitialAdmin:false, showAdminPassword:false, explanation:'All three samples are recorded. Save the voice profile and its admin authorization together.' }
         try {
@@ -639,17 +635,17 @@ function App() {
         profileNameAfterRoot = createRoot(profileNameAfterMount)
         if (panel) profileNameAfterRoot.render(<ProfileNameAfter mount={profileNameAfterMount} panel={panel} initialState={initialState} />)
       }
-      const speakerRecordingLabel = legacyDocument.getElementById('startRecordingButtonLabelMount')
+      const speakerRecordingLabel = workspaceDocument.getElementById('startRecordingButtonLabelMount')
       if (speakerRecordingLabel) {
         speakerRecordingLabelRoot?.unmount()
         speakerRecordingLabelRoot = createRoot(speakerRecordingLabel)
         speakerRecordingLabelRoot.render(<SpeakerRecordingLabel mount={speakerRecordingLabel} />)
       }
 
-      const voiceInputMode = legacyDocument.getElementById('voiceInputModeControl')
-      const voiceInputModeSelect = legacyDocument.getElementById('voiceInputModeSelect')
-      const voiceInputModeHint = legacyDocument.getElementById('voiceInputModeHint')
-      if (voiceInputMode && voiceInputModeSelect instanceof legacyDocument.defaultView!.HTMLSelectElement && voiceInputModeHint) {
+      const voiceInputMode = workspaceDocument.getElementById('voiceInputModeControl')
+      const voiceInputModeSelect = workspaceDocument.getElementById('voiceInputModeSelect')
+      const voiceInputModeHint = workspaceDocument.getElementById('voiceInputModeHint')
+      if (voiceInputMode && voiceInputModeSelect instanceof workspaceDocument.defaultView!.HTMLSelectElement && voiceInputModeHint) {
         voiceInputMode.dataset.reactVoiceInputMode = 'true'
         voiceInputModeRoot?.unmount()
         voiceInputModeRoot = createRoot(voiceInputMode)
@@ -663,9 +659,9 @@ function App() {
         />)
       }
 
-      const speechOutputMode = legacyDocument.getElementById('speechOutputSettings')
-      const speechOutputModeSelect = legacyDocument.getElementById('speechOutputModeSelect')
-      if (speechOutputMode && speechOutputModeSelect instanceof legacyDocument.defaultView!.HTMLSelectElement) {
+      const speechOutputMode = workspaceDocument.getElementById('speechOutputSettings')
+      const speechOutputModeSelect = workspaceDocument.getElementById('speechOutputModeSelect')
+      if (speechOutputMode && speechOutputModeSelect instanceof workspaceDocument.defaultView!.HTMLSelectElement) {
         speechOutputMode.dataset.reactSpeechOutputMode = 'true'
         speechOutputModeRoot?.unmount()
         speechOutputModeRoot = createRoot(speechOutputMode)
@@ -675,13 +671,13 @@ function App() {
         />)
       }
 
-      const chatContextSettings = legacyDocument.getElementById('chatContextSettings')
-      const contextWindowSelect = legacyDocument.getElementById('contextWindowSelect')
-      const conversationHistorySelect = legacyDocument.getElementById('conversationHistorySelect')
-      const contextWindowModelSupport = legacyDocument.getElementById('contextWindowModelSupport')
+      const chatContextSettings = workspaceDocument.getElementById('chatContextSettings')
+      const contextWindowSelect = workspaceDocument.getElementById('contextWindowSelect')
+      const conversationHistorySelect = workspaceDocument.getElementById('conversationHistorySelect')
+      const contextWindowModelSupport = workspaceDocument.getElementById('contextWindowModelSupport')
       if (chatContextSettings
-        && contextWindowSelect instanceof legacyDocument.defaultView!.HTMLSelectElement
-        && conversationHistorySelect instanceof legacyDocument.defaultView!.HTMLSelectElement
+        && contextWindowSelect instanceof workspaceDocument.defaultView!.HTMLSelectElement
+        && conversationHistorySelect instanceof workspaceDocument.defaultView!.HTMLSelectElement
         && contextWindowModelSupport) {
         chatContextSettings.dataset.reactChatContext = 'true'
         chatContextSettingsRoot?.unmount()
@@ -697,7 +693,7 @@ function App() {
         />)
       }
 
-      const approvalList = legacyDocument.getElementById('approvalList')
+      const approvalList = workspaceDocument.getElementById('approvalList')
       if (approvalList) {
         approvalList.dataset.reactApprovals = 'true'
         approvalSettingsRoot?.unmount()
@@ -705,7 +701,7 @@ function App() {
         approvalSettingsRoot.render(<ApprovalSettings mount={approvalList} initialApprovals={[]} />)
       }
 
-      const voiceReadiness = legacyDocument.getElementById('voiceReadinessSettings')
+      const voiceReadiness = workspaceDocument.getElementById('voiceReadinessSettings')
       if (voiceReadiness) {
         voiceReadiness.dataset.reactVoiceReadiness = 'true'
         voiceReadinessSettingsRoot?.unmount()
@@ -716,12 +712,12 @@ function App() {
         />)
       }
 
-      const modelReviewThreshold = legacyDocument.getElementById('modelReviewThreshold')
-      const reviewApprovalInput = legacyDocument.getElementById('videoReviewApprovalPercent')
-      const reviewIterationsInput = legacyDocument.getElementById('videoReviewMaxIterations')
+      const modelReviewThreshold = workspaceDocument.getElementById('modelReviewThreshold')
+      const reviewApprovalInput = workspaceDocument.getElementById('videoReviewApprovalPercent')
+      const reviewIterationsInput = workspaceDocument.getElementById('videoReviewMaxIterations')
       if (modelReviewThreshold
-        && reviewApprovalInput instanceof legacyDocument.defaultView!.HTMLInputElement
-        && reviewIterationsInput instanceof legacyDocument.defaultView!.HTMLInputElement) {
+        && reviewApprovalInput instanceof workspaceDocument.defaultView!.HTMLInputElement
+        && reviewIterationsInput instanceof workspaceDocument.defaultView!.HTMLInputElement) {
         modelReviewThreshold.dataset.reactReviewThreshold = 'true'
         reviewThresholdSettingsRoot?.unmount()
         reviewThresholdSettingsRoot = createRoot(modelReviewThreshold)
@@ -731,29 +727,29 @@ function App() {
         />)
       }
 
-      const modelCapabilityActions = legacyDocument.getElementById('modelCapabilityActions')
+      const modelCapabilityActions = workspaceDocument.getElementById('modelCapabilityActions')
       if (modelCapabilityActions) {
         modelCapabilityActionsRoot?.unmount()
         modelCapabilityActionsRoot = createRoot(modelCapabilityActions)
         modelCapabilityActionsRoot.render(<ModelCapabilityActions mount={modelCapabilityActions} />)
       }
 
-      const voiceLibrary = legacyDocument.getElementById('voiceLibrarySettings')
+      const voiceLibrary = workspaceDocument.getElementById('voiceLibrarySettings')
       if (voiceLibrary) {
         voiceLibraryRoot?.unmount()
         voiceLibraryRoot = createRoot(voiceLibrary)
         voiceLibraryRoot.render(<VoiceLibrary mount={voiceLibrary} initialState={{voices:[],selectedVoice:''}} />)
       }
 
-      const videoLanguages = legacyDocument.getElementById('videoLanguagesSettings')
+      const videoLanguages = workspaceDocument.getElementById('videoLanguagesSettings')
       if (videoLanguages) {
         videoLanguagesRoot?.unmount()
         videoLanguagesRoot = createRoot(videoLanguages)
         videoLanguagesRoot.render(<VideoLanguages mount={videoLanguages} />)
       }
 
-      const speakerModelForm = legacyDocument.getElementById('speakerModelForm')
-      if (speakerModelForm instanceof legacyDocument.defaultView!.HTMLFormElement) {
+      const speakerModelForm = workspaceDocument.getElementById('speakerModelForm')
+      if (speakerModelForm instanceof workspaceDocument.defaultView!.HTMLFormElement) {
         speakerModelSettingsRoot?.unmount()
         speakerModelSettingsRoot = createRoot(speakerModelForm)
         speakerModelSettingsRoot.render(<SpeakerModelSettings
@@ -762,8 +758,8 @@ function App() {
         />)
       }
 
-      const speakerProfilesList = legacyDocument.getElementById('speakerProfilesList')
-      if (speakerProfilesList instanceof legacyDocument.defaultView!.HTMLUListElement) {
+      const speakerProfilesList = workspaceDocument.getElementById('speakerProfilesList')
+      if (speakerProfilesList instanceof workspaceDocument.defaultView!.HTMLUListElement) {
         speakerProfilesList.dataset.reactProfiles = 'true'
         speakerProfileListRoot?.unmount()
         speakerProfileListRoot = createRoot(speakerProfilesList)
@@ -773,7 +769,7 @@ function App() {
         />)
       }
 
-      const adminProfileTarget = legacyDocument.getElementById('adminTargetProfileMount')
+      const adminProfileTarget = workspaceDocument.getElementById('adminTargetProfileMount')
       if (adminProfileTarget) {
         adminProfileTarget.dataset.reactAdminTarget = 'true'
         adminProfileTargetRoot?.unmount()
@@ -785,15 +781,15 @@ function App() {
         adminProfileTargetRoot = createRoot(adminProfileTarget)
         adminProfileTargetRoot.render(<AdminProfileTarget mount={adminProfileTarget} initialState={initialState} />)
       }
-      const adminPasswordForm = legacyDocument.getElementById('changeAdminPasswordForm')
-      if (adminPasswordForm instanceof legacyDocument.defaultView!.HTMLFormElement) {
+      const adminPasswordForm = workspaceDocument.getElementById('changeAdminPasswordForm')
+      if (adminPasswordForm instanceof workspaceDocument.defaultView!.HTMLFormElement) {
         adminPasswordChangeRoot?.unmount()
         adminPasswordChangeRoot = createRoot(adminPasswordForm)
         adminPasswordChangeRoot.render(<AdminPasswordChange mount={adminPasswordForm} />)
       }
 
-      const skillsList = legacyDocument.getElementById('skillsList')
-      if (skillsList instanceof legacyDocument.defaultView!.HTMLUListElement) {
+      const skillsList = workspaceDocument.getElementById('skillsList')
+      if (skillsList instanceof workspaceDocument.defaultView!.HTMLUListElement) {
         skillsList.dataset.reactSkills = 'true'
         skillListRoot?.unmount()
         let initialState: {skills:Array<{id:string;name:string;description:string;source?:string;enabled:boolean}>} = {skills:[]}
@@ -805,30 +801,30 @@ function App() {
         skillListRoot.render(<SkillList mount={skillsList} initialState={initialState} />)
       }
 
-      const skillDownloadForm = legacyDocument.getElementById('downloadSkillForm')
-      if (skillDownloadForm instanceof legacyDocument.defaultView!.HTMLFormElement) {
+      const skillDownloadForm = workspaceDocument.getElementById('downloadSkillForm')
+      if (skillDownloadForm instanceof workspaceDocument.defaultView!.HTMLFormElement) {
         skillDownloadFormRoot?.unmount()
         skillDownloadFormRoot = createRoot(skillDownloadForm)
         skillDownloadFormRoot.render(<SkillDownloadForm mount={skillDownloadForm} />)
       }
 
-      const outputDirectoriesForm = legacyDocument.getElementById('outputDirectoriesForm')
-      if (outputDirectoriesForm instanceof legacyDocument.defaultView!.HTMLFormElement) {
+      const outputDirectoriesForm = workspaceDocument.getElementById('outputDirectoriesForm')
+      if (outputDirectoriesForm instanceof workspaceDocument.defaultView!.HTMLFormElement) {
         outputDirectoriesForm.dataset.reactOutputDirectories = 'true'
         outputDirectoriesFormRoot?.unmount()
         outputDirectoriesFormRoot = createRoot(outputDirectoriesForm)
         outputDirectoriesFormRoot.render(<OutputDirectoriesForm mount={outputDirectoriesForm} />)
       }
 
-      const mcpServerForm = legacyDocument.getElementById('mcpServerForm')
-      if (mcpServerForm instanceof legacyDocument.defaultView!.HTMLFormElement) {
+      const mcpServerForm = workspaceDocument.getElementById('mcpServerForm')
+      if (mcpServerForm instanceof workspaceDocument.defaultView!.HTMLFormElement) {
         mcpServerFormRoot?.unmount()
         mcpServerFormRoot = createRoot(mcpServerForm)
         mcpServerFormRoot.render(<McpServerForm mount={mcpServerForm} />)
       }
 
-      const mcpServersList = legacyDocument.getElementById('mcpServersList')
-      if (mcpServersList instanceof legacyDocument.defaultView!.HTMLUListElement) {
+      const mcpServersList = workspaceDocument.getElementById('mcpServersList')
+      if (mcpServersList instanceof workspaceDocument.defaultView!.HTMLUListElement) {
         mcpServersList.dataset.reactMcpServers = 'true'
         mcpServerListRoot?.unmount()
         let initialState: {servers:Array<{id:string;name:string;status:string;tool_count?:number;error?:string;tools?:string[]}>} = {servers:[]}
@@ -840,14 +836,14 @@ function App() {
         mcpServerListRoot.render(<McpServerList mount={mcpServersList} initialState={initialState} />)
       }
 
-      const modelCatalogFilters = legacyDocument.getElementById('modelCatalogFilters')
+      const modelCatalogFilters = workspaceDocument.getElementById('modelCatalogFilters')
       if (modelCatalogFilters) {
         modelCatalogFiltersRoot?.unmount()
         modelCatalogFiltersRoot = createRoot(modelCatalogFilters)
         modelCatalogFiltersRoot.render(<ModelCatalogFilters mount={modelCatalogFilters} />)
       }
 
-      const modelDiscoveryControls = legacyDocument.getElementById('modelDiscoveryControls')
+      const modelDiscoveryControls = workspaceDocument.getElementById('modelDiscoveryControls')
       if (modelDiscoveryControls) {
         modelDiscoveryControls.dataset.reactModelDiscovery = 'true'
         modelDiscoveryControlsRoot?.unmount()
@@ -860,8 +856,8 @@ function App() {
         modelDiscoveryControlsRoot.render(<ModelDiscoveryControls mount={modelDiscoveryControls} initialState={initialState} />)
       }
 
-      const modelInventory = legacyDocument.getElementById('aiModelInventory')
-      if (modelInventory instanceof legacyDocument.defaultView!.HTMLUListElement) {
+      const modelInventory = workspaceDocument.getElementById('aiModelInventory')
+      if (modelInventory instanceof workspaceDocument.defaultView!.HTMLUListElement) {
         modelInventory.dataset.reactModelInventory = 'true'
         modelInventoryRoot?.unmount()
         let initialModels:Array<{name:string;provider:string;installed:boolean;hint?:string}> = []
@@ -873,7 +869,7 @@ function App() {
         modelInventoryRoot.render(<ModelInventory mount={modelInventory} initialModels={initialModels} />)
       }
 
-      const modelCapabilityList = legacyDocument.getElementById('modelCapabilityList')
+      const modelCapabilityList = workspaceDocument.getElementById('modelCapabilityList')
       if (modelCapabilityList) {
         modelCapabilityList.dataset.reactModelCapabilities = 'true'
         modelCapabilityRoot?.unmount()
@@ -887,7 +883,7 @@ function App() {
         modelCapabilityRoot.render(<ModelCapabilitySettings mount={modelCapabilityList} initialCapabilities={initialCapabilities} />)
       }
 
-      const installedChatModels = legacyDocument.getElementById('installedChatModels')
+      const installedChatModels = workspaceDocument.getElementById('installedChatModels')
       if (installedChatModels) {
         installedChatModels.dataset.reactInstalledModels = 'true'
         installedModelListRoot?.unmount()
@@ -900,7 +896,7 @@ function App() {
         installedModelListRoot.render(<InstalledModelList mount={installedChatModels} initialModels={initialModels} />)
       }
 
-      const modelSetupProgress = legacyDocument.getElementById('modelSetupProgress')
+      const modelSetupProgress = workspaceDocument.getElementById('modelSetupProgress')
       if (modelSetupProgress) {
         modelSetupProgress.dataset.reactModelSetupProgress = 'true'
         modelSetupProgressRoot?.unmount()
@@ -913,7 +909,7 @@ function App() {
         modelSetupProgressRoot.render(<ModelSetupProgress mount={modelSetupProgress} initialState={initialState} />)
       }
 
-      const recommendedChatModels = legacyDocument.getElementById('modelSetupGrid')
+      const recommendedChatModels = workspaceDocument.getElementById('modelSetupGrid')
       if (recommendedChatModels) {
         recommendedChatModels.dataset.reactRecommendedModels = 'true'
         recommendedChatModelsRoot?.unmount()
@@ -926,7 +922,7 @@ function App() {
         recommendedChatModelsRoot.render(<RecommendedChatModels mount={recommendedChatModels} initialState={initialState} />)
       }
 
-      const modelDiscoveryCandidates = legacyDocument.getElementById('modelDiscoveryCandidates')
+      const modelDiscoveryCandidates = workspaceDocument.getElementById('modelDiscoveryCandidates')
       if (modelDiscoveryCandidates) {
         modelDiscoveryCandidates.dataset.reactModelDiscoveryCandidates = 'true'
         modelDiscoveryCandidatesRoot?.unmount()
@@ -935,21 +931,21 @@ function App() {
         modelDiscoveryCandidatesRoot.render(<ModelDiscoveryCandidates mount={modelDiscoveryCandidates} initialState={initialState} />)
       }
 
-      const appearanceSettings = legacyDocument.getElementById('appearanceSettingsMount')
+      const appearanceSettings = workspaceDocument.getElementById('appearanceSettingsMount')
       if (appearanceSettings) {
         appearanceSettingsRoot?.unmount()
         appearanceSettingsRoot = createRoot(appearanceSettings)
         appearanceSettingsRoot.render(<AppearanceSettings mount={appearanceSettings} />)
       }
 
-      const legacySelect = legacyDocument.getElementById('responseMode')
-      const topbar = legacyDocument.querySelector<HTMLElement>('.topbar')
-      const workspaceTitle = legacyDocument.getElementById('workspaceTitle')
-      const workspaceSubtitle = legacyDocument.getElementById('workspaceSubtitle')
-      if (topbar && workspaceTitle && workspaceSubtitle && legacySelect instanceof legacyDocument.defaultView!.HTMLSelectElement) {
-        const shell = legacyDocument.getElementById('appShell')
-        const videoDialog = legacyDocument.getElementById('videoDialog')
-        const settingsDialog = legacyDocument.getElementById('settingsDialog')
+      const legacySelect = workspaceDocument.getElementById('responseMode')
+      const topbar = workspaceDocument.querySelector<HTMLElement>('.topbar')
+      const workspaceTitle = workspaceDocument.getElementById('workspaceTitle')
+      const workspaceSubtitle = workspaceDocument.getElementById('workspaceSubtitle')
+      if (topbar && workspaceTitle && workspaceSubtitle && legacySelect instanceof workspaceDocument.defaultView!.HTMLSelectElement) {
+        const shell = workspaceDocument.getElementById('appShell')
+        const videoDialog = workspaceDocument.getElementById('videoDialog')
+        const settingsDialog = workspaceDocument.getElementById('settingsDialog')
         workspaceTopbarRoot?.unmount()
         workspaceTopbarRoot = createRoot(topbar)
         if (shell && videoDialog && settingsDialog) workspaceTopbarRoot.render(<WorkspaceTopbar
@@ -959,12 +955,12 @@ function App() {
           shell={shell}
           videoDialog={videoDialog}
           settingsDialog={settingsDialog}
-          body={legacyDocument.body}
+          body={workspaceDocument.body}
         />)
       }
 
-      const chatModelSelect = legacyDocument.getElementById('chatModelSelect')
-      if (chatModelSelect instanceof legacyDocument.defaultView!.HTMLSelectElement) {
+      const chatModelSelect = workspaceDocument.getElementById('chatModelSelect')
+      if (chatModelSelect instanceof workspaceDocument.defaultView!.HTMLSelectElement) {
         chatModelPickerRoot?.unmount()
         const initialModels = Array.from(chatModelSelect.options)
           .filter((option) => option.value)
@@ -979,15 +975,15 @@ function App() {
         )
       }
 
-      const attachmentWrap = legacyDocument.querySelector('.attachment-menu-wrap')
-      const attachmentInput = legacyDocument.getElementById('attachmentInput')
-      if (attachmentWrap && attachmentInput instanceof legacyDocument.defaultView!.HTMLInputElement) {
+      const attachmentWrap = workspaceDocument.querySelector('.attachment-menu-wrap')
+      const attachmentInput = workspaceDocument.getElementById('attachmentInput')
+      if (attachmentWrap && attachmentInput instanceof workspaceDocument.defaultView!.HTMLInputElement) {
         attachmentMenuRoot?.unmount()
         attachmentMenuRoot = createRoot(attachmentWrap)
         attachmentMenuRoot.render(<AttachmentMenu fileInput={attachmentInput} />)
       }
 
-      const attachmentTray = legacyDocument.getElementById('attachmentTray')
+      const attachmentTray = workspaceDocument.getElementById('attachmentTray')
       if (attachmentTray) {
         let initialFiles:Array<{name:string;size:number}> = []
         try {
@@ -999,7 +995,7 @@ function App() {
         attachmentTrayRoot.render(<AttachmentTray mount={attachmentTray} initialFiles={initialFiles} />)
       }
 
-      const voiceHint = legacyDocument.getElementById('composerHint')
+      const voiceHint = workspaceDocument.getElementById('composerHint')
       if (voiceHint) {
         voiceHintRoot?.unmount()
         voiceHint.dataset.reactVoiceHint = 'true'
@@ -1007,11 +1003,11 @@ function App() {
         voiceHintRoot.render(<VoiceHint element={voiceHint} initialText={voiceHint.textContent || ''} />)
       }
 
-      const chatSidebarContent = legacyDocument.getElementById('chatSidebarContent')
+      const chatSidebarContent = workspaceDocument.getElementById('chatSidebarContent')
       if (chatSidebarContent && chatSidebarContent !== mountedChatSidebarContent) {
         let initialConversationState = { conversations: [] as Array<{ id: string; title?: string; kind?: string; message_count?: number }>, activeId: '', workingIds: [] as string[] }
         try {
-          const existingList = legacyDocument.getElementById('conversationList')
+          const existingList = workspaceDocument.getElementById('conversationList')
           const parsed = JSON.parse(existingList?.dataset.conversationState || '{}')
           if (Array.isArray(parsed.conversations) && Array.isArray(parsed.workingIds)) initialConversationState = parsed
         } catch { /* the legacy loader may not have populated the list yet */ }
@@ -1021,20 +1017,20 @@ function App() {
         conversationListRoot.render(<ConversationListErrorBoundary><ChatSidebarContent initialState={initialConversationState} /></ConversationListErrorBoundary>)
       }
 
-      const welcome = legacyDocument.getElementById('welcome')
+      const welcome = workspaceDocument.getElementById('welcome')
       if (welcome) {
         welcomeRoot?.unmount()
         welcomeRoot = createRoot(welcome)
         welcomeRoot.render(<WelcomeScreen mount={welcome} />)
       }
 
-      const brandHeading = legacyDocument.getElementById('brandHeadingMount')
+      const brandHeading = workspaceDocument.getElementById('brandHeadingMount')
       if (brandHeading) {
         brandHeadingRoot?.unmount()
         brandHeadingRoot = createRoot(brandHeading)
         brandHeadingRoot.render(<BrandHeading />)
       }
-      const videoSidebarContent = legacyDocument.getElementById('videoSidebarContent')
+      const videoSidebarContent = workspaceDocument.getElementById('videoSidebarContent')
       if (videoSidebarContent) {
         videoSidebarContent.dataset.reactSidebar = 'true'
         videoSidebarContentRoot?.unmount()
@@ -1042,7 +1038,7 @@ function App() {
         videoSidebarContentRoot.render(<VideoSidebarContent mount={videoSidebarContent} />)
       }
       for (const id of ['navHome', 'navVideo', 'settingsRailButton', 'studioSidebarBin', 'memoryButton']) {
-        const mount = legacyDocument.getElementById(id)
+        const mount = workspaceDocument.getElementById(id)
         if (!mount) continue
         const root = createRoot(mount)
         utilityNavigationIconRoots.set(mount, root)
@@ -1053,24 +1049,24 @@ function App() {
         } else root.render(<UtilityNavigationIcon mount={mount} />)
       }
 
-      const micButton = legacyDocument.getElementById('micButton')
-      const micButtonElement = micButton instanceof legacyDocument.defaultView!.HTMLButtonElement ? micButton : null
+      const micButton = workspaceDocument.getElementById('micButton')
+      const micButtonElement = micButton instanceof workspaceDocument.defaultView!.HTMLButtonElement ? micButton : null
       if (micButtonElement) {
         micButtonRoot?.unmount()
         micButtonRoot = createRoot(micButtonElement)
         micButtonRoot.render(<MicButtonContent button={micButtonElement} />)
       }
 
-      const handsFreeButton = legacyDocument.getElementById('handsFreeButton')
-      const handsFreeButtonElement = handsFreeButton instanceof legacyDocument.defaultView!.HTMLButtonElement ? handsFreeButton : null
+      const handsFreeButton = workspaceDocument.getElementById('handsFreeButton')
+      const handsFreeButtonElement = handsFreeButton instanceof workspaceDocument.defaultView!.HTMLButtonElement ? handsFreeButton : null
       if (handsFreeButtonElement) {
         handsFreeButtonRoot?.unmount()
         handsFreeButtonRoot = createRoot(handsFreeButtonElement)
         handsFreeButtonRoot.render(<HandsFreeButtonContent button={handsFreeButtonElement} />)
       }
 
-      const sendButton = legacyDocument.getElementById('sendButton')
-      const sendButtonElement = sendButton instanceof legacyDocument.defaultView!.HTMLButtonElement ? sendButton : null
+      const sendButton = workspaceDocument.getElementById('sendButton')
+      const sendButtonElement = sendButton instanceof workspaceDocument.defaultView!.HTMLButtonElement ? sendButton : null
       if (sendButtonElement) {
         sendButtonRoot?.unmount()
         sendButtonElement.dataset.reactSendIcon = 'true'
@@ -1083,16 +1079,16 @@ function App() {
         )
       }
 
-      const jumpLatestButton = legacyDocument.getElementById('jumpLatestButton')
+      const jumpLatestButton = workspaceDocument.getElementById('jumpLatestButton')
       if (jumpLatestButton) {
         jumpLatestButtonRoot?.unmount()
         jumpLatestButtonRoot = createRoot(jumpLatestButton)
         jumpLatestButtonRoot.render(<JumpLatestIcon button={jumpLatestButton} />)
       }
 
-      const MutationObserverInFrame = legacyDocument.defaultView?.MutationObserver
-      const messages = legacyDocument.getElementById('messages')
-      const conversationHistory = legacyDocument.getElementById('conversationHistoryMount')
+      const MutationObserverInFrame = workspaceDocument.defaultView?.MutationObserver
+      const messages = workspaceDocument.getElementById('messages')
+      const conversationHistory = workspaceDocument.getElementById('conversationHistoryMount')
       if (conversationHistory) {
         conversationHistoryRoot?.unmount()
         conversationHistory.dataset.reactConversationHistory = 'true'
@@ -1209,7 +1205,7 @@ function App() {
         messageToolbarObserver = messagesObserver
       }
 
-      const videoProjects = legacyDocument.getElementById('videoProjects')
+      const videoProjects = workspaceDocument.getElementById('videoProjects')
       if (videoProjects && MutationObserverInFrame) {
         videoProjects.dataset.reactVideoProjectsList = 'true'
         videoProjectsListRoot?.unmount()
@@ -1312,11 +1308,11 @@ function App() {
       }
     }
 
-    frame.addEventListener('load', mountStatus)
-    if (frame.contentDocument?.readyState === 'complete') mountStatus()
+    mountStatus()
+    stopController = startWorkspaceController()
 
     return () => {
-      frame.removeEventListener('load', mountStatus)
+      stopController()
       workspaceTopbarRoot?.unmount()
       chatModelPickerRoot?.unmount()
       attachmentMenuRoot?.unmount()
@@ -1445,20 +1441,9 @@ function App() {
       userMessageRoots.forEach((root) => root.unmount())
       userMessageRoots.clear()
     }
-  }, [])
+  }, [portals])
 
-  return (
-    <main className="tara-shell">
-      <iframe
-        ref={legacyFrame}
-        allow="microphone"
-        className="tara-legacy-ui"
-        data-tara-legacy="true"
-        src="/legacy/"
-        title="Tara workspace"
-      />
-    </main>
-  )
+  return <div className="tara-shell"><WorkspaceMarkup /><WorkspacePortals store={portals} /></div>
 }
 
 export default App

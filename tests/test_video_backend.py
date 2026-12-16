@@ -305,8 +305,8 @@ class CapabilityModelTests(unittest.TestCase):
                     {**project, "manifest": {"video_languages": [{"code": "fr", "name": "French"}]}},
                     root / "french.mp4",
                 )
-            self.assertNotIn("--no-audio", silent)
-            self.assertIn("Generate natural audio", silent[silent.index("--prompt") + 1])
+            self.assertIn("--no-audio", silent)
+            self.assertIn("Do not add speech", silent[silent.index("--prompt") + 1])
             self.assertIn("Never display subtitles", silent[silent.index("--prompt") + 1])
             self.assertNotIn("--no-audio", narrated)
             self.assertIn("Include the requested narration", narrated[narrated.index("--prompt") + 1])
@@ -326,7 +326,7 @@ class CapabilityModelTests(unittest.TestCase):
                 command=video_section_update_command(settings,{"frame_rate":24,"aspect_ratio":"16:9"},root/'source.mp4',1,3,"A fox",root/'frame.png',root/'out.mp4')
             self.assertIn("--image",command)
             self.assertEqual(command[command.index("--image")+1],str(root/'frame.png'))
-            self.assertTrue(command[command.index("--prompt")+1].startswith("A fox"))
+            self.assertIn("A fox", command[command.index("--prompt")+1])
             self.assertIn("No on-screen text",command[command.index("--prompt")+1])
             self.assertEqual((command[command.index("--width")+1],command[command.index("--height")+1]),("576","320"))
             source_sized=video_section_update_command(settings,{"frame_rate":24,"aspect_ratio":"16:9","width":512,"height":256},root/'source.mp4',1,3,"A fox",root/'frame.png',root/'out.mp4')
@@ -607,10 +607,10 @@ class VideoPromptGenerationTests(unittest.TestCase):
         self.settings = Settings(Path(tempfile.mkdtemp()) / "config.json", {"model": "local-test:latest", "ollama_host": "http://127.0.0.1:11434"})
 
     def test_generate_video_prompt_uses_configured_local_model_and_all_video_options(self):
-        plan = {"characters": [], "shots": [{"scene_id":"sunrise","scene_title":"Sunrise","start_seconds":0,"end_seconds":18,"characters":[],"action":"The sun rises over the sea.","staging":"The horizon remains in view.","camera":"A slow wide shot.","lighting":"Warm dawn light.","dialogue":[]}],"generation_prompt":"Cinematic shots of a sunrise."}
+        plan = {"rule_conflicts": [], "characters": [], "shots": [{"scene_id":"sunrise","scene_title":"Sunrise","start_seconds":0,"end_seconds":18,"characters":[],"action":"The sun rises over the sea.","staging":"The horizon remains in view.","camera":"A slow wide shot.","lighting":"Warm dawn light.","dialogue":[]}],"generation_prompt":"Cinematic shots of a sunrise."}
         response = io.BytesIO(json.dumps({"message": {"content": json.dumps(plan)}}).encode())
         data = {"prompt": "Sunrise over the sea", "target_duration": 18, "aspect_ratio": "9:16", "frame_rate": 30, "narration": True, "ambience": False}
-        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=response) as open_url:
+        with mock.patch("tara.model_providers.urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(response.getvalue())) as open_url:
             result = generate_video_prompt(self.settings, data)
         self.assertIn("Cinematic shots of a sunrise.", result)
         self.assertIn("TIMELINE", result)
@@ -618,7 +618,7 @@ class VideoPromptGenerationTests(unittest.TestCase):
         payload = json.loads(request.data)
         self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
         self.assertEqual(payload["model"], "local-test:latest")
-        user_message = payload["messages"][1]["content"]
+        user_message = "\n".join(message["content"] for message in payload["messages"])
         self.assertIn("Sunrise over the sea", user_message)
         for value in ("18", "9:16", "30", "narration_requested", "ambience_requested"):
             self.assertIn(value, user_message)
@@ -630,16 +630,16 @@ class VideoPromptGenerationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Enter a topic"):
             generate_video_prompt(self.settings, {"prompt": " "})
         response = io.BytesIO(json.dumps({"message": {"content": " "}}).encode())
-        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=response):
-            with self.assertRaisesRegex(RuntimeError, "empty story plan"):
+        with mock.patch("tara.model_providers.urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(response.getvalue())):
+            with self.assertRaisesRegex(RuntimeError, "story plan"):
                 generate_video_prompt(self.settings, {"prompt": "Waves at night"})
 
     def test_generate_video_prompt_reports_local_model_connection_and_response_errors(self):
         with mock.patch("tara.model_providers.urllib.request.urlopen", side_effect=urllib.error.URLError("offline")):
             with self.assertRaisesRegex(RuntimeError, "could not reach local Ollama"):
                 generate_video_prompt(self.settings, {"prompt": "Waves"})
-        with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=io.BytesIO(b"not json")):
-            with self.assertRaisesRegex(RuntimeError, "unreadable prompt response"):
+        with mock.patch("tara.model_providers.urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(b"not json")):
+            with self.assertRaisesRegex(RuntimeError, "response.*read"):
                 generate_video_prompt(self.settings, {"prompt": "Waves"})
 
 

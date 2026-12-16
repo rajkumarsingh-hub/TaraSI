@@ -10,6 +10,7 @@ from unittest import mock
 
 from tara.media_library import MediaLibrary
 from tara.webapp import make_handler
+from http_client import session_cookie
 
 PNG = (Path(__file__).resolve().parents[1] / "tara" / "web" / "tara-logo.png").read_bytes()
 
@@ -34,7 +35,8 @@ class MediaApiTests(unittest.TestCase):
 
     def request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=5)
-        connection.request(method, path, body=body, headers=headers or {})
+        cookie = session_cookie("127.0.0.1", self.server.server_address[1])
+        connection.request(method, path, body=body, headers={"Cookie": cookie, **(headers or {})})
         response = connection.getresponse(); result = response.status, dict(response.getheaders()), response.read()
         connection.close(); return result
 

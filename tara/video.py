@@ -1104,7 +1104,7 @@ class VideoProjects:
             if story_plan is not None:
                 updated_section["story_plan"] = story_plan
                 updated_section["story_plan_text_edited"] = bool(story_plan_text_edited)
-            exports.append({"path": output_path, "created_at": time.time(), "created_by": "tara", "version_of": source_index, "updated_section": updated_section, "generation_snapshot": exports[source_index].get("generation_snapshot"), "quality_review": quality_review or {"status": "unavailable"}, "subtitle_track": subtitle_track, "subtitle_path": str(Path(output_path).with_suffix(".srt")) if subtitle_track else ""})
+            exports.append({"path": output_path, "created_at": time.time(), "created_by": "tara", "version_of": source_index, "updated_section": updated_section, "generation_snapshot": exports[source_index].get("generation_snapshot"), "quality_review": quality_review or {"status": "unavailable"}, "subtitle_track": subtitle_track, "subtitle_path": output_path if subtitle_track else ""})
             if self._rust_storage:
                 return self._rust("update_manifest", {"id": project_id, "manifest": current["manifest"], "status": "generated", "updated_at": time.time()})["project"]
             self.db.execute("UPDATE video_projects SET manifest=?, updated_at=? WHERE id=?", (json.dumps(current["manifest"]), time.time(), project_id))
@@ -1122,7 +1122,7 @@ class VideoProjects:
                 raise ValueError("Choose a Tara-generated video version.")
             exports.append({"path": output_path, "created_at": time.time(), "created_by": "tara",
                             "version_of": source_index, "generation_snapshot": exports[source_index].get("generation_snapshot"),
-                            "quality_review": review, "subtitle_track": subtitle_track, "subtitle_path": str(Path(output_path).with_suffix(".srt")) if subtitle_track else ""})
+                            "quality_review": review, "subtitle_track": subtitle_track, "subtitle_path": output_path if subtitle_track else ""})
             if self._rust_storage:
                 return self._rust("update_manifest", {"id": project_id, "manifest": manifest, "status": "generated", "updated_at": time.time()})["project"]
             self.db.execute("UPDATE video_projects SET manifest=?, updated_at=? WHERE id=?", (json.dumps(manifest), time.time(), project_id))
