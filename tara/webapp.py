@@ -6,11 +6,13 @@ import argparse
 from email.parser import BytesParser
 from email import policy as email_policy
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -20,6 +22,7 @@ import time
 import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.error import URLError
@@ -292,14 +295,43 @@ def _enroll_upload(body: bytes, content_type: str, service: ChatService, profile
         return service.enroll_voice_sample(wav, profile_id, language, token)
 
 
-def make_handler(service: ChatService, media_library: MediaLibrary | None = None):
+def make_handler(service: ChatService, media_library: MediaLibrary | None = None, *, private_transport: bool = False):
     media_library = media_library or MediaLibrary(DATA_DIR / "media-library")
     service.media_library = media_library
+    session_token = secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         server_version = "TaraLocal/1.0"
 
         def log_message(self, _format: str, *_args) -> None:
             return
+
+        def _authorized(self) -> bool:
+            if private_transport:
+                return True
+            port = self.server.server_port
+            host = self.headers.get("Host", "")
+            if host not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+                self._json(403, {"error": "Invalid local host."})
+                return False
+            origin = self.headers.get("Origin")
+            if origin is not None and origin != f"http://{host}":
+                self._json(403, {"error": "Invalid origin."})
+                return False
+            if self.headers.get("Sec-Fetch-Site", "none") not in {"none", "same-origin"}:
+                self._json(403, {"error": "Cross-site requests are not allowed."})
+                return False
+            bootstrap = self.command == "GET" and urlparse(self.path).path == "/"
+            if not bootstrap:
+                cookie = SimpleCookie()
+                try:
+                    cookie.load(self.headers.get("Cookie", ""))
+                    token = cookie["tara_session"].value if "tara_session" in cookie else ""
+                except CookieError:
+                    token = ""
+                if not hmac.compare_digest(token, session_token):
+                    self._json(403, {"error": "Local session required."})
+                    return False
+            return True
 
         def _json(self, status: int, data: dict) -> None:
             payload = json.dumps(data).encode("utf-8")
@@ -328,10 +360,14 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", cache_control)
             self.send_header("X-Content-Type-Options", "nosniff")
+            if self.command == "GET" and urlparse(self.path).path == "/":
+                self.send_header("Set-Cookie", f"tara_session={session_token}; HttpOnly; SameSite=Strict; Path=/")
             self.end_headers()
             self.wfile.write(payload)
 
         def do_GET(self) -> None:
+            if not self._authorized():
+                return
             parsed = urlparse(self.path)
             if parsed.path == "/":
                 react_index = REACT_WEB_DIR / "index.html"
@@ -581,6 +617,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             self._json(404, {"error": "Not found."})
 
         def do_POST(self) -> None:
+            if not self._authorized():
+                return
             parsed = urlparse(self.path)
             try:
                 if parsed.path == "/api/turn":
@@ -1083,6 +1121,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 self._json(500, {"error": detail})
 
         def do_DELETE(self) -> None:
+            if not self._authorized():
+                return
             parsed = urlparse(self.path)
             try:
                 parts = parsed.path.strip("/").split("/")

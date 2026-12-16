@@ -20,6 +20,8 @@ $NpmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
 if (-not $NodeCommand -or -not $NpmCommand) {
   throw "Install Node.js LTS, reopen PowerShell, then rerun this script."
 }
+& $NodeCommand.Source scripts/update-csp.mjs
+if ($LASTEXITCODE -ne 0) { throw "Failed to update Tara's content security policy." }
 if (-not (Test-Path $Python)) {
   $BasePython = Get-Command python -ErrorAction SilentlyContinue
   if (-not $BasePython) { throw "Install native Windows Python 3.14, reopen PowerShell, then rerun this script." }

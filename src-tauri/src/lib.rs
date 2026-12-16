@@ -902,6 +902,16 @@ fn search_directory_payload(payload: &Value) -> Result<Value, String> {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            // A broad folder grant must not make protected descendants readable.
+            let Ok(target) = entry.path().canonicalize() else {
+                continue;
+            };
+            if !target.starts_with(&root)
+                || is_protected_path(&target)
+                || configured_access_for(&target)?.is_none()
+            {
+                continue;
+            }
             if kind.is_dir() {
                 directories.push(entry.path());
                 continue;
@@ -2722,6 +2732,27 @@ async fn run_parallel_coordinator(inner: Arc<Inner>, run_id: String) -> Result<V
         inner: inner.clone(),
         run_id: run_id.clone(),
     };
+    // Share the GPU slot with the Python generation and review queue. Closing
+    // the file releases the lock even if the coordinator exits early.
+    let lock_path = storage::data_root()?.join("video-gpu.lock");
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent).map_err(|_| "video_slot_unavailable")?;
+    }
+    let slot = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(lock_path).map_err(|_| "video_slot_unavailable")?;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&slot) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                let current = parallel_video::get_run(&run_id, u64::MAX)?;
+                if current["run"]["status"] != "prepared" {
+                    return Ok(current);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Err(_) => return Err("video_slot_unavailable".to_owned()),
+        }
+    }
     loop {
         let current = parallel_video::get_run(&run_id, u64::MAX)?;
         let status = current["run"]["status"]

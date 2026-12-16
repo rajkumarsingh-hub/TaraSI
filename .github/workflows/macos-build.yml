@@ -1,0 +1,33 @@
+name: macOS build checks
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile Python sources
+        run: python -m compileall -q tara scripts/tara-worker.py
+      - name: Build frontend
+        run: |
+          node scripts/update-csp.mjs
+          npm --prefix frontend ci --no-audit --no-fund
+          npm --prefix frontend run build
+      - name: Check Rust host
+        env:
+          # This check does not package the Python worker or llama runtime.
+          TAURI_CONFIG: '{"bundle":{"externalBin":[],"resources":{}}}'
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml

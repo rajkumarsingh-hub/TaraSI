@@ -1073,6 +1073,9 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
             | "list"
             | "set_status"
             | "update_manifest"
+            | "job_put"
+            | "job_get"
+            | "job_recover"
             | "scene_qualification_put"
             | "scene_qualification_get"
             | "scene_profile_record"
@@ -1118,6 +1121,12 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
         );",
     )
     .map_err(|_| "video_database_schema_failed".to_owned())?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS local_video_jobs (
+            id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL,
+            status TEXT NOT NULL, updated_at REAL NOT NULL
+        );",
+    ).map_err(|_| "video_database_schema_failed")?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS parallel_video_runs (
             run_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, plan_version INTEGER NOT NULL,
@@ -1193,6 +1202,39 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
     .map_err(|_| "video_database_schema_failed")?;
     match operation {
         "initialize" => Ok(json!({"ok":true,"fts_available":has_fts(&db)})),
+        "job_recover" => {
+            db.execute("UPDATE local_video_jobs SET status='failed' WHERE status IN ('queued','running','cancelling','finalizing')", [])
+                .map_err(|_| "video_project_write_failed")?;
+            Ok(json!({"ok":true}))
+        }
+        "job_put" => {
+            let id = required_string(payload, "job_id", 32)?;
+            let project = required_string(payload, "project_id", 64)?;
+            let kind = required_string(payload, "kind", 32)?;
+            let status = required_string(payload, "status", 32)?;
+            if !matches!(status, "queued" | "running" | "cancelling" | "finalizing" | "complete" | "failed" | "cancelled") {
+                return Err("invalid_request".into());
+            }
+            let now = payload["updated_at"].as_f64().ok_or("invalid_request")?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| "video_project_write_failed")?;
+            tx.execute("INSERT INTO local_video_jobs VALUES (?1,?2,?3,?4,?5)
+                ON CONFLICT(id) DO UPDATE SET status=excluded.status,updated_at=excluded.updated_at",
+                params![id,project,kind,status,now]).map_err(|_| "video_project_write_failed")?;
+            tx.execute("DELETE FROM local_video_jobs WHERE id IN (SELECT id FROM local_video_jobs
+                WHERE status IN ('complete','failed','cancelled') ORDER BY updated_at DESC LIMIT -1 OFFSET 200)", [])
+                .map_err(|_| "video_project_write_failed")?;
+            tx.commit().map_err(|_| "video_project_write_failed")?;
+            Ok(json!({"ok":true}))
+        }
+        "job_get" => {
+            let id = required_string(payload, "job_id", 32)?;
+            let job: Option<Value> = db.query_row(
+                "SELECT id,project_id,kind,status FROM local_video_jobs WHERE id=?1", [id],
+                |row| Ok(json!({"job_id":row.get::<_,String>(0)?,"project_id":row.get::<_,String>(1)?,
+                    "kind":row.get::<_,String>(2)?,"status":row.get::<_,String>(3)?})))
+                .optional().map_err(|_| "video_database_read_failed")?;
+            Ok(json!({"ok":true,"job":job}))
+        }
         "scene_profile_record" => {
             let fingerprint = required_string(payload, "hardware_fingerprint", 80)?;
             if !fingerprint.starts_with("sha256:") || fingerprint.len() != 71 {

@@ -16,7 +16,7 @@ class ConfigTests(unittest.TestCase):
             settings=Settings(root/"config.json",{"folders":[{"path":str(output),"access":"read-write"}],"output_directories":{"videos":str(output/"Tara Videos")}})
             self.assertEqual(settings.name,"Tara")
             self.assertEqual(settings.model,"qwen3.5:9b")
-            self.assertEqual(settings.context_window,262144)
+            self.assertEqual(settings.context_window,32768)
             self.assertEqual(settings.ollama_host,"http://127.0.0.1:11434")
             self.assertEqual(settings.voice_name,"Tara")
             self.assertEqual(settings.voice_rate,178)

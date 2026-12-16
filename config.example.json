@@ -1,7 +1,7 @@
 {
   "name": "Tara",
   "model": "qwen3.5:9b",
-  "context_window": 262144,
+  "context_window": 32768,
   "conversation_history_limit": "all",
   "response_mode": "casual",
   "speech_output_mode": "always",

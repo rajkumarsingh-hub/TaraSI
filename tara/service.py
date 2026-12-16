@@ -77,6 +77,7 @@ from tara.video import (
     selected_video_model,
     video_retake_command,
     video_generation_command,
+    video_dimensions,
     video_section_update_command,
     video_frame_count,
     video_output_frame_count,
@@ -393,6 +394,11 @@ class ChatService:
         self.lock = threading.RLock()
         self.jobs: dict[str, dict] = {}
         self.video_jobs: dict[str, dict] = {}
+        self._video_queue = []
+        self._video_queue_condition = threading.Condition(self.lock)
+        self._video_slot_busy = False
+        from tara.video_job_store import VideoJobStore
+        self._video_job_store = VideoJobStore(DATA_DIR / "video-jobs.sqlite")
         self.model_install_state_path = DATA_DIR / "model-installs.json"
         self.model_install_jobs: dict[str, dict] = self._load_model_install_jobs()
         self._model_install_processes: dict[str, subprocess.Popen] = {}
@@ -1056,7 +1062,7 @@ class ChatService:
         exports = project["manifest"].get("exports", [])
         if export_index < 0 or export_index >= len(exports) or exports[export_index].get("created_by", "tara") != "tara":
             raise ValueError("Choose a video generated and recorded by Tara.")
-        project = _video_export_context(project, exports[export_index])
+        project = dict(_video_export_context(project, exports[export_index]))
         brief = str(data.get("prompt", "")).strip()
         if len(brief) < 3 or len(brief) > 4000:
             raise ValueError("Describe the desired section in 3 to 4,000 characters.")
@@ -1704,8 +1710,7 @@ class ChatService:
             raise ValueError("Select LTX-2.5 for both comparison flows in Settings.")
         from tara.video_comparison import comparison_fingerprint
         fingerprint = comparison_fingerprint(project, selected_model["id"])
-        width = int(command[command.index("--width") + 1])
-        height = int(command[command.index("--height") + 1])
+        width, height = video_dimensions(render_project)
         frame_count = video_output_frame_count(float(project["target_duration"]), int(project["frame_rate"]))
         started_clock = time.monotonic()
         started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1754,7 +1759,7 @@ class ChatService:
             except Exception as resource_exc:
                 log_exception("service", "start_video_generation:except:1694")
                 self._video_run_event(job_id, "resource_sampler_start_error", error_type=type(resource_exc).__name__)
-            threading.Thread(target=self._run_video_generation, args=(job_id, command, output_path, render_project), daemon=True).start()
+            self._start_queued_video_job(job_id, self._run_video_generation, job_id, command, output_path, render_project)
         except Exception as exc:
             log_exception("service", "start_video_generation:except:1697")
             elapsed_seconds = round(time.monotonic() - started_clock, 3)
@@ -1810,8 +1815,11 @@ class ChatService:
         selected_model = selected_video_model(self.settings.data)
         if not selected_model["generation_enabled"]:
             raise ValueError(selected_model["message"])
-        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "json", str(source)], capture_output=True, text=True, check=True)
-        metadata = json.loads(probe.stdout)
+        try:
+            probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=width,height,r_frame_rate", "-of", "json", str(source)], capture_output=True, text=True, check=True, timeout=30)
+            metadata = json.loads(probe.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ValueError("Could not inspect the selected video. Check that FFprobe is installed and the file is readable.") from exc
         duration = float(metadata.get("format", {}).get("duration", 0))
         if duration <= 0 or end > duration:
             raise ValueError("The selected section must fit within the generated video duration.")
@@ -1845,7 +1853,7 @@ class ChatService:
             self.video_jobs[job_id] = job
         args = (job_id, project, export_index, source, start, end, prompt, output_path, duration, int(streams[0]["width"]), int(streams[0]["height"]), section_generation_prompt, story_plan, bool(data.get("story_plan_text_edited", False)))
         try:
-            threading.Thread(target=self._run_video_section_update, args=args, daemon=True).start()
+            self._start_queued_video_job(job_id, self._run_video_section_update, *args)
         except Exception as exc:
             log_exception("service", "start_video_section_update:except:1784")
             with self.lock: job.update(status="failed", progress=f"Could not start section update: {exc}")
@@ -1911,8 +1919,77 @@ class ChatService:
                 output.unlink(missing_ok=True)
                 with self.lock:
                     job.update(status="failed", progress=str(exc)[-1500:])
-        threading.Thread(target=run, daemon=True).start()
+        self._start_queued_video_job(job_id, run)
         return {"job_id": job_id, "status": "queued"}
+
+    def _start_queued_video_job(self, job_id, function, *args):
+        """Serialize local generation and review work in submission order."""
+        from tara.video_slot import try_acquire_video_slot
+        with self._video_queue_condition:
+            self._video_job_store.save(self.video_jobs[job_id])
+            completed = [key for key, job in self.video_jobs.items()
+                         if job.get("status") in {"complete", "failed", "cancelled"}]
+            for key in completed[:-100]:
+                self.video_jobs.pop(key, None)
+            self._video_queue.append(job_id)
+
+        def run():
+            acquired = False
+            slot = None
+            try:
+                with self._video_queue_condition:
+                    while True:
+                        job = self.video_jobs.get(job_id, {})
+                        if job.get("cancel_requested"):
+                            break
+                        if not self._video_slot_busy and self._video_queue[0] == job_id:
+                            slot = try_acquire_video_slot()
+                            if slot is not None:
+                                self._video_queue.pop(0)
+                                self._video_slot_busy = acquired = True
+                                break
+                        self._video_queue_condition.wait(timeout=0.25)
+                if acquired:
+                    with self.lock:
+                        if not self.video_jobs[job_id].get("cancel_requested"):
+                            self.video_jobs[job_id]["status"] = "running"
+                        self._video_job_store.save(self.video_jobs[job_id])
+                    function(*args)
+                else:
+                    self._finish_video_cancel(job_id)
+            except Exception as exc:
+                log_exception("service", "_start_queued_video_job")
+                with self.lock:
+                    job = self.video_jobs.get(job_id)
+                    if job:
+                        job.update(status="failed", progress=f"Could not run the video job: {exc}")
+                if job and job.get("kind", "generation") == "generation":
+                    try:
+                        self.video_projects.mark_video_generation_failed(job["project_id"])
+                    except Exception:
+                        log_exception("service", "_start_queued_video_job:restore")
+            finally:
+                if slot is not None:
+                    slot.close()
+                with self._video_queue_condition:
+                    if job_id in self._video_queue:
+                        self._video_queue.remove(job_id)
+                    if acquired:
+                        self._video_slot_busy = False
+                    self._video_queue_condition.notify_all()
+                    if job_id in self.video_jobs:
+                        try:
+                            self._video_job_store.save(self.video_jobs[job_id])
+                        except Exception:
+                            log_exception("service", "_start_queued_video_job:save")
+
+        try:
+            threading.Thread(target=run, daemon=True, name=f"tara-video-{job_id[:8]}").start()
+        except Exception:
+            with self._video_queue_condition:
+                self._video_queue.remove(job_id)
+                self._video_queue_condition.notify_all()
+            raise
 
     def _run_video_section_update(self, job_id, project, export_index, source, start, end, prompt, output_path, duration, width, height, generation_prompt=None, story_plan=None, story_plan_text_edited=False):
         generation_prompt = generation_prompt or prompt
@@ -2203,8 +2280,8 @@ class ChatService:
                 project = self.video_projects.get(self.video_jobs[job_id]["project_id"])
             conform_video_length(output_path, video_output_frame_count(float(project["target_duration"]), int(project["frame_rate"])),
                                  int(project["frame_rate"]), run_command=run_conform,
-                                 width=int(command[command.index("--width") + 1]),
-                                 height=int(command[command.index("--height") + 1]))
+                                 width=video_dimensions(project)[0],
+                                 height=video_dimensions(project)[1])
             with self.lock:
                 if job_id in self.video_jobs:
                     total_frames = int(self._video_run_metrics.get(job_id, {}).get("frame_count", 0))
@@ -2791,7 +2868,10 @@ class ChatService:
         with self.lock:
             job = self.video_jobs.get(job_id)
             if not job:
-                return None
+                saved = self._video_job_store.get(job_id)
+                if saved:
+                    saved["progress"] = "Saved job history. Open the project for its video versions."
+                return saved
             snapshot = dict(job)
             snapshot["processing_mode"] = "serial" if job.get("status") in {"queued", "running"} else "idle"
             snapshot["processing_measuring"] = False

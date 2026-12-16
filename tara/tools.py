@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import shlex
 import sys
 import ssl
 import certifi
@@ -31,7 +32,7 @@ from tara.config import DATA_DIR, Settings
 from tara.artifacts import ARTIFACT_DIR, discard_chat_artifacts, stage_artifact
 from tara.memory import ConversationTitleConflict, Memory
 from tara.mcp import MCPClient
-from tara.policy import FolderPolicy, is_destructive
+from tara.policy import FolderPolicy
 from tara.voice import ffmpeg_executable, say_executable
 from tara.video import DEFAULT_GEMMA_MODEL, DEFAULT_LTX_MODEL, DEFAULT_LTX25_MODEL, DEFAULT_LTX_CLI, selected_video_model
 
@@ -409,7 +410,7 @@ class Toolbox:
         if not _rg_available():
             return _search_python(path, query)
         result = subprocess.run(
-            ["rg", "-n", "--max-count", "40", "-g", "!.git", "-g", "!node_modules", query, str(path)],
+            ["rg", "-n", "--max-count", "40", "-g", "!.git", "-g", "!node_modules", "-e", query, "--", str(path)],
             capture_output=True,
             text=True,
         )
@@ -427,16 +428,45 @@ class Toolbox:
         cwd = Path(cwd_raw).expanduser() if cwd_raw else None
         if cwd is None:
             return "A working directory inside an allowed folder is required."
-        problem = self.policy.check_command(command, cwd)
-        if problem:
-            return problem
-        if self.settings.confirm_destructive and is_destructive(command):
-            scope = _approval_id("shell.destructive", command)
-            if not self._confirm(f"Run this? {command}", scope, f"Run destructive command: {command}"):
-                return "Cancelled."
+        cwd = cwd.resolve()
+        if not cwd.is_dir() or not self.policy.can_read(cwd):
+            return "The working directory must be inside an allowed folder."
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            return f"Invalid command: {exc}"
+        if not argv or argv[0] not in {"pwd", "echo", "ls"}:
+            return "Only pwd, echo and ls are available. Use Tara's file tools for other operations."
+        name, *args = argv
+        if name == "pwd" and args:
+            return "pwd does not accept arguments."
+        if name == "ls":
+            paths = []
+            options = []
+            for arg in args:
+                if arg.startswith("-"):
+                    if not re.fullmatch(r"-[alh1]+", arg):
+                        return "Unsupported ls option."
+                    options.append(arg)
+                else:
+                    target = (cwd / Path(arg).expanduser()).resolve()
+                    if not self.policy.can_read(target):
+                        return self._denied(target)
+                    paths.append(str(target))
+            args = [*options, "--", *paths]
+        if not self._confirm(f"Allow this local command in {cwd}?\n\n{command}",
+                             _approval_id("command.run", uuid.uuid4().hex), f"Run {name}"):
+            return "Cancelled."
+        if name == "pwd":
+            return f"exit 0\n{cwd}"
+        if name == "echo":
+            return f"exit 0\n{' '.join(args)}".strip()
+        executable = next((str(p) for p in (Path("/bin/ls"), Path("/usr/bin/ls")) if p.is_file()), None)
+        if not executable:
+            return "The system ls executable is unavailable."
         result = subprocess.run(
-            command,
-            shell=True,
+            [executable, *args],
+            shell=False,
             cwd=cwd,
             capture_output=True,
             text=True,
@@ -1506,7 +1536,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Run a shell command whose working directory and absolute paths stay inside allowed folders.",
+            "description": "Run a confirmed read-only command (pwd, echo or ls) inside an allowed folder. Shell syntax is not supported.",
             "parameters": {
                 "type": "object",
                 "properties": {

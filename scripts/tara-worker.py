@@ -90,7 +90,7 @@ def _get_handler():
 
             if _service is None:
                 _service = ChatService(_get_settings())
-            _handler_type = make_handler(_service, MediaLibrary(DATA_DIR / "media-library"))
+            _handler_type = make_handler(_service, MediaLibrary(DATA_DIR / "media-library"), private_transport=True)
     return _handler_type
 
 

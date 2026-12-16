@@ -15,6 +15,7 @@ if [ -z "${APPLE_SIGNING_IDENTITY:-}" ] && \
 fi
 
 mkdir -p src-tauri/binaries
+node scripts/update-csp.mjs
 PYTHON=${TARA_PYTHON:-.venv/bin/python}
 "$PYTHON" scripts/fetch_llama_runtime.py
 "$PYTHON" -m PyInstaller --noconfirm --clean --onefile --console \

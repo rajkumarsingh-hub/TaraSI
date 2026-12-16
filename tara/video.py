@@ -651,6 +651,16 @@ def _without_caption_instructions(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def video_dimensions(project: dict) -> tuple[int, int]:
+    manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
+    resolution = str(manifest.get("resolution") or "320p")
+    heights = {"320p": 320, "448p": 448, "576p": 576}
+    if resolution not in heights:
+        raise ValueError("Choose a supported video resolution: 320p, 448p, or 576p.")
+    short, long = heights[resolution], round(heights[resolution] * 16 / 9 / 64) * 64
+    return (long, short) if project["aspect_ratio"] == "16:9" else (short, long)
+
+
 def video_generation_command(settings: dict, project: dict, output_path: Path) -> list[str]:
     """Validate a local draft and return the bounded local-render CLI command."""
     model = selected_video_model(settings)
@@ -664,13 +674,7 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
     fps = int(project["frame_rate"])
     frames = video_frame_count(duration, fps)
     manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
-    resolution = str(manifest.get("resolution") or "320p")
-    heights = {"320p": 320, "448p": 448, "576p": 576}
-    if resolution not in heights:
-        raise ValueError("Choose a supported video resolution: 320p, 448p, or 576p.")
-    # Keep dimensions divisible by 64 for the distilled renderer.
-    short, long = heights[resolution], round(heights[resolution] * 16 / 9 / 64) * 64
-    width, height = (long, short) if project["aspect_ratio"] == "16:9" else (short, long)
+    width, height = video_dimensions(project)
     model_path = Path(str(model["model_path"] or (settings.get("ltx25_model_path") if model["id"] == "ltx25_mlx_q8" else settings.get("ltx_model_path") or DEFAULT_LTX_MODEL))).expanduser()
     gemma_path = Path(str(settings.get("ltx_text_encoder_path") or DEFAULT_GEMMA_MODEL)).expanduser()
     cli_path = Path(str(settings.get("ltx_runtime_path") or DEFAULT_LTX_CLI)).expanduser()

@@ -22,7 +22,7 @@ python3 -m venv .venv
 ./build_macos.sh
 ```
 
-`build_macos.sh` builds the standard Tauri app and its Python worker. `./build_legacy_macos.sh` builds the separate PySide rollback app; it is not an in-place fallback for encrypted databases. macOS signing configuration is described in the build script and migration plan. A local signing identity is not the same as Developer ID signing or notarization.
+`build_macos.sh` builds the standard Tauri app and its Python worker. To build the separate PySide rollback app, first install `requirements-legacy.txt`, then run `./build_legacy_macos.sh`. It is not an in-place fallback for encrypted databases. macOS signing configuration is described in the build script and migration plan. A local signing identity is not the same as Developer ID signing or notarization.
 
 For frontend-only development, see [frontend/README.md](frontend/README.md). Test commands and isolation guidance are in [tests/VIDEO_TESTING.md](tests/VIDEO_TESTING.md); results are intentionally not duplicated here.
 

@@ -35,7 +35,7 @@ class Settings:
 
     @property
     def context_window(self) -> int:
-        return int(self.data.get("context_window") or 262144)
+        return int(self.data.get("context_window") or 32768)
 
     @property
     def ollama_host(self) -> str:

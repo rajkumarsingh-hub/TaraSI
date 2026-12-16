@@ -15,7 +15,7 @@ Result: video export succeeded; automatic local visual review was unavailable; m
 ## Rerun facts
 
 - Saved project: **A Thirsty Crow**, in the **Recent** library.
-- Export: [A-Thirsty-Crow-5ed06137.mp4](/Volumes/Projects/TaraSI/generated-items/videos/A-Thirsty-Crow-5ed06137.mp4)
+- Export: [A-Thirsty-Crow-5ed06137.mp4](generated-items/videos/A-Thirsty-Crow-5ed06137.mp4)
 - Container: MP4; H.264 video at 1024×576, 24 fps, 145 frames, approximately 6.04 seconds; AAC stereo audio at 48 kHz.
 - Project settings shown in Tara: Cinematic, Landscape 16:9, 576p, 24 fps, 6 seconds; cast listed as Narrator and Crow.
 - Total generation time in the run log: **660.753 seconds** (~11m01s). LTX render: **659.422 seconds**; model-load phase: **2.220 seconds**; export finalization: **0.478 seconds**.
