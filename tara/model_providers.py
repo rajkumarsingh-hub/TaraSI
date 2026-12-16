@@ -222,7 +222,11 @@ class LlamaCppProvider:
             request["max_tokens"] = options["num_predict"]
         if payload.get("tools"):
             request["tools"] = payload["tools"]
-        if payload.get("format") == "json":
+        if isinstance(payload.get("format"), dict):
+            request["response_format"] = {"type": "json_schema", "json_schema": {
+                "name": "tara_story_plan", "strict": True, "schema": payload["format"],
+            }}
+        elif payload.get("format") == "json":
             request["response_format"] = {"type": "json_object"}
         if payload.get("keep_alive"):
             # llama-server keeps its selected model resident for the lifetime of
@@ -263,7 +267,9 @@ class LlamaCppProvider:
         choices = result.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             raise ValueError("llama.cpp returned no chat choice.")
-        return {"message": self._ollama_message(choices[0]), "done": True}
+        return {"message": self._ollama_message(choices[0]), "done": True,
+                "done_reason": choices[0].get("finish_reason"),
+                "eval_count": (result.get("usage") or {}).get("completion_tokens")}
 
     def chat(self, payload: dict, timeout: float = 90) -> dict:
         return self._request(payload, timeout)

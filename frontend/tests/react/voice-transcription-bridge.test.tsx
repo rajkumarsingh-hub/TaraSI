@@ -89,6 +89,41 @@ describe('voice transcription bridge capture lifecycle', () => {
     expect(mount.dataset.reactVoiceTranscription).toBe('true')
   })
 
+  it('uses an injected speech transport provider', async () => {
+    const mount = document.createElement('div')
+    const request = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ transcript: 'provider transcript' }) })
+    render(<VoiceTranscriptionBridge mount={mount} speechProvider={{ request }} />)
+    const resolve = vi.fn()
+    act(() => document.dispatchEvent(new CustomEvent('tara:voice-transcription-request', {
+      detail: { blob: new Blob(['audio'], { type: 'audio/webm' }), resolve },
+    })))
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(request).toHaveBeenCalledWith('/api/transcribe', expect.objectContaining({ method: 'POST' }))
+    expect(resolve).toHaveBeenCalledWith({ transcript: 'provider transcript' })
+  })
+
+  it('attaches and disposes an injected capture provider', () => {
+    const mount = document.createElement('div')
+    const captureProvider = { attach: vi.fn(), dispose: vi.fn() }
+    const view = render(<VoiceTranscriptionBridge mount={mount} captureProvider={captureProvider} />)
+    expect(captureProvider.attach).toHaveBeenCalledOnce()
+    view.unmount()
+    expect(captureProvider.dispose).toHaveBeenCalledOnce()
+  })
+
+  it('records a voice typing clip and releases its microphone track when stopped', async () => {
+    const { track } = setup()
+    const completed = vi.fn()
+    document.addEventListener('tara:voice-recording-complete', completed)
+    act(() => document.dispatchEvent(new CustomEvent('tara:voice-recording-toggle', { detail: { mode: 'mic' } })))
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    act(() => document.dispatchEvent(new CustomEvent('tara:voice-recording-stop', { detail: { mode: 'mic' } })))
+    expect(track.stop).toHaveBeenCalledOnce()
+    expect(completed).toHaveBeenCalledOnce()
+    expect(completed.mock.calls[0][0].detail).toMatchObject({ mode: 'mic', blob: expect.any(Blob) })
+    document.removeEventListener('tara:voice-recording-complete', completed)
+  })
+
   it('submits voice turns with conversation routing and hands-free metadata', async () => {
     setup()
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ job_id: 'job-1' }) })
@@ -101,5 +136,21 @@ describe('voice transcription bridge capture lifecycle', () => {
       headers: { 'Content-Type': 'audio/webm', 'X-Tara-Hands-Free': 'true' },
     }))
     expect(resolve).toHaveBeenCalledWith({ job_id: 'job-1', _responseOk: true, _responseError: '' })
+  })
+
+  it('routes voice interruptions with the selected job and conversation IDs', async () => {
+    setup()
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ interrupted: true }) })
+    vi.stubGlobal('fetch', fetchMock)
+    const resolve = vi.fn()
+    act(() => document.dispatchEvent(new CustomEvent('tara:voice-turn-request', {
+      detail: { kind: 'interrupt', blob: new Blob(['audio']), jobId: 'job/one', conversationId: 'chat/one', handsFree: true, resolve },
+    })))
+    await act(async () => { await Promise.resolve(); await Promise.resolve() })
+    expect(fetchMock).toHaveBeenCalledWith('/api/interrupt-voice?job_id=job%2Fone&conversation_id=chat%2Fone', expect.objectContaining({
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/webm', 'X-Tara-Hands-Free': 'true' },
+    }))
+    expect(resolve).toHaveBeenCalledWith({ interrupted: true, _responseOk: true, _responseError: '' })
   })
 })

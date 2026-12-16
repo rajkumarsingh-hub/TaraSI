@@ -20,6 +20,29 @@ LANGUAGES = {
 }
 
 
+VOICE_PREVIEW_PHRASES = {
+    "en": ("Hello, I’m Tara. I’m here to help.", "This is {voice_title} voice."),
+    "hi": ("नमस्ते, मैं तारा हूँ। मैं आपकी मदद के लिए यहाँ हूँ।", "यह {voice_title} की आवाज़ है।"),
+    "bn": ("নমস্কার, আমি তারা। আমি আপনাকে সাহায্য করতে এখানে আছি।", "এটি {voice_title}-এর কণ্ঠস্বর।"),
+    "te": ("నమస్కారం, నేను తారా. మీకు సహాయం చేయడానికి ఇక్కడ ఉన్నాను।", "ఇది {voice_title} స్వరం."),
+    "mr": ("नमस्कार, मी तारा आहे. मी तुमच्या मदतीसाठी येथे आहे.", "तुम्ही ऐकत आहात {voice_title} यांचा आवाज."),
+    "ta": ("வணக்கம், நான் தாரா. உங்களுக்கு உதவ நான் இங்கே இருக்கிறேன்.", "இது {voice_title} குரல்."),
+    "gu": ("નમસ્તે, હું તારા છું. તમારી મદદ કરવા માટે અહીં છું.", "આ {voice_title}નો અવાજ છે."),
+    "kn": ("ನಮಸ್ಕಾರ, ನಾನು ತಾರಾ. ನಿಮಗೆ ಸಹಾಯ ಮಾಡಲು ಇಲ್ಲಿದ್ದೇನೆ.", "ಇದು {voice_title} ಅವರ ಧ್ವನಿ."),
+    "ml": ("നമസ്കാരം, ഞാൻ താരയാണ്. നിങ്ങളെ സഹായിക്കാൻ ഞാൻ ഇവിടെയുണ്ട്.", "ഇത് {voice_title}യുടെ ശബ്ദമാണ്."),
+    "pa": ("ਸਤ ਸ੍ਰੀ ਅਕਾਲ, ਮੈਂ ਤਾਰਾ ਹਾਂ। ਮੈਂ ਤੁਹਾਡੀ ਮਦਦ ਲਈ ਇੱਥੇ ਹਾਂ।", "ਇਹ {voice_title} ਦੀ ਆਵਾਜ਼ ਹੈ।"),
+    "ur": ("السلام علیکم، میں تارا ہوں۔ میں آپ کی مدد کے لیے حاضر ہوں۔", "یہ {voice_title} کی آواز ہے۔"),
+}
+
+
+def voice_preview_phrases(voice_title: str, locale: str) -> tuple[str, str]:
+    """Return a localized preview greeting and its matching visible label."""
+    language_code = re.split(r"[-_]", locale.strip().lower(), maxsplit=1)[0]
+    greeting, label = VOICE_PREVIEW_PHRASES.get(language_code, VOICE_PREVIEW_PHRASES["en"])
+    title = " ".join(voice_title.split())[:160]
+    return greeting, label.format(voice_title=title)
+
+
 def language(code: str) -> dict:
     try:
         return LANGUAGES[code]

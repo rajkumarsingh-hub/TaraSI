@@ -1,11 +1,12 @@
 import sys
 import tempfile
+import time
 import unittest
 import wave
 from pathlib import Path
 from unittest import mock
 
-from tara.speaker import embedding_from_wav, model_status
+from tara.speaker import SherpaOnnxSpeakerEmbeddingProvider, embedding_from_wav, model_status
 
 
 def make_wav(path, seconds=3):
@@ -15,6 +16,91 @@ def make_wav(path, seconds=3):
 
 
 class SpeakerTests(unittest.TestCase):
+    def test_optional_runtime_path_is_added_for_packaged_speaker_checks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            with mock.patch("tara.speaker.DATA_DIR", root), mock.patch.object(sys, "path", list(sys.path)):
+                model_status("")
+                self.assertEqual(sys.path[0], str(runtime.resolve()))
+
+    def test_default_speaker_provider_uses_existing_local_engine(self):
+        provider = SherpaOnnxSpeakerEmbeddingProvider()
+        with mock.patch("tara.speaker.model_status", return_value={"model_available": True}) as status_call:
+            self.assertEqual(provider.model_status("speaker.onnx"), {"model_available": True})
+        status_call.assert_called_once_with("speaker.onnx")
+
+    def test_chat_service_uses_injected_provider_for_voice_matching(self):
+        from tara.config import Settings
+        from tara.service import ChatService
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model = root / "speaker.onnx"
+            model.touch()
+            fake_wav = root / "sample.wav"
+            fake_wav.touch()
+            provider = mock.Mock()
+            provider.model_status.return_value = {
+                "runtime_available": True, "numpy_available": True,
+                "model_available": True, "model_path": str(model),
+            }
+            provider.embedding_from_wav.return_value = [0.2, 0.8]
+            memory = mock.Mock()
+            memory.default_speaker_profile.return_value = None
+            memory.identify_speaker.return_value = ({"id": "profile-1"}, "en", 0.9)
+            settings = Settings(root / "config.json", {
+                "speaker_verification_model": str(model),
+                "speaker_verification_model_sha256": "model-hash",
+                "speaker_match_threshold": 0.52,
+            })
+            with mock.patch("tara.service.DATA_DIR", root), \
+                 mock.patch("tara.service.provider_for_model", return_value=mock.sentinel.model), \
+                 mock.patch("tara.service.VideoProjects"), \
+                 mock.patch("tara.service.Memory", return_value=memory), \
+                 mock.patch("tara.service._file_sha256", return_value="model-hash"):
+                service = ChatService(settings, speaker_provider=provider)
+                self.assertEqual(service.identify_voice(fake_wav), {
+                    "profile": {"id": "profile-1"}, "language": "en",
+                })
+            provider.model_status.assert_called_once_with(str(model))
+            provider.embedding_from_wav.assert_called_once_with(fake_wav, str(model))
+
+    def test_chat_service_uses_injected_provider_for_voice_enrollment(self):
+        from tara.config import Settings
+        from tara.service import ChatService
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            model = root / "speaker.onnx"
+            model.touch()
+            fake_wav = root / "sample.wav"
+            fake_wav.touch()
+            provider = mock.Mock()
+            provider.embedding_from_wav.return_value = [0.6, 0.8]
+            memory = mock.Mock()
+            memory.default_speaker_profile.return_value = None
+            memory.add_speaker_sample.return_value = {"complete": True}
+            settings = Settings(root / "config.json", {
+                "speaker_verification_model": str(model),
+                "speaker_verification_model_sha256": "model-hash",
+            })
+            with mock.patch("tara.service.DATA_DIR", root), \
+                 mock.patch("tara.service.provider_for_model", return_value=mock.sentinel.model), \
+                 mock.patch("tara.service.VideoProjects"), \
+                 mock.patch("tara.service.Memory", return_value=memory), \
+                 mock.patch("tara.service._file_sha256", return_value="model-hash"):
+                service = ChatService(settings, speaker_provider=provider)
+                service._enrollment_tokens["enrollment-token"] = (
+                    "profile-1", "en", "model-hash", time.monotonic() + 60, True, True,
+                )
+                result = service.enroll_voice_sample(fake_wav, "profile-1", "en", "enrollment-token")
+            provider.embedding_from_wav.assert_called_once_with(fake_wav, str(model))
+            memory.add_speaker_sample.assert_called_once_with("profile-1", "en", [0.6, 0.8], "model-hash", required_samples=3)
+            self.assertTrue(result["needs_save"])
+            self.assertTrue(result["needs_name"])
+
     def test_model_status_reports_runtime_numpy_and_model_independently(self):
         with tempfile.TemporaryDirectory() as temp:
             model=Path(temp)/"speaker.onnx";model.touch()

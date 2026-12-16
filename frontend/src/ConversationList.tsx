@@ -1,9 +1,15 @@
 import { Component, useEffect, useRef, useState, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { invoke } from '@tauri-apps/api/core'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { isTauriRuntime } from './isTauriRuntime'
 
 type Conversation = { id: string; title?: string; kind?: string; message_count?: number; _workingPlaceholder?: boolean }
 type ListState = { conversations: Conversation[]; activeId: string; workingIds: string[] }
+type ConversationHistoryData = { messages?: Array<{ user?: string; assistant?: string; [key: string]: unknown }> }
+type ConversationListData = { conversations?: unknown }
+type ConversationLibrary = { id: string; name: string }
+let pendingTauriConversationList: Promise<ConversationListData> | null = null
 
 function normalizeListState(value: unknown): ListState {
   if (!value || typeof value !== 'object') return { conversations: [], activeId: '', workingIds: [] }
@@ -30,22 +36,86 @@ function fetchFromMount(mount: HTMLElement, input: RequestInfo | URL, init?: Req
   return frame ? frame.fetch(input, init) : window.fetch(input, init)
 }
 
-export default function ConversationList({ mount, initialState }: { mount: HTMLElement; initialState?: ListState }) {
+async function loadConversationHistory(mount: HTMLElement, conversationId: string) {
+  if (isTauriRuntime()) {
+    const protection = await invoke<{ requires_choice?: boolean }>('storage_protection_state')
+    if (protection.requires_choice) return { messages: [] }
+    return invoke<ConversationHistoryData>('conversation_history', { conversationId })
+  }
+  const response = await fetchFromMount(mount, `/api/history?conversation_id=${encodeURIComponent(conversationId)}`)
+  const data = await response.json()
+  if (!response.ok) throw new Error(data.error || 'Could not load conversation history.')
+  return data as ConversationHistoryData
+}
+
+function loadTauriConversationList(): Promise<ConversationListData> {
+  if (!pendingTauriConversationList) {
+    const request = (async () => {
+      let lastError: unknown
+      for (const delay of [0, 300, 800, 1500]) {
+        if (delay) await new Promise(resolve => window.setTimeout(resolve, delay))
+        try {
+          const protection = await invoke<{ requires_choice?: boolean }>('storage_protection_state')
+          if (protection.requires_choice) return { conversations: [] }
+          return await invoke<ConversationListData>('conversation_list')
+        } catch (error) {
+          lastError = error
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error(String(lastError || 'Could not load saved conversations.'))
+    })()
+    pendingTauriConversationList = request
+    const clearPending = () => {
+      if (pendingTauriConversationList === request) pendingTauriConversationList = null
+    }
+    request.then(clearPending, clearPending)
+  }
+  return pendingTauriConversationList
+}
+
+export default function ConversationList({ mount, initialState, scope = 'chat', libraryId = 'recent', libraries = [], memberships = {}, binnedIds = [], onMoveToLibrary, onMoveToBin }: { mount: HTMLElement; initialState?: ListState; scope?: 'chat' | 'video'; libraryId?: string; libraries?: ConversationLibrary[]; memberships?: Record<string, string>; binnedIds?: string[]; onMoveToLibrary?: (conversationId: string, libraryId: string) => void; onMoveToBin?: (conversation: Conversation) => void }) {
   const [state, setState] = useState<ListState>(() => {
     if (initialState) return initialState
     try { return normalizeListState(JSON.parse(mount.dataset.conversationState || '')) }
     catch { return { conversations: [], activeId: '', workingIds: [] } }
   })
-  const [loadError, setLoadError] = useState(false)
+  const [loadError, setLoadError] = useState('')
   const [reloadToken, setReloadToken] = useState(0)
   const loadGeneration = useRef(0)
   const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [menuConversationId, setMenuConversationId] = useState<string | null>(null)
+  const [moveMenuConversationId, setMoveMenuConversationId] = useState<string | null>(null)
+  const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const menuPopupRef = useRef<HTMLDivElement | null>(null)
   const deletingIdsRef = useRef(new Set<string>())
   const [deletingIds, setDeletingIds] = useState<Set<string>>(() => new Set())
   useEffect(() => {
     if (!initialState) return
     setState(current => JSON.stringify(current) === JSON.stringify(initialState) ? current : initialState)
   }, [initialState])
+  useEffect(() => {
+    if (!menuConversationId) return
+    const closeOutside = (event: PointerEvent) => {
+      const target = event.target as Node | null
+      if (target && !menuRef.current?.contains(target) && !menuPopupRef.current?.contains(target)) {
+        setMenuConversationId(null)
+        setMoveMenuConversationId(null)
+      }
+    }
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setMenuConversationId(null)
+        setMoveMenuConversationId(null)
+      }
+    }
+    mount.ownerDocument.addEventListener('pointerdown', closeOutside)
+    mount.ownerDocument.addEventListener('keydown', closeOnEscape)
+    return () => {
+      mount.ownerDocument.removeEventListener('pointerdown', closeOutside)
+      mount.ownerDocument.removeEventListener('keydown', closeOnEscape)
+    }
+  }, [menuConversationId, mount])
   useEffect(() => {
     const doc = mount.ownerDocument
     const onState = (event: Event) => {
@@ -57,6 +127,7 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
     }
     doc.addEventListener('tara:conversation-list-state', onState)
     const onVideoProjectSaved = async (event: Event) => {
+      if (scope !== 'video') return
       const title = String((event as CustomEvent<{ title?: string }>).detail?.title || '').trim()
       const conversationId = state.activeId
       const conversation = state.conversations.find(item => item.id === conversationId && item.kind === 'video')
@@ -79,7 +150,7 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
       doc.removeEventListener('tara:conversation-list-state', onState)
       doc.removeEventListener('tara:video-project-saved', onVideoProjectSaved)
     }
-  }, [mount, state.activeId, state.conversations])
+  }, [mount, scope, state.activeId, state.conversations])
 
   useEffect(() => {
     const doc = mount.ownerDocument
@@ -89,9 +160,7 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
       const detail = (event as CustomEvent<{ id?: string; resolve?: (data: unknown) => void; reject?: (error: Error) => void }>).detail
       const generation = ++historyGeneration
       try {
-        const response = await fetchFromMount(mount, `/api/history?conversation_id=${encodeURIComponent(detail?.id || '')}`)
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not load conversation history.')
+        const data = await loadConversationHistory(mount, detail?.id || 'default')
         // A later row selection supersedes this request. Resolve it as stale so
         // the legacy history renderer can discard it without painting old rows.
         detail?.resolve?.(generation === historyGeneration ? data : { stale: true, messages: [] })
@@ -102,25 +171,36 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
       const detail = event ? (event as CustomEvent<{ resolve?: (data: unknown) => void; reject?: (error: Error) => void }>).detail : undefined
       const generation = ++loadGeneration.current
       try {
-        const response = await fetchFromMount(mount, '/api/conversations', { cache: 'no-store' })
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not load saved conversations.')
+        const data = isTauriRuntime()
+          ? await loadTauriConversationList()
+          : await (async () => {
+            const response = await fetchFromMount(mount, '/api/conversations', { cache: 'no-store' })
+            const result = await response.json()
+            if (!response.ok) throw new Error(result.error || 'Could not load saved conversations.')
+            return result
+          })()
         const conversations = normalizeListState({ conversations: data.conversations }).conversations
         if (generation === loadGeneration.current) {
           setState(current => ({ ...current, conversations }))
-          setLoadError(false)
+          setLoadError('')
         }
         detail?.resolve?.(data)
       } catch (error) {
-        if (generation === loadGeneration.current) setLoadError(true)
+        if (generation === loadGeneration.current) setLoadError(error instanceof Error ? error.message : String(error))
         detail?.reject?.(error instanceof Error ? error : new Error(String(error)))
       }
     }
+    const onStorageProtectionChanged = () => void loadConversations()
     doc.addEventListener('tara:conversation-history-load-request', loadHistory)
     doc.addEventListener('tara:conversation-list-load-request', loadConversations)
+    doc.addEventListener('tara:storage-protection-changed', onStorageProtectionChanged)
     // Retry replaces the request listeners to discard any stale in-flight
     // generation and immediately reloads the persisted list.
-    if (reloadToken > 0) void loadConversations()
+    // In the packaged app, don't depend on legacy bootstrap code in the iframe
+    // to emit the first refresh event. Load the persisted list as soon as the
+    // React sidebar is mounted; later selection and refresh events still pass
+    // through this same listener.
+    if (reloadToken > 0 || isTauriRuntime()) void loadConversations()
     mount.dataset.reactConversationList = 'true'
     // The legacy page initializes independently of React. Signal only after
     // the request listeners are installed so its first list refresh cannot
@@ -129,6 +209,7 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
     return () => {
       doc.removeEventListener('tara:conversation-history-load-request', loadHistory)
       doc.removeEventListener('tara:conversation-list-load-request', loadConversations)
+      doc.removeEventListener('tara:storage-protection-changed', onStorageProtectionChanged)
       delete mount.dataset.reactConversationList
     }
   }, [mount, reloadToken])
@@ -169,8 +250,8 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
         })
       })
     } catch (error) {
-      if (deleted) setLoadError(true)
       const rawMessage = error instanceof Error ? error.message : String(error)
+      if (deleted) setLoadError(rawMessage)
       const message = rawMessage === 'cancelled' || rawMessage === 'expired'
         ? 'Delete approval was cancelled or expired. You can try again.'
         : rawMessage
@@ -185,9 +266,7 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
 
   const copyConversation = async (conversation: Conversation) => {
     try {
-      const response = await fetchFromMount(mount, `/api/history?conversation_id=${encodeURIComponent(conversation.id)}`)
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error || 'Could not load this conversation.')
+      const data = await loadConversationHistory(mount, conversation.id)
       const text = (data.messages || []).map((entry: { user?: string; assistant?: string }) => `You: ${entry.user || ''}\n\nTara: ${entry.assistant || ''}`).join('\n\n')
       if (!text) {
         dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'This conversation has no messages to copy.' })
@@ -232,29 +311,70 @@ export default function ConversationList({ mount, initialState }: { mount: HTMLE
     }
   }
 
-  return <>{state.conversations.map(conversation => {
+  const visibleConversations = state.conversations.filter(conversation => {
+    if (scope === 'chat') return conversation.kind !== 'video'
+    if (conversation.kind === 'video' && binnedIds.includes(conversation.id)) return false
+    if (conversation.kind !== 'video') return false
+    if (libraryId === 'recent') return !memberships[conversation.id]
+    return memberships[conversation.id] === libraryId
+  })
+  return <>{visibleConversations.map(conversation => {
     const title = conversation.title || 'New Chat'
     const active = conversation.id === state.activeId
     const working = state.workingIds.includes(conversation.id)
     if (renamingId === conversation.id) return <ConversationRename key={conversation.id} id={conversation.id} title={title} onSave={saveConversationName} onCancel={() => setRenamingId(null)} />
-    return <div key={conversation.id} role="listitem" className={`conversation-row${working ? ' is-working' : ''}`} data-conversation-id={conversation.id} data-kind={conversation.kind || 'chat'}>
+    return <div key={conversation.id} role="listitem" draggable={conversation.kind === 'video'} onDragStart={event => { if (conversation.kind === 'video') { event.dataTransfer.setData('text/tara-video-conversation', conversation.id); event.dataTransfer.effectAllowed = 'move' } }} className={`conversation-row${working ? ' is-working' : ''}`} data-conversation-id={conversation.id} data-kind={conversation.kind || 'chat'}>
       <button type="button" className="conversation-link" title={title} aria-current={active || undefined} onClick={() => {
         if (state.workingIds.length) {
           dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Wait for the current reply to finish before switching chats.' })
           return
         }
         setState(current => ({ ...current, activeId: conversation.id }))
-        request('tara:conversation-row-open', conversation.id)
+        request('tara:conversation-row-open', conversation.id, { conversation })
       }}>{title}</button>
       <span className="conversation-spinner" aria-hidden="true" />
-      <button type="button" className="conversation-action conversation-copy" title="Copy conversation" aria-label={`Copy conversation: ${title}`} onClick={() => void copyConversation(conversation)}><CopyIcon /></button>
-      <button type="button" className="conversation-action conversation-rename" title="Rename conversation" aria-label={`Rename conversation: ${title}`} onClick={() => {
-        if (state.workingIds.length) dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Wait for Tara to finish before renaming a conversation.' })
-        else setRenamingId(conversation.id)
-      }}><RenameIcon /></button>
-      <button type="button" className="conversation-action conversation-delete" title="Delete conversation" aria-label={`Delete conversation: ${title}`} disabled={deletingIds.has(conversation.id)} onClick={() => void deleteConversation(conversation)}><DeleteIcon /></button>
+      <div className="conversation-menu-wrap" ref={menuConversationId === conversation.id ? menuRef : undefined}>
+        <button type="button" className="conversation-action conversation-menu-trigger" title="Conversation options" aria-label={`Options for ${title}`} aria-haspopup="menu" aria-expanded={menuConversationId === conversation.id} onClick={event => {
+          const opening = menuConversationId !== conversation.id
+          setMenuConversationId(opening ? conversation.id : null)
+          setMoveMenuConversationId(null)
+          if (opening) {
+            const bounds = event.currentTarget.getBoundingClientRect()
+            const view = mount.ownerDocument.defaultView
+            setMenuPosition({
+              left: Math.max(8, Math.min(bounds.right - 164, (view?.innerWidth || bounds.right) - 172)),
+              top: Math.max(8, Math.min(bounds.bottom + 4, (view?.innerHeight || bounds.bottom + 4) - 310)),
+            })
+          }
+        }}><MoreIcon /></button>
+      </div>
+      {menuConversationId === conversation.id && createPortal(<div ref={menuPopupRef} className="conversation-context-menu" role="menu" aria-label={`Options for ${title}`} style={{ left: menuPosition.left, top: menuPosition.top }}>
+          <button type="button" role="menuitem" onClick={() => { setMenuConversationId(null); void copyConversation(conversation) }}><CopyIcon />Copy</button>
+          <button type="button" role="menuitem" onClick={() => {
+            setMenuConversationId(null)
+            if (state.workingIds.length) dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Wait for Tara to finish before renaming a conversation.' })
+            else setRenamingId(conversation.id)
+          }}><RenameIcon />Rename</button>
+          {libraries.filter(library => library.id !== (memberships[conversation.id] || 'recent')).length > 0 && <>
+            <button type="button" role="menuitem" aria-expanded={moveMenuConversationId === conversation.id} onClick={() => setMoveMenuConversationId(current => current === conversation.id ? null : conversation.id)}><LibraryMoveIcon />Move to library <span aria-hidden="true">›</span></button>
+            {moveMenuConversationId === conversation.id && <div className="conversation-library-submenu" role="group" aria-label="Move to library">
+              {libraries.filter(library => library.id !== (memberships[conversation.id] || 'recent')).map(library => <button type="button" key={library.id} onClick={() => {
+                onMoveToLibrary?.(conversation.id, library.id)
+                setMenuConversationId(null)
+                setMoveMenuConversationId(null)
+              }}>{library.name}</button>)}
+            </div>}
+          </>}
+          {conversation.kind === 'video' && <button type="button" role="menuitem" onClick={() => {
+            setMenuConversationId(null)
+            onMoveToBin?.(conversation)
+            setState(current => ({ ...current, conversations: current.conversations.filter(item => item.id !== conversation.id) }))
+          }}><BinIcon />Move to bin</button>}
+          <div className="conversation-context-separator" role="separator" />
+          <button type="button" role="menuitem" className="conversation-context-delete" disabled={deletingIds.has(conversation.id)} onClick={() => { setMenuConversationId(null); void deleteConversation(conversation) }}><DeleteIcon />Permanently delete</button>
+        </div>, mount.ownerDocument.body)}
     </div>
-  })}{loadError && <div className="conversation-list-error" role="note">Couldn’t load saved conversations. <button type="button" onClick={() => setReloadToken(value => value + 1)}>Retry</button></div>}</>
+  })}{loadError && <div className="conversation-list-error" role="note">Couldn’t load saved conversations. {loadError} <button type="button" onClick={() => setReloadToken(value => value + 1)}>Retry</button></div>}</>
 }
 
 export class ConversationListErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -275,14 +395,21 @@ export class ConversationListErrorBoundary extends Component<{ children: ReactNo
   }
 }
 
-export function ConversationListMount({ id, ariaLabel, initialState }: {
+export function ConversationListMount({ id, ariaLabel, initialState, scope = 'chat', libraryId, libraries, memberships, binnedIds, onMoveToLibrary, onMoveToBin }: {
   id: string
   ariaLabel: string
   initialState: ListState
+  scope?: 'chat' | 'video'
+  libraryId?: string
+  libraries?: ConversationLibrary[]
+  memberships?: Record<string, string>
+  binnedIds?: string[]
+  onMoveToLibrary?: (conversationId: string, libraryId: string) => void
+  onMoveToBin?: (conversation: Conversation) => void
 }) {
   const [mount, setMount] = useState<HTMLDivElement | null>(null)
   return <div ref={setMount} className="conversation-list" id={id} role="list" aria-label={ariaLabel} data-conversation-state={JSON.stringify(initialState)}>
-    {mount && <ConversationList mount={mount} initialState={initialState} />}
+    {mount && <ConversationList mount={mount} initialState={initialState} scope={scope} libraryId={libraryId} libraries={libraries} memberships={memberships} binnedIds={binnedIds} onMoveToLibrary={onMoveToLibrary} onMoveToBin={onMoveToBin} />}
   </div>
 }
 
@@ -307,3 +434,6 @@ function ConversationRename({ id, title, onSave, onCancel }: { id: string; title
 function CopyIcon() { return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg> }
 function RenameIcon() { return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m15 5 4 4M4 20l4.2-.9L19 8.3a2.1 2.1 0 0 0-3-3L5.2 16.1 4 20Z"/></svg> }
 function DeleteIcon() { return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6m4-6v6M6 7l1 14h10l1-14M9 7V4h6v3"/></svg> }
+function LibraryMoveIcon() { return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 5.5A2.5 2.5 0 0 1 5.5 3H21v16H5.5A2.5 2.5 0 0 1 3 16.5z"/><path d="M3 6h18M7 10h8m-3-3 3 3-3 3"/></svg> }
+function BinIcon() { return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7"/><path d="M10 11v5m4-5v5"/></svg> }
+function MoreIcon() { return <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg> }

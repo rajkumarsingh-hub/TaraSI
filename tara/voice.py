@@ -13,19 +13,52 @@ from pathlib import Path
 from typing import Callable
 
 from tara.config import DATA_DIR
+from tara.speech_providers import SpeechRecognitionProvider, SpeechSynthesisProvider
 
 MARKDOWN = re.compile(r"[`*_#>]")
 SPEECH_COMMAND = re.compile(r"\[\[.*?\]\]")
 
 
+class _MacOSSpeechRecognitionProvider:
+    """Apple Speech/SFSpeechRecognizer adapter, retaining its on-device setup."""
+
+    def __init__(self, owner: "Voice"):
+        self.owner = owner
+
+    def transcribe(self, wav: Path, locale: str = "en-US") -> str:
+        return self.owner._transcribe_macos(wav, locale)
+
+
+class _MacOSSpeechSynthesisProvider:
+    """macOS `say` adapter."""
+
+    def __init__(self, owner: "Voice"):
+        self.owner = owner
+
+    def speak(self, text: str, cancel_event: threading.Event | None = None) -> None:
+        self.owner._speak_macos(text, cancel_event)
+
+
 class Voice:
-    def __init__(self, voice: str, rate: int):
+    def __init__(
+        self,
+        voice: str,
+        rate: int,
+        *,
+        recognizer: SpeechRecognitionProvider | None = None,
+        synthesizer: SpeechSynthesisProvider | None = None,
+    ):
         self.voice = voice
         self.rate = rate
         self._transcriber: Path | None = None
         self.last_error = ""
+        self.recognizer = recognizer or _MacOSSpeechRecognitionProvider(self)
+        self.synthesizer = synthesizer or _MacOSSpeechSynthesisProvider(self)
 
     def speak(self, text: str, cancel_event: threading.Event | None = None) -> None:
+        self.synthesizer.speak(text, cancel_event)
+
+    def _speak_macos(self, text: str, cancel_event: threading.Event | None = None) -> None:
         spoken = for_speech(text)
         if not spoken:
             return
@@ -153,6 +186,9 @@ class Voice:
         return self.transcribe(wav)
 
     def transcribe(self, wav: Path, locale: str = "en-US") -> str:
+        return self.recognizer.transcribe(wav, locale)
+
+    def _transcribe_macos(self, wav: Path, locale: str = "en-US") -> str:
         self.last_error = ""
         binary = self._ensure_transcriber()
         if binary is None:
@@ -171,17 +207,17 @@ class Voice:
         if not transcript_file.exists():
             message = (result.stderr or result.stdout or "macOS did not return a transcription.").strip()
             self.last_error = message
-            print(message)
+            print(message, file=sys.stderr)
             return ""
         transcript = transcript_file.read_text(errors="replace").strip()
         transcript_file.unlink(missing_ok=True)
         if transcript.startswith("ERROR:"):
             self.last_error = transcript.removeprefix("ERROR:").strip()
-            print(self.last_error)
+            print(self.last_error, file=sys.stderr)
             return ""
         if not transcript:
             self.last_error = "macOS returned an empty transcription."
-            print(self.last_error)
+            print(self.last_error, file=sys.stderr)
             return ""
         self.last_error = ""
         return transcript
@@ -190,7 +226,10 @@ class Voice:
         if self._transcriber and self._transcriber.exists():
             return self._transcriber
         if getattr(sys, "frozen", False):
-            scripts = Path(getattr(sys, "_MEIPASS", Path(__file__))).parent / "Resources" / "scripts"
+            base = Path(getattr(sys, "_MEIPASS", Path(__file__)))
+            scripts = base / "scripts"
+            if not scripts.is_dir():
+                scripts = base.parent / "Resources" / "scripts"
         else:
             scripts = Path(__file__).resolve().parent.parent / "scripts"
         source = scripts / "transcribe.swift"
@@ -215,7 +254,7 @@ class Voice:
             or not bundle_info.exists()
             or info_plist.stat().st_mtime > bundle_info.stat().st_mtime
         ):
-            print("Preparing speech recognition. This happens once.")
+            print("Preparing speech recognition. This happens once.", file=sys.stderr)
             build = subprocess.run(
                 [
                     "swiftc",
@@ -229,7 +268,7 @@ class Voice:
             )
             if build.returncode != 0:
                 self.last_error = build.stderr.strip() or "Could not compile speech recognition."
-                print(self.last_error)
+                print(self.last_error, file=sys.stderr)
                 return None
             shutil.copy2(info_plist, bundle_info)
             signature = subprocess.run(
@@ -249,7 +288,7 @@ class Voice:
             )
             if signature.returncode != 0:
                 self.last_error = signature.stderr.strip() or "Could not sign the speech transcriber app."
-                print(self.last_error)
+                print(self.last_error, file=sys.stderr)
                 return None
         self._transcriber = binary
         return binary

@@ -4,134 +4,25 @@
   root.TaraVideoProjects = factory;
 })(globalThis, function createVideoProjectsUI({ document, fetch, postJSON, ensureConversation, confirmAction = message => globalThis.confirm(message), setTimeoutImpl = (...args) => globalThis.setTimeout(...args) }) {
   let videoMode = 'script';
+  let currentCategory = '';
   let activeProjectId = null;
   let promptReady = false;
   let activePane = 'create';
   let videoCharacters = [];
   let sourceBrief = '';
+  let episodeSourceId = '';
   let editingVideoCharacterId = '';
   let storyPlanRegenerated = false;
   let storyPlan = null;
   let storyPlanOriginalText = '';
-  let draftSaveTimer = null;
   let baselinePayload = null;
-  const unsavedDraftKey = conversationId => `tara.video.unsaved.${conversationId}`;
-  const savedProjectKey = conversationId => `tara.video.saved.${conversationId}`;
-
-  function hasUnsavedDraft(conversationId) {
-    if (!conversationId) return false;
-    try { return Boolean(globalThis.localStorage.getItem(unsavedDraftKey(conversationId))); } catch { return false; }
-  }
-
-  function stashDraft(conversationId, title = '') {
-    if (!conversationId) return;
-    if (draftSaveTimer) globalThis.clearTimeout(draftSaveTimer);
-    draftSaveTimer = null;
-    try { const payload = projectPayload(); if (title) payload.title = title; globalThis.localStorage.setItem(unsavedDraftKey(conversationId), JSON.stringify(payload)); } catch {}
-  }
-
-  function discardDraft(conversationId) {
-    if (!conversationId) return;
-    if (draftSaveTimer) globalThis.clearTimeout(draftSaveTimer);
-    draftSaveTimer = null;
-    try { globalThis.localStorage.removeItem(unsavedDraftKey(conversationId)); } catch {}
-  }
-
-  function markSavedProject(conversationId) {
-    if (!conversationId) return;
-    discardDraft(conversationId);
-    try { globalThis.localStorage.setItem(savedProjectKey(conversationId), 'true'); } catch {}
-  }
-
-  function hasSavedProject(conversationId) {
-    if (!conversationId) return false;
-    try { return globalThis.localStorage.getItem(savedProjectKey(conversationId)) === 'true'; } catch { return false; }
-  }
-
-  function unsavedDraftTitles(excludeId = '') {
-    try {
-      return Object.keys(globalThis.localStorage).filter(key => key.startsWith('tara.video.unsaved.')).flatMap(key => {
-        const id = key.slice('tara.video.unsaved.'.length);
-        if (id === excludeId) return [];
-        try { const payload = JSON.parse(globalThis.localStorage.getItem(key) || 'null'); return payload?.title ? [{ id, title: String(payload.title) }] : []; } catch { return []; }
-      });
-    } catch { return []; }
-  }
-
-  function listUnsavedDrafts(excludeId = '') {
-    try {
-      return Object.keys(globalThis.localStorage).filter(key => key.startsWith('tara.video.unsaved.')).flatMap(key => {
-        const id = key.slice('tara.video.unsaved.'.length);
-        if (id === excludeId) return [];
-        try {
-          const payload = JSON.parse(globalThis.localStorage.getItem(key) || 'null');
-          if (!payload || typeof payload !== 'object') return [];
-          return [{ id, title: String(payload.title || 'Unsaved video project'), updatedAt: Number(payload.updated_at || 0) }];
-        } catch { return []; }
-      }).sort((a, b) => a.title.localeCompare(b.title));
-    } catch { return []; }
-  }
-
-  function forgetConversation(conversationId) {
-    discardDraft(conversationId);
-    if (conversationId) try { globalThis.localStorage.removeItem(savedProjectKey(conversationId)); } catch {}
-  }
-
-  function restoreDraft(conversationId) {
-    if (!conversationId) return false;
-    let payload;
-    try { payload = JSON.parse(globalThis.localStorage.getItem(unsavedDraftKey(conversationId)) || 'null'); } catch { return false; }
-    if (!payload || typeof payload !== 'object') return false;
-    activeProjectId = null;
-    document.getElementById('videoProjectForm').dataset.activeProjectId = '';
-    videoMode = payload.mode === 'prompt' ? 'prompt' : 'script';
-    sourceBrief = String(payload.source_brief || '');
-    storyPlan = payload.story_plan || null;
-    storyPlanOriginalText = String(payload.story_plan_prompt_original || '');
-    storyPlanRegenerated = Boolean(payload.refresh_story_plan);
-    promptReady = Boolean(storyPlan);
-    renderStoryPlan(storyPlan);
-    setVideoMode(videoMode);
-    setVideoProjectTitle(String(payload.title || ''));
-    document.getElementById('videoPrompt').value = String(payload.prompt || '');
-    document.getElementById('videoDuration').value = String(payload.target_duration || '15');
-    document.getElementById('videoAspect').value = String(payload.aspect_ratio || '16:9');
-    document.getElementById('videoFps').value = String(payload.frame_rate || '24');
-    document.getElementById('videoResolution').value = String(payload.resolution || '320p');
-    document.getElementById('videoNarration').checked = Boolean(payload.narration);
-    document.getElementById('videoAmbience').checked = Boolean(payload.ambience);
-    document.getElementById('videoSubtitles').checked = true;
-    document.getElementById('videoLipSynced').checked = Boolean(payload.lip_synced);
-    setVideoPromptPreview(String(payload.prompt || ''));
-    setButtonLabel(document.getElementById('videoCreateButton'), videoMode === 'script' ? 'Save video draft' : 'Generate story plan with Tara');
-    setButtonLabel(document.getElementById('videoDraftButton'), 'Save video draft');
-    document.getElementById('videoUpdatedPromptTab').disabled = !promptReady;
-    const wantedCharacters = new Set(payload.character_ids || []);
-    const characterSelect = optionalNode('videoCharacterChoices');
-    if (characterSelect?.options) for (const option of characterSelect.options) option.selected = wantedCharacters.has(option.value);
-    const form = document.getElementById('videoProjectForm');
-    form.dataset.dirty = 'true';
-    form.dataset.conversationId = conversationId;
-    setPane(promptReady ? 'prompt' : 'create');
-    return true;
-  }
-
   function setVideoProjectTitle(value) {
     optionalNode('videoProjectNameControl')?.dispatchEvent(new CustomEvent('tara:video-project-title-state', { detail: { value } }));
   }
 
   function markProjectDirty() {
     const form = document.getElementById('videoProjectForm');
-    const changed = baselinePayload !== JSON.stringify(projectPayload());
-    form.dataset.dirty = String(changed);
-    if (draftSaveTimer) globalThis.clearTimeout(draftSaveTimer);
-    if (changed) { const conversationId = form.dataset.conversationId; draftSaveTimer = globalThis.setTimeout(() => stashDraft(conversationId), 250); }
-    else discardDraft(form.dataset.conversationId);
-  }
-
-  function hasUnsavedChanges() {
-    const form = document.getElementById('videoProjectForm');
-    return form.dataset.dirty === 'true' && baselinePayload !== JSON.stringify(projectPayload());
+    form.dataset.dirty = String(baselinePayload !== JSON.stringify(projectPayload()));
   }
 
   function optionalNode(id) {
@@ -171,18 +62,34 @@
   }
 
   const panes = {
-    create: ['videoCreateTab', 'videoCreatePanel'],
+    create: [null, 'videoCreatePanel'],
     prompt: ['videoUpdatedPromptTab', 'videoUpdatedPromptPanel'],
     projects: ['videoProjectsTab', 'videoProjectsPanel'],
     setup: ['videoSetupTab', 'videoSetupPanel'],
   };
 
   function setPane(name) {
+    // Warm the worker's rule cache only when Video Studio is opened.
+    if (['category-videos', 'library', 'create', 'prompt', 'projects', 'setup'].includes(name)) {
+      void fetch('/api/video/rules', { cache: 'no-store' }).catch(() => {});
+    }
     const nav = document.querySelector('.video-tabs');
     const workspaceTitle = optionalNode('workspaceTitle');
     const workspaceSubtitle = optionalNode('workspaceSubtitle');
     const paneTitles = { create: 'Create', prompt: 'Story plan', projects: 'Saved projects', setup: 'Local Setup' };
     const paneSubtitles = { create: 'Plan scenes and create a video', prompt: 'Review and refine the generated story plan', projects: 'Continue or update a saved video project', setup: 'Configure local video generation' };
+    const categoryPage = optionalNode('categoryVideosPage');
+    if (categoryPage) categoryPage.hidden = name !== 'category-videos';
+    const categoryButton = optionalNode('videoSidebarCategoryVideos');
+    if (categoryButton) categoryButton.setAttribute('aria-current', name === 'category-videos' ? 'page' : 'false');
+    if (name === 'category-videos') {
+      activePane = name;
+      if (nav) nav.dataset.activePane = name;
+      workspaceTitle?.dispatchEvent(new CustomEvent('tara:workspace-title', { detail: { text: 'Video Studio - Category Videos' } }));
+      workspaceSubtitle?.dispatchEvent(new CustomEvent('tara:workspace-subtitle', { detail: { text: 'Build a story prompt, review its production details, and generate the video.' } }));
+      nav?.dispatchEvent(new CustomEvent('tara:video-pane-state', { detail: { pane: name } }));
+      return;
+    }
     if (name === 'library') {
       activePane = name;
       if (nav) nav.dataset.activePane = name;
@@ -234,8 +141,10 @@
 
   function resetProjectForm() {
     activeProjectId = null;
+    currentCategory = '';
     promptReady = false;
     sourceBrief = '';
+    episodeSourceId = '';
     storyPlanRegenerated = false;
     storyPlanOriginalText = '';
     const projectForm = document.getElementById('videoProjectForm');
@@ -259,7 +168,7 @@
     setVideoPromptPreview('');
     const characterSelect = optionalNode('videoCharacterChoices');
     if (characterSelect?.options) for (const option of characterSelect.options) option.selected = false;
-    setPane('create');
+    setPane('projects');
     document.dispatchEvent(new CustomEvent('tara:video-project-selection-state', { detail: { projectId: '' } }));
     baselinePayload = JSON.stringify(projectPayload());
   }
@@ -270,9 +179,11 @@
     const prompt = fieldValue('videoPrompt');
     return {
       mode: videoMode,
+      ...(currentCategory ? { category: currentCategory } : {}),
       title: fieldValue('videoTitle'),
       prompt,
       source_brief: sourceBrief,
+      episode_source_id: episodeSourceId,
       story_plan: storyPlan,
       story_plan_prompt_original: storyPlanOriginalText,
       story_plan_text_edited: Boolean(storyPlan && prompt !== storyPlanOriginalText),
@@ -295,10 +206,12 @@
     document.getElementById('videoProjectForm').dataset.activeProjectId = project.id;
     promptReady = true;
     sourceBrief = project.manifest?.source_brief || project.prompt;
+    episodeSourceId = project.manifest?.episode_source_id || '';
     storyPlanRegenerated = false;
     renderStoryPlan(project.manifest?.story_plan || null);
     storyPlanOriginalText = project.manifest?.story_plan_prompt_original || project.prompt;
     setVideoMode(project.mode);
+    currentCategory = project.manifest?.category === 'narration' ? 'narration' : project.manifest?.category === 'cinematic' ? 'cinematic' : '';
     setVideoProjectTitle(project.title);
     document.getElementById('videoPrompt').value = project.prompt;
     document.getElementById('videoDuration').value = String(project.target_duration);
@@ -386,13 +299,13 @@
     item.append(button, remove, generate, cancel, detail);
     if (project.status === 'generated') {
       (project.manifest?.exports || []).forEach((exportItem, exportIndex) => {
-        if (exportItem.created_by === 'external') return;
+        if (exportItem.created_by === 'external' || !exportItem.subtitle_track) return;
         const subtitleMount = document.createElement('div');
         subtitleMount.dataset.reactVideoProjectSubtitle = 'true';
         subtitleMount.dataset.projectId = project.id;
         subtitleMount.dataset.version = String(exportIndex + 1);
         subtitleMount.dataset.exportIndex = String(exportIndex);
-        subtitleMount.dataset.subtitleTrack = exportItem.subtitle_track || 'WEBVTT\n\n';
+        subtitleMount.dataset.subtitleTrack = exportItem.subtitle_track;
         subtitleMount.dataset.subtitleScore = Number.isInteger(exportItem.quality_review?.subtitle_score) ? String(exportItem.quality_review.subtitle_score) : '';
         subtitleMount.dataset.subtitlePath = exportItem.subtitle_path || '';
         item.append(subtitleMount);
@@ -529,7 +442,6 @@
         ? await postJSON('/api/video/projects/update', { ...payload, project_id: activeProjectId })
         : await postJSON('/api/video/projects', payload);
       const conversationId = document.getElementById('videoProjectForm').dataset.conversationId;
-      markSavedProject(conversationId);
       document.dispatchEvent(new CustomEvent('tara:video-project-saved', { detail: { title: result.project.title } }));
       await loadVideoProjects();
       resetProjectForm();
@@ -599,7 +511,6 @@
     storyPlanActions?.addEventListener('tara:video-draft-saved', async event => {
       const { result, wasUpdate, conversationId } = event.detail || {};
       if (!result?.project) return;
-      markSavedProject(conversationId || document.getElementById('videoProjectForm').dataset.conversationId);
       document.dispatchEvent(new CustomEvent('tara:video-project-saved', { detail: { title: result.project.title } }));
       await loadVideoProjects();
       resetProjectForm();
@@ -658,17 +569,9 @@
       setVideoPromptPreview(value);
     });
     document.addEventListener('tara:open-video-studio', async event => {
-      const view = ['settings', 'library'].includes(event.detail?.view) ? event.detail.view : 'project';
-      const conversationId = String(event.detail?.conversationId || '');
-      if (view === 'project') {
-        const projectForm = document.getElementById('videoProjectForm');
-        if (projectForm.dataset.conversationId !== conversationId) {
-          resetProjectForm();
-          projectForm.dataset.conversationId = conversationId;
-          projectForm.dataset.localDraft = conversationId.startsWith('local-') ? 'true' : 'false';
-        }
-      }
-      setPane(view === 'settings' ? 'setup' : view === 'library' ? 'library' : 'create');
+      const requestedView = event.detail?.view;
+      const view = ['settings', 'library', 'projects', 'category-videos'].includes(requestedView) ? requestedView : 'projects';
+      setPane(view === 'settings' ? 'setup' : view === 'library' ? 'library' : view === 'projects' ? 'projects' : view === 'category-videos' ? 'category-videos' : 'projects');
       document.getElementById('videoContent').scrollTop = 0;
       setVideoFeedback('videoSaveFeedback', 'Loading saved projects…', 'saving');
       setVideoFeedback('videoSettingsFeedback', '', '');
@@ -687,11 +590,7 @@
         }
         if (optionalNode('videoCharacterChoiceControl')?.dataset.reactVideoCharacterChoices !== 'true') await loadVideoCharacters();
         await loadVideoProjects();
-        if (view === 'project' && document.getElementById('videoProjectForm').dataset.conversationId === conversationId) {
-          const conversationTitle = String(event.detail?.conversationTitle || 'Video Project');
-          if (!restoreDraft(conversationId) && !conversationId.startsWith('local-')) setVideoProjectTitle(conversationTitle);
-        }
-        setVideoFeedback('videoSaveFeedback', '', '');
+          setVideoFeedback('videoSaveFeedback', '', '');
       } catch (error) { setVideoFeedback('videoSaveFeedback', `Could not load video projects. ${error.message}`, 'error'); }
     });
     document.getElementById('videoProjectForm').addEventListener('submit', async event => {
@@ -720,5 +619,5 @@
     });
   }
 
-  return { bind, loadVideoProjects, loadVideoCharacters, showCharacterGallery, showCharacterForm, cancelCharacterForm, setVideoMode, setVideoFeedback, videoProjectNode, resetProjectForm, restoreDraft, setPane, hasUnsavedDraft, hasSavedProject, hasUnsavedChanges, stashDraft, unsavedDraftTitles, listUnsavedDrafts, discardDraft, forgetConversation };
+  return { bind, loadVideoProjects, loadVideoCharacters, showCharacterGallery, showCharacterForm, cancelCharacterForm, setVideoMode, setVideoFeedback, videoProjectNode, resetProjectForm, setPane };
 });

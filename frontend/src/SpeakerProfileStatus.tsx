@@ -12,5 +12,5 @@ export default function SpeakerProfileStatus({ mount }: { mount: HTMLElement }) 
     return () => mount.removeEventListener('tara:speaker-profile-status', sync)
   }, [mount])
 
-  return <p className="settings-note" aria-live="polite">{status}</p>
+  return <p className="settings-note speaker-profile-status" aria-live="polite">{status}</p>
 }

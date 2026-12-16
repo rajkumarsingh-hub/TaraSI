@@ -47,9 +47,14 @@
     .settings-rail #settingsRailButton { order:4; }
     .settings-rail #studioSidebarBin { order:5; }
     .settings-rail #studioSidebarBin[aria-current="page"] { color:var(--accent-strong); background:var(--accent-pale); }
-    .sidebar-mode-content { min-height:0; display:flex; flex-direction:column; gap:10px; overflow-y:auto; }
+    .sidebar-mode-content { position:relative; left:-7.44px; width:calc(100% + 14.88px); min-height:0; display:flex; flex-direction:column; gap:5px; margin-inline:0; overflow-y:auto; }
     .sidebar-mode-content .conversation-list { max-height:34vh; }
-    .sidebar { background: rgba(255,255,255,.76); border-right: 1px solid var(--line); padding: 22px 15px; display: flex; flex-direction: column; gap: 10px; backdrop-filter: blur(18px); }
+    .sidebar { position:relative; background: rgba(255,255,255,.76); border-right: 1px solid var(--line); padding: 22px 15px; display: flex; flex-direction: column; gap: 10px; backdrop-filter: blur(18px); }
+    .sidebar-resize-handle { position:absolute; z-index:8; top:0; right:-3px; bottom:0; width:7px; cursor:col-resize; touch-action:none; }
+    .sidebar-resize-handle::after { content:""; position:absolute; top:0; bottom:0; left:3px; width:1px; background:transparent; transition:background .12s ease; }
+    .sidebar-resize-handle:hover::after,.sidebar-resize-handle:focus-visible::after,.shell.is-resizing-sidebar .sidebar-resize-handle::after { background:var(--accent-strong); }
+    .sidebar-resize-handle:focus-visible { outline:none; }
+    body.is-resizing-sidebar { cursor:col-resize; user-select:none; }
     .brand { display: flex; align-items: center; gap: 11px; padding: 2px 8px; }
     .brand-mark { display:block; width:38px; height:38px; flex:0 0 38px; object-fit:contain; }
     .avatar { display:grid; place-items:center; color:#0784f8; background:transparent; }
@@ -60,31 +65,85 @@
     .sidebar-toggle { width:30px; height:30px; flex:0 0 30px; display:grid; place-items:center; padding:0; border:0; border-radius:9px; color:#667085; background:transparent; }
     .sidebar-toggle:hover,.sidebar-toggle:focus-visible { color:#1d4ed8; background:#eaf1ff; outline:none; }
     .sidebar-toggle svg { width:18px; height:18px; display:block; }
-    .new-chat { width: 100%; border: 1px solid #d9dee7; background: var(--white); border-radius: 12px; padding: 11px 12px; text-align: left; color: var(--ink); display: flex; gap: 9px; align-items: center; transition: .15s ease; }
+    .new-chat { width: 100%; border: 1px solid #d9dee7; background: var(--white); border-radius: 8px; padding: 5px 5.5px; text-align: left; color: var(--ink); display: flex; gap: 11px; align-items: center; transition: .15s ease; font-size:13px; }
     .new-chat:hover { border-color: #b8c7e5; background: #ffffff; }
     .primary-nav.video-sidebar-actions { gap:1px; }
-    .studio-sidebar-submenu { display:grid; gap:2px; margin:0 0 8px 30px; padding-left:8px; border-left:1px solid var(--line); }
-    .studio-sidebar-submenu button { padding:7px 10px; font-size:12px; }
+    .sidebar-mode-content:has(.video-sidebar-actions) { gap:5px; }
+    .video-sidebar-actions { margin-inline:0; }
+    .studio-sidebar-submenu { display:grid; gap:1px; margin:0 0 4px; padding:0; border:0; }
+    .video-sidebar-actions .studio-sidebar-submenu button { padding:5px 5.5px; font-size:13px; gap:11px; }
+    .video-sidebar-actions > button { padding:5px 5.5px; }
     .studio-sidebar-submenu button[aria-current="page"] { background:var(--accent-pale); color:var(--accent-strong); font-weight:700; }
     .video-sidebar-actions .nav-icon { width:20px; flex:0 0 20px; display:grid; place-items:center; }
+    .sidebar-mode-content .primary-nav .nav-icon { width:20px; flex:0 0 20px; display:grid; place-items:center; }
+    .sidebar-mode-content .primary-nav .nav-icon svg { display:block; width:18px; height:18px; }
+    .sidebar-mode-content .primary-nav button { padding:5px 5.5px; gap:11px; font-size:13px; }
     .video-sidebar-actions .nav-icon svg { display:block; width:18px; height:18px; }
-    #videoSidebarStudio .nav-icon svg { width:20px; height:20px; }
+    #videoSidebarStudio .nav-icon svg { width:18px; height:18px; stroke-width:11.33; }
     .side-label { color: #8992a3; font-size: 10px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; padding: 0 9px; margin-bottom:3px; }
     .side-label span { display:inline-grid; place-items:center; width:16px; height:16px; margin-right:4px; border-radius:5px; color:#2563eb; background:#eaf1ff; letter-spacing:0; vertical-align:middle; }
     .side-label span svg { width:12px; height:12px; }
-    .video-conversation-label { margin-top:14px; }
+    .sidebar-mode-content .side-label { display:flex; align-items:center; gap:11px; padding:0 5.5px; margin-bottom:3px; color:var(--ink); font-size:13px; font-weight:600; letter-spacing:0; text-transform:none; }
+    .sidebar-mode-content .side-label span { width:20px; height:20px; flex:0 0 20px; margin:0; border-radius:0; color:var(--accent-strong); background:transparent; }
+    .sidebar-mode-content .side-label span svg { width:18px; height:18px; }
+    .video-conversation-label { margin-top:7px; }
+    .video-library-panel { display:flex; min-height:0; flex-direction:column; gap:2.5px; margin-inline:0; }
+    .video-library-heading { display:flex; align-items:center; justify-content:space-between; margin-top:5px; }
+    .video-library-heading .side-label { margin:0; }
+    .video-library-heading .side-label { display:flex; align-items:center; gap:11px; color:var(--ink); font-size:13px; font-weight:600; letter-spacing:0; padding:0 5.5px; text-transform:none; }
+    .video-library-heading .side-label span { width:20px; height:20px; margin:0; border-radius:0; color:var(--accent-strong); background:transparent; }
+    .video-library-heading .side-label span svg { width:18px; height:18px; stroke-width:1.7; }
+    .video-library-heading > button,.video-library-delete,.video-library-add-conversation { width:23px; height:23px; padding:0; border:0; border-radius:7px; color:var(--muted); background:transparent; font-size:16px; cursor:pointer; }
+    .video-library-heading > button:hover,.video-library-delete:hover,.video-library-add-conversation:hover { color:var(--accent-strong); background:var(--accent-pale); }
+    .video-library-heading > button { display:grid; place-items:center; }
+    .video-library-heading > button svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+    .video-library-heading .video-library-add-trigger { opacity:0; pointer-events:none; transition:opacity .12s ease; }
+    .video-library-heading:hover .video-library-add-trigger,.video-library-heading:focus-within .video-library-add-trigger { opacity:1; pointer-events:auto; }
+    .video-library-options { display:grid; gap:1.5px; }
+    .video-library-group { min-width:0; }
+    .video-library-option { display:flex; min-width:0; align-items:center; border-radius:8px; }
+    .video-library-option:hover,.video-library-option:focus-within { background:#edf0f5; }
+    .video-library-select { flex:1; min-width:0; padding:5px 5.5px; border:0; border-radius:8px; background:transparent; color:var(--ink); font:inherit; font-size:13px; text-align:left; cursor:pointer; }
+    .video-library-select { display:flex; align-items:center; gap:11px; }
+    .video-library-select svg { width:18px; height:18px; flex:0 0 20px; margin-inline:1px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; opacity:.78; }
+    .video-library-select span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .video-library-select[aria-expanded="true"] { color:var(--accent-strong); font-weight:700; }
+    .sidebar-mode-content .video-library-select { font-size:13px; }
+    .video-library-delete,.video-library-add-conversation { flex:0 0 23px; display:grid; place-items:center; font-size:17px; opacity:0; pointer-events:none; transition:opacity .12s ease; }
+    .video-library-add-conversation svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+    .video-library-option:hover .video-library-add-conversation,.video-library-option:focus-within .video-library-add-conversation,.video-library-option:hover .video-library-delete,.video-library-option:focus-within .video-library-delete { opacity:1; pointer-events:auto; }
+    .video-library-add-form { display:flex; gap:4px; }
+    .video-library-add-form input { flex:1; min-width:0; padding:6px 7px; border:1px solid var(--line); border-radius:7px; background:var(--paper); color:var(--ink); font:inherit; font-size:10px; }
+    .video-library-add-form button { padding:4px 7px; border:1px solid var(--line); border-radius:7px; background:var(--paper); color:var(--ink); font-size:10px; cursor:pointer; }
+    .video-library-error { margin:2px 8px; color:#a23e38; font-size:10px; line-height:1.35; }
+    .video-library-group > .conversation-list { max-height:30vh; margin:0 0 2px; }
+    .conversation-row[data-kind="video"] { flex-wrap:wrap; }
     .conversation-list { display:grid; gap:1px; max-height:34vh; overflow:auto; }
-    .conversation-row { min-width:0; display:flex; align-items:center; border-radius:10px; }
+    .conversation-row { position:relative; min-width:0; display:flex; align-items:center; border-radius:10px; }
     .conversation-spinner { display:none; flex:0 0 12px; width:12px; height:12px; margin:0 7px 0 0; border:1.5px solid #d9dee7; border-top-color:#2563eb; border-radius:50%; }
     .conversation-row.is-working .conversation-spinner { display:block; animation:conversation-spin .8s linear infinite; }
     .conversation-row:hover,.conversation-row:focus-within { background:#edf0f5; }
     .conversation-link { flex:1; min-width:0; border:0; padding:5px 9px; border-radius:8px; background:transparent; font-size:11px; line-height:1.35; color:#344054; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; text-align:left; }
+    .sidebar-mode-content .conversation-link { font-size:13px; }
+    .video-library-group .conversation-link { padding:5px 5.5px 5px 36.5px; font-size:13px; }
+    #chatSidebarContent .conversation-link { padding:5px 5.5px 5px 36.5px; font-size:13px; }
     .conversation-link:hover,.conversation-link[aria-current="true"] { background:#edf0f5; }
     .conversation-list-error { padding:5px 9px; color:#8a3a32; font-size:11px; line-height:1.35; }
     .conversation-list-error button { margin-left:4px; padding:0; border:0; color:#175cd3; background:transparent; font:inherit; text-decoration:underline; cursor:pointer; }
     .conversation-action { flex:0 0 25px; width:25px; height:25px; border:0; border-radius:7px; display:none; place-items:center; background:transparent; color:#667085; }
     .conversation-row:hover .conversation-action,.conversation-row:focus-within .conversation-action { display:grid; }
-    .conversation-row[data-kind="video"] .conversation-delete { display:grid; }
+    .conversation-menu-wrap { position:relative; flex:0 0 25px; }
+    .conversation-menu-trigger { display:none; }
+    .conversation-row:hover .conversation-menu-trigger,.conversation-row:focus-within .conversation-menu-trigger { display:grid; }
+    .conversation-context-menu { position:fixed; z-index:10020; display:grid; min-width:154px; max-height:300px; overflow:auto; padding:4px; border:1px solid var(--line); border-radius:10px; background:var(--paper); box-shadow:0 10px 26px #10182826; }
+    .conversation-context-menu button { display:flex; align-items:center; gap:6px; width:100%; min-height:28px; padding:5px 6px; border:0; border-radius:6px; background:transparent; color:var(--ink); font:inherit; font-size:11px; text-align:left; cursor:pointer; }
+    .conversation-context-menu button:hover,.conversation-context-menu button[aria-current="true"] { background:var(--accent-pale); color:var(--accent-strong); }
+    .conversation-context-menu button svg { width:14px; height:14px; flex:0 0 14px; }
+    .conversation-context-menu button > span[aria-hidden="true"] { margin-left:auto; }
+    .conversation-context-separator { height:1px; margin:4px 3px; background:var(--line); }
+    .conversation-context-menu .conversation-context-delete { color:#a23e38; }
+    .conversation-context-menu .conversation-context-delete:hover { background:#f9e9e7; color:#a23e38; }
+    .conversation-library-submenu { display:grid; padding:2px 0 3px 10px; border-left:1px solid var(--line); margin:0 0 2px 8px; }
     .conversation-action:hover { background:#dce5f5; color:#1d4ed8; }
     .conversation-delete:hover { background:#f9e9e7; color:#a23e38; }
     .conversation-action svg { width:14px; height:14px; }
@@ -225,6 +284,7 @@
     .user .bubble { background: var(--user); border: 1px solid #d9dee7; border-top-right-radius: 5px; }
     .assistant .bubble { padding: 0; background: transparent; border: 0; box-shadow: none; }
     .work { margin: 2px 0 10px; border: 1px solid #d9dee7; background: rgba(255,255,255,.76); border-radius: 12px; overflow: hidden; }
+    .assistant-thinking-bubble { display:table; max-width:100%; margin:2px 0 7px; padding:6px 10px; border:1px solid var(--line); border-radius:12px; background:var(--green-pale); color:var(--green-dark); font-size:11px; line-height:1.4; }
     .work summary { list-style: none; cursor: pointer; padding: 8px 11px; color: #6d756b; font-size: 11px; display: flex; align-items: center; gap: 8px; user-select: none; }
     .work summary::-webkit-details-marker { display: none; }
     .work summary:before { content: "›"; font-size: 17px; transform: rotate(0); transition: transform .15s ease; margin-top: -2px; }
@@ -254,6 +314,7 @@
     .downloaded-artifact { display:inline; font-size:11px; white-space:normal; overflow-wrap:anywhere; }
     .downloaded-artifact a { color:#1d4ed8; text-decoration:underline; text-underline-offset:2px; cursor:pointer; }
     .message-meta { display:flex; align-items:center; gap:10px; min-height:24px; margin:4px 2px 0; color:#858c84; font-size:10px; }
+    .message.assistant[data-reply-in-progress="true"] .message-meta { display:none; }
     .user .message-meta { justify-content:flex-end; }
     .message-meta time { white-space:nowrap; }
     .message-tools { display:flex; align-items:center; gap:9px; }
@@ -344,6 +405,7 @@
     .memory-dialog::backdrop { background: #1c241f66; }
     .memory-head { display:flex; justify-content:space-between; align-items:center; padding:16px 19px; border-bottom:1px solid var(--line); }
     .memory-body { padding: 16px 19px 20px; overflow:auto; max-height: calc(82vh - 65px); }
+    .workspace-pane.memory-dialog .memory-body { flex:1; max-height:none; }
     .memory-body h3 { margin: 13px 0 7px; font-size: 13px; }
     .memory-list { padding-left: 20px; font-size: 13px; color: #555a52; }
     .memory-list li { margin: 6px 0; overflow-wrap:anywhere; }
@@ -367,18 +429,52 @@
     .memory-form button, .memory-close { border:1px solid #dedfd7; background:white; border-radius:10px; padding:8px 12px; }
     .settings-dialog { width:min(1080px, calc(100vw - 28px)); }
     .workspace-pane { position:fixed; z-index:2; left:calc(var(--utility-rail) + var(--sidebar-width)); right:0; top:72px; bottom:0; margin:0; border:0; border-radius:0; box-shadow:none; background:var(--paper); color:var(--ink); overflow:hidden; }
-    .shell.sidebar-collapsed ~ #videoDialog.workspace-pane,.shell.sidebar-collapsed ~ #settingsDialog.workspace-pane { left:var(--utility-rail); }
+    .shell.sidebar-collapsed ~ #videoDialog.workspace-pane,.shell.sidebar-collapsed ~ #settingsDialog.workspace-pane,.shell.sidebar-collapsed ~ #memoryDialog.workspace-pane { left:var(--utility-rail); }
     .workspace-pane[hidden] { display:none !important; }
-    .workspace-pane.video-dialog,.workspace-pane.settings-dialog { width:auto; height:auto; max-height:none; padding:0; display:flex; flex-direction:column; }
+    .workspace-pane.video-dialog,.workspace-pane.settings-dialog,.workspace-pane.memory-dialog { width:auto; height:auto; max-height:none; padding:0; display:flex; flex-direction:column; }
     .settings-body { flex:1; max-height:none; overflow:auto; }
     body.workspace-open .chat-scroll,body.workspace-open .composer-wrap,body.workspace-open .conversation-navigator { visibility:hidden; }
     .settings-section { margin:16px 0 22px; }
     .settings-section h3 { margin:0 0 5px; font-size:14px; }
     .settings-note { margin:0 0 10px; color:var(--muted); font-size:12px; }
     .settings-list { list-style:none; margin:0; padding:0; }
+    .storage-protection-actions,.storage-export-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin:9px 0; }
+    .storage-export-row { justify-content:space-between; border-top:1px solid var(--line); padding:9px 0 0; }
+    .storage-export-row button { border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--ink); padding:7px 9px; font:inherit; font-size:11px; }
+    .storage-protection-settings h4 { margin:18px 0 4px; }
+    .storage-protection-overlay { position:fixed; inset:0; z-index:10000; display:grid; place-items:center; padding:24px; background:rgba(12,20,28,.58); }
+    .storage-protection-dialog { width:min(620px,100%); max-height:90vh; overflow:auto; padding:28px; border:1px solid var(--line); border-radius:20px; background:var(--paper); color:var(--ink); box-shadow:0 24px 80px #0004; }
+    .storage-protection-confirm-overlay { position:fixed; inset:0; z-index:10002; display:grid; place-items:center; padding:24px; background:rgba(12,20,28,.58); }
+    .storage-protection-confirm { width:min(560px,100%); max-height:90vh; overflow:auto; padding:24px; border:1px solid var(--line); border-radius:18px; background:var(--paper); color:var(--ink); box-shadow:0 24px 80px #0004; }
+    .storage-protection-confirm h2 { margin:0 0 12px; font-size:20px; }
+    .storage-protection-confirm p { color:var(--muted); line-height:1.55; }
+    .storage-protection-confirm .storage-protection-risk { color:var(--ink); font-weight:600; }
+    .storage-protection-confirm-actions { display:flex; justify-content:flex-end; gap:10px; margin-top:20px; }
+    .storage-protection-confirm-actions button { border:1px solid var(--line); border-radius:10px; padding:9px 13px; background:var(--paper); color:var(--ink); font:inherit; }
+    .storage-protection-confirm-actions button:last-child { background:var(--accent); color:white; border-color:var(--accent); }
+    .storage-protection-dialog h1 { margin:0; font-size:23px; }
+    .storage-protection-dialog p { color:var(--muted); line-height:1.5; }
+    .storage-protection-choice { display:grid; gap:12px; margin-top:22px; }
+    .storage-protection-choice button { display:block; padding:16px; text-align:left; border:1px solid var(--line); border-radius:14px; background:var(--paper); color:var(--ink); font:inherit; }
+    .storage-protection-choice button:hover:not(:disabled) { border-color:var(--accent); }
+    .storage-protection-choice strong,.storage-protection-choice span { display:block; }
+    .storage-protection-choice span { margin-top:6px; color:var(--muted); font-size:12px; line-height:1.5; }
+    .storage-protection-choice button:disabled,.storage-protection-actions button:disabled,.storage-export-row button:disabled { opacity:.55; }
     .settings-item { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; padding:11px 0; border-top:1px solid #eaecf0; }
+    .settings-item-column { display:block; }
+    .settings-form-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-top:12px; }
+    .settings-form-grid label { display:grid; gap:5px; color:var(--muted); font-size:12px; font-weight:600; }
+    .settings-form-grid input,.settings-form-grid select { width:100%; min-width:0; border:1px solid #dedfd7; border-radius:9px; padding:9px 10px; color:var(--ink); background:var(--paper); font:inherit; }
+    .settings-item-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    .settings-item-actions button { border:0; border-radius:9px; padding:8px 12px; background:var(--green); color:var(--control-ink); font:inherit; }
+    .settings-item-actions button+button { background:var(--paper); color:var(--ink); border:1px solid var(--line); }
+    .settings-item-actions button:disabled { opacity:.55; }
+    @media(max-width:560px) { .settings-form-grid { grid-template-columns:1fr; } }
     .settings-item-main { min-width:0; flex:1; }
     .settings-item-title { font-weight:600; font-size:13px; }
+    .voice-preview-title { display:block; border:0; padding:0; background:transparent; color:inherit; font:inherit; font-weight:600; font-size:13px; text-align:left; cursor:pointer; }
+    .voice-preview-title:disabled { cursor:default; opacity:.7; }
+    .voice-preview-title:focus-visible { outline:2px solid var(--accent); outline-offset:3px; border-radius:3px; }
     .settings-item-desc,.settings-item-source { color:var(--muted); font-size:11px; overflow-wrap:anywhere; }
     .settings-item input[type=checkbox] { width:18px; height:18px; accent-color:var(--green); }
     .settings-form { display:grid; grid-template-columns:1fr 1fr auto; gap:8px; margin-top:10px; }
@@ -416,6 +512,85 @@
     .settings-tabs { position:sticky; top:0; z-index:2; gap:8px; padding:12px 20px 0; background:#fbfdfb; }
     .settings-tabs button { border-radius:10px 10px 0 0; padding:11px 13px 10px; }
     .settings-body { max-height:calc(88vh - 110px); padding:20px 24px 25px; }
+    .overview-settings-layout { display:grid; grid-template-columns:190px minmax(0,1fr); gap:20px; align-items:start; }
+    .overview-settings-tabs { position:sticky; top:8px; display:grid; align-content:start; gap:3px; border-right:1px solid var(--line); padding:0 12px 0 0; }
+    .overview-settings-tabs button { border:0; border-radius:8px; padding:10px 11px; background:transparent; color:var(--muted); text-align:left; font:inherit; font-size:12px; font-weight:400; cursor:pointer; }
+    .overview-settings-tabs button[aria-selected="true"] { background:var(--accent-pale); color:var(--accent-strong); font-weight:400; }
+    .overview-settings-tabs button:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+    .overview-settings-content { min-width:0; }
+    .settings-pane { margin:0; border:0; border-radius:0; background:transparent; overflow:visible; }
+    .settings-pane > summary { display:none !important; }
+    .settings-pane[hidden] { display:none !important; }
+    .settings-pane > .settings-section { margin:0; padding:0; }
+    .settings-pane > #voiceLibrarySettings { padding:0; }
+    .settings-pane > #voiceLibrarySettings h4 { margin:2px 0 5px; }
+    .settings-pane > #voiceLibrarySettings .voice-library-list { max-height:340px; overflow:auto; }
+    .speaker-preferences-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:12px; }
+    .speaker-preferences-grid > * { min-width:0; margin:0 !important; }
+    #responseLanguageSettings > * { margin:0 !important; }
+    @media(max-width:700px) { .overview-settings-layout { grid-template-columns:1fr; gap:12px; } .overview-settings-tabs { position:static; display:flex; overflow-x:auto; border-right:0; border-bottom:1px solid var(--line); padding:0 0 8px; } .overview-settings-tabs button { white-space:nowrap; } .speaker-preferences-grid { grid-template-columns:1fr; } }
+    .readiness-category { margin:16px 0 7px; font-size:12px; color:var(--muted); }
+    .readiness-category:first-child { margin-top:6px; }
+    .readiness-category-heading { display:grid; grid-template-columns:1fr auto; align-items:center; gap:0 10px; margin:15px 0 7px; }
+    .readiness-category-heading .readiness-category { margin:0; }
+    .readiness-category-status { color:var(--muted); font-size:11px; }
+    .readiness-category-progress { grid-column:1/-1; height:4px; margin-top:6px; overflow:hidden; border-radius:99px; background:#eaecf0; }
+    .readiness-category-progress span { display:block; height:100%; background:var(--accent); transition:width .25s ease; }
+    .speaker-preferences-grid label { width:100%; }
+    .admin-password-change { grid-column:1/-1; display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) auto; align-items:end; gap:8px; border-top:1px solid var(--line); padding-top:12px; }
+    .admin-password-change[hidden] { display:none !important; }
+    .admin-password-change h4 { grid-column:1/-1; }
+    .admin-password-change label { display:grid; gap:5px; font-size:12px; }
+    .admin-password-change input { width:100%; min-width:0; box-sizing:border-box; }
+    .admin-password-change .password-rules { grid-column:1/-1; margin:0; }
+    .admin-password-actions { display:flex; justify-content:flex-end; align-items:center; gap:7px; }
+    .admin-password-actions .password-save-button { width:38px; height:38px; display:grid; place-items:center; padding:5px; }
+    .admin-password-actions .password-save-button svg { width:17px; height:17px; }
+    .admin-password-actions .password-cancel-button { height:38px; padding:5px 10px; font-size:11px; }
+    @media(max-width:700px) { .admin-password-change { grid-template-columns:1fr; } .admin-password-change h4,.admin-password-change .password-rules,.admin-password-actions { grid-column:1; } .admin-password-actions { justify-content:flex-end; } }
+    #speakerModelForm { grid-template-columns:minmax(0,1fr) auto auto auto; align-items:end; gap:9px; }
+    #speakerModelForm .speaker-model-field { min-width:0; display:grid; gap:5px; font-size:12px; font-weight:600; }
+    #speakerModelForm #speakerModelPath { width:100%; min-width:440px; height:38px; box-sizing:border-box; }
+    #speakerModelForm .speaker-model-control { height:38px; min-height:38px; display:inline-flex; align-items:center; justify-content:center; box-sizing:border-box; }
+    #speakerModelForm .speaker-model-control svg { width:16px; height:16px; }
+    #speakerModelForm .speaker-model-save { width:38px; padding:5px !important; }
+    #speakerModelForm .icon-action-button { width:38px; height:38px; padding:4px !important; }
+    .icon-action-button svg { width:16px; height:16px; }
+    .speaker-profile-status { margin:17px 0 8px; }
+    .installation-path-note { white-space:pre-line; }
+    #voiceInputModeControl label { display:grid; gap:10px; }
+    .enrollment-preview-trigger { flex:1; border:0; background:transparent; padding:3px 0; text-align:left; font:inherit; cursor:pointer; }
+    .enrollment-preview-trigger:hover:not(:disabled) { text-decoration:underline; text-underline-offset:3px; }
+    .enrollment-preview-trigger:focus-visible { outline:2px solid var(--accent); outline-offset:2px; border-radius:3px; }
+    .enrollment-preview-trigger:disabled { cursor:default; opacity:.65; }
+    @media(max-width:700px) { #speakerModelForm #speakerModelPath { min-width:0; } }
+    #speakerModelForm > .settings-note { grid-column:1/-1; }
+    .visually-hidden { position:absolute!important; width:1px!important; height:1px!important; padding:0!important; margin:-1px!important; overflow:hidden!important; clip:rect(0,0,0,0)!important; white-space:nowrap!important; border:0!important; }
+    .theme-choice-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:10px 0 3px; }
+    .theme-choice { min-width:0; padding:9px; display:grid; gap:7px; text-align:left; border:1px solid var(--line); border-radius:12px; background:var(--paper); color:var(--ink); font:inherit; cursor:pointer; }
+    .theme-choice:hover { border-color:var(--accent); }
+    .theme-choice.selected { border:2px solid var(--accent); padding:8px; box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 15%,transparent); }
+    .theme-choice strong { font-size:12px; }
+    .theme-choice-description { color:var(--muted); font-size:11px; }
+    .theme-preview { height:74px; display:grid; grid-template-columns:22% 1fr; overflow:hidden; border:1px solid #ccd4db; border-radius:7px; }
+    .theme-preview-rail { border-right:1px solid #d5dce2; background:#e8edf1; }
+    .theme-preview-content { display:flex; flex-direction:column; justify-content:center; gap:7px; padding:8px; background:#fff; }
+    .theme-preview-content span { display:block; height:7px; width:78%; border-radius:8px; background:#dfe6eb; }
+    .theme-preview-content span:nth-child(2) { width:57%; }
+    .theme-preview-content span:nth-child(3) { width:68%; background:#d8efe5; }
+    .theme-choice-dark .theme-preview { border-color:#53606a; }
+    .theme-choice-dark .theme-preview-rail { background:#1b252c; border-color:#39464f; }
+    .theme-choice-dark .theme-preview-content { background:#26323a; }
+    .theme-choice-dark .theme-preview-content span { background:#4b5b65; }
+    .theme-choice-dark .theme-preview-content span:nth-child(3) { background:#32695c; }
+    .theme-choice-system .theme-preview { background:linear-gradient(90deg,#eef3f6 0 50%,#26323a 50%); }
+    .theme-choice-system .theme-preview-rail { background:linear-gradient(90deg,#e8edf1 0 50%,#1b252c 50%); }
+    .theme-choice-system .theme-preview-content { background:linear-gradient(90deg,#fff 0 50%,#26323a 50%); }
+    .theme-choice-system .theme-preview-content span { background:linear-gradient(90deg,#dfe6eb 0 50%,#4b5b65 50%); }
+    .theme-choice-system .theme-preview-content span:nth-child(3) { background:linear-gradient(90deg,#d8efe5 0 50%,#32695c 50%); }
+    :is(html[data-theme="dark"],html[data-theme="system-dark"]) .settings-pane { background:var(--paper); }
+    :is(html[data-theme="dark"],html[data-theme="system-dark"]) .theme-choice { background:#202a33; border-color:#3d4e5b; }
+    @media(max-width:620px) { .theme-choice-grid { grid-template-columns:1fr; } .settings-body { padding:14px; } }
     .settings-panel h3 { margin-top:18px; letter-spacing:-.015em; }
     .settings-panel > h3 { margin:0 0 5px; font-size:14px; }
     .settings-panel > [data-react-settings-heading="true"] h3 { margin:0 0 5px; font-size:14px; letter-spacing:-.015em; }
@@ -462,6 +637,10 @@
     .video-tabs button[aria-selected="true"] { border-color:var(--green); color:var(--green-dark); font-weight:700; }
     .video-dialog.studio-settings-only .video-tabs button:not(#videoSetupTab),.video-dialog.new-project-mode .video-tabs button#videoSetupTab { display:none; }
     .video-dialog.studio-library-only .video-tabs { display:none; }
+    .video-dialog.category-videos-mode .video-tabs { display:none; }
+    .video-dialog.category-videos-mode #videoContent > :not(#categoryVideosPage) { display:none !important; }
+    #categoryVideosPage[hidden] { display:none !important; }
+    .video-dialog.category-videos-mode .video-content { padding:26px clamp(18px,3vw,42px) 36px; }
     .video-tabs button:disabled { opacity:.45; cursor:not-allowed; }
     .video-tab-count { display:inline-grid; min-width:18px; height:18px; place-items:center; border-radius:9px; background:#edf0f5; font-size:10px; }
     .video-content { flex:1; min-height:0; padding:18px 22px 22px; overflow:auto; }
@@ -470,6 +649,231 @@
     button:disabled { cursor:not-allowed; }
     .video-intro { color:var(--muted); font-size:12px; margin:0 0 15px; }
     .video-mode-row { display:grid; grid-template-columns:1fr 1fr; gap:9px; margin-bottom:13px; }
+    .category-video-page-content { width:min(1180px,100%); margin:0 auto; color:var(--ink); }
+    .cat-video-header { display:flex; align-items:center; justify-content:space-between; gap:22px; margin:0 0 22px; }
+    .cat-video-header h1 { margin:4px 0 7px; font-size:clamp(24px,3vw,32px); letter-spacing:-.035em; }
+    .cat-video-header p:not(.cat-video-eyebrow) { margin:0; max-width:680px; color:var(--muted); font-size:13px; line-height:1.55; }
+    .cat-video-eyebrow { margin:0; color:var(--accent-strong); font-size:10px; font-weight:750; letter-spacing:.13em; }
+    .cat-video-eyebrow span { padding:0 5px; opacity:.6; }
+    .cat-video-header-badge { display:flex; align-items:center; gap:10px; flex-shrink:0; padding:10px 13px; border:1px solid var(--line); border-radius:12px; background:var(--paper); }
+    .cat-video-header-badge strong,.cat-video-header-badge small { display:block; }
+    .cat-video-header-badge strong { font-size:11px; }
+    .cat-video-header-badge small { margin-top:3px; color:var(--muted); font-size:10px; }
+    .cat-video-badge-icon { display:grid; width:30px; height:30px; place-items:center; border-radius:10px; background:var(--accent-pale); color:var(--accent-strong); font-size:18px; }
+    .cat-video-stepbar { display:flex; align-items:center; gap:12px; margin:0 0 18px; padding:11px 15px; border:1px solid var(--line); border-radius:11px; background:var(--paper); color:var(--muted); }
+    .cat-video-stepbar button { display:flex; align-items:center; gap:8px; padding:0; border:0; background:transparent; color:var(--muted); font:inherit; font-size:11px; font-weight:600; cursor:pointer; }
+    .cat-video-stepbar button:disabled { cursor:not-allowed; opacity:.62; }
+    .cat-video-stepbar i { display:grid; width:21px; height:21px; place-items:center; border:1px solid var(--line); border-radius:50%; font-size:10px; font-style:normal; }
+    .cat-video-stepbar button.active { color:var(--accent-strong); }
+    .cat-video-stepbar button.active i,.cat-video-stepbar button.complete i { border-color:var(--accent); background:var(--accent); color:white; }
+    .cat-video-stepbar button.complete { color:var(--ink); }
+    .cat-video-video-result { width:min(100%,1040px); margin:0 auto; padding:20px; border:1px solid var(--line); border-radius:16px; background:var(--paper); }
+    .cat-video-video-result > header { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; margin-bottom:16px; }
+    .cat-video-video-result h2 { margin:4px 0; font-size:22px; }
+    .cat-video-video-result > header p:last-child { margin:5px 0 0; color:var(--muted); font-size:12px; }
+    .cat-video-result-player { display:block; width:100%; max-height:58vh; border-radius:12px; background:#111; }
+    .cat-video-result-unavailable { padding:32px 18px; border:1px dashed var(--line); border-radius:12px; color:var(--muted); overflow-wrap:anywhere; }
+    .cat-video-result-details { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin:16px 0; }
+    .cat-video-result-details div { display:grid; gap:4px; padding:10px; border:1px solid var(--line); border-radius:10px; background:var(--white); }
+    .cat-video-result-details span { color:var(--muted); font-size:10px; }
+    .cat-video-result-details strong { font-size:12px; overflow-wrap:anywhere; }
+    .cat-video-stepbar b { color:var(--line); font-size:13px; font-weight:400; }
+    .cat-video-workbench { display:grid; grid-template-columns:minmax(0,1fr) minmax(350px,42%); gap:17px; align-items:start; }
+    .cat-video-main-column,.cat-video-side-column,.cat-video-plan-sections { display:grid; gap:14px; min-width:0; }
+    .cat-video-card,.cat-video-review-section { min-width:0; border:1px solid var(--line); border-radius:15px; background:var(--paper); box-shadow:0 4px 16px #172b1f08; }
+    .cat-video-card { padding:17px; }
+    .cat-video-section-head { display:flex; align-items:flex-start; gap:10px; margin-bottom:14px; }
+    .cat-video-step-number,.cat-video-review-section-heading > span { display:grid; width:26px; height:26px; flex:0 0 26px; place-items:center; border-radius:8px; background:var(--accent-pale); color:var(--accent-strong); font-size:10px; font-weight:750; }
+    .cat-video-section-head h2 { margin:1px 0 3px; font-size:14px; letter-spacing:-.01em; }
+    .cat-video-section-head p { margin:0; color:var(--muted); font-size:11px; line-height:1.45; }
+    .cat-video-category-row { display:flex; align-items:flex-start; gap:18px; }
+    .cat-video-category-choice { display:grid; justify-items:center; gap:6px; width:112px; text-align:center; }
+    .cat-video-category-icon { display:grid; width:59px; height:59px; place-items:center; padding:0; border:2px solid var(--line); border-radius:14px; background:var(--paper); cursor:pointer; transition:box-shadow .15s,border-color .15s,transform .15s; }
+    .cat-video-category-icon:hover { transform:translateY(-1px); }
+    .cat-video-category-icon[aria-pressed="true"] { border-color:var(--accent); box-shadow:0 0 0 5px color-mix(in srgb,var(--accent) 20%,transparent); }
+    .cat-video-category-icon svg { display:block; width:100%; height:100%; }
+    .cat-video-category-choice > strong { font-size:11px; }
+    .cat-video-category-choice > small { color:var(--muted); font-size:9px; line-height:1.35; visibility:hidden; opacity:0; transition:opacity .16s ease,visibility .16s ease; }
+    .cat-video-category-choice:hover > small,.cat-video-category-choice:focus-within > small { visibility:visible; opacity:1; }
+    .cat-video-category-selection { align-self:center; margin-left:auto; color:var(--accent-strong); font-size:11px; font-weight:650; }
+    .cat-video-field { display:grid; gap:6px; margin:0 0 12px; color:var(--ink); font-size:11px; font-weight:650; }
+    .cat-video-field > span { color:var(--muted); font-size:10px; font-weight:400; }
+    .cat-video-field input,.cat-video-field textarea,.cat-video-field select,.cat-video-prompt-editor textarea { box-sizing:border-box; width:100%; min-width:0; border:1px solid var(--line); border-radius:9px; background:var(--paper); color:var(--ink); padding:10px 11px; font:inherit; font-size:12px; font-weight:400; }
+    .cat-video-field textarea { min-height:130px; resize:vertical; line-height:1.55; }
+    .cat-brief-input { position:relative; min-width:0; }
+    .cat-brief-input textarea { padding-bottom:46px; display:block; }
+    .cat-brief-input:has(.cat-brief-reference-actions > span) textarea { padding-bottom:94px; min-height:210px; }
+    .cat-brief-reference-actions { position:absolute; bottom:9px; left:10px; right:10px; display:flex; align-items:center; gap:7px; flex-wrap:wrap; }
+    .cat-brief-add { width:29px; height:29px; padding:0; border:1px solid var(--line); border-radius:50%; background:var(--paper); color:var(--ink); font-size:21px; line-height:1; cursor:pointer; }
+    .cat-brief-reference-actions > span { display:flex; align-items:center; gap:4px; max-width:140px; overflow:hidden; white-space:nowrap; border:1px solid var(--line); border-radius:12px; padding:2px 7px; background:var(--paper); font-size:10px; font-weight:500; }
+    .cat-brief-reference-actions > span button { border:0; background:transparent; color:inherit; cursor:pointer; padding:0 2px; }
+    .cat-brief-reference-dialog { box-sizing:border-box; width:min(760px,92vw); height:min(540px,84vh); max-width:none; max-height:none; padding:20px; border:1px solid var(--line); border-radius:14px; background:var(--paper); color:var(--ink); }
+    .cat-brief-reference-dialog[open] { display:flex; flex-direction:column; }
+    .cat-brief-reference-dialog::backdrop { background:rgba(0,0,0,.48); }
+    .cat-brief-reference-dialog header,.cat-brief-reference-dialog footer { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+    .cat-brief-reference-dialog header h2 { margin:0; font-size:19px; }
+    .cat-brief-reference-dialog header button { border:0; background:transparent; color:inherit; font-size:24px; cursor:pointer; }
+    .cat-reference-body { display:flex; flex:1; min-height:0; gap:16px; margin-top:16px; }
+    .cat-reference-tabs { display:flex; flex-direction:column; flex:0 0 100px; gap:5px; border-right:1px solid var(--line); padding-right:10px; }
+    .cat-reference-tabs button { border:0; border-left:2px solid transparent; border-radius:6px; padding:9px 10px; text-align:left; background:transparent; color:var(--muted); cursor:pointer; }
+    .cat-reference-tabs button[aria-selected="true"] { color:var(--ink); border-left-color:var(--ink); background:var(--accent-pale); }
+    .cat-reference-grid { flex:1; min-width:0; min-height:0; align-content:flex-start; overflow:auto; }
+    .cat-reference-grid > p { font-size:12px; color:var(--muted); }
+    .cat-reference-grid .studio-media-tile[aria-pressed="true"] { outline:2px solid var(--accent); outline-offset:-2px; }
+    .cat-reference-grid .studio-media-card.studio-media-portrait { flex-basis:calc((100% - 30px)/8); }
+    .cat-reference-grid .studio-media-card.studio-media-landscape { flex-basis:calc((100% - 10px)/4); }
+    .cat-reference-grid .studio-media-tile { min-height:0; }
+    .cat-brief-reference-dialog footer { justify-content:flex-end; margin-top:14px; }
+    .cat-video-field input::placeholder,.cat-video-field textarea::placeholder { color:#9aa39a; }
+    .cat-video-field:last-child { margin-bottom:0; }
+    .cat-video-character-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+    .cat-video-character-card { display:grid; grid-template-columns:34px minmax(0,1fr) 20px; align-items:start; gap:9px; min-width:0; padding:10px; border:1px solid var(--line); border-radius:11px; background:var(--paper); color:var(--ink); text-align:left; cursor:pointer; }
+    .cat-video-character-card[aria-pressed="true"] { border-color:var(--accent); background:color-mix(in srgb,var(--accent-pale) 45%,var(--paper)); box-shadow:0 0 0 1px var(--accent); }
+    .cat-video-character-avatar { display:grid; width:34px; height:34px; place-items:center; border-radius:10px; background:linear-gradient(140deg,#f1d4b4,#b5d1bf); color:#314d3b; font-size:14px; font-weight:750; }
+    .cat-video-character-copy { min-width:0; }
+    .cat-video-character-copy strong,.cat-video-character-copy small,.cat-video-character-copy em { display:block; }
+    .cat-video-character-copy strong { margin:1px 0 4px; font-size:11px; }
+    .cat-video-character-copy small { display:-webkit-box; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:3; color:var(--muted); font-size:9px; line-height:1.4; }
+    .cat-video-character-copy em { margin-top:5px; color:var(--accent-strong); font-size:9px; font-style:normal; }
+    .cat-video-checkmark { display:grid; width:19px; height:19px; place-items:center; border:1px solid var(--line); border-radius:50%; color:var(--muted); font-size:11px; }
+    .cat-video-character-card[aria-pressed="true"] .cat-video-checkmark { border-color:var(--accent); background:var(--accent); color:white; }
+    .cat-video-empty-cast,.cat-video-narration-note { display:flex; align-items:center; gap:11px; padding:12px; border:1px dashed var(--line); border-radius:11px; background:color-mix(in srgb,var(--accent-pale) 28%,var(--paper)); }
+    .cat-video-empty-cast > span:nth-child(2) { flex:1; }
+    .cat-video-empty-cast strong,.cat-video-empty-cast small { display:block; }
+    .cat-video-empty-cast strong { font-size:11px; }
+    .cat-video-empty-cast small { margin-top:4px; color:var(--muted); font-size:10px; line-height:1.45; }
+    .cat-video-cast-icon { display:grid; width:31px; height:31px; place-items:center; border-radius:10px; background:var(--paper); color:var(--accent-strong); font-size:20px; }
+    .cat-video-footnote { margin:10px 0 0; color:var(--muted); font-size:10px; line-height:1.45; }
+    .cat-video-narration-note { align-items:flex-start; border-style:solid; }
+    .cat-video-narration-note > span { color:var(--accent-strong); font-size:20px; }
+    .cat-video-narration-note p { margin:0; color:var(--muted); font-size:10px; line-height:1.55; }
+    .cat-video-narration-note strong { color:var(--ink); }
+    .cat-video-inline-state,.cat-video-inline-error { padding:12px; border-radius:10px; background:var(--accent-pale); color:var(--muted); font-size:11px; }
+    .cat-video-inline-error { display:flex; justify-content:space-between; gap:8px; background:#fff3ef; color:#9a4835; }
+    .cat-video-output-card .cat-video-field { margin-bottom:10px; }
+    .cat-video-output-fields { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px 8px; align-items:center; }
+    .cat-video-output-fields > span { min-width:0; color:var(--ink); font-size:10px; font-weight:650; }
+    .cat-video-output-fields > select { box-sizing:border-box; width:100%; min-width:0; border:1px solid var(--line); border-radius:8px; background:var(--paper); color:var(--ink); padding:7px 6px; font:inherit; font-size:10px; }
+    .cat-video-side-column .cat-video-character-grid { grid-template-columns:1fr; }
+    .cat-video-audio-options { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:6px; margin:12px 0 10px; }
+    .cat-video-audio-options label { display:flex; align-items:center; gap:7px; min-width:0; padding:8px 9px; border:1px solid var(--line); border-radius:9px; background:var(--paper); color:var(--ink); font-size:10px; font-weight:600; cursor:pointer; }
+    .cat-video-audio-options input { width:14px; height:14px; margin:0; accent-color:var(--accent); }
+    .cat-video-fit-length { display:flex; align-items:center; gap:7px; margin:10px 0; color:var(--ink); font-size:10px; font-weight:600; cursor:pointer; }
+    .cat-video-fit-length input { width:14px; height:14px; margin:0; accent-color:var(--accent); }
+    .cat-video-prompt-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .cat-video-prompt-actions .cat-video-primary { width:auto; min-width:0; flex:1 1 auto; }
+    .cat-video-prompt-actions[data-generating="true"] .cat-video-primary { flex:0 1 auto; }
+    .cat-video-prompt-actions .cat-video-secondary { min-height:40px; white-space:nowrap; }
+    .cat-video-language-settings { min-width:0; margin:0; padding:10px; border:1px solid var(--line); border-radius:10px; }
+    .cat-video-language-settings legend { padding:0 4px; color:var(--ink); font-size:10px; font-weight:700; }
+    .cat-video-language-settings > p { margin:0 0 8px; color:var(--muted); font-size:9px; line-height:1.45; }
+    .cat-video-language-settings > small { color:var(--muted); font-size:9px; }
+    .cat-video-language-settings > select { width:100%; margin:0 0 8px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:var(--white); color:var(--ink); font:inherit; font-size:10px; }
+    .cat-video-language-options { display:flex; flex-wrap:wrap; gap:6px; }
+    .cat-video-language-chip { display:inline-flex; align-items:center; gap:6px; padding:5px 7px 5px 9px; border:1px solid var(--line); border-radius:999px; color:var(--ink); font-size:9px; }
+    .cat-video-language-chip button { padding:0 2px; border:0; background:transparent; color:var(--muted); font-size:14px; cursor:pointer; }
+    .video-language-list .settings-item { align-items:center; }
+    .video-language-actions { display:flex; align-items:center; gap:12px; }
+    .video-language-section-title { margin:18px 0 8px; color:var(--ink); font-size:12px; }
+    .video-language-tiles { display:flex; flex-wrap:wrap; gap:9px; }
+    .video-language-tile { position:relative; min-width:118px; border:1px solid var(--line); border-radius:11px; background:var(--white); }
+    .video-language-tile.primary { border:2px solid var(--accent); background:var(--accent-pale); }
+    .video-language-tile-select { display:flex; min-width:100%; min-height:54px; flex-direction:column; align-items:flex-start; justify-content:center; gap:4px; padding:9px 28px 9px 11px; border:0; border-radius:inherit; background:transparent; color:var(--ink); text-align:left; cursor:pointer; }
+    .video-language-tile-select strong { font-size:11px; }
+    .video-language-tile-select small { color:var(--muted); font-size:9px; }
+    .video-language-tile-remove { position:absolute; top:4px; right:4px; display:grid; width:21px; height:21px; place-items:center; padding:0; border:0; border-radius:50%; background:var(--white); color:var(--muted); font-size:16px; opacity:0; cursor:pointer; }
+    .video-language-tile:hover .video-language-tile-remove,.video-language-tile:focus-within .video-language-tile-remove { opacity:1; }
+    .video-language-error { margin:10px 0 0; color:#9a4835; font-size:11px; }
+    .cat-video-audio-summary { display:flex; gap:9px; margin:10px 0 14px; padding:10px; border-radius:10px; background:var(--accent-pale); }
+    .cat-video-audio-dot { width:8px; height:8px; flex:0 0 8px; margin-top:3px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 17%,transparent); }
+    .cat-video-audio-summary strong,.cat-video-audio-summary small { display:block; }
+    .cat-video-audio-summary strong { color:var(--ink); font-size:10px; }
+    .cat-video-audio-summary small { margin-top:3px; color:var(--muted); font-size:9px; line-height:1.4; }
+    .cat-video-primary,.cat-video-secondary { display:inline-flex; align-items:center; justify-content:center; gap:12px; min-height:40px; border:1px solid transparent; border-radius:10px; padding:9px 13px; font:inherit; font-size:11px; font-weight:700; cursor:pointer; }
+    .cat-video-primary { width:100%; background:var(--accent); color:white; }
+    .cat-video-primary:hover:not(:disabled) { filter:brightness(.96); }
+    .cat-video-primary > span:last-child { margin-left:auto; font-size:16px; }
+    .cat-video-secondary { border-color:var(--line); background:var(--paper); color:var(--ink); }
+    .cat-video-primary:disabled,.cat-video-secondary:disabled { opacity:.52; cursor:not-allowed; }
+    .cat-video-privacy-note { margin:9px 0 0; color:var(--muted); font-size:9px; line-height:1.45; }
+    .cat-video-text-button { border:0; padding:3px; background:transparent; color:var(--accent-strong); font:inherit; font-size:10px; font-weight:650; text-decoration:underline; text-underline-offset:2px; cursor:pointer; }
+    .cat-video-review-head { display:flex; align-items:center; justify-content:space-between; gap:14px; margin:2px 0 14px; }
+    .cat-video-review-head h2,.cat-video-progress-card h2 { margin:5px 0; font-size:23px; letter-spacing:-.025em; }
+    .cat-video-review-head p:not(.cat-video-eyebrow) { margin:0; color:var(--muted); font-size:11px; }
+    .cat-video-review-grid { display:grid; grid-template-columns:minmax(0,1fr) 300px; gap:16px; align-items:start; }
+    .cat-video-plan-sections { gap:10px; }
+    .cat-video-review-section { padding:15px; }
+    .cat-video-review-section-heading { display:flex; align-items:flex-start; gap:9px; margin-bottom:10px; }
+    .cat-video-review-section-heading h3 { margin:2px 0 3px; font-size:12px; }
+    .cat-video-review-section-heading small { color:var(--muted); font-size:9px; }
+    .cat-video-review-section > p { margin:0; color:var(--muted); font-size:10px; line-height:1.55; }
+    .cat-video-bible { display:grid; grid-template-columns:minmax(0,1fr); width:100%; gap:8px; margin:0; padding:0; list-style:none; }
+    .cat-video-bible li { box-sizing:border-box; min-width:0; width:100%; padding:10px; border:1px solid var(--line); border-radius:10px; background:color-mix(in srgb,var(--accent-pale) 20%,var(--paper)); }
+    .cat-video-bible strong { font-size:10px; }
+    .cat-video-bible p { margin:5px 0; overflow-wrap:anywhere; white-space:pre-wrap; color:var(--muted); font-size:9px; line-height:1.5; }
+    .cat-video-bible small { color:var(--accent-strong); font-size:9px; }
+    .cat-video-scene-list { display:grid; gap:6px; }
+    .cat-video-scene { display:grid; grid-template-columns:120px minmax(0,1fr); align-items:center; gap:10px; padding:9px 10px; border:1px solid var(--line); border-radius:9px; }
+    .cat-video-scene-time { display:flex; align-items:center; gap:6px; color:var(--accent-strong); font-variant-numeric:tabular-nums; font-size:10px; font-weight:650; }
+    .cat-video-scene-time span { color:var(--muted); }
+    .cat-video-scene strong,.cat-video-scene small { display:block; }
+    .cat-video-scene strong { font-size:10px; }
+    .cat-video-scene small { margin-top:3px; color:var(--muted); font-size:9px; }
+    .cat-video-shot-list { display:grid; gap:8px; }
+    .cat-video-shot { padding:11px; border:1px solid var(--line); border-radius:10px; }
+    .cat-video-shot-head { display:grid; grid-template-columns:auto auto minmax(0,1fr); align-items:center; gap:8px; }
+    .cat-video-shot-head span { color:var(--accent-strong); font-size:8px; font-weight:750; letter-spacing:.08em; }
+    .cat-video-shot-head strong { color:var(--muted); font-size:9px; font-variant-numeric:tabular-nums; }
+    .cat-video-shot-head b { font-size:10px; }
+    .cat-video-shot > p { margin:8px 0; color:var(--ink); font-size:10px; line-height:1.5; }
+    .cat-video-shot dl { display:grid; gap:5px; margin:0; }
+    .cat-video-shot dl div { display:grid; grid-template-columns:58px minmax(0,1fr); gap:7px; }
+    .cat-video-shot dt { color:var(--muted); font-size:9px; font-weight:650; }
+    .cat-video-shot dd { margin:0; color:var(--muted); font-size:9px; line-height:1.45; }
+    .cat-video-dialogue-list { display:grid; gap:7px; margin:0; padding:0; list-style:none; }
+    .cat-video-dialogue-list li { display:grid; grid-template-columns:48px minmax(0,1fr); gap:8px; padding:8px 10px; border-radius:9px; background:color-mix(in srgb,var(--accent-pale) 35%,var(--paper)); }
+    .cat-video-dialogue-list time { color:var(--accent-strong); font-size:9px; font-variant-numeric:tabular-nums; }
+    .cat-video-dialogue-list strong,.cat-video-dialogue-list q,.cat-video-dialogue-list small { display:block; font-size:9px; }
+    .cat-video-dialogue-list q { margin:3px 0; color:var(--ink); line-height:1.45; }
+    .cat-video-dialogue-list small,.cat-video-muted { color:var(--muted); }
+    .cat-video-muted { font-size:10px !important; }
+    .cat-video-narration-callout { margin-top:9px; padding:9px 10px; border-left:3px solid var(--accent); background:var(--accent-pale); }
+    .cat-video-narration-callout strong { font-size:9px; }
+    .cat-video-narration-callout p { margin:4px 0 0; color:var(--muted); font-size:9px; line-height:1.45; }
+    .cat-video-prompt-editor textarea { min-height:300px; resize:vertical; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10px; line-height:1.55; }
+    .cat-video-prompt-meta { display:flex; justify-content:space-between; margin-top:6px; color:var(--muted); font-size:9px; }
+    .cat-video-sticky-actions { position:sticky; top:8px; }
+    .cat-video-sticky-kicker { color:var(--accent-strong); font-size:8px; font-weight:750; letter-spacing:.12em; }
+    .cat-video-sticky-actions h3 { margin:6px 0; font-size:15px; }
+    .cat-video-sticky-actions > p { margin:0 0 13px; color:var(--muted); font-size:10px; line-height:1.5; }
+    .cat-video-save-button { width:100%; margin-top:8px; }
+    .cat-video-saved-project { display:block; margin:7px 0 0; color:var(--accent-strong); font-size:9px; }
+    .cat-video-action-divider { height:1px; margin:14px 0; background:var(--line); }
+    .cat-video-generation-detail { display:grid; grid-template-columns:64px minmax(0,1fr); gap:7px; font-size:9px; }
+    .cat-video-generation-detail span { color:var(--muted); }
+    .cat-video-generation-detail strong { overflow-wrap:anywhere; font-weight:600; }
+    .cat-video-notice,.cat-video-error { margin:0 0 11px; padding:10px 12px; border-radius:10px; font-size:10px; }
+    .cat-video-notice { background:var(--accent-pale); color:var(--accent-strong); }
+    .cat-video-error { background:#fff1ed; color:#9a4835; }
+    .cat-video-brief-error { margin-top:12px; }
+    .cat-video-spinner { width:13px; height:13px; border:2px solid #ffffff66; border-top-color:white; border-radius:50%; animation:cat-video-spin .8s linear infinite; }
+    @keyframes cat-video-spin { to { transform:rotate(360deg); } }
+    .cat-video-progress-card { width:min(620px,100%); margin:7vh auto 0; padding:34px; border:1px solid var(--line); border-radius:20px; background:var(--paper); box-shadow:0 20px 65px #172b1f12; text-align:center; }
+    .cat-video-progress-card > p:not(.cat-video-eyebrow) { color:var(--muted); font-size:11px; line-height:1.5; overflow-wrap:anywhere; }
+    .cat-video-progress-orbit { position:relative; display:grid; width:76px; height:76px; place-items:center; margin:0 auto 20px; border:1px solid var(--line); border-radius:50%; background:var(--accent-pale); }
+    .cat-video-progress-orbit::before,.cat-video-progress-orbit::after { position:absolute; inset:9px; border:1px solid color-mix(in srgb,var(--accent) 35%,transparent); border-radius:50%; content:''; animation:cat-video-orbit 3s ease-in-out infinite; }
+    .cat-video-progress-orbit::after { inset:18px; animation-delay:-1.4s; }
+    .cat-video-progress-orbit i { position:absolute; width:7px; height:7px; border-radius:50%; background:var(--accent); }
+    .cat-video-progress-orbit i:nth-child(1) { top:8px; left:32px; }.cat-video-progress-orbit i:nth-child(2) { right:8px; bottom:20px; }.cat-video-progress-orbit i:nth-child(3) { left:10px; bottom:16px; }
+    @keyframes cat-video-orbit { 50% { transform:rotate(180deg) scale(.85); opacity:.55; } }
+    .cat-video-progress-track { height:5px; margin:22px 0; overflow:hidden; border-radius:99px; background:var(--accent-pale); }
+    .cat-video-progress-track span { display:block; width:42%; height:100%; border-radius:99px; background:var(--accent); animation:cat-video-progress 1.8s ease-in-out infinite alternate; }
+    @keyframes cat-video-progress { to { width:88%; } }
+    .cat-video-progress-actions,.cat-video-complete-actions { display:flex; align-items:center; justify-content:center; gap:9px; flex-wrap:wrap; }
+    .cat-video-complete-icon { display:grid; width:58px; height:58px; place-items:center; margin:0 auto 16px; border-radius:50%; background:var(--accent); color:#fff; font-size:27px; }
+    .cat-video-complete-actions .cat-video-primary { width:auto; }
+    @media(max-width:850px) { .cat-video-workbench,.cat-video-review-grid { grid-template-columns:1fr; } .cat-video-review-actions { order:-1; } .cat-video-sticky-actions { position:static; } }
+    @media(max-width:600px) { .cat-video-header { align-items:flex-start; flex-direction:column; } .cat-video-stepbar { gap:6px; padding:9px; } .cat-video-stepbar button { gap:5px; font-size:9px; } .cat-video-stepbar b { font-size:10px; } .cat-video-character-grid,.cat-video-bible { grid-template-columns:1fr; } .cat-video-output-fields { grid-template-columns:repeat(2,minmax(0,1fr)); } .cat-video-category-row { gap:8px; flex-wrap:wrap; } .cat-video-category-choice { width:95px; } .cat-video-category-selection { width:100%; margin:4px 0 0; } .cat-video-review-head,.cat-video-video-result > header { align-items:flex-start; flex-direction:column; } .cat-video-scene { grid-template-columns:1fr; gap:5px; } .cat-video-progress-card { padding:24px 18px; } .cat-video-result-details { grid-template-columns:repeat(2,minmax(0,1fr)); } }
     .video-mode { padding:11px; border:1px solid #d9dee7; border-radius:11px; background:#fff; text-align:left; color:var(--ink); }
     .video-mode[aria-pressed="true"] { border-color:#75a183; box-shadow:0 0 0 2px #2563eb18; background:#f5f9f5; }
     .video-mode strong,.video-mode span { display:block; }
@@ -515,6 +919,60 @@
     .video-project-delete-confirm-button:disabled { opacity:.55; cursor:wait; }
     .video-project-generate { margin-left:7px; border:1px solid #b8c7e5; border-radius:7px; padding:4px 8px; background:#edf3ff; color:#1d4ed8; font:inherit; font-size:11px; cursor:pointer; }
     .video-project-generate:disabled { opacity:.5; cursor:not-allowed; }
+    .video-generation-pipeline { width:100%; margin:18px 0 10px; color:var(--ink); text-align:left; }
+    .video-generation-progress-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; color:var(--muted); font-size:12px; line-height:1.45; }
+    .video-generation-progress-heading span { overflow-wrap:anywhere; }
+    .video-generation-progress-heading strong { flex:none; color:var(--accent); font-size:13px; font-variant-numeric:tabular-nums; }
+    .video-generation-progress-track { height:7px; margin:10px 0 14px; overflow:hidden; border-radius:99px; background:var(--accent-pale); }
+    .video-generation-progress-track span { display:block; height:100%; border-radius:inherit; background:var(--accent); transition:width .65s linear; }
+    .video-generation-timing { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px 18px; margin:-5px 0 14px; color:var(--muted); font-size:11px; font-variant-numeric:tabular-nums; }
+    .video-generation-timing strong { color:var(--ink); font-weight:650; }
+    .video-generation-frame-progress { margin:-6px 0 12px; color:var(--muted); font-size:11px; font-variant-numeric:tabular-nums; }
+    .video-generation-resource-snapshot { display:flex; flex-wrap:wrap; gap:4px 10px; margin:0 0 12px; padding:7px 9px; border:1px solid var(--line); border-radius:8px; color:var(--muted); font-size:9px; text-align:left; }
+    .video-generation-resource-snapshot strong { color:var(--ink); font-size:9px; }
+    .video-generation-resource-snapshot small { width:100%; color:var(--muted); font-size:8px; }
+    .video-generation-current-operation { display:grid; grid-template-columns:9px auto minmax(0,1fr); align-items:center; gap:7px; margin:0 0 9px; padding:8px 10px; border:1px solid var(--line); border-radius:9px; background:color-mix(in srgb,var(--paper) 82%,var(--accent-pale)); font-size:10px; text-align:left; }
+    .video-generation-current-operation strong { overflow:hidden; color:var(--ink); font-size:11px; font-weight:650; text-overflow:ellipsis; white-space:nowrap; }
+    .video-generation-current-label { color:var(--muted); }
+    .video-generation-led { display:inline-block; width:8px; height:8px; flex:none; border-radius:50%; background:#a2a6a1; box-shadow:0 0 0 2px color-mix(in srgb,#a2a6a1 20%,transparent); }
+    .video-generation-led.is-on { background:#22a447; box-shadow:0 0 0 2px #22a44733,0 0 9px #22a447aa; animation:video-led-pulse 1.25s ease-in-out infinite; }
+    .video-generation-led.is-complete { background:#22a447; box-shadow:0 0 0 2px #22a44733; }
+    .video-generation-led.is-off { background:#bf5147; box-shadow:0 0 0 2px #bf514733; }
+    .video-generation-worker-status { display:flex; flex-wrap:wrap; gap:7px 16px; margin:0 0 12px; color:var(--muted); font-size:10px; }
+    .video-generation-worker-status span { display:inline-flex; align-items:center; gap:5px; }
+    .video-generation-worker-status b { color:var(--ink); font-weight:600; }
+    .video-generation-steps { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:4px; margin:0 0 13px; padding:0; list-style:none; }
+    .video-generation-step { position:relative; display:grid; min-width:0; grid-template-rows:24px auto; gap:5px; color:var(--muted); font-size:9px; line-height:1.25; text-align:center; }
+    .video-generation-flow-node { position:relative; z-index:1; display:flex; align-items:center; justify-content:center; gap:6px; }
+    .video-generation-flow-switch { position:relative; display:block; width:22px; height:12px; border:1px solid #a2a6a1; border-radius:10px; background:#e2e4e1; transition:background .2s,border-color .2s; }
+    .video-generation-flow-switch i { position:absolute; top:1px; left:1px; width:8px; height:8px; border-radius:50%; background:white; box-shadow:0 1px 2px #0003; transition:transform .2s; }
+    .video-generation-step-label { display:block; padding:0 2px; }
+    .video-generation-flow-wire { position:absolute; z-index:0; top:11px; left:calc(50% + 22px); width:calc(100% - 22px); height:2px; overflow:hidden; background:var(--line); }
+    .video-generation-flow-wire i { display:block; width:34%; height:100%; background:#22a447; transform:translateX(-110%); }
+    .video-generation-flow-wire.is-complete i { width:100%; background:#22a447; transform:none; }
+    .video-generation-flow-wire.is-running i { animation:video-flow-current 1s linear infinite; }
+    .video-generation-step.is-active { color:var(--accent); font-weight:650; }
+    .video-generation-step.is-active .video-generation-flow-switch { border-color:#22a447; background:#22a447; }
+    .video-generation-step.is-active .video-generation-flow-switch i,.video-generation-step.is-complete .video-generation-flow-switch i { transform:translateX(10px); }
+    .video-generation-step.is-complete .video-generation-flow-switch { border-color:#22a447; background:#22a447; }
+    .video-generation-step.is-complete .video-generation-led { background:#22a447; box-shadow:0 0 0 2px #22a44733; }
+    .video-generation-step.is-active .video-generation-led { background:#22a447; box-shadow:0 0 0 2px #22a44733,0 0 8px #22a447aa; animation:video-led-pulse 1.25s ease-in-out infinite; }
+    .video-generation-step.is-failed { color:#a04438; }
+    .video-generation-step.is-failed .video-generation-led { background:#bf5147; box-shadow:0 0 0 2px #bf514733; }
+    .video-generation-step.is-cancelled { color:var(--muted); }
+    .video-generation-operation-log { margin-top:10px; border-top:1px solid var(--line); text-align:left; }
+    .video-generation-operation-log summary { display:flex; align-items:center; gap:7px; padding:9px 1px 5px; color:var(--muted); font-size:10px; cursor:pointer; list-style:none; }
+    .video-generation-operation-log summary::-webkit-details-marker { display:none; }
+    .video-generation-operation-log summary span { min-width:18px; padding:1px 5px; border-radius:8px; background:var(--accent-pale); color:var(--accent); font-variant-numeric:tabular-nums; text-align:center; }
+    .video-generation-operation-log ol { display:grid; max-height:190px; gap:4px; margin:5px 0 0; padding:0 4px 0 0; overflow:auto; list-style:none; }
+    .video-generation-operation-log li { display:grid; grid-template-columns:62px minmax(90px,1fr) minmax(0,1.2fr); align-items:start; gap:7px; padding:4px 5px; border-radius:5px; background:color-mix(in srgb,var(--paper) 80%,var(--accent-pale)); font-size:9px; }
+    .video-generation-operation-log time { color:var(--muted); font-variant-numeric:tabular-nums; }
+    .video-generation-operation-log li strong { color:var(--ink); font-weight:600; }
+    .video-generation-operation-log li span,.video-generation-operation-log p { color:var(--muted); }
+    .video-generation-operation-log p { margin:5px 0; font-size:10px; }
+    @keyframes video-led-pulse { 50% { opacity:.55; } }
+    @keyframes video-flow-current { to { transform:translateX(330%); } }
+    :is(html[data-theme="dark"],html[data-theme="system-dark"]) .video-generation-progress-heading strong { color:#a5d8b6; }
     .video-project-cancel { margin-left:7px; border:1px solid #e0b7b1; border-radius:7px; padding:4px 8px; background:#fff4f2; color:#8b3429; font:inherit; font-size:11px; cursor:pointer; }
     .video-project-cancel:disabled { opacity:.6; cursor:wait; }
     .video-section-update { margin:10px 0 4px; padding:10px; border:1px solid #d9dee7; border-radius:9px; background:#f7f8fa; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px; }
@@ -535,11 +993,29 @@
     .studio-gallery-group { min-width:0; }
     .studio-gallery-group h3 { margin:0 0 9px; }
     .studio-gallery-grid { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-start; }
-    .studio-character-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:10px; align-items:start; }
-    .studio-character-card { display:flex; min-height:126px; flex-direction:column; align-items:flex-start; justify-content:flex-start; gap:7px; padding:12px; border:1px solid var(--line); border-radius:11px; background:var(--white); color:var(--ink); text-align:left; cursor:pointer; }
+    .studio-character-grid { --studio-character-portrait-width:calc((50% - 40px)/4); --studio-character-landscape-width:calc((50% - 40px)/2); display:flex; flex-wrap:wrap; gap:10px; align-items:flex-start; }
+    .studio-character-card { position:relative; display:block; width:100%; height:100%; min-height:0; overflow:hidden; box-sizing:border-box; aspect-ratio:9/16; padding:0; border:1px solid var(--line); border-radius:11px; background:var(--paper); color:var(--ink); text-align:left; cursor:pointer; }
     .studio-character-card:hover { border-color:var(--accent); background:var(--accent-pale); }
-    .studio-character-card strong { font-size:14px; }
-    .studio-character-card small { display:-webkit-box; overflow:hidden; color:var(--muted); font-size:11px; -webkit-line-clamp:4; -webkit-box-orient:vertical; }
+    .studio-character-card-caption { position:absolute; inset:auto 0 0; display:grid; gap:3px; padding:26px 10px 10px; background:linear-gradient(transparent,rgba(0,0,0,.78)); color:#fff; text-align:left; }
+    .studio-character-card-caption strong { overflow:hidden; font-size:13px; text-overflow:ellipsis; white-space:nowrap; }
+    .studio-character-card-caption small { display:-webkit-box; overflow:hidden; color:rgba(255,255,255,.88); font-size:10px; line-height:1.3; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
+    .studio-character-thumbnail { position:absolute; inset:0; display:block; width:100%; height:100%; object-fit:contain; object-position:center; background:var(--paper); }
+    .studio-character-card:not(.has-preview) .studio-character-card-caption { position:relative; inset:auto; padding:12px; background:transparent; color:var(--ink); }
+    .studio-character-card:not(.has-preview) .studio-character-card-caption small { color:var(--muted); }
+    .studio-character-upload-section { display:grid; gap:8px; }
+    .studio-character-upload-grid { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:9px; }
+    .studio-character-video-grid { grid-template-columns:minmax(0,1fr); max-width:180px; }
+    .studio-character-upload-wrap { position:relative; min-width:0; }
+    .studio-character-upload-frame { display:flex; width:100%; aspect-ratio:9/16; box-sizing:border-box; overflow:hidden; flex-direction:column; justify-content:center; align-items:center; gap:5px; border:2px dashed var(--accent); border-radius:10px; padding:0; background:var(--accent-pale); color:var(--accent-strong); cursor:pointer; }
+    .studio-character-upload-frame span { font-size:28px; line-height:1; }
+    .studio-character-upload-frame small { font-size:10px; }
+    .studio-character-upload-frame img,.studio-character-upload-frame video { display:block; width:100%; height:100%; object-fit:contain; background:var(--paper); }
+    .studio-character-upload-frame.has-media { border-style:solid; }
+    .studio-character-upload-frame:disabled { opacity:.65; cursor:wait; }
+    .studio-character-remove-media { position:absolute; z-index:1; top:5px; right:5px; display:grid; width:24px; height:24px; place-items:center; border:0; border-radius:50%; background:rgba(20,28,40,.78); color:#fff; font-size:19px; cursor:pointer; }
+    .studio-character-media-preview { display:flex; flex-wrap:wrap; gap:9px; margin-top:12px; }
+    .studio-character-media-preview img,.studio-character-media-preview video { width:auto; max-width:min(220px,35vw); height:220px; object-fit:contain; border:1px solid var(--line); border-radius:9px; background:var(--paper); }
+    .studio-character-details-actions { margin-top:18px; }
     .studio-character-back { margin:0 0 12px; border:0; padding:0; background:transparent; color:var(--accent-strong); font:inherit; cursor:pointer; }
     .studio-character-details { display:grid; grid-template-columns:minmax(140px,220px) 1fr; gap:9px 16px; margin:16px 0; }
     .studio-character-details dt { color:var(--muted); font-weight:650; }
@@ -551,7 +1027,7 @@
     .studio-media-card.studio-media-landscape { flex:0 0 calc((100% - 10px)/2); align-self:flex-end; }
     .studio-image-tile { width:100%; aspect-ratio:var(--media-ratio,1); }
     .studio-media-tile img { display:block; width:100%; height:100%; min-height:0; object-fit:contain; background:var(--paper); }
-    .studio-character-card img,.studio-character-portrait { display:block; max-width:100%; max-height:100%; object-fit:contain; object-position:center; }
+    .studio-character-portrait { display:block; max-width:100%; max-height:100%; object-fit:contain; object-position:center; }
     .studio-video-tile { width:100%; max-width:100%; min-height:0; aspect-ratio:var(--media-ratio,16/9); }
     .studio-video-placeholder { display:grid; place-items:center; width:100%; flex:1; color:var(--accent-strong); background:var(--accent-pale); font-size:25px; }
     .studio-media-name { position:absolute; inset:auto 0 0; overflow:hidden; padding:6px 8px; background:linear-gradient(transparent,rgba(0,0,0,.78)); color:white; font-size:10px; text-align:left; text-overflow:ellipsis; white-space:nowrap; }
@@ -564,21 +1040,22 @@
     .studio-upload-tile span { font-size:34px; line-height:1; }
     .studio-library-empty { grid-column:1/-1; margin:0; padding:12px 0; color:var(--muted); font-size:12px; }
     .studio-card-menu { position:absolute; z-index:2; top:7px; right:7px; }
-    .studio-card-menu summary { display:grid; place-items:center; width:30px; height:30px; list-style:none; border:1px solid rgba(255,255,255,.58); border-radius:8px; background:rgba(20,28,40,.72); color:#fff; cursor:pointer; font-size:20px; line-height:1; opacity:0; visibility:hidden; }
-    .studio-media-card:hover > .studio-card-menu summary,.studio-media-card:focus-within > .studio-card-menu summary,.studio-character-card-wrap:hover > .studio-card-menu summary,.studio-character-card-wrap:focus-within > .studio-card-menu summary,.studio-card-menu[open] summary { opacity:1; visibility:visible; }
+    .studio-card-menu summary { display:grid; place-items:center; width:30px; height:30px; list-style:none; border:1px solid rgba(255,255,255,.58); border-radius:8px; background:rgba(20,28,40,.72); color:#fff; cursor:pointer; font-size:20px; line-height:1; opacity:0; visibility:hidden; transition:opacity .12s ease,visibility .12s ease; }
+    .studio-media-card:hover > .studio-card-menu summary,.studio-media-card:focus-within > .studio-card-menu summary,.studio-character-card-wrap:hover > .studio-card-menu summary,.studio-character-card-wrap:focus-within > .studio-card-menu summary { opacity:1; visibility:visible; }
     .studio-card-menu summary::-webkit-details-marker { display:none; }
     .studio-card-menu .studio-media-actions { position:absolute; top:34px; right:0; display:grid; min-width:130px; gap:3px; padding:5px; border:1px solid var(--line); border-radius:9px; background:var(--white); box-shadow:0 8px 22px rgba(16,24,40,.18); opacity:0; visibility:hidden; transform:translateY(-3px); transition:opacity .12s ease,transform .12s ease,visibility .12s; }
-    .studio-card-menu:hover .studio-media-actions,.studio-card-menu:focus-within .studio-media-actions,.studio-card-menu[open] .studio-media-actions { opacity:1; visibility:visible; transform:none; }
+    .studio-card-menu:hover .studio-media-actions,.studio-card-menu:focus-within .studio-media-actions { opacity:1; visibility:visible; transform:none; }
     .studio-card-menu .studio-media-actions button,.studio-card-menu .studio-media-actions a { width:100%; text-align:left; font-size:12px; padding:6px 8px; }
-    .studio-character-card-wrap { position:relative; min-width:0; }
-    .studio-character-card-wrap .studio-character-card { width:100%; min-height:126px; }
+    .studio-character-grid > .studio-upload-tile,.studio-character-card-wrap { flex-basis:var(--studio-character-portrait-width); }
+    .studio-character-card-wrap { position:relative; min-width:0; aspect-ratio:9/16; }
+    .studio-character-card-wrap.studio-character-landscape { aspect-ratio:18/16; flex-basis:var(--studio-character-landscape-width); }
     .studio-original-viewer { display:flex; flex-direction:column; align-items:center; gap:12px; max-width:96vw; max-height:96vh; }
     .studio-original-media { display:block; max-width:94vw; max-height:88vh; width:auto; height:auto; object-fit:contain; }
     video.studio-original-media { width:auto; height:auto; }
     .studio-original-close { border:1px solid #526171; border-radius:8px; padding:7px 12px; background:#202a33; color:#fff; }
     .character-spec-group { grid-column:1/-1; display:grid; grid-template-columns:1fr 1fr; gap:10px; border:1px solid var(--line); border-radius:10px; padding:12px; }
     .character-spec-group strong { grid-column:1/-1; }
-    @media(max-width:700px) { .studio-gallery-groups,.character-spec-group { grid-template-columns:1fr; } .character-spec-group strong { grid-column:1; } }
+    @media(max-width:700px) { .studio-gallery-groups,.character-spec-group { grid-template-columns:1fr; } .character-spec-group strong { grid-column:1; } .studio-character-grid { --studio-character-portrait-width:calc((100% - 30px)/4); --studio-character-landscape-width:calc((100% - 30px)/2); } .studio-character-upload-grid { grid-template-columns:repeat(3,minmax(0,1fr)); } }
     .video-license p { color:var(--muted); font-size:12px; line-height:1.5; }
     .video-license label { display:flex; align-items:flex-start; gap:8px; margin:11px 0; color:#454c44; font-size:12px; }
     @media(max-width:620px) { .video-dialog { width:calc(100vw - 16px); height:92vh; max-height:92vh; } .video-form,.video-mode-row,.video-control-row { grid-template-columns:1fr; } .video-form textarea,.video-form .wide { grid-column:1; } .video-content { padding:14px; } .video-tabs { padding:0 8px; } .video-tabs button { padding-right:9px; padding-left:9px; } }
@@ -617,6 +1094,7 @@
     body.stopped .composer { opacity: .5; pointer-events: none; }
     @media (max-width: 760px) {
       .shell { grid-template-columns:1fr; grid-template-rows:44px auto minmax(0,1fr); }
+      .sidebar-resize-handle { display:none; }
       .settings-rail { flex-direction:row; padding:3px 10px; border-right:0; border-bottom:1px solid var(--line); }
       .settings-rail button { width:34px; height:34px; }
       .sidebar { display:flex; flex-direction:row; align-items:center; gap:8px; padding:8px 10px; overflow-x:auto; border-right:0; border-bottom:1px solid var(--line); }
@@ -810,7 +1288,7 @@
   <div class="shell" id="appShell">
     <aside class="settings-rail" aria-label="Utility navigation">
       <button type="button" id="navHome" class="utility-destination" title="Home" aria-label="Home" data-main-nav="true" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 10 9-7 9 7"/><path d="M5 9v11h14V9M9 20v-6h6v6"/></svg></button>
-      <button type="button" id="navVideo" class="utility-destination" title="Video studio" aria-label="Video studio" data-main-nav="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="13" height="14" rx="2"/><path d="m16 10 5-3v10l-5-3z"/><path d="M6 8h7"/></svg></button>
+      <button type="button" id="navVideo" class="utility-destination" title="Video Studio" aria-label="Video Studio" data-main-nav="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="13" height="14" rx="2"/><path d="m16 10 5-3v10l-5-3z"/><path d="M6 8h7"/></svg></button>
       <button type="button" id="settingsRailButton" title="Settings" aria-label="Settings"><svg viewBox="0 0 32 32" fill="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
       <linearGradient id="settingsGearFace" x1="5" y1="4" x2="25" y2="28" gradientUnits="userSpaceOnUse"><stop stop-color="var(--icon-highlight)"/><stop offset=".36" stop-color="var(--icon-mid)"/><stop offset="1" stop-color="var(--accent)"/></linearGradient>
       <linearGradient id="settingsGearEdge" x1="0" y1="0" x2="0" y2="1"><stop stop-color="var(--icon-highlight)"/><stop offset=".5" stop-color="var(--icon-mid)"/><stop offset="1" stop-color="var(--accent)"/></linearGradient>
@@ -830,7 +1308,7 @@
         <nav class="primary-nav" aria-label="Chat navigation">
           <button type="button" id="navChat" class="new-chat"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 5H6.8A1.8 1.8 0 0 0 5 6.8v12.4A1.8 1.8 0 0 0 6.8 21h10.4a1.8 1.8 0 0 0 1.8-1.8v-6.7"/><path d="m11 15 1-.2L20.2 6.6a2 2 0 0 0-2.8-2.8L8.2 13l-.2 2z"/><path d="M14.8 6.2 18 9.4"/></svg></span>New Chat</button>
         </nav>
-        <div class="side-label"><span aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 2.5h7l3 3v8H3z"/><path d="M10 2.5v3h3M5 8h6M5 10.5h6"/></svg></span> CONVERSATIONS</div>
+        <div class="side-label">Conversations</div>
         <div class="conversation-list" id="conversationList"></div>
       </div>
       <div class="sidebar-mode-content hidden" id="videoSidebarContent">
@@ -841,14 +1319,12 @@
             <button type="button" id="studioSidebarVideos" data-studio-section="videos" aria-current="false">Videos</button>
             <button type="button" id="studioSidebarCharacters" data-studio-section="characters" aria-current="false">Characters</button>
           </div>
-          <button type="button" id="videoSidebarNewProject"><span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2.5h10l5 5v14H5z"/><path d="M15 2.5v5h5"/><circle cx="12" cy="14" r="4.6"/><path d="m11 11.8 3.4 2.2-3.4 2.2z"/></svg></span><span>New Project</span></button>
         </nav>
-        <div class="side-label video-conversation-label" id="unsavedProjectsLabelMount">UNSAVED PROJECTS</div>
-        <div class="conversation-list" id="unsavedVideoProjectList"></div>
-        <div class="side-label video-conversation-label" id="videoConversationLabelMount"><span aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="3" width="9" height="10" rx="1.5"/><path d="m11 6 3-1.5v7L11 10"/></svg></span> VIDEO CONVERSATIONS</div>
+        <div class="side-label video-conversation-label" id="videoConversationLabelMount">Video Library</div>
         <div class="conversation-list" id="videoConversationList"></div>
       </div>
       <div class="sidebar-spacer"></div>
+      <div class="sidebar-resize-handle" id="sidebarResizeHandle" role="slider" tabindex="0" aria-label="Resize Sidebar" aria-orientation="horizontal"></div>
     </aside>
 
     <main class="main">
@@ -856,7 +1332,6 @@
         <div><div class="top-title" id="workspaceTitle">Chat with Tara</div><div class="top-sub" id="workspaceSubtitle">Your conversation is saved locally</div></div>
         <div class="top-right">
           <div class="connection" id="connection"><span class="green-dot"></span><span id="connectionText">Connecting…</span></div>
-          <span class="language-chip" id="languageStatus">Auto language</span>
           <div class="mode-control"><span>Reply style</span>
             <div class="mode-picker" id="responseModePicker">
               <button class="mode-select mode-trigger" id="responseModeTrigger" type="button" aria-label="Tara reply style" aria-haspopup="listbox" aria-expanded="false">Casual</button>
@@ -938,7 +1413,7 @@
   <div id="textPromptDialogMount"></div>
   <div id="mediaLightboxMount"></div>
   <div id="toolApprovalPromptMount" hidden></div>
-  <dialog class="memory-dialog" id="memoryDialog">
+  <dialog class="memory-dialog workspace-pane hidden" id="memoryDialog" aria-label="What Tara remembers">
     <div class="memory-head"><strong id="memoryDialogTitle">What Tara remembers</strong><button class="memory-close" id="memoryClose" type="button">Close</button></div>
     <div class="memory-body">
       <div id="memoryComposer"></div>
@@ -948,14 +1423,13 @@
   <script src="/studio-library.js"></script>
   <section class="video-dialog workspace-pane hidden" id="videoDialog" aria-label="Video studio">
     <nav class="video-tabs" role="tablist" aria-label="Video project panes">
-      <button id="videoCreateTab" type="button" role="tab" aria-selected="true" aria-controls="videoCreatePanel">Create</button>
       <button id="videoUpdatedPromptTab" type="button" role="tab" aria-selected="false" aria-controls="videoUpdatedPromptPanel" disabled>Story plan</button>
       <button id="videoProjectsTab" type="button" role="tab" aria-selected="false" aria-controls="videoProjectsPanel">Saved projects <span class="video-tab-count" id="videoProjectCount">0</span></button>
       <button id="videoSetupTab" type="button" role="tab" aria-selected="false" aria-controls="videoSetupPanel">Local Setup</button>
     </nav>
     <div class="video-content" id="videoContent">
       <div class="video-feedback" id="videoSaveFeedback" role="status" aria-live="polite"></div>
-      <section class="video-panel" id="videoCreatePanel" role="tabpanel" aria-labelledby="videoCreateTab">
+      <section class="video-panel" id="videoCreatePanel" role="tabpanel" aria-label="Edit saved video draft" hidden>
       <div data-react-settings-heading="true" data-description-class="video-intro" data-description="Start a local project manifest. Tara saves project settings and your prompt or script on this Mac."></div>
       <div class="video-mode-row" id="videoModeControl" role="group" aria-label="Video creation mode" data-video-mode="script"></div>
       <form class="video-form" id="videoProjectForm">
@@ -965,7 +1439,7 @@
         <label class="wide" id="videoCharacterChoiceControl"></label>
         <div class="video-control-row" id="videoOutputControls"></div>
         <div class="video-checks" id="videoAudioOptions"></div>
-        <small class="wide" id="videoAudioNote">Narration and Lip-Sync cannot be selected together. Subtitles are saved as a separate editable track.</small>
+        <small class="wide" id="videoAudioNote">Audio options follow the project type and are saved with the draft. Subtitles are saved as a separate editable track.</small>
         <div class="video-destination" id="videoDestination" data-destination-text="Loading configured video export location…">Loading configured video export location…</div>
         <div class="wide"><button class="video-submit" id="videoCreateButton" type="submit"><span id="videoCreateButtonLabel" data-button-label="Save video draft">Save video draft</span></button></div>
       </form>
@@ -1016,53 +1490,108 @@
           <div id="videoCharacterEditorMount" data-react-video-character-editor="true"></div>
         </section>
       </section>
+      <section id="categoryVideosPage" class="video-category-workspace" hidden aria-label="Category Videos">
+        <div id="categoryVideosPageMount" data-react-category-videos-page="true"></div>
+      </section>
     </div>
   </section>
   <section class="memory-dialog settings-dialog workspace-pane hidden" id="settingsDialog" aria-label="Settings">
     <nav class="settings-tabs" role="tablist" aria-label="Settings sections">
       <button type="button" role="tab" data-tab="overview" aria-selected="true">Overview</button>
       <button type="button" role="tab" data-tab="models" aria-selected="false">AI models</button>
-      <button type="button" role="tab" data-tab="voices" aria-selected="false">Voice library</button>
-      <button type="button" role="tab" data-tab="profiles" aria-selected="false">Speaker profiles</button>
       <button type="button" role="tab" data-tab="skills" aria-selected="false">Skills</button>
-      <button type="button" role="tab" data-tab="storage" aria-selected="false">Save locations</button>
       <button type="button" role="tab" data-tab="tools" aria-selected="false">MCP tools</button>
+      <button type="button" role="tab" data-tab="storage" aria-selected="false">Save locations</button>
     </nav>
     <div class="memory-body settings-body">
       <section class="settings-panel" id="tab-overview" role="tabpanel">
-        <section class="settings-section" id="voiceInputModeControl">
-          <h3>Voice input mode</h3>
-          <label>Speaker matching<select id="voiceInputModeSelect" aria-label="Voice input mode"><option value="profiles">Require an enrolled voice profile</option><option value="open">Continue without voice profiles</option></select></label>
-          <p class="settings-note" id="voiceInputModeHint">Only an admin can change this mode.</p>
+        <div class="overview-settings-layout">
+          <nav class="overview-settings-tabs" id="overviewSettingsNav" role="tablist" aria-orientation="vertical" aria-label="Overview settings"></nav>
+          <div class="overview-settings-content">
+        <section class="settings-pane" id="overview-panel-database-encryption" data-settings-pane="database-encryption">
+          <section class="settings-section" id="storageProtectionSettings">
+          <p class="settings-note">Choose whether Tara encrypts all local Memory, Video project, and Media library databases.</p>
+          <div id="storageProtectionSettingsMount"></div>
+          </section>
         </section>
-        <div id="responseLanguageSettings"></div>
-        <section class="settings-section" id="appearanceSettings">
+        <section class="settings-pane" id="overview-panel-voice-library" data-settings-pane="voice-library">
+          <section class="settings-section" id="speechOutputSettings">
+            <label>Speech output<select id="speechOutputModeSelect"><option value="always">Speak every reply</option><option value="voice_only">Speak only in voice conversations</option></select></label>
+            <p class="settings-note">Tara uses the selected macOS voice. Replies are spoken aloud by default.</p>
+          </section>
+          <div id="voiceLibrarySettings"></div>
+        </section>
+        <section class="settings-pane" id="overview-panel-video-languages" data-settings-pane="video-languages">
+          <div id="videoLanguagesSettings"></div>
+        </section>
+        <section class="settings-pane" id="overview-panel-video-rules" data-settings-pane="video-rules" hidden>
+          <div id="videoRulesSettings"></div>
+        </section>
+        <section class="settings-pane" id="overview-panel-speaker-profiles" data-settings-pane="speaker-profiles">
+          <div class="speaker-preferences-grid">
+          <section class="settings-section" id="voiceInputModeControl">
+            <h4>Voice input mode</h4>
+            <label>Speaker matching<select id="voiceInputModeSelect" aria-label="Voice input mode"><option value="profiles">Require an enrolled voice profile</option><option value="open">Continue without voice profiles</option></select></label>
+            <p class="settings-note" id="voiceInputModeHint">Only an admin can change this mode.</p>
+          </section>
+          <div id="responseLanguageSettings"></div>
+          </div>
+          <section class="settings-section">
+            <div data-react-settings-heading="true" data-title="Speaker profiles"></div>
+            <form class="settings-form" id="speakerModelForm"></form>
+            <ul class="settings-list" id="speakerProfilesList"></ul>
+            <div class="enrollment-card">
+              <div id="startEnrollmentMount" data-label="＋ Start voice enrollment"></div>
+              <div class="enrollment-flow hidden" id="enrollmentFlow">
+                <div class="output-directory-grid" id="enrollmentSelectorsMount" data-state='{"profiles":[],"languages":[],"profileId":"","language":"en","profileDisabled":false,"languageDisabled":false}'></div>
+                <div class="enrollment-prompt" id="enrollmentPrompt" data-react-speaker-prompt="true" lang="en" dir="auto"></div>
+                <p class="settings-note" id="enrollHint" data-react-speaker-hint="true" role="status" aria-live="polite">Read three samples. Tara saves voice embeddings locally and discards recordings.</p>
+                <button class="profile-start-button" id="startRecordingButton" type="button"><span id="startRecordingButtonLabelMount" data-ui-state='{"label":"Start Recording","disabled":false,"blocked":false,"ariaDisabled":false,"title":"","hidden":false,"starting":false,"recording":false}'></span></button>
+                <div class="profile-name-after hidden" id="profileNameAfter">
+                  <div id="profileNameAfterMount" data-state='{"label":"Save profile","showProfileName":true,"showInitialAdmin":false,"showAdminPassword":false,"explanation":"All three samples are recorded. Save the voice profile and its admin authorization together."}'></div>
+                </div>
+              </div>
+            </div>
+            <div class="profile-admin" id="profileAdminControls"><div data-react-settings-heading="true" data-heading-tag="h4" data-title="Admin controls"></div>
+              <div id="adminTargetProfileMount" data-profile-state='{"options":[],"selected":""}'></div>
+              <div id="profileAdminActionsMount" data-react-profile-admin-actions="true"></div>
+              <div data-react-settings-heading="true" data-description="Each language enrollment belongs to this speaker profile. Admin actions require the admin password."></div>
+              <form id="changeAdminPasswordForm" class="settings-form admin-password-change"></form>
+            </div>
+          </section>
+        </section>
+        <section class="settings-pane" id="overview-panel-appearance" data-settings-pane="appearance">
+          <section class="settings-section" id="appearanceSettings">
           <div id="appearanceSettingsMount" data-react-appearance-settings="true"></div>
+          </section>
         </section>
-        <section class="settings-section" id="speechOutputSettings">
-          <h3>Voice replies</h3>
-          <label>Speech output<select id="speechOutputModeSelect"><option value="always">Speak every reply</option><option value="voice_only">Speak only in voice conversations</option></select></label>
-          <p class="settings-note">Tara uses the selected macOS voice. Replies are spoken aloud by default.</p>
-        </section>
-        <section class="settings-section" id="chatContextSettings">
-          <h3>Chat context</h3>
+        <section class="settings-pane" id="overview-panel-chat-context" data-settings-pane="chat-context">
+          <section class="settings-section" id="chatContextSettings">
           <p class="settings-note">Choose how much context Tara can use and how many prior turns from this conversation to include. Context choices adapt to the active model’s declared limit.</p>
           <div class="output-directory-grid">
             <label>Context window<select id="contextWindowSelect"><option value="8192">8K tokens</option><option value="16384">16K tokens</option><option value="32768">32K tokens</option><option value="65536">64K tokens</option><option value="131072">128K tokens</option><option value="262144">256K tokens</option></select></label>
             <label>Conversation history<select id="conversationHistorySelect"><option value="all">All prior turns</option><option value="24">Last 24 turns</option><option value="12">Last 12 turns</option><option value="6">Last 6 turns</option></select></label>
           </div>
           <small class="settings-note" id="contextWindowModelSupport"></small>
+          </section>
         </section>
-        <section class="settings-section" id="voiceReadinessSettings">
-          <h3>Local voice enrollment readiness</h3>
-          <p class="settings-note">Tara checks each local requirement and shows which step needs attention.</p>
+        <section class="settings-pane" id="overview-panel-software-readiness" data-settings-pane="software-readiness">
+          <section class="settings-section" id="voiceReadinessSettings">
+          <p class="settings-note">Tara checks the software and model files used by each capability. Select an item to see setup steps. The copy button copies those steps whether the item is ready or missing.</p>
           <div class="readiness-list" id="readinessList"></div>
-          <div class="readiness-progress"><span id="readinessProgress"></span></div>
-          <p class="settings-note" id="readinessSummary">Checking local components…</p>
-          <p class="settings-note" id="installationPathNote">Finding Tara’s installation location…</p>
+          <p class="settings-note" id="readinessSummary">Checking capability readiness…</p>
+          <p class="settings-note installation-path-note" id="installationPathNote">Finding Tara’s installation location…</p>
           <button class="memory-close" type="button" id="openProfilesTab">Open speaker profiles</button>
+          </section>
         </section>
-        <section class="settings-section"><div data-react-settings-heading="true" data-title="Approvals" data-description="“Always allow” choices are saved here. Turning one off keeps it off until you explicitly approve it again."></div><ul class="settings-list" id="approvalList"></ul></section>
+        <section class="settings-pane" id="overview-panel-web-access" data-settings-pane="web-access">
+          <section class="settings-section"><div data-react-settings-heading="true" data-title="Web access permissions" data-description="Choose the HTTP and HTTPS access for Tara’s web search, page reading, and web app requests."></div><ul class="settings-list" id="approvalList"></ul></section>
+        </section>
+        <section class="settings-pane" id="overview-panel-hardware" data-settings-pane="hardware" hidden>
+          <section class="settings-section" id="hardwareDetectionSettings"></section>
+        </section>
+          </div>
+        </div>
       </section>
       <section class="settings-panel hidden" id="tab-models" role="tabpanel">
         <div data-react-settings-heading="true" data-heading-tag="h2" data-title="Model library" data-description="Choose what Tara can do. Tara checks this machine before allowing a model download and keeps model runtimes separate from the app."></div>
@@ -1074,7 +1603,7 @@
         <div id="installedChatModels" aria-live="polite"></div>
         <div data-react-settings-heading="true" data-title="AI models by capability" data-description="Choose a compatible installed model for each capability. A video workflow may use the video model, its text encoder, and its upscaler together. Models that need an adapter Tara does not have are listed with that status."></div>
         <div id="modelCapabilityList" aria-live="polite"></div>
-        <div class="model-review-threshold" id="modelReviewThreshold"><label for="videoReviewApprovalPercent">Frame approval percentage (0–100)<input type="number" id="videoReviewApprovalPercent" min="0" max="100" step="1" value="95"></label><label for="videoReviewMaxIterations">Maximum retake iterations (1–10)<input type="number" id="videoReviewMaxIterations" min="1" max="10" step="1" value="3"></label><button class="memory-close" id="saveVideoReviewApproval" type="button">Save review settings</button><small>Transitions at or below this continuity threshold, or below 98% estimated prompt match, are retaken until both requirements pass or the iteration limit is reached. Prompt match is a model estimate, not a calibrated accuracy guarantee.</small></div>
+        <div class="model-review-threshold" id="modelReviewThreshold"><label for="videoReviewApprovalPercent">Frame approval percentage (0–100)<input type="number" id="videoReviewApprovalPercent" min="0" max="100" step="1" value="95"></label><label for="videoReviewMaxIterations">Maximum versions (1–3)<input type="number" id="videoReviewMaxIterations" min="1" max="3" step="1" value="3"></label><button class="memory-close" id="saveVideoReviewApproval" type="button">Save review settings</button><small>Each version is scored once. A version passes when continuity and estimated prompt match both meet the frame approval percentage. Failed sections use the best available version after the limit. Prompt match is a model estimate, not a calibrated accuracy guarantee.</small></div>
         <p class="settings-note" id="modelCapabilityFeedback" aria-live="polite"></p>
         <div class="model-capability-actions" id="modelCapabilityActions"></div>
         <div data-react-settings-heading="true" data-title="Detected model catalog" data-title-margin-top="22px"></div>
@@ -1086,29 +1615,6 @@
           <div data-react-settings-heading="true" data-description-class="catalog-footnote" data-description="Only open, non-gated models with a recognized permissive license are shown. Pull counts indicate popularity, not quality. GGUF repositories support llama.cpp and Ollama; other models link to their model cards for review. Install sizes and memory estimates are approximate."></div>
           <div class="model-catalog-grid" id="modelDiscoveryCandidates" aria-live="polite"></div>
         </section>
-      </section>
-      <section class="settings-panel hidden" id="tab-voices" role="tabpanel"><div id="voiceLibrarySettings"></div></section>
-      <section class="settings-panel hidden" id="tab-profiles" role="tabpanel">
-        <div data-react-settings-heading="true" data-title="Speaker profiles"></div><div id="primaryVoiceStatusMount" data-status="Loading local speaker verification status…"></div>
-        <form class="settings-form" id="speakerModelForm"></form>
-        <ul class="settings-list" id="speakerProfilesList"></ul>
-        <div class="enrollment-card">
-          <div id="startEnrollmentMount" data-label="＋ Start voice enrollment"></div>
-          <div class="enrollment-flow hidden" id="enrollmentFlow">
-            <div class="output-directory-grid" id="enrollmentSelectorsMount" data-state='{"profiles":[],"languages":[],"profileId":"","language":"en","profileDisabled":false,"languageDisabled":false}'></div>
-            <div class="enrollment-prompt" id="enrollmentPrompt" data-react-speaker-prompt="true" lang="en" dir="auto"></div>
-            <p class="settings-note" id="enrollHint" data-react-speaker-hint="true" role="status" aria-live="polite">Read three samples. Tara saves voice embeddings locally and discards recordings.</p>
-            <button class="profile-start-button" id="startRecordingButton" type="button"><span id="startRecordingButtonLabelMount" data-ui-state='{"label":"Start Recording","disabled":false,"blocked":false,"ariaDisabled":false,"title":"","hidden":false,"starting":false,"recording":false}'></span></button>
-            <div class="profile-name-after hidden" id="profileNameAfter">
-              <div id="profileNameAfterMount" data-state='{"label":"Save profile","showProfileName":true,"showInitialAdmin":false,"showAdminPassword":false,"explanation":"All three samples are recorded. Save the voice profile and its admin authorization together."}'></div>
-            </div>
-          </div>
-        </div>
-        <div class="profile-admin" id="profileAdminControls"><div data-react-settings-heading="true" data-heading-tag="h4" data-title="Admin controls"></div>
-          <div id="adminTargetProfileMount" data-profile-state='{"options":[],"selected":""}'></div>
-          <div id="profileAdminActionsMount" data-react-profile-admin-actions="true"></div>
-          <div data-react-settings-heading="true" data-description="Each language enrollment belongs to this speaker profile. Admin actions require the admin password."></div>
-        </div>
       </section>
       <section class="settings-panel hidden" id="tab-skills" role="tabpanel">
         <div data-react-settings-heading="true" data-title="Skills library" data-description="These are prompt-guided model abilities or tool-backed workflows, not fine-tuning. Switch capabilities on or off. Downloaded skills are plain text, start disabled, and never execute code."></div>
@@ -1176,6 +1682,11 @@
     let modelDiscoveryPoll = null;
     let modelDiscoverySnapshot = null;
     let modelSetupPoll = null;
+    let modelUsagePoll = null;
+    let modelUsageCheckGeneration = 0;
+    let modelUsageRequestAbort = null;
+    let verifiedModelUsage = null;
+    let modelUsageTabSelected = false;
 
     function updateVoiceHint(text) {
       syncSendButton();
@@ -1296,7 +1807,6 @@
       });
     }
     function confirmAction(message, detail = '') { return requestConfirmDialog('confirm',{message,detail}); }
-    function confirmUnsavedVideoProject() { return requestConfirmDialog('unsaved-project'); }
     function chooseConversationConflict(existingTitle) { return requestConfirmDialog('conversation-conflict',{existingTitle}); }
     function requestAdminPassword(action){
       return new Promise(resolve=>{
@@ -1468,16 +1978,16 @@
       if(pair.dataset.reactHistoryTurn==='true')await new Promise(resolve=>pair.dispatchEvent(new CustomEvent('tara:live-turn-message-remove-request',{detail:{role:'assistant',resolve}})));
       else {const oldAssistant=pair.querySelector('.message.assistant');if(oldAssistant)oldAssistant.remove();}
       activeTurnPair=pair;conversationMergedDuringTurn=false;cancelRequested=false;busy=true;turnStarting=true;setSendButtonDisabled(false);updateVoiceHint();
-      const assistant=await makeMessage('assistant');activeAssistant=assistant;setWorkStatus(assistant,'Tara is revising her reply…');let workingConversationId=activeConversationId;
+      const assistant=await makeMessage('assistant');activeAssistant=assistant;setWorkStatus(assistant,'Tara is thinking…');setWorkOpen(assistant,true);setWorkRun(assistant,true,'Tara is thinking');let workingConversationId=activeConversationId;
       try{
         await loadPreferences().catch(()=>{});
         const started=await startChatTurn({text,conversation_id:activeConversationId,speak_reply:false,attachments:[],edit_episode_id:episodeId});
         turnStarting=false;activeJobId=started.job_id;activeConversationId=started.conversation_id||activeConversationId;workingConversationId=activeConversationId;setConversationWorking(workingConversationId,true);syncSendButton();
         if(cancelRequested)await postJSON('/api/turn/cancel',{job_id:started.job_id}).catch(error=>toast(error.message));
         await followJob(started.job_id,assistant);
-      }catch(error){assistant._turnFailed=true;setAssistantReplyText(assistant._reply,error.message);setWorkStatus(assistant,'Tara could not finish this edited request.');}
+      }catch(error){assistant._turnFailed=true;setAssistantReplyText(assistant._reply,error.message);setWorkStatus(assistant,'Tara could not finish this edited request.');revealAssistantMessageControls(assistant);}
       finally{
-        setConversationWorking(workingConversationId,false);busy=false;turnStarting=false;activeJobId=null;activeAssistant=null;cancelRequested=false;setSendButtonDisabled(false);activeTurnPair=null;updateVoiceHint();
+        setWorkRun(assistant,false,'Tara finished replying');setConversationWorking(workingConversationId,false);revealAssistantMessageControls(assistant);busy=false;turnStarting=false;activeJobId=null;activeAssistant=null;cancelRequested=false;setSendButtonDisabled(false);activeTurnPair=null;updateVoiceHint();
         try{await loadHistory(activeConversationId);await refreshActiveConversationHistory();}catch(error){toast(error.message);}
       }
     }
@@ -1498,6 +2008,7 @@
       }
       const row = document.createElement('article');
       row.className = `message ${role}`;
+      if(role==='assistant')row.dataset.replyInProgress='true';
       if(activeTurnPair?.dataset.reactHistoryTurn==='true')row.dataset.legacyLiveMessage='true';
       if (role === 'assistant') {
         const avatar = document.createElement('div');
@@ -1524,6 +2035,9 @@
         addMessageMeta(row,role,()=>reply.textContent);
       }
       (activeTurnPair||messagesEl).append(row); scrollToBottom(); return row;
+    }
+    function revealAssistantMessageControls(row) {
+      if(row?.dataset)row.dataset.replyInProgress='false';
     }
     function readMessageWorkState(mount){try{return JSON.parse(mount.dataset.workState||'{"items":[],"status":""}');}catch{return {items:[],status:''};}}
     function updateMessageWork(row,update){
@@ -1582,7 +2096,8 @@
     }
     function setWorkRun(row,active,activity='',startedAt=Date.now()) {
       const mount=row?._workMount;if(!mount)return;
-      mount.dispatchEvent(new CustomEvent('tara:message-work-run',{detail:{active,activity,startedAt}}));
+      const state={active,activity,startedAt};mount.dataset.workRun=JSON.stringify(state);
+      mount.dispatchEvent(new CustomEvent('tara:message-work-run',{detail:state}));
     }
     function revealReply(row, text) {
       renderRichReply(row._reply,text);
@@ -1660,35 +2175,29 @@
       setSidebarMode('video');
       setMainNav('navVideo');
       const conversation=conversationItems.find(item=>item.id===activeConversationId);
-      const title=document.getElementById('videoTitle').value;
-      document.dispatchEvent(new CustomEvent('tara:open-video-studio',{detail:{view:'project',conversationId:activeConversationId,conversationTitle:conversation?.title||title||'Video Project'}}));
+      document.dispatchEvent(new CustomEvent('tara:open-video-studio',{detail:{view:'category-videos',newProject:conversation?.kind!=='video',conversationId:conversation?.kind==='video'?activeConversationId:'',conversationTitle:conversation?.title||''}}));
     }
     function setSidebarMode(mode) {
       document.dispatchEvent(new CustomEvent('tara:workspace-sidebar-mode',{detail:{mode}}));
     }
     function renderConversationList() {
-      const lists=[document.getElementById('conversationList'),document.getElementById('videoConversationList')];
-      const videoConversationLabel=lists[1].previousElementSibling;
-      videoConversationLabel.hidden=!conversationItems.some(item=>item.kind==='video');
-      for(const [index,list] of lists.entries()){
-        const state={conversations:conversationItems.filter(item=>index===1?item.kind==='video':item.kind!=='video'),activeId:activeConversationId,workingIds:Array.from(workingConversationIds)};
+      const chatList=document.getElementById('conversationList');
+      const videoLists=Array.from(document.querySelectorAll('#videoSidebarContent [id^="videoConversationList-"]'));
+      const legacyVideoList=document.getElementById('videoConversationList');
+      if(!videoLists.length&&legacyVideoList)videoLists.push(legacyVideoList);
+      const lists=[chatList,...videoLists].filter(Boolean);
+      for(const list of lists){
+        const isVideo=list!==chatList;
+        const state={conversations:conversationItems.filter(item=>isVideo?item.kind==='video':item.kind!=='video'),activeId:activeConversationId,workingIds:Array.from(workingConversationIds)};
         list.dataset.conversationState=JSON.stringify(state);
         list.dispatchEvent(new CustomEvent('tara:conversation-list-state',{detail:state,bubbles:true}));
       }
-      const unsavedList=document.getElementById('unsavedVideoProjectList');
-      const unsavedLabel=unsavedList.previousElementSibling;
-      const unsavedDrafts=window.videoProjectController?.listUnsavedDrafts()||[];
-      unsavedLabel.hidden=!unsavedDrafts.length;
-      const unsavedState={drafts:unsavedDrafts,activeId:activeConversationId};
-      unsavedList.dataset.projectState=JSON.stringify(unsavedState);
-      unsavedList.dispatchEvent(new CustomEvent('tara:unsaved-video-projects-state',{detail:unsavedState}));
     }
     function findConversation(id){return conversationItems.find(item=>item.id===String(id||''));}
-    document.addEventListener('tara:conversation-row-open',event=>{const conversation=findConversation(event.detail?.id);if(conversation)activateConversation(conversation.id);});
+    document.addEventListener('tara:conversation-row-open',event=>{const conversation=findConversation(event.detail?.id)||event.detail?.conversation;if(!conversation)return;if(!findConversation(conversation.id))conversationItems=[conversation,...conversationItems];activateConversation(conversation.id);});
     document.addEventListener('tara:conversation-deleted',async event=>{
       const {id,wasActive,temporaryArtifactsRemoved,title,refreshComplete}=event.detail||{};
       if(!id)return;
-      window.videoProjectController?.forgetConversation(id);
       if(wasActive){activeConversationId=crypto.randomUUID().replaceAll('-','');renderConversationList();showChatWorkspace();clearChatMessages();inputEl.focus();}
       try{await refreshConversations();refreshComplete?.resolve?.();}
       catch(error){refreshComplete?.reject?.(error instanceof Error?error:new Error(String(error)));return;}
@@ -1701,7 +2210,6 @@
       if(active&&id===activeConversationId)setWorkspaceTitle(`${kind==='video'?'Video studio':'Chat with Tara'} · ${title}`);
     });
     document.addEventListener('tara:conversation-rename-submit',event=>{const conversation=findConversation(event.detail?.id);if(conversation)saveConversationName(conversation,event.detail.title,event.detail.input,event.detail.save);});
-    document.addEventListener('tara:unsaved-video-project-open',event=>openUnsavedVideoProject(String(event.detail?.id||'')));
     function setConversationWorking(conversationId,working){
       if(working){
         workingConversationIds.add(conversationId);
@@ -1832,16 +2340,17 @@
         await makeMessage('user', text);
         syncConversationNavigator();
         if (activeAssistant) addWork(activeAssistant, `You added: ${text}`);
+        let continuationAssistant=null;
         try{
           const result=await postJSON('/api/interrupt',{job_id:activeJobId,text,conversation_id:activeConversationId,speak_reply:speakReply});
           if(result.job_id){
-            const assistant=await makeMessage('assistant');activeAssistant=assistant;activeJobId=result.job_id;
+            const assistant=await makeMessage('assistant');continuationAssistant=assistant;activeAssistant=assistant;activeJobId=result.job_id;
             const workingConversationId=activeConversationId;setConversationWorking(workingConversationId,true);
             await flushPendingDirections(result.job_id);await followJob(result.job_id,assistant);
             busy=false;activeJobId=null;activeAssistant=null;setConversationWorking(workingConversationId,false);
             await refreshActiveConversationHistory();
           }
-        }catch(error){toast(error.message);}
+        }catch(error){if(continuationAssistant)revealAssistantMessageControls(continuationAssistant);toast(error.message);}
         return;
       }
       if (busy && turnStarting) {
@@ -1885,6 +2394,7 @@
         assistant._turnFailed=true;
         setAssistantReplyText(assistant._reply,error.message);
         setWorkStatus(assistant, 'Tara could not finish this turn.');
+        revealAssistantMessageControls(assistant);
       } finally {
         if(workingConversationId)setConversationWorking(workingConversationId,false);
         busy = false; turnStarting=false; activeJobId = null; activeAssistant = null; cancelRequested=false; setSendButtonDisabled(false); inputEl.focus(); updateVoiceHint();
@@ -1951,7 +2461,7 @@
             if (event.type === 'error') {
               bubble._turnFailed=true;
               setAssistantReplyText(bubble._reply,event.text);
-              setWorkStatus(bubble, 'Tara hit a problem.');
+              setWorkStatus(bubble, event.text ? `Tara couldn't complete the request: ${event.text}` : 'Tara hit a problem.');
               setWorkDuration(bubble,measuredDuration??(Date.now()-startedAt)/1000);
               setWorkOpen(bubble,true);
               done = true;
@@ -1974,7 +2484,7 @@
       } catch(error) {
         if (activeJobId === jobId) activeJobId = null;
         throw error;
-      } finally { setWorkRun(bubble,false,activity,startedAt);setWorkDuration(bubble,measuredDuration??(Date.now()-startedAt)/1000); }
+      } finally { setWorkRun(bubble,false,activity,startedAt);setWorkDuration(bubble,measuredDuration??(Date.now()-startedAt)/1000);revealAssistantMessageControls(bubble); }
     }
     function showConfirmation(jobId, event, bubble) {
       const host = document.createElement('div');
@@ -2029,8 +2539,16 @@
       }catch(error){toast(error.message);finish(false,error.message);}
     });
     document.addEventListener('tara:memory-open-request', async () => {
-      document.getElementById('memoryDialog').showModal();
+      document.dispatchEvent(new CustomEvent('tara:workspace-show-memory'));
+      setWorkspaceTitle('What Tara remembers');
+      setWorkspaceSubtitle('Review and manage Tara’s saved memories');
+      setMainNav('');
       try { await loadMemories(); } catch (error) { toast(error.message); }
+    });
+    document.addEventListener('tara:memory-close-request', () => {
+      setWorkspaceTitle('Chat with Tara');
+      setWorkspaceSubtitle('Your conversation is saved locally');
+      setMainNav('navHome');
     });
     const memoryComposer=document.getElementById('memoryComposer');
     memoryComposer.addEventListener('tara:memory-add', async event => {
@@ -2132,7 +2650,8 @@
       const speakerModelForm = document.getElementById('speakerModelForm');
       if (speakerModelForm) {
         speakerModelForm.dataset.modelPath = model.model_path || '';
-        speakerModelForm.dispatchEvent(new CustomEvent('tara:speaker-model-state', {detail:{modelPath:model.model_path||''}}));
+        const enrolled = profiles.some(profile=>profile.enrolled || (profile.pending_languages||[]).length>0);
+        speakerModelForm.dispatchEvent(new CustomEvent('tara:speaker-model-state', {detail:{modelPath:model.model_path||'',locked:enrolled}}));
       }
 
       const allVoices = data.voices || [];
@@ -2146,23 +2665,35 @@
       const pythonVersion=data.python_runtime_version||'3.14';
       const pythonCommand=`python${pythonVersion}`;
       const modelDirectory=data.model_directory||'Tara’s local model folder';
-      const installationNote=`Tara is installed at: ${appLocation}. Voice packages: ${runtimePackagePath}. Speaker models: ${modelDirectory}.`;
+      const installationNote=`Tara is installed at: ${appLocation}.\nVoice packages: ${runtimePackagePath}.\nSpeaker models: ${modelDirectory}.`;
       const legacyInstallationNote=document.getElementById('installationPathNote');
       if(legacyInstallationNote)legacyInstallationNote.textContent=installationNote;
-      const requirementSteps = {
-        runtime: `1. Quit Tara.\n2. Open Terminal.\n3. Confirm Python ${pythonVersion} is installed: ${pythonCommand} --version\n4. Run:\n${pythonCommand} -m pip install --upgrade --target "${runtimePackagePath}" sherpa-onnx sherpa-onnx-bin\n5. Start Tara again.`,
-        numpy: `1. Quit Tara.\n2. Open Terminal.\n3. Confirm Python ${pythonVersion} is installed: ${pythonCommand} --version\n4. Run:\n${pythonCommand} -m pip install --upgrade --target "${runtimePackagePath}" numpy\n5. Start Tara again.`,
-        model: `1. Download this sherpa-onnx model:\n3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx\nhttps://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx\n2. Open Terminal and create the model folder:\nmkdir -p "${modelDirectory}"\n3. Move the downloaded .onnx file into that folder.\n4. In Tara, open Settings → Speaker Profiles.\n5. Enter the model’s full file path and select Use local model.`,
-      };
+      const software=data.software_readiness||{};
+      const provider=software.local_model_provider||{};
+      const media=software.media_tools||{};
+      const videoRuntime=software.video_runtime||{};
+      const videoFiles=software.video_model_files||{};
+      const isWindows=data.platform==='win32';
+      const providerInstructions=isWindows
+        ? 'Choose a local model provider:\n\nOllama:\n1. Install Ollama for Windows from https://ollama.com/download/windows.\n2. Open Ollama from the Start menu.\n3. In Tara, open Settings → AI models and install a compatible model.\n\nllama.cpp:\nThe tested llama.cpp Windows runtime is not bundled in this Windows Tara build yet. Use Ollama for now.\n\nThen select the model in Tara’s AI model settings.'
+        : 'Choose one local model provider:\n\nOllama:\n1. Install Ollama for Mac from https://ollama.com/download/mac.\n2. Open Ollama.\n3. In Tara, open Settings → AI models and install a compatible model.\n\nllama.cpp:\n1. Tara includes the llama.cpp runtime in its supported Mac app build.\n2. In Tara, open the Model Library and install a compatible GGUF model.\n\nThen select the model in Tara’s AI model settings.';
+      const mediaInstructions=isWindows
+        ? '1. Open the Windows builds linked from https://ffmpeg.org/download.html (gyan.dev).\n2. Download and extract an essentials or full build.\n3. Add its bin folder, containing ffmpeg.exe and ffprobe.exe, to your Windows PATH.\n4. Open a new PowerShell window and run:\n\nffmpeg -version\nffprobe -version\n\n5. Restart Tara.'
+        : 'Install FFmpeg and FFprobe with Homebrew:\n\nbrew install ffmpeg\n\nIf Homebrew is not installed, get it from https://brew.sh first. Check both commands with:\n\nffmpeg -version\nffprobe -version\n\nThen restart Tara.';
+      const speakerRuntimeInstructions=isWindows
+        ? `1. Quit Tara.\n2. Open PowerShell.\n3. Confirm Python ${pythonVersion} is available: py -3.14 --version\n4. Install the local speaker packages into Tara’s runtime folder:\n\npy -3.14 -m pip install --upgrade --target "${runtimePackagePath}" sherpa-onnx sherpa-onnx-bin numpy\n\n5. Start Tara again.`
+        : `1. Quit Tara.\n2. Open Terminal.\n3. Confirm Python ${pythonVersion} is available: ${pythonCommand} --version\n4. Install the local speaker packages into Tara’s runtime folder:\n\n${pythonCommand} -m pip install --upgrade --target "${runtimePackagePath}" sherpa-onnx sherpa-onnx-bin numpy\n\n5. Start Tara again.`;
       const requirements = [
-        ['runtime','sherpa-onnx speaker runtime',Boolean(model.runtime_available),'Installed locally','Not installed locally'],
-        ['numpy','NumPy',Boolean(model.numpy_available),'Available locally','Not available locally'],
-        ['model','Speaker embedding ONNX model',Boolean(model.model_available),model.model_available?'Local model selected':'Choose a local .onnx model in Speaker profiles','Choose a local .onnx model in Speaker profiles'],
+        {key:'local-model-provider',category:'Chat and local AI',label:'Local model provider · Ollama or llama.cpp',ready:Boolean(provider.ready),readyText:`Ready · ${provider.provider||'local provider'}`,missingText:'Install or select a local provider and model',instructions:providerInstructions},
+        {key:'media-tools',category:'Media',label:'FFmpeg and FFprobe',ready:Boolean(media.ready),readyText:'Installed locally',missingText:'Needed for media inspection and processing',instructions:mediaInstructions},
+        {key:'speaker-runtime',category:'Voice speaker matching',label:'Speaker-matching runtime · sherpa-onnx and NumPy',ready:Boolean(model.runtime_available&&model.numpy_available),readyText:'Installed locally',missingText:'Needed for speaker enrollment and matching',instructions:speakerRuntimeInstructions},
+        {key:'speaker-model',category:'Voice speaker matching',label:'Speaker embedding model · ONNX',ready:Boolean(model.model_available),readyText:'Local model selected',missingText:'Choose a local ONNX model',instructions:`1. Download the speaker model:\nhttps://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx\n\n2. In Tara, open Settings → Overview → Speaker Profiles.\n3. Select the downloaded .onnx file as the local speaker model.`},
+        {key:'mlx-runtime',category:'Local video generation',label:isWindows?'Local video runtime · LTX':'MLX video runtime · LTX',ready:!isWindows&&Boolean(videoRuntime.ready),unavailable:isWindows,readyText:'Installed locally',missingText:isWindows?'Not available in the Windows Tara build':'Needed for local AI video generation',instructions:isWindows?'Local video generation is not available in the current Windows Tara build. MLX is a macOS runtime, and Tara’s Windows LTX runtime is not implemented yet. No Windows software installation is required for this capability at this time.': 'Tara does not install the MLX runtime automatically. To set it up:\n\n1. Install uv using https://docs.astral.sh/uv/getting-started/installation/.\n2. In Terminal, run:\n\ngit clone https://github.com/dgrauet/ltx-2-mlx.git "$HOME/.tara/runtime/ltx-2-mlx-src"\ncd "$HOME/.tara/runtime/ltx-2-mlx-src"\nuv sync --all-extras\n\n3. Confirm this command exists:\n$HOME/.tara/runtime/ltx-2-mlx-src/.venv/bin/ltx-2-mlx\n\n4. Restart Tara and check this readiness item again.'},
+        {key:'video-model-files',category:'Local video generation',label:'LTX model files and text encoder',ready:!isWindows&&Boolean(videoFiles.ready),unavailable:isWindows,readyText:'Model files and text encoder available',missingText:isWindows?'Not used by the current Windows Tara build':'Download a compatible LTX model pack',instructions:isWindows?'Tara’s Windows build does not currently run the LTX video workflow. These files are not needed on Windows.': '1. In Tara, open Settings → AI models → Model Library.\n2. Find a compatible LTX video model and download its model pack and required text encoder.\n3. Review and accept the model terms in Tara before generating.'},
       ];
-      const readyCount=requirements.filter(row=>row[2]).length;
       const readinessData={
-        requirements:requirements.map(([key,label,ready,readyText,missingText])=>({key,label,ready,readyText,missingText,instructions:requirementSteps[key]})),
-        summary:`${readyCount} of ${requirements.length} voice enrollment requirements ready. Select any item for its steps.`,
+        requirements,
+        summary:`You can start using ready features and set up other capabilities later. Select any item for setup steps.`,
         installationNote,
       };
       const readinessPanel=document.getElementById('voiceReadinessSettings');
@@ -2170,17 +2701,19 @@
         readinessPanel.dispatchEvent(new CustomEvent('tara:voice-readiness-state',{detail:readinessData}));
       }else{
         const readiness=document.getElementById('readinessList');readiness.replaceChildren();
-        for(const [key,label,ready,readyText,missingText] of requirements){
-          const row=document.createElement('div');row.className=`readiness-item${ready?' ready':' blocked'}`;
+        let previousCategory='';
+        for(const item of requirements){
+          if(item.category!==previousCategory){const groupHeading=document.createElement('h4');groupHeading.className='readiness-category';groupHeading.textContent=item.category;readiness.append(groupHeading);previousCategory=item.category;}
+          const row=document.createElement('div');row.className=`readiness-item${item.ready?' ready':' blocked'}`;
           const header=document.createElement('button');header.type='button';header.className='readiness-header';header.setAttribute('aria-expanded','false');
-          const icon=document.createElement('span');icon.className='readiness-icon';icon.textContent=ready?'✓':'!';
-          const title=document.createElement('span');title.className='readiness-label';title.textContent=label;
-          const state=document.createElement('span');state.className='readiness-state';state.textContent=ready?readyText:missingText;
+          const icon=document.createElement('span');icon.className='readiness-icon';icon.textContent=item.ready?'✓':'!';
+          const title=document.createElement('span');title.className='readiness-label';title.textContent=item.label;
+          const state=document.createElement('span');state.className='readiness-state';state.textContent=item.ready?item.readyText:item.missingText;
           const details=document.createElement('div');details.className='readiness-details';
           const copyRow=document.createElement('div');copyRow.className='readiness-copy-row';
-          const copyButton=document.createElement('button');copyButton.type='button';copyButton.className='readiness-copy';copyButton.title='Copy instructions';copyButton.setAttribute('aria-label',`Copy ${label} instructions`);
+          const copyButton=document.createElement('button');copyButton.type='button';copyButton.className='readiness-copy';copyButton.title='Copy instructions';copyButton.setAttribute('aria-label',`Copy ${item.label} instructions`);
           copyButton.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h3"/></svg>';
-          const instructions=document.createElement('div');instructions.className='readiness-instructions-text';instructions.textContent=ready?'This requirement is ready on this Mac.':requirementSteps[key];
+          const instructions=document.createElement('div');instructions.className='readiness-instructions-text';instructions.textContent=item.instructions;
           copyButton.addEventListener('click',async event=>{
             event.stopPropagation();
             try{await postJSON('/api/clipboard',{text:instructions.textContent});toast('Instructions copied.');}
@@ -2196,6 +2729,10 @@
 
 
       const adminConfigured = Boolean(data.admin?.configured);
+      const changeAdminPasswordForm=document.getElementById('changeAdminPasswordForm');
+      if(changeAdminPasswordForm)changeAdminPasswordForm.hidden=!adminConfigured;
+      const profileAdminControls=document.getElementById('profileAdminControls');
+      if(profileAdminControls)profileAdminControls.hidden=!adminConfigured;
       const profileList = document.getElementById('speakerProfilesList');
       const profileLanguages = Object.fromEntries(Object.entries(languages).map(([code, language]) => [code, language.name || code]));
       if (profileList.dataset.reactProfiles === 'true') {
@@ -2220,10 +2757,6 @@
       const voiceReady = model.runtime_available && model.numpy_available && model.model_available;
       const missing = [!model.runtime_available && 'sherpa-onnx', !model.numpy_available && 'NumPy', !model.model_available && 'a local speaker .onnx model'].filter(Boolean);
       setRecordingButtonAvailability(!voiceReady,!voiceReady,voiceReady?'Start a voice sample':'Enrollment is waiting for local prerequisites. Click to see setup steps.');
-      const primaryVoiceStatus=document.getElementById('primaryVoiceStatusMount');
-      const primaryVoiceStatusText=`${completedProfiles.length} enrolled voice profile(s) · ${voiceReady ? 'enrollment ready' : `enrollment waiting for ${missing.join(', ')}`}`;
-      primaryVoiceStatus.dataset.status=primaryVoiceStatusText;
-      primaryVoiceStatus.dispatchEvent(new CustomEvent('tara:speaker-profile-status',{detail:{text:primaryVoiceStatusText}}));
       const activeEnrollment = Boolean(activeSpeakerEnrollment);
       const profileMode=data.voice_input_mode!=='open';
       const voiceInputReady=!profileMode||voiceReady;
@@ -2400,8 +2933,84 @@
       if(!inventoryState.models.length)inventory.innerHTML='<li class="settings-empty">No model providers were detected.</li>';
       }
     }
+    function aiModelsTabIsActive(){
+      return modelUsageTabSelected;
+    }
+    function updateInstalledChatModelState(textModel, capabilityCatalog={}, operationActive=false){
+      const installedList=document.getElementById('installedChatModels');
+      if(!installedList)return;
+      const assignments=capabilityCatalog.capabilities||[];
+      const runningModels=textModel.running_models;
+      const models=(textModel.installed_models||[]).map(name=>{
+        const current=name===textModel.selected;
+        const assigned=assignments.some(cap=>cap.selected===`ollama:${name}`);
+        const inUse=Array.isArray(runningModels)&&runningModels.includes(name);
+        const usageUnknown=runningModels===null||runningModels===undefined;
+        const status=inUse?'Currently loaded by Ollama':current?'Selected for Tara chat':assigned?'Assigned to an AI capability':'Installed in Ollama';
+        const title=inUse?'Wait until Ollama unloads this model before removing it':assigned?'Select another model for the assigned Tara capability before removing it':usageUnknown?'Tara cannot verify whether Ollama is using this model':'Delete this model from Ollama';
+        return {name,status,disabled:assigned||inUse||usageUnknown||operationActive,title};
+      });
+      const state={models};
+      installedList.dataset.installedModelState=JSON.stringify(state);
+      if(installedList.dataset.reactInstalledModels==='true'){
+        installedList.dispatchEvent(new CustomEvent('tara:installed-model-state',{detail:state}));
+        return;
+      }
+      installedList.replaceChildren();
+      for(const model of models){
+        const item=document.createElement('div');item.className='installed-chat-model';
+        const copy=document.createElement('div');const label=document.createElement('strong');label.textContent=model.name;
+        const sub=document.createElement('small');sub.textContent=model.status;copy.append(label,sub);
+        const remove=document.createElement('button');remove.type='button';remove.className='memory-close';remove.textContent='Remove';remove.disabled=model.disabled;remove.title=model.title;
+        remove.addEventListener('click',async()=>{const yes=await confirmAction(`Remove ${model.name} and delete its local model files from Ollama? This cannot be undone.`);if(!yes)return;remove.disabled=true;try{const result=await postJSON('/api/models/uninstall',{model_name:model.name});await loadSettings();toast(`${result.model_name} removal started.`);}catch(error){toast(error.message);remove.disabled=false;}});
+        item.append(copy,remove);installedList.append(item);
+      }
+      if(!models.length){const empty=document.createElement('p');empty.className='catalog-footnote';empty.textContent='No local chat models found in Ollama yet.';installedList.append(empty);}
+    }
+    function stopModelUsageCheck(){
+      modelUsageCheckGeneration++;
+      if(modelUsagePoll){clearTimeout(modelUsagePoll);modelUsagePoll=null;}
+      modelUsageRequestAbort?.abort();modelUsageRequestAbort=null;
+    }
+    function startModelUsageCheck(){
+      if(modelUsageTabSelected&&verifiedModelUsage)return;
+      stopModelUsageCheck();
+      modelUsageTabSelected=true;
+      verifiedModelUsage=null;
+      const generation=modelUsageCheckGeneration;
+      const cached=loadedSettings?.model_setup||{};
+      const cachedTextModel=cached.text_model||{};
+      updateInstalledChatModelState({...cachedTextModel,running_models:null},loadedSettings?.ai_model_capabilities||{},Boolean(cached.active_install&&['queued','running','cancelling'].includes(cached.active_install.status)));
+      const check=async()=>{
+        if(generation!==modelUsageCheckGeneration||!aiModelsTabIsActive())return;
+        const controller=new AbortController();modelUsageRequestAbort=controller;
+        try{
+          const response=await fetch('/api/models/setup?check_usage=1',{cache:'no-store',signal:controller.signal});
+          const latest=await response.json();
+          if(!response.ok)throw new Error(latest.error||'Could not check Ollama model usage.');
+          if(generation!==modelUsageCheckGeneration||!aiModelsTabIsActive())return;
+          const textModel=latest.text_model||{};
+          if(Array.isArray(textModel.running_models)){
+            verifiedModelUsage=textModel;
+            if(modelUsagePoll){clearTimeout(modelUsagePoll);modelUsagePoll=null;}
+          }
+          updateInstalledChatModelState(textModel,loadedSettings?.ai_model_capabilities||{},Boolean(latest.active_install&&['queued','running','cancelling'].includes(latest.active_install.status)));
+        }catch(error){
+          if(error?.name!=='AbortError'&&generation===modelUsageCheckGeneration&&aiModelsTabIsActive()){
+            updateInstalledChatModelState({...cachedTextModel,running_models:null},loadedSettings?.ai_model_capabilities||{},Boolean(cached.active_install&&['queued','running','cancelling'].includes(cached.active_install.status)));
+          }
+        }finally{
+          if(modelUsageRequestAbort===controller)modelUsageRequestAbort=null;
+          if(generation===modelUsageCheckGeneration&&aiModelsTabIsActive()&&!verifiedModelUsage&&!modelUsagePoll){
+            modelUsagePoll=setTimeout(()=>{modelUsagePoll=null;void check();},3000);
+          }
+        }
+      };
+      void check();
+    }
     function renderModelSetup(setup, capabilityCatalog={}) {
-      const specs=setup.specifications||{};const textModel=setup.text_model||{};
+      const specs=setup.specifications||{};let textModel=setup.text_model||{};
+      if(aiModelsTabIsActive()&&verifiedModelUsage)textModel={...textModel,...verifiedModelUsage};
       const firstRun=document.getElementById('firstRunSetup');
       const firstRunState={visible:!Boolean(textModel.available),title:textModel.runner_installed?'Add Tara’s first chat model':'Connect a local model runner',text:textModel.runner_installed?'Choose and install a local text model before starting a chat.':'Install Ollama to run text models locally, then choose a model here.'};
       if(firstRun.dataset.reactFirstRunSetup==='true'){
@@ -2416,6 +3025,7 @@
       const grid=document.getElementById('modelSetupGrid');
       const active=setup.active_install;
       const operationActive=Boolean(active&&['queued','running','cancelling'].includes(active.status));
+      if(aiModelsTabIsActive())updateInstalledChatModelState(textModel,capabilityCatalog,operationActive);
       const recommendedState={specifications:specs,text_model:{runner_installed:Boolean(textModel.runner_installed),installed_models:textModel.installed_models||[],selected:textModel.selected||'',suggested:textModel.suggested||[]},operation_active:operationActive};
       grid.dataset.recommendedModelState=JSON.stringify(recommendedState);
       if(grid.dataset.reactRecommendedModels==='true')grid.dispatchEvent(new CustomEvent('tara:recommended-model-state',{detail:recommendedState}));
@@ -2477,23 +3087,6 @@
         grid.append(card);
       }
       }
-      const installedList=document.getElementById('installedChatModels');
-      const assignments=capabilityCatalog.capabilities||[];
-      const runningModels=textModel.running_models;
-      const installedModelState={models:(textModel.installed_models||[]).map(name=>{
-        const current=name===textModel.selected;const assigned=assignments.some(cap=>cap.selected===`ollama:${name}`);const inUse=Array.isArray(runningModels)&&runningModels.includes(name);const usageUnknown=runningModels===null||runningModels===undefined;
-        return {name,status:inUse?'Currently loaded by Ollama':current?'Selected for Tara chat':assigned?'Assigned to an AI capability':'Installed in Ollama',disabled:assigned||inUse||usageUnknown||operationActive,title:inUse?'Wait until Ollama unloads this model before removing it':usageUnknown?'Tara cannot verify whether Ollama is using this model':'Delete this model from Ollama'};
-      })};
-      installedList.dataset.installedModelState=JSON.stringify(installedModelState);
-      if(installedList.dataset.reactInstalledModels==='true')installedList.dispatchEvent(new CustomEvent('tara:installed-model-state',{detail:installedModelState}));
-      else {
-      installedList.replaceChildren();
-      for(const name of textModel.installed_models||[]){
-        const item=document.createElement('div');item.className='installed-chat-model';const copy=document.createElement('div');const label=document.createElement('strong');label.textContent=name;const sub=document.createElement('small');const current=name===textModel.selected;const assigned=assignments.some(cap=>cap.selected===`ollama:${name}`);const inUse=Array.isArray(runningModels)&&runningModels.includes(name);const usageUnknown=runningModels===null||runningModels===undefined;sub.textContent=inUse?'Currently loaded by Ollama':current?'Selected for Tara chat':assigned?'Assigned to an AI capability':'Installed in Ollama';copy.append(label,sub);
-        const remove=document.createElement('button');remove.type='button';remove.className='memory-close';remove.textContent='Remove';remove.disabled=assigned||inUse||usageUnknown||operationActive;remove.title=inUse?'Wait until Ollama unloads this model before removing it':usageUnknown?'Tara cannot verify whether Ollama is using this model':'Delete this model from Ollama';remove.addEventListener('click',async()=>{const yes=await confirmAction(`Remove ${name} and delete its local model files from Ollama? This cannot be undone.`);if(!yes)return;remove.disabled=true;try{const result=await postJSON('/api/models/uninstall',{model_name:name});await loadSettings();toast(`${result.model_name} removal started.`);}catch(error){toast(error.message);remove.disabled=false;}});item.append(copy,remove);installedList.append(item);
-      }
-      if(!(textModel.installed_models||[]).length){const empty=document.createElement('p');empty.className='catalog-footnote';empty.textContent='No local chat models found in Ollama yet.';installedList.append(empty);}
-      }
       for(const model of setup.models||[]) {
         const card=document.createElement('article');card.className='model-setup-card';
         const header=document.createElement('header');const title=document.createElement('h4');title.textContent=model.name;
@@ -2541,6 +3134,17 @@
       const tablist = document.querySelector('.settings-tabs');
       tablist?.dispatchEvent(new CustomEvent('tara:settings-tab-state', {detail:{tab:name}}));
     }
+    document.querySelector('.settings-tabs')?.addEventListener('tara:settings-tab-state',event=>{
+      const tab=event.detail?.tab;
+      if(tab==='models'){
+        if(!modelUsageTabSelected)startModelUsageCheck();
+      }else{
+        modelUsageTabSelected=false;verifiedModelUsage=null;stopModelUsageCheck();
+      }
+    });
+    const stopModelUsageForWorkspaceChange=()=>{modelUsageTabSelected=false;verifiedModelUsage=null;stopModelUsageCheck();};
+    document.addEventListener('tara:workspace-show-chat',stopModelUsageForWorkspaceChange);
+    document.addEventListener('tara:open-video-studio',stopModelUsageForWorkspaceChange);
     document.addEventListener('tara:settings-toggle-request', () => {
       if(!document.getElementById('settingsDialog').classList.contains('hidden')){showChatWorkspace();return;}
       openSettingsSection('overview');
@@ -2557,13 +3161,9 @@
       if(document.getElementById('workspaceTitle')?.dataset.reactWorkspaceTitle==='true')document.dispatchEvent(new CustomEvent('tara:main-navigation-state',{detail:{active}}));
       else document.querySelectorAll('.utility-destination[data-main-nav="true"]').forEach(button=>{if(button.id===active)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');});
     }
-    function isEmptyVideoConversation(conversation) {
-      return conversation?.kind==='video'&&Number(conversation.message_count||0)===0&&!window.videoProjectController?.hasUnsavedDraft(conversation.id)&&!window.videoProjectController?.hasSavedProject(conversation.id);
-    }
     function usedVideoProjectTitles(excludeId='') {
       return new Set([
         ...conversationItems.filter(item=>item.kind==='video'&&item.id!==excludeId).map(item=>String(item.title||'').trim()),
-        ...(window.videoProjectController?.unsavedDraftTitles(excludeId)||[]).map(item=>item.title)
       ].map(title=>title.toLocaleLowerCase()));
     }
     function uniqueVideoProjectTitle(candidate,excludeId='') {
@@ -2605,72 +3205,25 @@
       const conversation=data.conversation;
       setVideoProjectTitle(conversation.title);
       form.dataset.conversationId=conversation.id;form.dataset.localDraft='false';
-      if(currentId)window.videoProjectController?.discardDraft(currentId);
       activeConversationId=conversation.id;conversationItems.unshift(conversation);renderConversationList();
       return conversation.id;
     }
-    async function openNewVideoConversation(){
-      if(busy){toast('Wait for Tara to finish before starting a video conversation.');return;}
-      try{
-        const projectForm=document.getElementById('videoProjectForm');
-        if(projectForm.querySelector('[aria-busy="true"]')){toast('Wait for the current project action to finish before starting a new project.');return;}
-        const currentId=projectForm.dataset.conversationId||'';
-        const draftConversation=conversationItems.find(item=>item.id===currentId);
-        if(window.videoProjectController?.hasUnsavedChanges()){
-          const choice=await confirmUnsavedVideoProject();
-          if(choice==='cancel')return;
-          if(choice==='continue')window.videoProjectController?.stashDraft(currentId,projectTitleFromInput(currentId));
-          if(choice==='discard'){
-            window.videoProjectController?.discardDraft(currentId);
-            if(isEmptyVideoConversation(draftConversation)){
-              const response=await fetch(`/api/conversations/${encodeURIComponent(draftConversation.id)}`,{method:'DELETE'});
-              const result=await response.json();if(!response.ok)throw new Error(result.error||'Could not discard the unsaved video conversation.');
-              window.videoProjectController?.forgetConversation(draftConversation.id);
-              conversationItems=conversationItems.filter(item=>item.id!==draftConversation.id);
-            }
-          }
-        }
-        const localId=`local-${crypto.randomUUID().replaceAll('-','')}`;
-        activeConversationId=localId;clearChatMessages();renderConversationList();showVideoWorkspace();
-      }
-      catch(error){toast(error.message);}
-    }
-    async function openUnsavedVideoProject(draftId){
-      if(busy){toast('Wait for Tara to finish before switching video projects.');return;}
-      const form=document.getElementById('videoProjectForm');
-      if(form.querySelector('[aria-busy="true"]')){toast('Wait for the current project action to finish before switching projects.');return;}
-      const currentId=form.dataset.conversationId||'';
-      if(currentId===draftId)return;
-      try{
-        if(window.videoProjectController?.hasUnsavedChanges()){
-          const choice=await confirmUnsavedVideoProject();
-          if(choice==='cancel')return;
-          if(choice==='continue')window.videoProjectController?.stashDraft(currentId,projectTitleFromInput(currentId));
-          if(choice==='discard'){
-            window.videoProjectController?.discardDraft(currentId);
-            const current=conversationItems.find(item=>item.id===currentId);
-            if(isEmptyVideoConversation(current)){
-              const response=await fetch(`/api/conversations/${encodeURIComponent(current.id)}`,{method:'DELETE'});const result=await response.json();
-              if(!response.ok)throw new Error(result.error||'Could not discard the current unsaved project.');
-              window.videoProjectController?.forgetConversation(current.id);conversationItems=conversationItems.filter(item=>item.id!==current.id);
-            }
-          }
-        }
-        activeConversationId=draftId;clearChatMessages();renderConversationList();showVideoWorkspace();
-      }catch(error){toast(error.message);}
-    }
-    document.addEventListener('tara:video-new-project-request',openNewVideoConversation);
-    document.addEventListener('tara:open-video-studio',()=>{
+    document.addEventListener('tara:open-video-studio',event=>{
+      const detail=event.detail||{};
       setSidebarMode('video');
       setMainNav('navVideo');
+      if(detail.view==='category-videos'&&detail.newProject){
+        activeConversationId='';
+        clearChatMessages();
+        renderConversationList();
+      }
     });
     document.addEventListener('tara:first-run-open-tools',()=>openSettingsSection('skills'));
     document.addEventListener('tara:first-run-open-models',()=>openSettingsSection('models'));
     let enrollmentCapture = false;
     document.addEventListener('tara:voice-preview-availability-request',event=>{
-      const {resolve,reject}=event.detail||{};
-      if(recorder||enrollmentCapture)reject?.(new Error('Stop the current recording before previewing an enrollment.'));
-      else resolve?.();
+      const availability=event.detail?.availability;
+      if(availability)availability.blocked=Boolean(recorder||enrollmentCapture);
     });
     const enrollmentSelectorsMount=document.getElementById('enrollmentSelectorsMount');
     const enrollmentPrompt=document.getElementById('enrollmentPrompt');
@@ -3038,7 +3591,7 @@
         await flushPendingDirections(data.job_id);
         await followJob(data.job_id, assistant);
         await refreshActiveConversationHistory();
-      } catch (error) { toast(error.message); }
+      } catch (error) { if(activeAssistant)revealAssistantMessageControls(activeAssistant);toast(error.message); }
       finally {
         if(workingConversationId)setConversationWorking(workingConversationId,false);
         transcribingAudio = false; busy = Boolean(activeJobId); setSendButtonDisabled(false);
@@ -3180,6 +3733,7 @@
         setWorkDuration(assistant,entry.duration_seconds||0);
         setWorkStatus(assistant, entry.actions.length ? 'Completed actions' : 'Conversation');
         setWorkOpen(assistant,false);
+        revealAssistantMessageControls(assistant);
         setReplyVersions(activeTurnPair,entry);
       }
       activeTurnPair=null;
@@ -3189,7 +3743,7 @@
     async function init() {
       try {
         await loadPreferences();
-      await loadSettings();
+        await loadSettings();
         await waitForReactConversationList();
         await refreshConversations();
         activeConversationId=crypto.randomUUID().replaceAll('-','');
@@ -3202,6 +3756,65 @@
     }
     document.addEventListener('tara:settings-refresh-request',()=>loadSettings().catch(error=>toast(error.message)));
     init();
+  </script>
+  <script>
+    (() => {
+      const shell = document.getElementById('appShell');
+      const handle = document.getElementById('sidebarResizeHandle');
+      if (!shell || !handle) return;
+      const storageKey = 'tara.sidebar.width.v1';
+      const defaultWidth = Number.parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-width')) || 250;
+      const minWidth = defaultWidth;
+      const maxWidth = defaultWidth * 2;
+      const clampWidth = value => Math.max(minWidth, Math.min(maxWidth, value));
+      const applyWidth = value => {
+        const width = clampWidth(value);
+        shell.style.setProperty('--sidebar-width', String(width) + 'px');
+        document.documentElement.style.setProperty('--sidebar-width', String(width) + 'px');
+        handle.setAttribute('aria-valuemin', String(minWidth));
+        handle.setAttribute('aria-valuemax', String(maxWidth));
+        handle.setAttribute('aria-valuenow', String(Math.round(width)));
+        return width;
+      };
+      const savedWidth = Number(localStorage.getItem(storageKey));
+      if (Number.isFinite(savedWidth) && savedWidth > 0) applyWidth(savedWidth);
+      let dragStartX = 0;
+      let dragStartWidth = defaultWidth;
+      handle.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || shell.classList.contains('sidebar-collapsed')) return;
+        dragStartX = event.clientX;
+        dragStartWidth = Number.parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-width')) || defaultWidth;
+        handle.setPointerCapture(event.pointerId);
+        shell.classList.add('is-resizing-sidebar');
+        document.body.classList.add('is-resizing-sidebar');
+        event.preventDefault();
+      });
+      handle.addEventListener('pointermove', event => {
+        if (!handle.hasPointerCapture(event.pointerId)) return;
+        applyWidth(dragStartWidth + event.clientX - dragStartX);
+      });
+      const finishResize = event => {
+        if (!handle.hasPointerCapture(event.pointerId)) return;
+        handle.releasePointerCapture(event.pointerId);
+        shell.classList.remove('is-resizing-sidebar');
+        document.body.classList.remove('is-resizing-sidebar');
+        localStorage.setItem(storageKey, shell.style.getPropertyValue('--sidebar-width'));
+      };
+      handle.addEventListener('pointerup', finishResize);
+      handle.addEventListener('pointercancel', finishResize);
+      handle.addEventListener('keydown', event => {
+        const current = Number.parseFloat(getComputedStyle(shell).getPropertyValue('--sidebar-width')) || defaultWidth;
+        let next = current;
+        if (event.key === 'ArrowRight') next = current + 10;
+        else if (event.key === 'ArrowLeft') next = current - 10;
+        else if (event.key === 'Home') next = minWidth;
+        else if (event.key === 'End') next = maxWidth;
+        else return;
+        event.preventDefault();
+        applyWidth(next);
+        localStorage.setItem(storageKey, shell.style.getPropertyValue('--sidebar-width'));
+      });
+    })();
   </script>
 </body>
 </html>

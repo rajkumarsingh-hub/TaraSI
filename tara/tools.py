@@ -46,7 +46,7 @@ TAURI_UNBROKERED_PROCESS_TOOLS = {
     "run_applescript",
 }
 TAURI_UNBROKERED_MUTATION_TOOLS = {"set_folder", "make_directory"}
-TAURI_UNBROKERED_NETWORK_TOOLS = {"web_search", "web_fetch", "install_web_skill"}
+TAURI_UNBROKERED_NETWORK_TOOLS: set[str] = set()
 TAURI_CONFIRM_EACH_USE_TOOLS = {
     "create_file",
     "create_image",
@@ -55,23 +55,17 @@ TAURI_CONFIRM_EACH_USE_TOOLS = {
 }
 
 
-def web_search_request(query: str) -> tuple[str, str, str]:
-    """Return the sanitized query, provider name, and exact public search URL."""
+def web_search_request(query: str, provider: str = "google") -> tuple[str, str, str]:
+    """Return the sanitized query, configured provider, and credential-free endpoint."""
     query = " ".join(str(query).split())[:240]
-    is_bollywood_release_search = (
-        re.search(r"\bbollywood\b", query, re.I)
-        and re.search(r"\bmovies?\b", query, re.I)
-        and re.search(r"\b(latest|recent|new|top|last|20\d{2})\b", query, re.I)
-    )
-    if is_bollywood_release_search:
-        year = str(datetime.now().year)
-        query = f'latest Hindi Bollywood movies released in India {year} theatrical release dates -Hollywood'
-        url = "https://news.google.com/rss/search?" + urlencode({
-            "q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en",
-        })
-        return query, "Google News RSS", url
-    url = "https://www.bing.com/search?format=rss&q=" + quote_plus(query)
-    return query, "Bing RSS", url
+    provider = str(provider or "google").strip().lower()
+    if provider == "google":
+        return query, "Google Custom Search", "https://www.googleapis.com/customsearch/v1"
+    if provider == "brave":
+        return query, "Brave Search API", "https://api.search.brave.com/res/v1/web/search"
+    if provider == "disabled":
+        return query, "Disabled", ""
+    raise ValueError("Unsupported web search provider.")
 
 
 def redact_trace_text(value: str, limit: int = 280) -> str:
@@ -118,6 +112,8 @@ def web_trace_summary(tool: str, arguments: dict, result: str) -> str:
         return redact_trace_text(str(saved), 600)
     result = str(result or "")
     if tool == "web_search":
+        if result.lower().startswith(("search failed:", "search cancelled.")):
+            return redact_trace_text(result, 600)
         body = result.split("\n\n", 1)[1] if "\n\n" in result else result
         blocks = [block for block in body.split("\n\n") if block.strip()]
         titles = []
@@ -127,8 +123,7 @@ def web_trace_summary(tool: str, arguments: dict, result: str) -> str:
                 title = redact_trace_text(lines[0], 100)
                 if title and title not in {"No results found.", "No safe public result URL; search snippet follows."}:
                     titles.append(title)
-        count_match = re.search(r"Parsed (\d+) RSS search results", result)
-        count = int(count_match.group(1)) if count_match else len(titles)
+        count = len(titles)
         return f"Parsed {count} results. " + ("Titles: " + "; ".join(titles[:4]) if titles else "No readable result titles.")
     output = result.split("Output:", 1)[-1].strip()
     url = arguments.get("request_url") or arguments.get("url") or ""
@@ -199,14 +194,7 @@ class Toolbox:
             and os.environ.get("TARA_TAURI_WORKER") == "1"
         ):
             return "This action is unavailable until its Rust permission broker is enabled."
-        required_skill = {
-            "web_search": "internet_read",
-            "web_fetch": "internet_read",
-            "install_web_skill": "internet_read",
-            "create_image": "image_generate",
-            "create_audio_file": "audio_create",
-            "create_lipsync_video": "video_lipsync",
-        }.get(name)
+        required_skill = self.memory.required_skill_for_tool(name)
         if required_skill and not self.memory.skill_enabled(required_skill):
             label = required_skill.replace("_", " ")
             if not self._confirm(
@@ -258,6 +246,10 @@ class Toolbox:
         try:
             return handler(self, arguments or {})
         except Exception as exc:  # surface tool failures to the model, don't crash the loop
+            if name == "web_search":
+                return f"Search failed: {exc}"
+            if name == "web_fetch":
+                return f"Fetch failed: {exc}"
             return f"Action failed: {exc}"
 
     def list_access(self, _arguments: dict) -> str:
@@ -594,46 +586,46 @@ class Toolbox:
         return f"Deleted the conversation “{selected['title']}”.{extra}"
 
     def web_search(self, arguments: dict) -> str:
-        query, provider, url = web_search_request(_need(arguments, "query"))
-        arguments["query"] = query
-        arguments["provider"] = provider
-        arguments["request_url"] = url
-        if not query or query.startswith("Missing "):
-            return query or "A public search query is required."
-        scope = _approval_id("internet.search", query)
-        shown_query = redact_trace_text(query, 240)
-        shown_url = display_public_url(url)
-        if not self._confirm(
-            f"Send this public search query to {provider} over HTTPS? The provider receives the query and your network address; no chat, memory, or files are attached. Sensitive or encoded values and URL query parameters are hidden in this preview.\n\nQuery: {shown_query}\nURL: {shown_url}",
-            scope,
-            f"HTTPS search query: {query}",
-        ):
-            return "Search cancelled."
+        provider_id = str(self.settings.data.get("web_search_provider", "google")).strip().lower()
         try:
-            accessed_urls: list[str] = []
-            body = _read_public_url(url, 1_000_000, accessed_urls=accessed_urls)
+            query, provider, endpoint = web_search_request(_need(arguments, "query"), provider_id)
+            arguments.update({"query": query, "provider": provider, "request_url": endpoint})
+            if not query or query.startswith("Missing "):
+                return query or "Search failed: a public search query is required."
+            if provider_id == "disabled":
+                return "Search unavailable: web search is disabled in Settings."
+            credential = self.memory.web_search_credentials(provider_id)
+            api_key = str(credential.get("key") or "")
+            if not api_key:
+                return f"Search unavailable: configure a {provider} API key in Settings."
+            country = str(self.settings.data.get("web_search_country", "IN")).upper()[:2]
+            if provider_id == "google":
+                cx = str(self.settings.data.get("web_search_google_cx", "")).strip()
+                if not cx:
+                    return "Search unavailable: add a Google Programmable Search Engine ID in Settings."
+                url = endpoint + "?" + urlencode({"key": api_key, "cx": cx, "q": query, "num": 10, "gl": country.lower()})
+                headers = {"Accept": "application/json"}
+            else:
+                url = endpoint + "?" + urlencode({"q": query, "country": country.lower(), "count": 10})
+                headers = {"Accept": "application/json", "X-Subscription-Token": api_key}
+            self._authorize_web_request(endpoint, "GET")
+            body = _read_public_url(url, 1_000_000, authorize=self._authorize_web_request, headers=headers)
+            data = json.loads(body.decode("utf-8", errors="replace"))
         except Exception as exc:
-            return f"Search failed: {exc}"
-        arguments["accessed_urls"] = list(dict.fromkeys(accessed_urls))
-        parser = _SearchResults()
-        parser.feed(body.decode("utf-8", errors="replace"))
-        results = [(_decode_bing_link(link), title, snippet) for title, link, snippet in parser.results][:6]
-        titles = [redact_trace_text(title, 100) for _link, title, _snippet in results if title]
-        accessed_labels = list(dict.fromkeys(display_public_url(item) for item in arguments["accessed_urls"]))
-        arguments["trace_summary"] = (
-            f"Parsed {len(results)} results. "
-            + ("Titles: " + "; ".join(titles[:4]) + ". " if titles else "No readable result titles. ")
-            + "URL accessed: " + (", ".join(accessed_labels[:3]) or display_public_url(url))
-        )
-        content = "\n\n".join(
-            f"{title}\n{link or 'No safe public result URL; search snippet follows.'}\n{snippet}"
-            for link, title, snippet in results
-        ) or "No results found."
-        return (
-            f"Provider: {provider}\nRequested URL: {url}\n"
-            f"URLs accessed: {', '.join(arguments['accessed_urls']) or url}\n"
-            f"Processing: Parsed {len(results)} RSS search results and extracted each title, link, and snippet.\n\n{content}"
-        )
+            return f"Search failed: {redact_trace_text(str(exc), 350)}"
+        if provider_id == "google":
+            items = data.get("items") or []
+            results = [(str(item.get("link") or ""), str(item.get("title") or ""), str(item.get("snippet") or "")) for item in items]
+        else:
+            items = ((data.get("web") or {}).get("results") or [])
+            results = [(str(item.get("url") or ""), str(item.get("title") or ""), str(item.get("description") or "")) for item in items]
+        results = [(link, title, snippet) for link, title, snippet in results[:8] if urlparse(link).scheme == "https" and urlparse(link).hostname]
+        if not results:
+            return f"Provider: {provider}\nNo results found."
+        arguments["sources"] = [{"title": title[:180], "url": link} for link, title, _ in results]
+        arguments["trace_summary"] = f"{provider} returned {len(results)} results. Titles: " + "; ".join(redact_trace_text(title, 90) for _, title, _ in results[:4])
+        content = "\n\n".join(f"{title}\n{link}\n{snippet}" for link, title, snippet in results)
+        return f"Provider: {provider}\nResults:\n\n{content}"
 
     def web_fetch(self, arguments: dict) -> str:
         url = _need(arguments, "url").strip()
@@ -643,12 +635,10 @@ class Toolbox:
             return "Give me a public http:// or https:// URL and I can try it."
         arguments["provider"] = urlparse(url).hostname or "public website"
         arguments["request_url"] = url
-        scope = _approval_id("internet.fetch", url)
-        if not self._confirm(f"Fetch this public URL with read-only GET requests? If the page is client-rendered, Tara may also read up to three same-site JavaScript bundles. HTTPS uses verified TLS. The site receives the requested URLs and your network address; no chat, memory, or files are attached. Sensitive or encoded values and URL query parameters are hidden in this preview.\n\n{display_public_url(url)}", scope, f"Read public URL: {display_public_url(url)}"):
-            return "Fetch cancelled."
         try:
+            self._authorize_web_request(url, "GET")
             accessed_urls: list[str] = []
-            body = _read_public_url(url, 1_000_000, accessed_urls=accessed_urls)
+            body = _read_public_url(url, 1_000_000, accessed_urls=accessed_urls, authorize=self._authorize_web_request)
         except Exception as exc:
             return f"Fetch failed: {exc}"
         parser = _ReadableText()
@@ -668,7 +658,8 @@ class Toolbox:
                         or not script.path.lower().endswith((".js", ".mjs"))):
                     continue
                 try:
-                    source = _read_public_url(script_url, 1_000_000, accessed_urls=accessed_urls).decode("utf-8", errors="replace")
+                    self._authorize_web_request(script_url, "GET")
+                    source = _read_public_url(script_url, 1_000_000, accessed_urls=accessed_urls, authorize=self._authorize_web_request).decode("utf-8", errors="replace")
                 except Exception:
                     continue
                 script_text.extend(_extract_readable_js_strings(source))
@@ -688,6 +679,53 @@ class Toolbox:
             f"URLs accessed: {', '.join(arguments['accessed_urls'])}"
         )
         return f"Source: {url}\n{processing}\nOutput: {content[:12_000]}" if content else f"Source: {url}\n{processing}\nOutput: No readable page text found."
+
+    def web_request(self, arguments: dict) -> str:
+        url = _need(arguments, "url").strip()
+        method = str(arguments.get("method") or "GET").upper()
+        if url.startswith("Missing "):
+            return url
+        headers = arguments.get("headers") or {}
+        body = arguments.get("body")
+        try:
+            parsed, private_host = _validate_web_url(url)
+            self._authorize_web_request(url, method, private_host=private_host)
+            if not isinstance(headers, dict) or len(headers) > 40:
+                raise ValueError("Headers must be an object with at most 40 entries.")
+            safe_headers = {}
+            blocked = {"host", "connection", "proxy-authorization", "proxy-connection", "transfer-encoding", "content-length", "cookie", "authorization"}
+            for name, value in headers.items():
+                if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,64}", name) or name.lower() in blocked:
+                    raise ValueError("A request header is invalid or managed by Tara.")
+                if not isinstance(value, str) or len(value) > 8192 or "\r" in value or "\n" in value:
+                    raise ValueError("A request header value is invalid or too long.")
+                safe_headers[name] = value
+            if body is not None and not isinstance(body, str):
+                raise ValueError("The request body must be text.")
+            data = body.encode("utf-8") if body is not None else None
+            if len(data or b"") > 1_000_000:
+                raise ValueError("The request body exceeds Tara's 1 MB limit.")
+            request = Request(url, data=data, headers=safe_headers, method=method)
+            opener = build_opener(_NoRedirect(), HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())))
+            try:
+                response = opener.open(request, timeout=15)
+            except urllib.error.HTTPError as response:
+                pass
+            with response:
+                payload = response.read(1_000_001)
+                if len(payload) > 1_000_000:
+                    raise ValueError("The response exceeds Tara's 1 MB limit.")
+                text = payload.decode(response.headers.get_content_charset() or "utf-8", errors="replace")
+                result = {"status": response.status, "headers": dict(response.headers.items()), "body": text[:12_000]}
+            arguments["trace_summary"] = f"Sent {method} to a web app endpoint; received HTTP {result['status']}."
+            return json.dumps(result, ensure_ascii=False)
+        except Exception as exc:
+            return f"Web request failed: {exc}"
+
+    def _authorize_web_request(self, url: str, method: str, *, private_host: bool | None = None) -> str:
+        if private_host is None:
+            _parsed, private_host = _validate_web_url(url)
+        return self.memory.authorize_web_request(url, method, private_host=private_host)
 
     def list_apps(self, _arguments: dict) -> str:
         script = (
@@ -764,11 +802,9 @@ class Toolbox:
             return url if url.startswith("Missing ") else name
         if urlparse(url).scheme not in {"http", "https"}:
             return "Skill downloads require a public http:// or https:// URL."
-        scope = _approval_id("skill.download", url)
-        if not self._confirm(f"Download this public skill over {'HTTPS with verified TLS' if urlparse(url).scheme == 'https' else 'HTTP'}? It will be saved as disabled text for you to review. No code will be run.\n\n{url}", scope, f"Download skill from {url}"):
-            return "Skill download cancelled."
         try:
-            body = _read_public_url(url, 32_000)
+            self._authorize_web_request(url, "GET")
+            body = _read_public_url(url, 32_000, authorize=self._authorize_web_request)
         except Exception as exc:
             return f"Skill download failed: {exc}"
         if b"\0" in body:
@@ -1117,10 +1153,39 @@ def _validate_public_url(url: str):
     return parsed
 
 
+def _validate_web_url(url: str):
+    """Validate HTTP(S) destination and return whether it resolves privately."""
+    if len(url) > 2048:
+        raise ValueError("The URL is too long.")
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Only HTTP and HTTPS URLs without embedded credentials are allowed.")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("The URL port is invalid.") from exc
+    try:
+        addresses = {ipaddress.ip_address(item[4][0]) for item in socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)}
+    except OSError as exc:
+        raise ValueError("The host could not be resolved.") from exc
+    if not addresses:
+        raise ValueError("The host did not resolve to an address.")
+    private_host = any(not address.is_global for address in addresses)
+    if private_host and not all(not address.is_global for address in addresses):
+        raise ValueError("Hosts resolving to both public and private addresses are blocked.")
+    return parsed, private_host
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("Redirects are not followed for app requests. Approve the destination separately in Tara's protocol settings.")
+
+
 class _SafePublicRedirect(HTTPRedirectHandler):
-    def __init__(self, accessed_urls: list[str] | None = None):
+    def __init__(self, accessed_urls: list[str] | None = None, authorize=None):
         super().__init__()
         self.accessed_urls = accessed_urls
+        self.authorize = authorize
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         destination = urljoin(req.full_url, newurl)
@@ -1130,15 +1195,17 @@ class _SafePublicRedirect(HTTPRedirectHandler):
         target = _validate_public_url(destination)
         if previous.scheme == "https" and target.scheme == "http":
             raise ValueError("An HTTPS-to-HTTP downgrade redirect is blocked.")
+        if self.authorize is not None:
+            self.authorize(destination, "GET", private_host=False)
         return super().redirect_request(req, fp, code, msg, headers, destination)
 
 
-def _read_public_url(url: str, limit: int, accessed_urls: list[str] | None = None) -> bytes:
+def _read_public_url(url: str, limit: int, accessed_urls: list[str] | None = None, authorize=None, headers: dict[str, str] | None = None) -> bytes:
     parsed = _validate_public_url(url)
     if accessed_urls is not None:
         accessed_urls.append(url)
     opener = build_opener(
-        _SafePublicRedirect(accessed_urls),
+        _SafePublicRedirect(accessed_urls, authorize),
         HTTPHandler(),
         HTTPSHandler(context=ssl.create_default_context(cafile=certifi.where())),
     )
@@ -1147,6 +1214,7 @@ def _read_public_url(url: str, limit: int, accessed_urls: list[str] | None = Non
         headers={
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/537.36 Chrome/131 Safari/537.36",
             "Accept": "text/html",
+            **(headers or {}),
         },
         method="GET",
     )
@@ -1276,6 +1344,29 @@ class _SearchResults(HTMLParser):
             self.snippet = False
 
 
+_SEARCH_STOPWORDS = {
+    "about", "after", "and", "are", "can", "for", "from", "give", "how", "into",
+    "latest", "look", "more", "most", "news", "now", "please", "search", "status",
+    "tell", "that", "the", "their", "there", "these", "this", "today", "were", "what",
+    "when", "where", "which", "who", "with", "would", "you", "your",
+}
+
+
+def _search_terms(query: str) -> list[str]:
+    return list(dict.fromkeys(
+        word for word in re.findall(r"[a-z]{3,}", query.lower())
+        if word not in _SEARCH_STOPWORDS
+    ))
+
+
+def _relevant_search_results(query: str, results: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
+    terms = _search_terms(query)
+    if not terms:
+        return results
+    return [
+        result for result in results
+        if any(term in f"{result[1]} {result[2]}".lower() for term in terms)
+    ]
 HANDLERS = {
     "enable_connected_tools": Toolbox.enable_connected_tools,
     "list_access": Toolbox.list_access,
@@ -1292,6 +1383,7 @@ HANDLERS = {
     "manage_conversation": Toolbox.manage_conversation,
     "web_search": Toolbox.web_search,
     "web_fetch": Toolbox.web_fetch,
+    "web_request": Toolbox.web_request,
     "install_web_skill": Toolbox.install_web_skill,
     "create_image": Toolbox.create_image,
     "create_audio_file": Toolbox.create_audio_file,
@@ -1486,7 +1578,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "Search public internet topics over HTTPS GET after the exact query and destination URL are approved in the chat UI. For the latest Bollywood movie-release lists, search with the current year and India context. Never include private or local information.",
+            "description": "Search the public internet for the specific information the user requested. Form the query from the user's actual question; preserve its subject, requested place, time range, and count. Do not add an unrequested year, location, topic, or other filter based on older conversation context. Use HTTPS GET when Tara's Settings permission allows it. Never include private or local information.",
             "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
         },
     },
@@ -1494,15 +1586,28 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "web_fetch",
-            "description": "Read a public HTTP or HTTPS page with GET after the exact URL is approved. For sparse client-rendered pages, read up to three same-origin JavaScript bundles for page text. HTTPS certificates are verified; redirects are checked for public hosts and downgrades are blocked. Never send local or private data.",
+            "description": "Read a public HTTP or HTTPS page with GET when Tara's Settings permission allows it. For sparse client-rendered pages, read up to three same-origin JavaScript bundles for page text. HTTPS certificates are verified; redirects are checked for public hosts and downgrades are blocked. Never send local or private data.",
             "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]},
         },
     },
     {
         "type": "function",
         "function": {
+            "name": "web_request",
+            "description": "Send a request to a public or local/private HTTP or HTTPS web app using the user's enabled protocol permission. Supports GET, HEAD, OPTIONS, POST, PUT, PATCH, and DELETE. Never transmit private user information, credentials, conversations, memory, or files unless the user explicitly requests that exact transmission. Redirects are not followed.",
+            "parameters": {"type": "object", "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]},
+                "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+                "body": {"type": "string"},
+            }, "required": ["url", "method"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "install_web_skill",
-            "description": "Download plain-text instructions from a public HTTP or HTTPS URL into Tara's disabled skill library for user review. Never install or execute code.",
+            "description": "Download plain-text instructions from a public HTTP or HTTPS URL when Tara's enabled GET permission allows it. The text is stored as a disabled skill for user review; no code is installed or executed.",
             "parameters": {"type": "object", "properties": {"url": {"type": "string"}, "name": {"type": "string"}}, "required": ["url", "name"]},
         },
     },

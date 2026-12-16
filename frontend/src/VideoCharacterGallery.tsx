@@ -1,5 +1,6 @@
 import { useEffect, useState, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import { useDismissibleStudioMenus } from './useDismissibleStudioMenus'
 
 type Character = { id: string; name: string; description: string; [key: string]: unknown }
 
@@ -8,6 +9,7 @@ function readCharacters(mount: HTMLElement): Character[] {
 }
 
 export default function VideoCharacterGallery({ mount }: { mount: HTMLElement }) {
+  useDismissibleStudioMenus(mount)
   const [characters, setCharacters] = useState(() => readCharacters(mount))
   const [pending, setPending] = useState('')
   useEffect(() => {
@@ -75,19 +77,25 @@ export default function VideoCharacterGallery({ mount }: { mount: HTMLElement })
     <button type="button" className="studio-upload-tile" aria-label="Add a character" onClick={() => request('add')}>
       <span>+</span><small>Add Character</small>
     </button>
-    {characters.map((character) => <div className="studio-character-card-wrap" key={character.id}>
-      <button type="button" className="studio-character-card" aria-label={`View ${character.name} character details`} onClick={() => request('view', character)}>
-        <strong>{character.name}</strong><small>{character.description}</small>
+    {characters.map((character) => {
+      const specs = character.video_specs && typeof character.video_specs === 'object' ? character.video_specs as Record<string, unknown> : {}
+      const landscape = specs.aspect_ratio === '16:9'
+      const referenceImages = Array.isArray(character.reference_images) ? character.reference_images as string[] : []
+      const previewId = String(character.generated_media_id || referenceImages[0] || '')
+      return <div className={`studio-character-card-wrap ${landscape ? 'studio-character-landscape' : 'studio-character-portrait'}`} key={character.id}>
+      <button type="button" className={`studio-character-card ${previewId ? 'has-preview' : ''}`} aria-label={`View ${character.name} character details`} onClick={() => request('view', character)}>
+        {previewId && <img className="studio-character-thumbnail" src={`/api/media/${encodeURIComponent(previewId)}/content?thumbnail=1`} alt="" />}
+        <span className="studio-character-card-caption"><strong>{character.name}</strong><small>{character.description}</small></span>
       </button>
       <details className="studio-card-menu" onClick={stop}>
         <summary title="More actions" aria-label={`More actions for ${character.name}`}>⋮</summary>
         <div className="studio-media-actions">
-          <button type="button" onClick={(event) => { event.currentTarget.closest('details')!.open = false; request('rename', character) }}>Rename</button>
+          <button type="button" onClick={(event) => { event.currentTarget.closest('details')!.open = false; request('rename', character) }}>Edit Configuration</button>
           <button type="button" onClick={(event) => { event.currentTarget.closest('details')!.open = false; request('download', character) }}>Download</button>
           <button type="button" disabled={pending === character.id} onClick={(event) => { event.currentTarget.closest('details')!.open = false; void request('trash', character, event.currentTarget) }}>Move to Bin</button>
         </div>
       </details>
-    </div>)}
-    {!characters.length && <p className="studio-library-empty">No characters added yet.</p>}
+    </div>
+    })}
   </>
 }

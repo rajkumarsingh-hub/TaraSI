@@ -47,7 +47,10 @@ function parseReply(text: string, doc: Document): ReplyPart[] {
 }
 
 export default function AssistantReply({ mount }: { mount: HTMLElement }) {
-  const [reply, setReply] = useState<ReplyState>({ text: mount.dataset.initialText || mount.textContent || '', parts: null })
+  const [reply, setReply] = useState<ReplyState>(() => {
+    const initialText = mount.dataset.initialText || mount.textContent || ''
+    return { text: '', parts: parseReply(initialText, mount.ownerDocument) }
+  })
   useEffect(() => {
     const onStream = (event: Event) => setReply({ text: String((event as CustomEvent<{text?: string}>).detail?.text || ''), parts: null })
     const onFinal = (event: Event) => {

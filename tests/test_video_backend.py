@@ -151,11 +151,11 @@ class CapabilityModelTests(unittest.TestCase):
             save_capability_models(settings,{"review_approval_percent":101},[])
         with self.assertRaisesRegex(ValueError,"whole number from 0 to 100"):
             save_capability_models(settings,{"review_approval_percent":95.5},[])
-        save_capability_models(settings,{"review_max_iterations":7},[])
-        self.assertEqual(capability_model_catalog(settings,[])["review_max_iterations"],7)
-        with self.assertRaisesRegex(ValueError,"whole number from 1 to 10"):
+        save_capability_models(settings,{"review_max_iterations":2},[])
+        self.assertEqual(capability_model_catalog(settings,[])["review_max_iterations"],2)
+        with self.assertRaisesRegex(ValueError,"whole number from 1 to 3"):
             save_capability_models(settings,{"review_max_iterations":0},[])
-        with self.assertRaisesRegex(ValueError,"whole number from 1 to 10"):
+        with self.assertRaisesRegex(ValueError,"whole number from 1 to 3"):
             save_capability_models(settings,{"review_max_iterations":True},[])
         save_capability_models(settings,{"restore_defaults":True},[])
         self.assertEqual(settings.data["video_review_approval_percent"],95)
@@ -300,13 +300,19 @@ class CapabilityModelTests(unittest.TestCase):
                     {**project, "manifest": {"story_plan": {"dialogues": [{"text": "Fly home"}]}}},
                     root / "dialogue.mp4",
                 )
+                french = video_generation_command(
+                    settings,
+                    {**project, "manifest": {"video_languages": [{"code": "fr", "name": "French"}]}},
+                    root / "french.mp4",
+                )
             self.assertNotIn("--no-audio", silent)
             self.assertIn("Generate natural audio", silent[silent.index("--prompt") + 1])
-            self.assertIn("never render subtitles", silent[silent.index("--prompt") + 1])
+            self.assertIn("Never display subtitles", silent[silent.index("--prompt") + 1])
             self.assertNotIn("--no-audio", narrated)
             self.assertIn("Include the requested narration", narrated[narrated.index("--prompt") + 1])
             self.assertNotIn("--no-audio", dialogue)
             self.assertIn("do not invent additional dialogue", dialogue[dialogue.index("--prompt") + 1])
+            self.assertIn("Supported spoken languages selected for this video: French (fr)", french[french.index("--prompt") + 1])
 
     def test_section_update_command_uses_reference_frame_and_rejects_long_sections(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -320,7 +326,8 @@ class CapabilityModelTests(unittest.TestCase):
                 command=video_section_update_command(settings,{"frame_rate":24,"aspect_ratio":"16:9"},root/'source.mp4',1,3,"A fox",root/'frame.png',root/'out.mp4')
             self.assertIn("--image",command)
             self.assertEqual(command[command.index("--image")+1],str(root/'frame.png'))
-            self.assertEqual(command[command.index("--prompt")+1],"A fox")
+            self.assertTrue(command[command.index("--prompt")+1].startswith("A fox"))
+            self.assertIn("No on-screen text",command[command.index("--prompt")+1])
             self.assertEqual((command[command.index("--width")+1],command[command.index("--height")+1]),("576","320"))
             source_sized=video_section_update_command(settings,{"frame_rate":24,"aspect_ratio":"16:9","width":512,"height":256},root/'source.mp4',1,3,"A fox",root/'frame.png',root/'out.mp4')
             self.assertEqual((source_sized[source_sized.index("--width")+1],source_sized[source_sized.index("--height")+1]),("512","256"))
@@ -358,6 +365,7 @@ class VideoProjectsTests(unittest.TestCase):
         self.assertEqual(project["manifest"]["prompt_or_script"], "A calm sunrise.")
         self.assertTrue(project["manifest"]["narration_requested"])
         self.assertFalse(project["manifest"]["ambience_requested"])
+        self.assertEqual(project["manifest"]["video_languages"], [])
         self.assertTrue(project["manifest"]["subtitles_requested"])
         for collection in ("scenes", "shots", "assets", "jobs", "exports", "models"):
             self.assertEqual(project["manifest"][collection], [])
@@ -473,7 +481,7 @@ class VideoProjectsTests(unittest.TestCase):
             self.projects.record_video_export("missing", "/exports/no.mp4")
         project = self.projects.create(self.valid_data(), "")
         self.projects.mark_video_generating(project["id"])
-        with self.assertRaisesRegex(ValueError, "saved draft"):
+        with self.assertRaisesRegex(ValueError, "saved project"):
             self.projects.mark_video_generating(project["id"])
         self.projects.mark_video_generation_failed(project["id"])
         self.assertEqual(self.projects.get(project["id"])["status"], "draft")
@@ -524,6 +532,39 @@ class VideoSettingsHelperTests(unittest.TestCase):
         self.addCleanup(projects.close)
         project = create_project(projects, self.settings, {"prompt": "Sunrise"})
         self.assertEqual(project["output_path"], str(self.granted / "exports"))
+
+    def test_default_video_language_is_applied_and_persisted_for_generation(self):
+        self.settings.data["video_supported_languages"] = ["en", "hi"]
+        self.settings.data["video_default_language"] = "hi"
+        projects = VideoProjects(self.root / "projects.sqlite")
+        self.addCleanup(projects.close)
+        project = create_project(projects, self.settings, {"prompt": "A sunrise"})
+        self.assertEqual(project["manifest"]["video_languages"], [{"code": "hi", "name": "Hindi"}])
+
+    def test_selected_video_languages_are_stored_in_project_manifest(self):
+        self.settings.data["video_supported_languages"] = ["en", "hi"]
+        projects = VideoProjects(self.root / "projects.sqlite")
+        self.addCleanup(projects.close)
+        project = create_project(projects, self.settings, {"prompt": "A sunrise", "video_languages": [{"code": "en", "name": "English"}]})
+        self.assertEqual(project["manifest"]["video_languages"], [{"code": "en", "name": "English"}])
+
+    def test_video_language_toggle_can_set_and_clear_default(self):
+        from tara.service import ChatService
+        from tara.languages import LANGUAGES
+        service = ChatService.__new__(ChatService)
+        service.settings = self.settings
+        with mock.patch("tara.service.installed_macos_voices", side_effect=AssertionError("video languages must not depend on installed TTS voices")):
+            available = service.video_language_settings()["available_languages"]
+            self.assertEqual(available, list(LANGUAGES))
+            result = service.set_video_supported_language({"language": "hi", "enabled": True})
+            self.assertEqual(result["default_language"], "hi")
+            result = service.set_video_supported_language({"language": "en", "enabled": True, "default": True})
+            self.assertEqual(result["default_language"], "en")
+            self.assertIn("hi", result["supported_languages"])
+            self.assertIn("en", result["supported_languages"])
+            result = service.set_video_supported_language({"language": "en", "enabled": False})
+            self.assertEqual(result["default_language"], "hi")
+            self.assertNotIn("en", result["supported_languages"])
 
     def test_create_project_rejects_non_mapping(self):
         projects = VideoProjects(self.root / "projects.sqlite")

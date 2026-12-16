@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
+import { isTauriRuntime } from './isTauriRuntime'
 
 type VersionState = { count: number; index: number }
 
@@ -9,6 +10,14 @@ type Props = {
   role: 'user' | 'assistant'
   editDisabled: boolean
   deleteDisabled: boolean
+}
+
+function apiFetch(mount: HTMLElement, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  // Use the patched shell fetch in the packaged app; in the browser, use the
+  // document that owns this chat row (which may be Tara's embedded chat view).
+  if (isTauriRuntime()) return window.fetch(input, init)
+  const view = mount.ownerDocument.defaultView
+  return view ? view.fetch(input, init) : window.fetch(input, init)
 }
 
 function Icon({ kind }: { kind: 'copy' | 'edit' | 'pair' | 'delete' }) {
@@ -97,7 +106,10 @@ function MessageToolbar({ mount, role, editDisabled, deleteDisabled }: Props) {
       try {
         const episodeId = Number(pair.dataset.episodeId || 0)
         const conversationId = pair.dataset.conversationId || ''
-        const response = await fetch(`/api/conversations/${encodeURIComponent(conversationId)}/messages/${episodeId}`, { method: 'DELETE' })
+        if (!conversationId || !Number.isSafeInteger(episodeId) || episodeId <= 0) {
+          throw new Error('This saved message pair is missing its conversation or message ID. Refresh the chat and try again.')
+        }
+        const response = await apiFetch(mount, `/api/conversations/${encodeURIComponent(conversationId)}/messages/${episodeId}`, { method: 'DELETE' })
         const result = await response.json()
         if (!response.ok) throw new Error(result.error || 'Could not delete this message pair.')
         dispatchBridgeEvent(doc, 'tara:message-pair-delete-complete', { pair, episodeId, result })

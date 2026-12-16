@@ -1,8 +1,8 @@
 import { useCallback, useLayoutEffect, useState } from 'react'
 import ConnectionStatus from './ConnectionStatus'
-import LanguageStatus from './LanguageStatus'
 import ReplyStyleControl from './ReplyStyleControl'
 import WorkspaceHeading from './WorkspaceHeading'
+import { dispatchBridgeEvent } from './bridgeEvent'
 
 type Props = {
   legacySelect: HTMLSelectElement
@@ -25,7 +25,15 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
   }, [picker, legacySelect])
 
   useLayoutEffect(() => {
-    const toggleSidebar = (event: Event) => shell.classList.toggle('sidebar-collapsed', Boolean((event as CustomEvent<{ collapsed?: boolean }>).detail?.collapsed))
+    const preferredSidebarCollapsed = { current: shell.classList.contains('sidebar-collapsed') }
+    const utilityPanel = { current: '' }
+    const setSidebarCollapsed = (collapsed: boolean) => shell.classList.toggle('sidebar-collapsed', collapsed)
+    const restoreSidebar = () => setSidebarCollapsed(preferredSidebarCollapsed.current)
+    const memoryDialog = shell.ownerDocument.getElementById('memoryDialog')
+    const toggleSidebar = (event: Event) => {
+      preferredSidebarCollapsed.current = Boolean((event as CustomEvent<{ collapsed?: boolean }>).detail?.collapsed)
+      setSidebarCollapsed(utilityPanel.current ? true : preferredSidebarCollapsed.current)
+    }
     const setSidebarMode = (event: Event) => {
       const mode = (event as CustomEvent<{ mode?: string }>).detail?.mode
       shell.ownerDocument.getElementById('chatSidebarContent')?.classList.toggle('hidden', mode !== 'chat')
@@ -39,19 +47,53 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
       }
     }
     const showChat = () => {
+      utilityPanel.current = ''
+      if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement && memoryDialog.open) memoryDialog.close()
       videoDialog.classList.add('hidden'); settingsDialog.classList.add('hidden'); body.classList.remove('workspace-open')
+      restoreSidebar()
       setSidebarMode(new CustomEvent('tara:workspace-sidebar-mode', { detail: { mode: 'chat' } }))
     }
     const showSettings = () => {
+      utilityPanel.current = 'settings'
+      if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement && memoryDialog.open) memoryDialog.close()
       videoDialog.classList.add('hidden'); settingsDialog.classList.remove('hidden'); body.classList.add('workspace-open')
+      setSidebarCollapsed(true)
     }
     const openVideo = (event: Event) => {
+      const detail = (event as CustomEvent<{ view?: string; section?: string }>).detail
+      utilityPanel.current = detail?.view === 'library' && detail.section === 'bin' ? 'bin' : ''
+      if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement && memoryDialog.open) memoryDialog.close()
       settingsDialog.classList.add('hidden'); videoDialog.classList.remove('hidden'); body.classList.add('workspace-open')
-      const view = (event as CustomEvent<{ view?: string }>).detail?.view || 'project'
-      videoDialog.classList.toggle('studio-settings-only', view !== 'project')
+      const view = detail?.view || 'project'
+      videoDialog.classList.toggle('studio-settings-only', view === 'settings')
       videoDialog.classList.toggle('studio-library-only', view === 'library')
       videoDialog.classList.toggle('new-project-mode', view === 'project')
+      videoDialog.classList.toggle('category-videos-mode', view === 'category-videos')
+      if (utilityPanel.current) setSidebarCollapsed(true)
+      else restoreSidebar()
       setSidebarMode(new CustomEvent('tara:workspace-sidebar-mode', { detail: { mode: 'video' } }))
+    }
+    const showMemory = () => {
+      utilityPanel.current = 'memory'
+      videoDialog.classList.add('hidden'); settingsDialog.classList.add('hidden')
+      body.classList.add('workspace-open')
+      setSidebarCollapsed(true)
+      const title = shell.ownerDocument.getElementById('workspaceTitle')
+      const subtitle = shell.ownerDocument.getElementById('workspaceSubtitle')
+      if (title) dispatchBridgeEvent(title, 'tara:workspace-title', { text: 'What Tara remembers' })
+      if (subtitle) dispatchBridgeEvent(subtitle, 'tara:workspace-subtitle', { text: 'Review and manage Tara’s saved memories' })
+      dispatchBridgeEvent(shell.ownerDocument, 'tara:main-navigation-state', { active: '' })
+      if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement) {
+        memoryDialog.classList.remove('hidden')
+        if (!memoryDialog.open) memoryDialog.show()
+      }
+    }
+    const memoryClosed = () => {
+      memoryDialog?.classList.add('hidden')
+      if (utilityPanel.current === 'memory') {
+        showChat()
+        dispatchBridgeEvent(shell.ownerDocument, 'tara:memory-close-request')
+      }
     }
     const showChatListener = () => showChat()
     const showSettingsListener = () => showSettings()
@@ -62,6 +104,8 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
     doc.addEventListener('tara:workspace-show-chat', showChatListener)
     doc.addEventListener('tara:workspace-show-settings', showSettingsListener)
     doc.addEventListener('tara:open-video-studio', openVideo)
+    doc.addEventListener('tara:workspace-show-memory', showMemory)
+    memoryDialog?.addEventListener('close', memoryClosed)
     return () => {
       doc.removeEventListener('tara:toggle-sidebar', toggleSidebar)
       doc.removeEventListener('tara:workspace-sidebar-mode', setSidebarMode)
@@ -69,6 +113,8 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
       doc.removeEventListener('tara:workspace-show-chat', showChatListener)
       doc.removeEventListener('tara:workspace-show-settings', showSettingsListener)
       doc.removeEventListener('tara:open-video-studio', openVideo)
+      doc.removeEventListener('tara:workspace-show-memory', showMemory)
+      memoryDialog?.removeEventListener('close', memoryClosed)
     }
   }, [body, shell, settingsDialog, videoDialog])
 
@@ -78,7 +124,6 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
       <div ref={captureConnection} className="connection" id="connection">
         {connection && <ConnectionStatus mount={connection} />}
       </div>
-      <span className="language-chip" id="languageStatus"><LanguageStatus /></span>
       <div className="mode-control"><span>Reply style</span>
         <div ref={capturePicker} className="mode-picker" id="responseModePicker">
           {picker && <ReplyStyleControl

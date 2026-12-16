@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import mimetypes
 import os
 import re
 import sqlite3
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -96,11 +98,13 @@ class MediaLibrary:
             filename TEXT NOT NULL, mime_type TEXT NOT NULL, file_name TEXT NOT NULL,
             thumbnail_name TEXT NOT NULL DEFAULT '', width INTEGER, height INTEGER,
             aspect_ratio TEXT NOT NULL DEFAULT '16:9', created_at REAL NOT NULL,
-            deleted_at REAL
+            deleted_at REAL, content_hash TEXT NOT NULL DEFAULT ''
         )""")
         columns = {row[1] for row in self.db.execute("PRAGMA table_info(media)")}
         if "deleted_at" not in columns:
             self.db.execute("ALTER TABLE media ADD COLUMN deleted_at REAL")
+        if "content_hash" not in columns:
+            self.db.execute("ALTER TABLE media ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
         self.db.commit()
 
     @staticmethod
@@ -148,6 +152,11 @@ class MediaLibrary:
             return None
         if source_path.stat().st_size > MAX_MEDIA_BYTES:
             return None
+        if actual_kind == "video":
+            if source not in {"uploaded", "generated"} or not source_path.stat().st_size:
+                return None
+            return self._store(source_path, name, "video", source, mimetypes.guess_type(name)[0] or "video/mp4",
+                               f"{uuid.uuid4().hex}.jpg", None, None, b"")
         data = source_path.read_bytes()
         return self.add_bytes(data, name, mimetypes.guess_type(name)[0] or "", source)
 
@@ -173,16 +182,27 @@ class MediaLibrary:
                 added.append(record)
         return added
 
-    def _store(self, data: bytes, name: str, kind: str, source: str, mime: str, thumbnail_name: str, width, height, thumb: bytes) -> dict:
+    def _store(self, data: bytes | Path, name: str, kind: str, source: str, mime: str, thumbnail_name: str, width, height, thumb: bytes) -> dict:
         item_id = uuid.uuid4().hex
         suffix = Path(name).suffix.lower()
         file_name = f"{item_id}{suffix}"
         target = self.files / file_name
         created_at = time.time_ns() / 1_000_000_000
         ratio = f"{width}:{height}" if width and height else "1:1"
+        content_hash = "" if isinstance(data, Path) else "sha256:" + hashlib.sha256(data).hexdigest()
         try:
             with target.open("xb") as output:
-                output.write(data)
+                if isinstance(data, Path):
+                    with data.open("rb") as source_file:
+                        shutil.copyfileobj(source_file, output, 1024 * 1024)
+                else:
+                    output.write(data)
+            if isinstance(data, Path):
+                digest = hashlib.sha256()
+                with target.open("rb") as copied:
+                    for chunk in iter(lambda: copied.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                content_hash = "sha256:" + digest.hexdigest()
             if kind == "video":
                 ratio, width, height, thumb = self._video_metadata(target, self.thumbnails / thumbnail_name)
             if thumbnail_name:
@@ -193,12 +213,13 @@ class MediaLibrary:
                     "id": item_id, "kind": kind, "source": source, "filename": name,
                     "mime_type": mime, "file_name": file_name, "thumbnail_name": thumbnail_name,
                     "width": width, "height": height, "aspect_ratio": ratio, "created_at": created_at,
+                    "content_hash": content_hash,
                 })
             else:
                 with self.lock:
-                    self.db.execute("INSERT INTO media VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL)", (
+                    self.db.execute("INSERT INTO media (id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at,content_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?)", (
                         item_id, kind, source, name, mime, file_name, thumbnail_name,
-                        width, height, ratio, created_at,
+                        width, height, ratio, created_at, content_hash,
                     ))
                     self.db.commit()
         except Exception:

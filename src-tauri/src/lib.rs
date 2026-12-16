@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Instant,
@@ -38,7 +38,50 @@ use objc2_foundation::NSString;
 #[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 
+mod parallel_video;
 mod storage;
+
+fn diagnostic_record(operation: &str, event: &str, details: Value) {
+    // Only pass operational metadata here, never request bodies or credentials.
+    let Ok(root) = storage::data_root() else {
+        return;
+    };
+    if fs::create_dir_all(&root).is_err() {
+        return;
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let Ok(mut file) = options.open(root.join("diagnostics.jsonl")) else {
+        return;
+    };
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or_default();
+    let row = json!({"timestamp_unix":timestamp,"component":"tauri","pid":std::process::id(),
+        "operation":operation,"event":event,"details":details});
+    if let Ok(mut bytes) = serde_json::to_vec(&row) {
+        bytes.push(b'\n');
+        let _ = file.write_all(&bytes);
+    }
+}
+
+fn redact_diagnostic_text(text: &str) -> String {
+    static PATTERNS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let patterns = PATTERNS.get_or_init(|| [
+        r"(?i)bearer\s+[a-z0-9._~+/=-]+",
+        r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization|cookie)\s*[:=]\s*[^\s,;&]+",
+        r"(?i)https?://[^/\s:@]+:[^/\s@]+@",
+    ].iter().filter_map(|pattern| regex::Regex::new(pattern).ok()).collect());
+    patterns.iter().fold(text.to_owned(), |value, pattern| {
+        pattern.replace_all(&value, "[redacted]").into_owned()
+    })
+}
 
 const MODEL_PERMISSIVE_LICENSES: &[&str] = &[
     "apache-2.0",
@@ -112,7 +155,9 @@ fn fetch_model_catalog() -> Value {
                 continue;
             };
             if matches!(*task_tag, "text-generation" | "image-text-to-text")
-                && candidate["gguf_variants"].as_array().is_some_and(|rows| !rows.is_empty())
+                && candidate["gguf_variants"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
             {
                 enrich_model_gguf_metadata(&mut candidate, task_name, task_tag);
             }
@@ -141,7 +186,8 @@ fn model_catalog_query(index: usize, task_count: usize, task_tag: &str) -> Strin
     if index == task_count.saturating_sub(1) {
         // GGUF conversion repositories often omit pipeline_tag, so a task
         // filter silently hides the exact repository we need to inspect.
-        "https://huggingface.co/api/models?sort=downloads&direction=-1&limit=30&search=SmolVLM".to_owned()
+        "https://huggingface.co/api/models?sort=downloads&direction=-1&limit=30&search=SmolVLM"
+            .to_owned()
     } else {
         let mut url = format!("https://huggingface.co/api/models?pipeline_tag={task_tag}&sort=downloads&direction=-1&limit=12");
         if index == task_count.saturating_sub(2) {
@@ -152,10 +198,26 @@ fn model_catalog_query(index: usize, task_count: usize, task_tag: &str) -> Strin
 }
 
 fn enrich_model_gguf_metadata(candidate: &mut Value, task_name: &str, task_tag: &str) {
-    let Some(repo) = candidate["id"].as_str() else { return; };
+    let Some(repo) = candidate["id"].as_str() else {
+        return;
+    };
     let url = format!("https://huggingface.co/api/models/{repo}?blobs=true");
     let payload = Command::new("curl")
-        .args(["--silent", "--show-error", "--fail", "--location", "--connect-timeout", "3", "--max-time", "6", "--max-filesize", "4000000", "--user-agent", "Tara-Model-Discovery/1.0", &url])
+        .args([
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--location",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "6",
+            "--max-filesize",
+            "4000000",
+            "--user-agent",
+            "Tara-Model-Discovery/1.0",
+            &url,
+        ])
         .output()
         .ok()
         .filter(|output| output.status.success())
@@ -239,7 +301,13 @@ fn model_candidate(info: &Value, task_name: &str, task_tag: &str) -> Option<Valu
             let sha256 = oid
                 .strip_prefix("sha256:")
                 .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
-                .or_else(|| sibling.get("lfs").and_then(|v| v.get("sha256")).and_then(Value::as_str).filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())));
+                .or_else(|| {
+                    sibling
+                        .get("lfs")
+                        .and_then(|v| v.get("sha256"))
+                        .and_then(Value::as_str)
+                        .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+                });
             vision_projectors.push(json!({"filename":filename,"size_bytes":size,"sha256":sha256}));
             continue;
         }
@@ -274,7 +342,13 @@ fn model_candidate(info: &Value, task_name: &str, task_tag: &str) -> Option<Valu
         let checksum = lfs_oid
             .strip_prefix("sha256:")
             .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
-            .or_else(|| sibling.get("lfs").and_then(|v| v.get("sha256")).and_then(Value::as_str).filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())));
+            .or_else(|| {
+                sibling
+                    .get("lfs")
+                    .and_then(|v| v.get("sha256"))
+                    .and_then(Value::as_str)
+                    .filter(|hex| hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()))
+            });
         files_by_quant
             .entry(quant)
             .or_default()
@@ -462,6 +536,10 @@ struct WorkerFrame {
     stage: String,
     #[serde(default)]
     percent: Option<u8>,
+    #[serde(default)]
+    remaining_seconds: Option<u64>,
+    #[serde(default)]
+    elapsed_seconds: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -471,6 +549,8 @@ struct WorkerProgress {
     stage: String,
     percent: Option<u8>,
     message: String,
+    remaining_seconds: Option<u64>,
+    elapsed_seconds: Option<u64>,
 }
 
 #[derive(Clone, Serialize)]
@@ -490,6 +570,16 @@ struct Inner {
     authorizations: Mutex<HashMap<String, PendingAuthorization>>,
     gguf_jobs: Mutex<HashMap<String, GgufJob>>,
     gguf_children: Mutex<HashMap<String, Arc<Mutex<Child>>>>,
+    parallel_coordinators: Mutex<std::collections::HashSet<String>>,
+    parallel_jobs: Mutex<HashMap<String, ParallelUiJob>>,
+    scene_qualification: Mutex<Option<String>>,
+    scene_qualification_cancelled: AtomicBool,
+}
+
+struct ParallelUiJob {
+    project_id: String,
+    finished: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -584,6 +674,15 @@ struct UploadEntry {
     target: String,
     headers: HashMap<String, String>,
 }
+
+struct MediaDownloadTransfer {
+    output_path: PathBuf,
+    staging_path: PathBuf,
+    file: File,
+}
+
+#[derive(Default)]
+struct MediaDownloadTransfers(Mutex<HashMap<String, MediaDownloadTransfer>>);
 
 #[derive(Clone)]
 struct WorkerManager(Arc<Inner>);
@@ -903,6 +1002,8 @@ fn api_permission_intent(
                     | "/api/memory"
                     | "/api/video/projects"
                     | "/api/video/characters"
+                    | "/api/video/languages"
+                    | "/api/video/rules"
             ) || media_content
                 || artifact_content
                 || one_segment_id("/api/models/install/")
@@ -927,6 +1028,39 @@ fn api_permission_intent(
             | "/api/stop"
     ) {
         return Err("This action is not available until its Rust broker is implemented.".into());
+    }
+    if route == "/api/settings/voice-mode" && method == "POST" {
+        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+        if !matches!(
+            data.get("mode").and_then(Value::as_str),
+            Some("profiles" | "open")
+        ) || data
+            .get("password")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
+            return Err("invalid_request".into());
+        }
+        // The service verifies the supplied admin password for this setting.
+        // A second one-time approval prompt would duplicate that authorization.
+        return Ok(None);
+    }
+    if route == "/api/voice/preview" && method == "POST" {
+        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+        let valid_voice = data
+            .get("voice")
+            .and_then(Value::as_str)
+            .is_some_and(|voice| {
+                !voice.trim().is_empty()
+                    && voice.len() <= 160
+                    && !voice.chars().any(char::is_control)
+            });
+        if !valid_voice {
+            return Err("invalid_request".into());
+        }
+        // Voice preview invokes local macOS text-to-speech only. It does not
+        // capture audio or contact a remote service, so it needs no approval.
+        return Ok(None);
     }
     if route == "/api/preferences" && method == "POST" {
         let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
@@ -998,7 +1132,6 @@ fn api_permission_intent(
             | "/api/voice/admin/transfer"
             | "/api/voice/enrollments/export"
             | "/api/voice/profiles/export"
-            | "/api/voice/preview"
             | "/api/voice/profiles/name"
             | "/api/voice/profiles/rename"
             | "/api/voice/enrollment/start"
@@ -1036,6 +1169,8 @@ fn api_permission_intent(
                 | "/api/video/story-plan"
                 | "/api/video/segments/prompt"
                 | "/api/video/characters"
+                | "/api/video/characters/generate"
+                | "/api/video/languages"
                 | "/api/video/settings"
                 | "/api/video/subtitles"
                 | "/api/video/segments/update"
@@ -1043,6 +1178,8 @@ fn api_permission_intent(
                 | "/api/settings/context"
                 | "/api/settings/model-capabilities"
                 | "/api/settings/voice-mode"
+                | "/api/settings/web-permission"
+                | "/api/settings/web-search"
                 | "/api/voice/model"
                 | "/api/voice/select"
                 | "/api/voice/preview"
@@ -1134,7 +1271,9 @@ fn api_permission_intent(
             return Err("invalid_request".into());
         }
         format!("{kind} artifact {token}")
-    } else if method == "DELETE" && route.starts_with("/api/conversations/") {
+    } else if method == "DELETE" && is_message_pair_delete_route(route) {
+        "saved message pair".to_owned()
+    } else if method == "DELETE" && is_conversation_delete_route(route) {
         let id = route.trim_start_matches("/api/conversations/");
         if id.is_empty()
             || id.len() > 80
@@ -1149,11 +1288,7 @@ fn api_permission_intent(
         if title.trim().is_empty() || title.len() > 160 || title.chars().any(char::is_control) {
             return Err("invalid_request".into());
         }
-        format!(
-            "conversation “{}” ({})",
-            title.trim(),
-            &id[id.len().saturating_sub(8)..]
-        )
+        format!("conversation “{}”", title.trim())
     } else if route == "/api/models/install" || route == "/api/models/uninstall" {
         let model = data
             .get("repo")
@@ -1200,6 +1335,20 @@ fn api_permission_intent(
             .get("export_index")
             .and_then(Value::as_u64)
             .ok_or("invalid_request")?;
+        if data.get("review_only").and_then(Value::as_bool) == Some(true) {
+            if project_id.is_empty()
+                || project_id.len() > 80
+                || !project_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                return Err("invalid_request".into());
+            }
+            return Ok(Some((
+                format!("video project {project_id}, export {export_index}"),
+                "Allow Tara to review and repair this saved video using local models?".to_owned(),
+            )));
+        }
         let start = data
             .get("start")
             .and_then(Value::as_f64)
@@ -1431,7 +1580,11 @@ fn api_permission_intent(
     } else if route == "/api/video/generate" {
         "start local video generation for this project"
     } else if route == "/api/video/segments/update" {
-        "regenerate this selected video section using the local video model"
+        if data.get("review_only").and_then(Value::as_bool) == Some(true) {
+            "review and repair this saved video using local models"
+        } else {
+            "regenerate this selected video section using the local video model"
+        }
     } else if route == "/api/video/license" || route == "/api/models/license/ltx25" {
         "record acceptance of the selected model terms"
     } else if method == "GET" && route.starts_with("/api/charts/download/") {
@@ -1444,7 +1597,9 @@ fn api_permission_intent(
         } else {
             "permanently delete this video project while leaving generated media files in place"
         }
-    } else if method == "DELETE" && route.starts_with("/api/conversations/") {
+    } else if method == "DELETE" && is_message_pair_delete_route(route) {
+        "permanently delete this saved message pair"
+    } else if method == "DELETE" && is_conversation_delete_route(route) {
         "permanently delete this saved conversation; generated files not downloaded will also be removed"
     } else if method == "DELETE" {
         "permanently delete this selected item"
@@ -1461,10 +1616,36 @@ fn api_permission_intent(
     } else {
         "change this local item"
     };
-    Ok(Some((
-        target.clone(),
-        format!("Allow Tara to {action}?\n{target}"),
-    )))
+    Ok(Some((target.clone(), format!("Allow Tara to {action}?"))))
+}
+
+fn is_conversation_delete_route(route: &str) -> bool {
+    route
+        .strip_prefix("/api/conversations/")
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn is_message_pair_delete_route(route: &str) -> bool {
+    let Some(rest) = route.strip_prefix("/api/conversations/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(conversation_id) = parts.next() else {
+        return false;
+    };
+    let Some("messages") = parts.next() else {
+        return false;
+    };
+    let Some(episode_id) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !conversation_id.is_empty()
+        && conversation_id.len() <= 80
+        && conversation_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        && episode_id.parse::<u64>().is_ok_and(|id| id > 0)
 }
 
 fn set_clipboard_text(text: &str) -> Result<(), String> {
@@ -1743,6 +1924,10 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                         if frame.kind == "hello" {
                             if frame.worker == WORKER_NAME
                                 && frame.operations.contains(&"worker.ping".to_owned())
+                                && frame.operations.contains(&"conversation.list".to_owned())
+                                && frame
+                                    .operations
+                                    .contains(&"conversation.history".to_owned())
                                 && frame.operations.contains(&"legacy.api_request".to_owned())
                                 && frame.operations.contains(&"runtime.start".to_owned())
                                 && frame
@@ -1791,23 +1976,138 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                         Err("invalid_request".to_owned())
                                     } else {
                                         match storage_operation.split_once('.') {
-                                            Some(("media", operation)) => storage::media_operation(
-                                                operation,
-                                                &storage_payload,
-                                            ),
-                                            Some(("video", operation)) => storage::video_operation(
-                                                operation,
-                                                &storage_payload,
-                                            ),
+                                            Some(("media", operation))
+                                                if !operation.starts_with("parallel_") =>
+                                            {
+                                                storage::media_operation(
+                                                    operation,
+                                                    &storage_payload,
+                                                )
+                                            }
+                                            Some(("video", operation))
+                                                if !operation.starts_with("parallel_") =>
+                                            {
+                                                storage::video_operation(
+                                                    operation,
+                                                    &storage_payload,
+                                                )
+                                            }
                                             Some(("memory", operation)) => {
                                                 storage::memory_operation(
                                                     operation,
                                                     &storage_payload,
                                                 )
                                             }
+                                            Some(("parallel", "asset_get")) => {
+                                                (|| -> Result<Value, String> {
+                                                    let run_id = storage_payload
+                                                        .get("run_id")
+                                                        .and_then(Value::as_str)
+                                                        .ok_or("invalid_request")?;
+                                                    let task_id = storage_payload
+                                                        .get("task_id")
+                                                        .and_then(Value::as_str)
+                                                        .ok_or("invalid_request")?;
+                                                    let asset_id = storage_payload
+                                                        .get("asset_id")
+                                                        .and_then(Value::as_str)
+                                                        .ok_or("invalid_request")?;
+                                                    let content_hash = storage_payload
+                                                        .get("content_hash")
+                                                        .and_then(Value::as_str)
+                                                        .ok_or("invalid_request")?;
+                                                    let lease_id = storage_payload
+                                                        .get("lease_id")
+                                                        .and_then(Value::as_str)
+                                                        .ok_or("invalid_request")?;
+                                                    let token = storage_payload
+                                                        .get("token")
+                                                        .and_then(Value::as_str)
+                                                        .ok_or("invalid_request")?;
+                                                    parallel_video::task_asset_get(
+                                                        run_id,
+                                                        task_id,
+                                                        asset_id,
+                                                        content_hash,
+                                                        lease_id,
+                                                        token,
+                                                    )
+                                                })()
+                                            }
+                                            Some(("parallel", "progress")) => {
+                                                storage::video_operation(
+                                                    "parallel_task_progress",
+                                                    &storage_payload,
+                                                )
+                                            }
+                                            Some((
+                                                "parallel",
+                                                operation @ ("heartbeat" | "stop_ack"),
+                                            )) => (|| -> Result<Value, String> {
+                                                let lease_id = storage_payload
+                                                    .get("lease_id")
+                                                    .and_then(Value::as_str)
+                                                    .ok_or("invalid_request")?;
+                                                let token = storage_payload
+                                                    .get("token")
+                                                    .and_then(Value::as_str)
+                                                    .ok_or("invalid_request")?;
+                                                parallel_video::lease_action(
+                                                    operation, lease_id, token,
+                                                )
+                                            })(),
+                                            Some(("parallel", "dependency_candidate")) => {
+                                                (|| -> Result<Value, String> {
+                                                    let field = |key: &str| {
+                                                        storage_payload
+                                                            .get(key)
+                                                            .and_then(Value::as_str)
+                                                            .ok_or("invalid_request")
+                                                    };
+                                                    parallel_video::dependency_candidate(
+                                                        field("run_id")?,
+                                                        field("task_id")?,
+                                                        field("lease_id")?,
+                                                        field("token")?,
+                                                    )
+                                                })()
+                                            }
+                                            Some((
+                                                "parallel",
+                                                operation @ ("artifact_prepare" | "artifact_commit"
+                                                | "artifact_discard"),
+                                            )) => (|| -> Result<Value, String> {
+                                                let field = |key: &str| {
+                                                    storage_payload
+                                                        .get(key)
+                                                        .and_then(Value::as_str)
+                                                        .ok_or("invalid_request")
+                                                };
+                                                let action = match operation {
+                                                    "artifact_prepare" => "prepare",
+                                                    "artifact_commit" => "commit",
+                                                    _ => "discard",
+                                                };
+                                                parallel_video::render_artifact(
+                                                    action,
+                                                    field("run_id")?,
+                                                    field("task_id")?,
+                                                    field("lease_id")?,
+                                                    field("token")?,
+                                                )
+                                            })(),
+                                            Some(("parallel", "result_submit")) => {
+                                                parallel_video::accept_task_result(storage_payload)
+                                            }
                                             _ => Err("unsupported_storage_operation".to_owned()),
                                         }
                                     };
+                                    diagnostic_record(
+                                        "storage_broker",
+                                        if result.is_ok() { "finished" } else { "error" },
+                                        json!({"operation":storage_operation,"elapsed_ms":storage_started.elapsed().as_millis(),
+                                            "error_code":result.as_ref().err()}),
+                                    );
                                     let payload = match result {
                                         Ok(payload) => {
                                             eprintln!("Tara storage broker: operation={storage_operation} status=ok elapsed_ms={}", storage_started.elapsed().as_millis());
@@ -1820,7 +2120,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                             json!({
                                                 "ok": false,
                                                 "code": code,
-                                                "message": "The local encrypted storage request could not be completed."
+                                                "message": "The local storage request could not be completed."
                                             })
                                         }
                                     };
@@ -1844,7 +2144,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                             "payload": {
                                                 "ok": false,
                                                 "code": "resource_limit",
-                                                "message": "The local encrypted storage request could not be started."
+                                                "message": "The local storage request could not be started."
                                             }
                                         }),
                                     );
@@ -1932,7 +2232,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                         && id.len() <= 80
                                         && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
                                     {
-                                        Some((title.to_owned(), format!("Allow Tara to permanently delete “{title}” ({}) and its associated temporary artifacts?", &id[id.len().saturating_sub(8)..])))
+                                        Some((title.to_owned(), format!("Allow Tara to permanently delete “{title}” and its associated temporary artifacts?")))
                                     } else {
                                         None
                                     }
@@ -2094,6 +2394,8 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                     stage: frame.stage,
                                     percent: frame.percent.filter(|value| *value <= 100),
                                     message: frame.message.chars().take(240).collect(),
+                                    remaining_seconds: frame.remaining_seconds,
+                                    elapsed_seconds: frame.elapsed_seconds,
                                 },
                             );
                         } else if let Some(sender) =
@@ -2101,11 +2403,17 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                         {
                             let completed_id = frame.request_id.clone();
                             let result = if frame.kind == "error" {
-                                Err(if frame.code.is_empty() {
-                                    "internal".to_owned()
-                                } else {
-                                    frame.code.clone()
-                                })
+                                Err(
+                                    if frame.operation == "conversation.list"
+                                        && !frame.message.is_empty()
+                                    {
+                                        frame.message.clone()
+                                    } else if frame.code.is_empty() {
+                                        "internal".to_owned()
+                                    } else {
+                                        frame.code.clone()
+                                    },
+                                )
                             } else if frame.kind == "result" {
                                 Ok(frame)
                             } else {
@@ -2214,6 +2522,66 @@ mod sidebar_titlebar_tests {
 }
 
 #[tauri::command]
+fn parallel_video_asset_put(content: Value) -> Result<Value, String> {
+    parallel_video::put_asset(content)
+}
+
+#[tauri::command]
+fn parallel_video_asset_get(asset_id: String, content_hash: String) -> Result<Value, String> {
+    parallel_video::get_asset(&asset_id, &content_hash)
+}
+
+#[tauri::command]
+fn parallel_video_media_asset_ref(media_id: String) -> Result<Value, String> {
+    parallel_video::media_asset_ref(&media_id)
+}
+
+#[tauri::command]
+fn parallel_video_plan_create(plan: Value) -> Result<Value, String> {
+    parallel_video::create_plan(plan)
+}
+
+#[tauri::command]
+fn parallel_video_plan_get(plan_id: String, plan_version: u64) -> Result<Value, String> {
+    parallel_video::get_plan(&plan_id, plan_version)
+}
+
+#[tauri::command]
+fn parallel_video_run_create(plan_id: String, plan_version: u64) -> Result<Value, String> {
+    parallel_video::create_run(&plan_id, plan_version, None)
+}
+
+#[tauri::command]
+fn parallel_video_run_get(run_id: String, after_sequence: u64) -> Result<Value, String> {
+    parallel_video::get_run(&run_id, after_sequence)
+}
+
+#[tauri::command]
+fn parallel_video_run_cancel(run_id: String) -> Result<Value, String> {
+    parallel_video::cancel_run(&run_id)
+}
+
+#[tauri::command]
+fn parallel_video_run_evaluate(
+    worker: tauri::State<'_, WorkerManager>,
+    run_id: String,
+) -> Result<Value, String> {
+    let worker_pid = worker
+        .0
+        .child
+        .lock()
+        .map_err(|_| "worker state unavailable")?
+        .as_ref()
+        .map(CommandChild::pid);
+    parallel_video::evaluate_run(&run_id, worker_pid)
+}
+
+#[tauri::command]
+fn parallel_video_task_accept_result(result: Value) -> Result<Value, String> {
+    parallel_video::accept_task_result(result)
+}
+
+#[tauri::command]
 async fn worker_ping(worker: tauri::State<'_, WorkerManager>) -> Result<WorkerStatus, String> {
     let inner = worker.0.clone();
     let version = inner
@@ -2247,6 +2615,1035 @@ async fn worker_request(
         timeout_secs,
     )
     .await
+}
+
+// The coordinator will call this after preparing a run. Keep the lease token
+// inside Rust/worker IPC; the UI never needs it.
+#[allow(dead_code)]
+async fn dispatch_parallel_task(
+    inner: &Arc<Inner>,
+    run_id: &str,
+    task_id: &str,
+) -> Result<Value, String> {
+    let pid = inner
+        .child
+        .lock()
+        .map_err(|_| "worker state unavailable")?
+        .as_ref()
+        .map(CommandChild::pid)
+        .ok_or("parallel_worker_unavailable")?;
+    let run = parallel_video::get_run(run_id, u64::MAX)?;
+    let task = run
+        .get("tasks")
+        .and_then(Value::as_array)
+        .and_then(|tasks| {
+            tasks
+                .iter()
+                .find(|task| task["task_id"].as_str() == Some(task_id))
+        })
+        .cloned()
+        .ok_or("parallel_task_not_found")?;
+    let operation = match task["kind"].as_str() {
+        Some("generate_full_clip") => "parallel.render",
+        Some("review_full_clip") => "parallel.review",
+        Some("finalize_export") => "parallel.export",
+        _ => return Err("parallel_task_kind_unsupported".to_owned()),
+    };
+    let lease = parallel_video::claim_task(run_id, task_id, Some(pid))?;
+    if lease["claimed"].as_bool() != Some(true) {
+        return Err("parallel_dispatch_disabled".to_owned());
+    }
+    // Keep sampling while the worker is busy; dropping the guard stops the timer
+    // on success, cancellation, or an early return.
+    let sample_run_id = run_id.to_owned();
+    let _sampler = ParallelSamplerGuard(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            let sample_id = sample_run_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                parallel_video::record_running_sample(&sample_id, Some(pid))
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                break;
+            }
+        }
+    }));
+    let response =
+        worker_request(inner, operation, json!({"task":task,"lease":lease}), 86_400).await;
+    if response.is_err() {
+        // The worker may still be running. Request cancellation and let its
+        // heartbeat/expiry path establish whether it stopped.
+        let _ = parallel_video::cancel_run(run_id);
+    }
+    response
+}
+
+struct ParallelSamplerGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for ParallelSamplerGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ParallelCoordinatorGuard {
+    inner: Arc<Inner>,
+    run_id: String,
+}
+
+impl Drop for ParallelCoordinatorGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.inner.parallel_coordinators.lock() {
+            active.remove(&self.run_id);
+        }
+    }
+}
+
+// Rust owns all leases and scheduling for the optional generation flow.
+async fn run_parallel_coordinator(inner: Arc<Inner>, run_id: String) -> Result<Value, String> {
+    if !parallel_video::dispatch_enabled() {
+        return Err("parallel_dispatch_disabled".to_owned());
+    }
+    let current = parallel_video::get_run(&run_id, u64::MAX)?;
+    if current["run"]["status"] != "prepared" {
+        return Err("parallel_run_not_claimable".to_owned());
+    }
+    {
+        let mut active = inner
+            .parallel_coordinators
+            .lock()
+            .map_err(|_| "parallel_coordinator_unavailable")?;
+        if !active.insert(run_id.clone()) {
+            return Err("parallel_coordinator_already_running".to_owned());
+        }
+    }
+    let _guard = ParallelCoordinatorGuard {
+        inner: inner.clone(),
+        run_id: run_id.clone(),
+    };
+    loop {
+        let current = parallel_video::get_run(&run_id, u64::MAX)?;
+        let status = current["run"]["status"]
+            .as_str()
+            .ok_or("parallel_run_storage_invalid")?;
+        if !matches!(status, "prepared" | "running") {
+            return Ok(current);
+        }
+        let pid = inner
+            .child
+            .lock()
+            .map_err(|_| "worker state unavailable")?
+            .as_ref()
+            .map(CommandChild::pid)
+            .ok_or("parallel_worker_unavailable")?;
+        let evaluation = parallel_video::evaluate_run(&run_id, Some(pid))?;
+        if evaluation["scheduler_policy"]["memory_condition"] != "headroom" {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            continue;
+        }
+        let ready = evaluation["scheduler_policy"]["ready_task_ids"]
+            .as_array()
+            .and_then(|ids| ids.first())
+            .and_then(Value::as_str)
+            .ok_or("parallel_no_ready_task")?
+            .to_owned();
+        if let Err(error) = dispatch_parallel_task(&inner, &run_id, &ready).await {
+            if matches!(
+                error.as_str(),
+                "parallel_lease_resources_unavailable" | "parallel_lease_capacity_busy"
+            ) {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                continue;
+            }
+            return Err(error);
+        }
+    }
+}
+
+async fn start_parallel_job(
+    inner: &Arc<Inner>,
+    project_id: &str,
+    comparison: bool,
+) -> Result<Value, String> {
+    let preparation_started = parallel_now();
+    if !parallel_video::dispatch_enabled() {
+        return Err("parallel_dispatch_disabled".to_owned());
+    }
+    let mut project =
+        storage::video_operation("get", &json!({"id":project_id}))?["project"].clone();
+    if comparison
+        && (project["status"] != "generated"
+            || !project["target_duration"]
+                .as_f64()
+                .is_some_and(|n| n <= 6.0))
+    {
+        return Err("Comparison runs require a generated project of at most 6 seconds.".to_owned());
+    }
+    let restore_status = if comparison
+        && project["status"] == "generated"
+        && project["target_duration"]
+            .as_f64()
+            .is_some_and(|n| n <= 6.0)
+    {
+        "generated"
+    } else {
+        "draft"
+    };
+    if project["status"] != "draft" && restore_status != "generated" {
+        return Err("Only a saved draft can be generated.".to_owned());
+    }
+    storage::video_operation(
+        "set_status",
+        &json!({"id":project_id,"status":"generating","updated_at":parallel_now()}),
+    )?;
+    project["status"] = json!("draft");
+    let prepared = async {
+        let profile = refresh_scene_profile(inner, Some(&project)).await.ok();
+        let mut preflight =
+            worker_request(inner, "parallel.prepare", json!({"project":project}), 90).await?;
+        project["manifest"]["reference_image_paths"] = preflight["reference_image_paths"].clone();
+        project["manifest"]["character_reference_ids"] = preflight["character_reference_ids"].clone();
+        // A short probe is evidence for this exact project and reviewer only.
+        // Missing or stale evidence keeps the full-clip renderer selected.
+        if let Some(profile) = profile {
+            let saved =
+                storage::video_operation("scene_qualification_get", &json!({"id":project_id}))?;
+            let qualification = &saved["qualification"];
+            let report = &qualification["report"];
+            let key = &profile["profile"]["benchmark_key"];
+            let policy = &preflight["review_policy"];
+            let scenes = &preflight["scene_schedule"];
+            let manifest = &project["manifest"];
+            let dialogues = manifest["story_plan"]["dialogues"]
+                .as_array()
+                .is_some_and(|lines| {
+                    lines.iter().any(|line| {
+                        line["text"]
+                            .as_str()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    })
+                });
+            let audio = [
+                "narration_requested",
+                "lip_synced_requested",
+                "ambience_requested",
+            ]
+            .iter()
+            .any(|key| manifest[*key] == true)
+                || dialogues;
+            let audio_plan = &preflight["scene_audio_plan"];
+            let audio_qualified = if audio {
+                matches!(
+                    audio_plan["mode"].as_str(),
+                    Some("continuous_narration" | "continuous_ambience")
+                ) && report["audio_strategy"] == audio_plan["mode"]
+                    && report["audio_requested"] == true
+                    && report["audio_metrics_pass"] == true
+                    && report["assembled_audio_score"]
+                        .as_u64()
+                        .is_some_and(|score| score >= 95)
+                    && (audio_plan["mode"] != "continuous_narration"
+                        || report["narration_verified"] == true)
+            } else {
+                audio_plan["mode"] == "none" && report["audio_requested"] == false
+            };
+            if !key.is_null()
+                && qualification["fingerprint"] == scene_project_fingerprint(&project)?
+                && report["profile_key"] == *key
+                && report["schema_version"] == 3
+                && report["status"] == "assembly_probe_passed"
+                && report["visual_pass"] == true
+                && report["shared_reference"] == true
+                && audio_qualified
+                && report["reviewer_model"] == policy["model"]
+                && report["approval_percent"] == policy["approval_percent"]
+                && report["speed_gain_percent"]
+                    .as_f64()
+                    .is_some_and(|n| n >= 10.0)
+                && report["observed_render_delta_bytes"]
+                    .as_u64()
+                    .is_some_and(|n| n > 0)
+                && report["observed_gpu_peak_bytes"].as_u64().is_some_and(|n| n > 0)
+                && report["gpu_recommended_bytes"].as_u64().is_some_and(|n| n > 0)
+                && scenes.as_array().is_some_and(|rows| rows.len() >= 2)
+                && preflight["scene_execution_ready"] == true
+                && manifest["story_plan_text_edited"] != true
+                && manifest["reference_image_paths"]
+                    .as_array()
+                    .is_some_and(|rows| !rows.is_empty())
+            {
+                preflight["scene_execution"] = json!({"version":1,"mode":"qualified_scenes",
+                    "observed_render_delta_bytes":report["observed_render_delta_bytes"],
+                    "observed_gpu_peak_bytes":report["observed_gpu_peak_bytes"],
+                    "gpu_recommended_bytes":report["gpu_recommended_bytes"],
+                    "scene_schedule":scenes,"max_generators":2,"audio_plan":audio_plan});
+            }
+        }
+        let plan = parallel_video::prepare_project_plan(&project, &preflight)?;
+        parallel_video::create_run(
+            plan["plan_id"].as_str().ok_or("parallel_plan_invalid")?,
+            plan["plan_version"]
+                .as_u64()
+                .ok_or("parallel_plan_invalid")?,
+            Some(preparation_started),
+        )
+    }
+    .await;
+    let run = match prepared {
+        Ok(run) => run,
+        Err(error) => {
+            let _ = storage::video_operation(
+                "set_status",
+                &json!({"id":project_id,"status":restore_status,"updated_at":parallel_now()}),
+            );
+            return Err(error);
+        }
+    };
+    let run_id = run["run_id"]
+        .as_str()
+        .ok_or("parallel_run_invalid")?
+        .to_owned();
+    launch_parallel_coordinator(inner, &run_id, project_id, restore_status)
+}
+
+fn launch_parallel_coordinator(
+    inner: &Arc<Inner>, run_id: &str, project_id: &str, restore_status: &'static str,
+) -> Result<Value, String> {
+    {
+        let mut jobs = inner
+            .parallel_jobs
+            .lock()
+            .map_err(|_| "parallel_job_unavailable")?;
+        if jobs.len() > 100 {
+            jobs.retain(|_, job| !job.finished);
+        }
+        jobs.insert(
+            run_id.to_owned(),
+            ParallelUiJob {
+                project_id: project_id.to_owned(),
+                finished: false,
+                error: None,
+            },
+        );
+    }
+    let owner = inner.clone();
+    let task_run = run_id.to_owned();
+    let project_id = project_id.to_owned();
+    tauri::async_runtime::spawn(async move {
+        let result = run_parallel_coordinator(owner.clone(), task_run.clone()).await;
+        let mut status = result
+            .as_ref()
+            .ok()
+            .and_then(|r| r["run"]["status"].as_str())
+            .unwrap_or("failed")
+            .to_owned();
+        if result.is_err() {
+            if let Ok(cancel) = parallel_video::cancel_run(&task_run) {
+                status = cancel["status"].as_str().unwrap_or("cancelling").to_owned();
+                for _ in 0..8 {
+                    if status != "cancelling" {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if let Ok(run) = parallel_video::get_run(&task_run, u64::MAX) {
+                        status = run["run"]["status"]
+                            .as_str()
+                            .unwrap_or("recovery_required")
+                            .to_owned();
+                    }
+                }
+            }
+        }
+        if matches!(status.as_str(), "failed" | "cancelled") {
+            let _ = storage::video_operation(
+                "set_status",
+                &json!({"id":project_id,"status":restore_status,"updated_at":parallel_now()}),
+            );
+        }
+        if let Ok(mut jobs) = owner.parallel_jobs.lock() {
+            if let Some(job) = jobs.get_mut(&task_run) {
+                job.finished = true;
+                job.error = result.err();
+            }
+        }
+    });
+    Ok(json!({"job_id":run_id,"execution_mode":"parallel"}))
+}
+
+#[tauri::command]
+fn parallel_recovery_status(project_id: String) -> Result<Value, String> {
+    parallel_video::recoverable_runs(&project_id)
+}
+
+#[tauri::command]
+async fn recover_parallel_run(
+    state: tauri::State<'_, WorkerManager>, project_id: String, run_id: String, confirmed_stopped: bool,
+) -> Result<Value, String> {
+    let inner = state.0.clone();
+    if !parallel_video::dispatch_enabled() { return Err("parallel_dispatch_disabled".into()); }
+    if !confirmed_stopped { return Err("parallel_recovery_confirmation_required".into()); }
+    if inner.parallel_coordinators.lock().map_err(|_| "parallel_coordinator_unavailable")?.contains(&run_id) {
+        return Err("parallel_coordinator_already_running".into());
+    }
+    let project = storage::video_operation("get", &json!({"id":project_id}))?["project"].clone();
+    let restore_status = match project["status"].as_str() {
+        Some("generating") => "draft",
+        _ => return Err("parallel_project_not_generating".into()),
+    };
+    let check_project = project_id.clone();
+    let check_run = run_id.clone();
+    tokio::task::spawn_blocking(move || parallel_video::recover_run(&check_project, &check_run, true))
+        .await.map_err(|_| "parallel_recovery_unavailable")??;
+    launch_parallel_coordinator(&inner, &run_id, &project_id, restore_status)
+}
+
+fn parallel_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+#[tauri::command]
+fn video_flow_comparison(project_id: String) -> Result<Value, String> {
+    let project = storage::video_operation("get", &json!({"id":project_id}))?["project"].clone();
+    let mut runs = Vec::new();
+    for (index, export) in project["manifest"]["exports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let mode = export["execution_mode"].as_str().unwrap_or("");
+        if !matches!(mode, "current" | "parallel") {
+            continue;
+        }
+        let mut metrics = export["comparison_metrics"].clone();
+        let mut fingerprint = metrics["fingerprint"].clone();
+        let mut model = metrics["model_id"].clone();
+        let mut scene_execution = json!("full_clip");
+        if mode == "parallel" {
+            fingerprint = export["generation_snapshot"]["comparison_fingerprint"].clone();
+            model = export["generation_snapshot"]["model_id"].clone();
+            scene_execution = export["generation_snapshot"]["scene_execution"].clone();
+            if let Some(id) = export["run_id"].as_str() {
+                if let Ok(run) = parallel_video::get_run(id, 0) {
+                    let timing = parallel_run_metrics(&run);
+                    let resources = &run["run"]["latest_resource_snapshot"]["observations"];
+                    metrics = json!({"total_seconds":timing["total_seconds"],"prepare_seconds":timing["prepare_seconds"],
+                    "render_seconds":timing["phases"]["render_seconds"],"review_seconds":timing["phases"]["review_seconds"],
+                    "export_seconds":timing["phases"]["export_seconds"],"resources":{
+                        "sample_count":resources["sample_count"],
+                        "min_available_mb":resources["min_available_memory_bytes"].as_f64().map(|n| n / 1048576.0),
+                        "peak_worker_rss_mb":resources["peak_worker_rss_bytes"].as_f64().map(|n| n / 1048576.0)
+                    }});
+                }
+            }
+        }
+        runs.push(json!({"version":index + 1,"mode":mode,"fingerprint":fingerprint,"model_id":model,
+            "scene_execution":scene_execution,"metrics":metrics,"quality":export["quality_review"]["status"],
+            "continuity_score":export["quality_review"]["score"],"prompt_score":export["quality_review"]["prompt_match_score"],
+            "unapproved_count":export["quality_review"]["unapproved_timestamps"].as_array().map(Vec::len)}));
+    }
+    Ok(json!({"runs":runs}))
+}
+
+fn parallel_run_metrics(current: &Value) -> Value {
+    let run = &current["run"];
+    let events = current["events"].as_array().cloned().unwrap_or_default();
+    let tasks = current["tasks"].as_array().cloned().unwrap_or_default();
+    let started = events
+        .iter()
+        .find(|e| e["event_type"] == "run_created")
+        .and_then(|e| e["metadata"]["preparation_started_at"].as_f64())
+        .or_else(|| run["created_at_unix_seconds"].as_f64())
+        .unwrap_or_else(parallel_now);
+    let terminal = events
+        .iter()
+        .rev()
+        .find(|e| e["event_type"] == "run_terminal")
+        .and_then(|e| e["timestamp_unix_seconds"].as_f64());
+    let end = terminal.unwrap_or_else(parallel_now);
+    let mut first_task: Option<f64> = None;
+    let mut durations = serde_json::Map::new();
+    for (kind, label) in [
+        ("generate_full_clip", "render_seconds"),
+        ("review_full_clip", "review_seconds"),
+        ("finalize_export", "export_seconds"),
+    ] {
+        let mut elapsed = None::<f64>;
+        for task in tasks.iter().filter(|t| t["kind"] == kind) {
+            let Some(id) = task["task_id"].as_str() else { continue };
+            let begin = events.iter().find(|e| e["task_id"] == id && e["event_type"] == "task_started")
+                .and_then(|e| e["timestamp_unix_seconds"].as_f64());
+            if let Some(begin) = begin {
+                first_task = Some(first_task.map_or(begin, |old| old.min(begin)));
+                let finish = events.iter().find(|e| e["task_id"] == id && matches!(
+                    e["event_type"].as_str(), Some("task_succeeded" | "task_failed" | "task_cancelled" | "lease_orphaned")))
+                    .and_then(|e| e["timestamp_unix_seconds"].as_f64()).unwrap_or(end);
+                elapsed = Some(elapsed.unwrap_or(0.0) + (finish - begin).max(0.0));
+            }
+        }
+        durations.insert(label.to_owned(), json!(elapsed));
+    }
+    let mut profile = serde_json::Map::new();
+    for event in events.iter().filter(|e| e["event_type"] == "task_profile") {
+        let Some(phase) = event["metadata"]["phase"].as_str() else { continue };
+        let Some(seconds) = event["metadata"]["seconds"].as_f64() else { continue };
+        let key = format!("{phase}_seconds");
+        let total = profile.get(&key).and_then(Value::as_f64).unwrap_or(0.0);
+        profile.insert(key, json!(total + seconds));
+    }
+    let mut queue_wait = None::<f64>;
+    for task in &tasks {
+        let Some(id) = task["task_id"].as_str() else { continue };
+        let Some(start) = events.iter().find(|e| e["task_id"] == id && e["event_type"] == "task_started")
+            .and_then(|e| e["timestamp_unix_seconds"].as_f64()) else { continue };
+        let Some(mut ready) = task["created_at_unix_seconds"].as_f64() else { continue };
+        for dep in task["depends_on_task_ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(done) = events.iter().find(|e| e["task_id"] == dep && e["event_type"] == "task_succeeded")
+                .and_then(|e| e["timestamp_unix_seconds"].as_f64()) {
+                ready = ready.max(done);
+            }
+        }
+        queue_wait = Some(queue_wait.unwrap_or(0.0) + (start - ready).max(0.0));
+    }
+    profile.insert("queue_wait_seconds".into(), json!(queue_wait));
+    let total = (end - started).max(0.0);
+    let prepare = (first_task.unwrap_or(end) - started).max(0.0);
+    let phase_sum: f64 = durations.values().filter_map(Value::as_f64).sum();
+    let mut operations = HashMap::<String, f64>::new();
+    for task in &tasks {
+        let Some(id) = task["task_id"].as_str() else {
+            continue;
+        };
+        let mut active: Option<(String, f64)> = None;
+        for event in events.iter().filter(|e| e["task_id"] == id) {
+            let Some(at) = event["timestamp_unix_seconds"].as_f64() else {
+                continue;
+            };
+            let kind = event["event_type"].as_str().unwrap_or("");
+            if kind == "task_started" {
+                let initial = match task["kind"].as_str() {
+                    Some("generate_full_clip") => "render",
+                    Some("review_full_clip") => "review",
+                    Some("finalize_export") => "export",
+                    _ => continue,
+                };
+                active = Some((initial.to_owned(), at));
+            } else if kind == "task_progress" {
+                let op = event["metadata"]["operation"].as_str().unwrap_or("");
+                if !matches!(
+                    op,
+                    "render"
+                        | "render_serial"
+                        | "render_parallel"
+                        | "render_audio"
+                        | "render_assemble"
+                        | "review"
+                        | "review_serial"
+                        | "review_parallel"
+                        | "review_probe"
+                        | "review_seams"
+                        | "repair_seams"
+                        | "recheck_seams"
+                        | "retake"
+                        | "retake_overlap"
+                        | "recheck"
+                        | "export"
+                ) {
+                    continue;
+                }
+                if active.as_ref().is_some_and(|(old, _)| old == op) {
+                    continue;
+                }
+                if let Some((old, since)) = active.take() {
+                    *operations.entry(old).or_default() += (at - since).max(0.0);
+                }
+                active = Some((op.to_owned(), at));
+            } else if matches!(kind, "task_succeeded" | "task_failed" | "task_cancelled") {
+                if let Some((old, since)) = active.take() {
+                    *operations.entry(old).or_default() += (at - since).max(0.0);
+                }
+            }
+        }
+        if let Some((old, since)) = active {
+            *operations.entry(old).or_default() += (end - since).max(0.0);
+        }
+    }
+    json!({"total_seconds":total,"prepare_seconds":prepare,"phases":durations,
+        "operations":operations,"profile":profile,"overhead_seconds":(total - prepare - phase_sum).max(0.0),"final":terminal.is_some(),
+        "basis":"Wall time through project registration; media indexing may finish afterward."})
+}
+
+fn parallel_job_view(inner: &Arc<Inner>, run_id: &str) -> Option<Value> {
+    let current = parallel_video::get_run(run_id, 0).ok()?;
+    let run = &current["run"];
+    let tasks = current["tasks"].as_array()?;
+    let state = inner.parallel_jobs.lock().ok()?;
+    let job = state.get(run_id);
+    let status = match run["status"].as_str()? {
+        "prepared" | "running" | "cancelling" => "running",
+        "complete" if job.is_some_and(|j| !j.finished) => "running",
+        "complete" => "complete",
+        "cancelled" => "cancelled",
+        _ => "failed",
+    };
+    let mut active = "prepare";
+    let mut done = 0;
+    for (kind, phase) in [
+        ("generate_full_clip", "render"),
+        ("review_full_clip", "review"),
+        ("finalize_export", "export"),
+    ] {
+        if let Some(task) = tasks.iter().find(|t| t["kind"] == kind) {
+            if task["status"] == "succeeded" {
+                done += 1;
+                active = phase;
+            } else if matches!(
+                task["status"].as_str(),
+                Some("running" | "cancel_requested")
+            ) {
+                active = phase;
+                break;
+            }
+        }
+    }
+    let task_progress = current["events"]
+        .as_array()
+        .and_then(|events| {
+            events
+                .iter()
+                .rev()
+                .find(|e| e["event_type"] == "task_progress" && e["metadata"]["phase"] == active)
+        })
+        .and_then(|e| e["metadata"]["percent"].as_u64())
+        .unwrap_or(0);
+    let percent = if status == "complete" {
+        100.0
+    } else {
+        match active {
+            "render" => {
+                if done > 0 {
+                    70.0
+                } else {
+                    10.0 + 0.60 * task_progress as f64
+                }
+            }
+            "review" => {
+                if done > 1 {
+                    92.0
+                } else {
+                    75.0 + 0.17 * task_progress as f64
+                }
+            }
+            "export" => 92.0 + 0.08 * task_progress as f64,
+            _ => 2.0,
+        }
+    };
+    let scene_render_started = current["events"].as_array().is_some_and(|events| {
+        events.iter().any(|e| {
+            e["event_type"] == "task_progress"
+                && matches!(
+                    e["metadata"]["operation"].as_str(),
+                    Some("render_serial" | "render_parallel" | "render_audio" | "render_assemble")
+                )
+        })
+    });
+    if active == "render" && done == 0 && task_progress == 0 && !scene_render_started {
+        active = "load_model";
+    }
+    let labels = [
+        ("prepare", "Prepare project"),
+        ("load_model", "Load video model"),
+        ("render", "Generate video frames"),
+        ("review", "Review video"),
+        ("export", "Finalize export"),
+    ];
+    let active_index = labels.iter().position(|(id, _)| *id == active).unwrap_or(0);
+    let steps: Vec<Value> = labels.iter().enumerate().map(|(i,(id,label))| json!({"id":id,"label":label,
+        "status":if status == "complete" || i < active_index {"complete"} else if i == active_index {
+            if status == "failed" {"failed"} else if status == "cancelled" {"cancelled"} else {"active"}
+        } else {"waiting"}})).collect();
+    let last_operation = current["events"]
+        .as_array()
+        .and_then(|events| {
+            events.iter().rev().find(|e| {
+                e["event_type"] == "task_progress"
+                    && e["metadata"]["phase"] == active
+                    && (active != "review" || e["metadata"]["operation"] != "review")
+            })
+        })
+        .and_then(|e| e["metadata"]["operation"].as_str());
+    let operation = match (active, last_operation) {
+        ("render", Some("render_serial")) => "Rendering scenes in sequence",
+        ("render", Some("render_parallel")) => "Rendering two scenes in parallel",
+        ("render", Some("render_audio")) => "Generating and checking continuous audio",
+        ("render", Some("render_assemble")) => "Assembling scene frames",
+        ("review", Some("retake")) => "Retaking flagged ranges",
+        ("review", Some("retake_overlap")) => "Retaking and reviewing in parallel",
+        ("review", Some("recheck")) => "Rechecking repaired ranges and joins",
+        ("review", Some("review_probe")) => "Measuring two concurrent review requests",
+        ("review", Some("review_parallel")) => "Reviewing with two concurrent requests",
+        ("review", Some("review_serial")) => "Reviewing with one request",
+        ("review", Some("review_seams")) => "Checking scene boundaries against shared references",
+        ("review", Some("repair_seams")) => "Retaking a scene boundary",
+        ("review", Some("recheck_seams")) => {
+            "Checking repaired scene boundary and neighboring frames"
+        }
+        ("load_model", _) => "Loading LTX-2.5 model",
+        ("render", _) => "Generating video",
+        ("review", _) => "Reviewing video",
+        ("export", _) => "Finalizing export",
+        _ => "Preparing project",
+    };
+    let frame_progress = current["events"].as_array().and_then(|events| {
+        events.iter().rev().find(|event| event["event_type"] == "task_progress"
+            && event["metadata"]["phase"] == active
+            && event["metadata"]["review_measurement"]["frame_detail"].is_object())
+    }).map(|event| event["metadata"]["review_measurement"]["frame_detail"].clone()).unwrap_or(Value::Null);
+    let operation = if let (Some(start), Some(end), Some(version)) = (
+        frame_progress["start_frame"].as_u64(), frame_progress["end_frame"].as_u64(),
+        frame_progress["version"].as_u64()) {
+        format!("{operation} · version {version} · frames {}–{end}", start + 1)
+    } else { operation.to_owned() };
+    let processing_mode = if status != "running" {
+        "idle"
+    } else if active == "render" && last_operation == Some("render_parallel") {
+        "parallel"
+    } else if active == "review"
+        && matches!(
+            last_operation,
+            Some("review_probe" | "review_parallel" | "retake_overlap")
+        )
+    {
+        "parallel"
+    } else {
+        "serial"
+    };
+    let events = current["events"]
+        .as_array()?
+        .iter()
+        .rev()
+        .take(200)
+        .collect::<Vec<_>>();
+    let logs: Vec<Value> = events
+        .into_iter()
+        .rev()
+        .map(|e| {
+            json!({"event":e["event_type"],"progress_percent":e["metadata"]["percent"],
+        "timestamp":e["timestamp_unix_seconds"].as_f64().map(|n| (n * 1000.0) as u64),
+            "serial_batch_seconds":e["metadata"]["review_measurement"]["serial_batch_seconds"],
+            "parallel_pair_seconds":e["metadata"]["review_measurement"]["parallel_pair_seconds"],
+        "serial_estimate_seconds":e["metadata"]["review_measurement"]["serial_estimate_seconds"],
+        "overlap_seconds":e["metadata"]["review_measurement"]["overlap_seconds"],
+        "overlap_accepted":e["metadata"]["review_measurement"]["overlap_accepted"],
+            "operation":match e["metadata"]["operation"].as_str() {
+                Some("render_serial") => "Rendering scenes in sequence".to_owned(),
+                Some("render_parallel") => "Rendering scenes in parallel".to_owned(),
+                Some("render_audio") => "Generating and checking continuous audio".to_owned(),
+                Some("render_assemble") => "Assembling scene frames".to_owned(),
+                Some("review_seams") => "Checking scene continuity".to_owned(),
+                Some("repair_seams") => "Retaking scene continuity".to_owned(),
+                Some("recheck_seams") => "Rechecking scene continuity".to_owned(),
+                Some("review_probe") => "Measuring concurrent review".to_owned(),
+                Some("review_parallel") => "Concurrent review enabled".to_owned(),
+                Some("review_serial") => "Sequential review".to_owned(),
+            Some("retake_overlap") => "Overlapping retake and review".to_owned(),
+                _ => e["event_type"].as_str().unwrap_or("operation").replace('_'," ")
+            }})
+        })
+        .collect();
+    let project_id = job.map(|j| j.project_id.clone()).or_else(|| {
+        storage::video_operation(
+            "parallel_plan_get",
+            &json!({"plan_id":run["plan_id"],"plan_version":run["plan_version"]}),
+        )
+        .ok()?
+        .get("plan")?
+        .get("project_id")?
+        .as_str()
+        .map(str::to_owned)
+    });
+    let review_summary = tasks.iter().find(|t| t["kind"] == "review_full_clip")
+        .and_then(|t| t["result"].get("repair")).map(|repair| {
+            let fps = project_id.as_deref().and_then(|id| storage::video_operation("get", &json!({"id":id})).ok())
+                .and_then(|p| p["project"]["frame_rate"].as_u64()).unwrap_or(0);
+            let continuity = tasks.iter().find(|t| t["kind"] == "review_full_clip")
+                .and_then(|t| t["result"].get("continuity")).cloned().unwrap_or(Value::Null);
+            let review_mode = tasks.iter().find(|t| t["kind"] == "review_full_clip")
+                .and_then(|t| t["result"]["review"].get("review_mode")).cloned().unwrap_or(json!("full"));
+            json!({"attempts":repair["attempts"],"unresolved_ranges":repair["unresolved_ranges"],"frame_rate":fps,"continuity":continuity,"seam_history":repair["seam_history"],"review_mode":review_mode})
+        });
+    let output = if status == "complete" {
+        project_id
+            .as_deref()
+            .and_then(|id| storage::video_operation("get", &json!({"id":id})).ok())
+            .and_then(|p| {
+                p["project"]["manifest"]["exports"]
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find(|e| e["run_id"] == run_id)
+                    .and_then(|e| e["path"].as_str())
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    let metrics = parallel_run_metrics(&current);
+    let elapsed = metrics["total_seconds"].as_f64().unwrap_or(0.0);
+    let remaining = if status == "complete" {
+        0.0
+    } else {
+        let fraction = (percent as f64 / 100.0).clamp(0.01, 0.99);
+        (elapsed * (1.0 - fraction) / fraction).max(5.0)
+    };
+    let failure_code = tasks
+        .iter()
+        .find(|task| task["status"] == "failed")
+        .and_then(|task| task["result"]["error"]["code"].as_str());
+    let progress = if status == "failed" {
+        failure_code
+            .map(|code| format!("Parallel generation stopped: {code}."))
+            .unwrap_or_else(|| "Parallel generation stopped. Check the operation log.".to_owned())
+    } else if status == "cancelled" {
+        "Generation cancelled.".to_owned()
+    } else if status == "complete" {
+        "Video generation and export completed.".to_owned()
+    } else {
+        operation.clone()
+    };
+    let resource = &run["latest_resource_snapshot"];
+    let resource_view = if resource.is_object() {
+        json!({
+            "cpu_count":resource["cpu_count"],
+            "total_mb":resource["total_memory_bytes"].as_f64().map(|n| n / 1048576.0),
+            "available_estimate_mb":resource["available_memory_estimate_bytes"].as_f64().map(|n| n / 1048576.0),
+            "availability_method":resource["availability_method"],
+            "sampled_at":resource["sampled_at_unix_seconds"].as_u64().map(|n| n.saturating_mul(1000)),
+            "gpu_memory_mb":resource["gpu_memory_bytes"].as_f64().map(|n| n / 1048576.0),
+            "gpu_active_mb":resource["gpu_active_bytes"].as_f64().map(|n| n / 1048576.0),
+            "gpu_cache_mb":resource["gpu_cache_bytes"].as_f64().map(|n| n / 1048576.0),
+            "gpu_recommended_mb":resource["gpu_recommended_bytes"].as_f64().map(|n| n / 1048576.0),
+            "gpu_memory_method":resource["gpu_memory_method"],
+            "worker_rss_mb":resource["worker_process"]["rss_bytes"].as_f64().map(|n| n / 1048576.0),
+            "worker_cpu_average":resource["worker_process"]["cpu_percent_process_average"],
+            "sample_count":resource["observations"]["sample_count"],
+            "min_available_mb":resource["observations"]["min_available_memory_bytes"].as_f64().map(|n| n / 1048576.0),
+            "peak_worker_rss_mb":resource["observations"]["peak_worker_rss_bytes"].as_f64().map(|n| n / 1048576.0),
+            "memory_condition":run["latest_scheduler_policy"]["memory_condition"],
+            "max_concurrent_generators":run["latest_scheduler_policy"]["max_concurrent_generators"],
+            "max_concurrent_reviewers":run["latest_scheduler_policy"]["max_concurrent_reviewers"],
+            "max_review_requests":run["latest_scheduler_policy"]["max_review_requests"],
+            "allow_generator_review_overlap":run["latest_scheduler_policy"]["allow_generator_review_overlap"],
+            "allow_retake_review_overlap":run["latest_scheduler_policy"]["allow_retake_review_overlap"]
+        })
+    } else {
+        Value::Null
+    };
+    Some(
+        json!({"job_id":run_id,"project_id":project_id,"execution_mode":"parallel","status":status,
+        "phase":active,"current_operation":operation,"progress":progress,"progress_percent":percent,
+        "processing_mode":processing_mode,"processing_measuring":active == "review" && last_operation == Some("review_probe"),
+        "pipeline_steps":steps,"operation_log":logs,"resource_snapshot":resource_view,"review_summary":review_summary,
+        "frame_progress":frame_progress,"unit_progress":frame_progress,
+        "elapsed_seconds":elapsed,"estimated_remaining_seconds":remaining,"run_metrics":metrics,
+        "output_path":output.unwrap_or_default()}),
+    )
+}
+
+fn scene_project_fingerprint(project: &Value) -> Result<String, String> {
+    let mut snapshot = project.clone();
+    if let Some(object) = snapshot.as_object_mut() {
+        for key in ["status", "updated_at", "output_path"] {
+            object.remove(key);
+        }
+    }
+    if let Some(manifest) = snapshot.get_mut("manifest").and_then(Value::as_object_mut) {
+        for key in ["generation_state", "exports", "active_job_id"] {
+            manifest.remove(key);
+        }
+    }
+    let bytes = serde_json::to_vec(&snapshot).map_err(|_| "invalid_request")?;
+    Ok(format!("sha256:{:x}", Sha256::digest(bytes)))
+}
+
+struct SceneQualificationGuard(Arc<Inner>);
+impl Drop for SceneQualificationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.0.scene_qualification.lock() {
+            *active = None;
+        }
+    }
+}
+
+async fn refresh_scene_profile(
+    inner: &Arc<Inner>,
+    project: Option<&Value>,
+) -> Result<Value, String> {
+    let profile = worker_request(inner, "parallel.profile", json!({"project":project}), 45).await?;
+    if profile["hardware_fingerprint"].is_null() {
+        return Ok(json!({"profile":profile,"benchmark":null,"hardware_changed":false}));
+    }
+    let saved = storage::video_operation(
+        "scene_profile_record",
+        &json!({
+            "hardware":profile["hardware"],"hardware_fingerprint":profile["hardware_fingerprint"],
+            "benchmark_key":profile["benchmark_key"],"created_at":parallel_now()
+        }),
+    )?;
+    Ok(
+        json!({"profile":profile,"benchmark":saved["benchmark"],"hardware_changed":saved["hardware_changed"]}),
+    )
+}
+
+#[tauri::command]
+async fn detect_hardware_changes(worker: tauri::State<'_, WorkerManager>) -> Result<Value, String> {
+    let profile = worker_request(
+        &worker.0,
+        "parallel.profile",
+        json!({"force_hardware_refresh":true}),
+        45,
+    )
+    .await?;
+    if profile["hardware_fingerprint"].is_null() {
+        return Ok(json!({"status":"unavailable"}));
+    }
+    let saved = storage::video_operation(
+        "scene_profile_record",
+        &json!({"hardware":profile["hardware"],"hardware_fingerprint":profile["hardware_fingerprint"],"created_at":parallel_now()}),
+    )?;
+    let status = if saved["hardware_changed"] == true {
+        "changed"
+    } else if saved["hardware_recorded"] == true {
+        "recorded"
+    } else {
+        "unchanged"
+    };
+    Ok(json!({"status":status,"hardware":profile["hardware"]}))
+}
+
+#[tauri::command]
+async fn scene_qualification_status(
+    worker: tauri::State<'_, WorkerManager>,
+    project_id: String,
+) -> Result<Value, String> {
+    let project = storage::video_operation("get", &json!({"id":project_id}))?["project"].clone();
+    if project.is_null() {
+        return Err("video_project_not_found".into());
+    }
+    let profile = refresh_scene_profile(&worker.0, Some(&project)).await?;
+    let saved = storage::video_operation("scene_qualification_get", &json!({"id":project_id}))?;
+    let qualification = &saved["qualification"];
+    let report = if qualification.is_object()
+        && qualification["report"]["schema_version"] == 3
+        && !profile["profile"]["benchmark_key"].is_null()
+        && qualification["report"]["profile_key"] == profile["profile"]["benchmark_key"]
+        && qualification["fingerprint"] == scene_project_fingerprint(&project)?
+    {
+        qualification["report"].clone()
+    } else {
+        Value::Null
+    };
+    Ok(json!({"qualification":report,"machine_profile":profile}))
+}
+
+#[tauri::command]
+async fn qualify_scene_generation(
+    worker: tauri::State<'_, WorkerManager>,
+    project_id: String,
+    request_id: String,
+    force_benchmark: bool,
+) -> Result<Value, String> {
+    if Uuid::parse_str(&request_id).is_err() {
+        return Err("invalid_request".into());
+    }
+    let inner = worker.0.clone();
+    {
+        let mut active = inner
+            .scene_qualification
+            .lock()
+            .map_err(|_| "unavailable")?;
+        if active.is_some() {
+            return Err("A scene qualification is already running.".into());
+        }
+        let projects = storage::video_operation("list", &json!({}))?;
+        if projects["projects"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|p| p["status"] == "generating"))
+        {
+            return Err("Wait for video generation to finish before qualifying.".into());
+        }
+        *active = Some(request_id.clone());
+        inner
+            .scene_qualification_cancelled
+            .store(false, Ordering::SeqCst);
+    }
+    let _guard = SceneQualificationGuard(inner.clone());
+    let project = storage::video_operation("get", &json!({"id":project_id}))?["project"].clone();
+    if project.is_null() {
+        return Err("video_project_not_found".into());
+    }
+    let fingerprint = scene_project_fingerprint(&project)?;
+    let profile = refresh_scene_profile(&inner, Some(&project)).await?;
+    if inner.scene_qualification_cancelled.load(Ordering::SeqCst) {
+        return Err("Scene qualification cancelled.".into());
+    }
+    let mut report = worker_request_with_id(
+        &inner,
+        request_id,
+        "parallel.qualify",
+        json!({"project":project,"benchmark":if force_benchmark { Value::Null } else { profile["benchmark"].clone() }}),
+        18000,
+    )
+    .await?;
+    if report["schema_version"] != 3 || report["production_enabled"] != false {
+        return Err("invalid_qualification_report".into());
+    }
+    let current_profile = refresh_scene_profile(&inner, Some(&project)).await?;
+    if current_profile["profile"]["hardware_fingerprint"]
+        != profile["profile"]["hardware_fingerprint"]
+        || current_profile["profile"]["benchmark_key"] != profile["profile"]["benchmark_key"]
+    {
+        return Err(
+            "Hardware or model configuration changed during qualification. Please qualify again."
+                .into(),
+        );
+    }
+    report["profile_key"] = profile["profile"]["benchmark_key"].clone();
+    let benchmark_key = &profile["profile"]["benchmark_key"];
+    if !benchmark_key.is_null()
+        && report["benchmark_reused"] != true
+        && report["status"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("assembly_probe_"))
+        && report["serial_seconds"].as_f64().is_some_and(|n| n > 0.0)
+        && report["parallel_seconds"].as_f64().is_some_and(|n| n > 0.0)
+        && report["observed_render_delta_bytes"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+    {
+        let benchmark = json!({"serial_seconds":report["serial_seconds"],"parallel_seconds":report["parallel_seconds"],
+            "observed_render_delta_bytes":report["observed_render_delta_bytes"],
+            "observed_gpu_peak_bytes":report["observed_gpu_peak_bytes"],
+            "gpu_recommended_bytes":report["gpu_recommended_bytes"]});
+        let _ = storage::video_operation(
+            "scene_benchmark_put",
+            &json!({
+                "benchmark_key":benchmark_key,"hardware_fingerprint":profile["profile"]["hardware_fingerprint"],
+                "benchmark":benchmark,"created_at":parallel_now()
+            }),
+        );
+    }
+    storage::video_operation(
+        "scene_qualification_put",
+        &json!({
+            "id":project_id,"fingerprint":fingerprint,"report":report,"created_at":parallel_now()
+        }),
+    )?;
+    Ok(report)
 }
 
 async fn worker_request_with_id(
@@ -2292,6 +3689,19 @@ async fn worker_request_with_id(
         eprintln!("Tara worker IPC failed: operation={operation} error=write_failed");
         return Err("worker_crashed".into());
     }
+    if operation == "parallel.qualify" && inner.scene_qualification_cancelled.load(Ordering::SeqCst)
+    {
+        let mut cancel = serde_json::to_vec(
+            &json!({"version":PROTOCOL_VERSION,"request_id":request_id,"type":"cancel"}),
+        )
+        .map_err(|_| "invalid_request")?;
+        cancel.push(b'\n');
+        if let Ok(mut child) = inner.child.lock() {
+            if let Some(child) = child.as_mut() {
+                let _ = child.write(&cancel);
+            }
+        }
+    }
     let response =
         tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), receiver).await;
     let _ = inner
@@ -2314,6 +3724,275 @@ struct LegacyResponse {
     body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_handle: Option<String>,
+}
+
+#[tauri::command]
+async fn conversation_list(worker: tauri::State<'_, WorkerManager>) -> Result<Value, String> {
+    let result = worker_request(&worker.0, "conversation.list", json!({}), 30).await?;
+    let Some(conversations) = result.get("conversations").and_then(Value::as_array) else {
+        eprintln!("Tara conversation list IPC: error=invalid_response");
+        return Err("invalid_response".into());
+    };
+    eprintln!("Tara conversation list IPC: rows={}", conversations.len());
+    Ok(result)
+}
+
+#[tauri::command]
+fn storage_protection_state() -> Result<Value, String> {
+    storage::protection_state()
+}
+
+#[tauri::command]
+fn set_storage_protection(mode: String) -> Result<Value, String> {
+    storage::set_protection(&mode)
+}
+
+#[tauri::command]
+async fn export_storage_database(database: String, encrypted: bool) -> Result<Value, String> {
+    let export = storage::export_database(&database, encrypted)?;
+    let filename = export
+        .get("filename")
+        .and_then(Value::as_str)
+        .ok_or("database_export_failed")?
+        .to_owned();
+    let encoded = export
+        .get("content_base64")
+        .and_then(Value::as_str)
+        .ok_or("database_export_failed")?
+        .to_owned();
+
+    let dialog_name = filename.clone();
+    let selected_path = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Export Tara database")
+            .set_file_name(&dialog_name)
+            .add_filter("SQLite database", &["sqlite"])
+            .save_file()
+    })
+    .await
+    .map_err(|_| "database_export_dialog_failed")?;
+    let Some(path) = selected_path else {
+        return Ok(json!({"cancelled": true}));
+    };
+
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+        .map_err(|_| "database_export_failed")?;
+    let output_path = path.clone();
+    let staging_path = path.with_file_name(format!(
+        ".{}.tara-export-{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("database.sqlite"),
+        Uuid::new_v4().simple()
+    ));
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let result = (|| {
+            let mut file = options
+                .open(&staging_path)
+                .map_err(|_| "database_export_write_failed".to_owned())?;
+            file.write_all(&bytes)
+                .map_err(|_| "database_export_write_failed".to_owned())?;
+            file.sync_all()
+                .map_err(|_| "database_export_write_failed".to_owned())?;
+            fs::rename(&staging_path, &output_path)
+                .map_err(|_| "database_export_write_failed".to_owned())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staging_path);
+        }
+        result
+    })
+    .await
+    .map_err(|_| "database_export_write_failed")??;
+
+    Ok(json!({
+        "saved": true,
+        "cancelled": false,
+        "filename": path.file_name().and_then(|name| name.to_str()).unwrap_or(&filename),
+        "path": path.to_string_lossy(),
+        "encrypted": encrypted
+    }))
+}
+
+#[tauri::command]
+async fn begin_media_download(
+    filename: String,
+    transfers: tauri::State<'_, MediaDownloadTransfers>,
+) -> Result<Value, String> {
+    let safe_name = PathBuf::from(&filename)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("media")
+        .to_owned();
+    let dialog_name = safe_name.clone();
+    let selected_path = tauri::async_runtime::spawn_blocking(move || {
+        rfd::FileDialog::new()
+            .set_title("Save media file")
+            .set_file_name(&dialog_name)
+            .save_file()
+    })
+    .await
+    .map_err(|_| "media_download_dialog_failed")?;
+    let Some(output_path) = selected_path else {
+        return Ok(json!({"cancelled": true}));
+    };
+    let transfer_id = Uuid::new_v4().to_string();
+    let output_path_for_write = output_path.clone();
+    let transfer_id_for_file = transfer_id.clone();
+    let (staging_path, file) = tauri::async_runtime::spawn_blocking(move || {
+        let staging_path = output_path_for_write.with_file_name(format!(
+            ".{}.tara-download-{}.tmp",
+            output_path_for_write
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("media"),
+            transfer_id_for_file
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&staging_path)
+            .map_err(|_| "media_download_write_failed")?;
+        Ok::<_, &'static str>((staging_path, file))
+    })
+    .await
+    .map_err(|_| "media_download_write_failed")??;
+    transfers
+        .0
+        .lock()
+        .map_err(|_| "media_download_write_failed")?
+        .insert(
+            transfer_id.clone(),
+            MediaDownloadTransfer {
+                output_path,
+                staging_path,
+                file,
+            },
+        );
+    Ok(json!({"cancelled": false, "transfer_id": transfer_id}))
+}
+
+#[tauri::command]
+fn write_media_download_chunk(
+    transfer_id: String,
+    content_base64: String,
+    transfers: tauri::State<'_, MediaDownloadTransfers>,
+) -> Result<(), String> {
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, content_base64)
+        .map_err(|_| "media_download_failed")?;
+    let mut pending = transfers
+        .0
+        .lock()
+        .map_err(|_| "media_download_write_failed")?;
+    let transfer = pending
+        .get_mut(&transfer_id)
+        .ok_or("media_download_expired")?;
+    transfer
+        .file
+        .write_all(&bytes)
+        .map_err(|_| "media_download_write_failed".to_owned())
+}
+
+#[tauri::command]
+fn finish_media_download(
+    transfer_id: String,
+    transfers: tauri::State<'_, MediaDownloadTransfers>,
+) -> Result<Value, String> {
+    let mut transfer = transfers
+        .0
+        .lock()
+        .map_err(|_| "media_download_write_failed")?
+        .remove(&transfer_id)
+        .ok_or("media_download_expired")?;
+    let result: Result<(), String> = (|| {
+        transfer
+            .file
+            .sync_all()
+            .map_err(|_| "media_download_write_failed".to_owned())?;
+        drop(transfer.file);
+        fs::rename(&transfer.staging_path, &transfer.output_path)
+            .map_err(|_| "media_download_write_failed".to_owned())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&transfer.staging_path);
+    }
+    result?;
+    Ok(json!({"saved": true, "path": transfer.output_path.to_string_lossy()}))
+}
+
+#[tauri::command]
+fn cancel_media_download(transfer_id: String, transfers: tauri::State<'_, MediaDownloadTransfers>) {
+    if let Ok(mut pending) = transfers.0.lock() {
+        if let Some(transfer) = pending.remove(&transfer_id) {
+            let _ = fs::remove_file(transfer.staging_path);
+        }
+    }
+}
+
+fn valid_conversation_id(value: &str) -> bool {
+    if value == "default" {
+        return true;
+    }
+    let hex = value.strip_prefix("video_").unwrap_or(value);
+    (16..=64).contains(&hex.len())
+        && hex
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+#[cfg(test)]
+mod conversation_history_command_tests {
+    use super::valid_conversation_id;
+
+    #[test]
+    fn accepts_supported_ids_and_rejects_malformed_ids() {
+        assert!(valid_conversation_id("default"));
+        assert!(valid_conversation_id("0123456789abcdef"));
+        assert!(valid_conversation_id("video_0123456789abcdef"));
+        assert!(!valid_conversation_id("0123456789ABCDEF"));
+        assert!(!valid_conversation_id("short"));
+        assert!(!valid_conversation_id(
+            "video_0123456789abcdef/../../settings"
+        ));
+    }
+}
+
+#[tauri::command]
+async fn conversation_history(
+    worker: tauri::State<'_, WorkerManager>,
+    conversation_id: String,
+) -> Result<Value, String> {
+    if !valid_conversation_id(&conversation_id) {
+        return Err("invalid_request".into());
+    }
+    let result = worker_request(
+        &worker.0,
+        "conversation.history",
+        json!({"conversation_id": conversation_id}),
+        30,
+    )
+    .await?;
+    let Some(messages) = result.get("messages").and_then(Value::as_array) else {
+        eprintln!("Tara conversation history IPC: error=invalid_response");
+        return Err("invalid_response".into());
+    };
+    eprintln!("Tara conversation history IPC: messages={}", messages.len());
+    Ok(result)
 }
 
 #[tauri::command]
@@ -2358,6 +4037,58 @@ async fn legacy_api_request(
     if let Some((target, question)) = api_permission_intent(&method, &path, &body)? {
         if !request_user_authorization(&app, &worker.0, "api.request", &target, &question).await? {
             return Err("cancelled".into());
+        }
+    }
+    let route = path.split('?').next().unwrap_or("");
+    if method == "POST" && route == "/api/video/generate" {
+        if worker
+            .0
+            .scene_qualification
+            .lock()
+            .map_err(|_| "unavailable")?
+            .is_some()
+        {
+            return Ok(json_legacy_response(
+                409,
+                json!({"error":"Wait for scene qualification to finish or cancel it first."}),
+            ));
+        }
+        let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        match data
+            .get("execution_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("current")
+        {
+            "parallel" => {
+                let project_id = data["project_id"].as_str().ok_or("invalid_request")?;
+                return match start_parallel_job(&worker.0, project_id, data["comparison"] == true)
+                    .await
+                {
+                    Ok(job) => Ok(json_legacy_response(202, job)),
+                    Err(error) => Ok(json_legacy_response(400, json!({"error":error}))),
+                };
+            }
+            "current" | "fast" => {}
+            _ => return Err("invalid_execution_mode".to_owned()),
+        }
+    }
+    if let Some(id) = route.strip_prefix("/api/video/jobs/") {
+        let valid_id =
+            |value: &str| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit());
+        if method == "GET" && valid_id(id) {
+            if let Some(job) = parallel_job_view(&worker.0, id) {
+                return Ok(json_legacy_response(200, job));
+            }
+        }
+        if method == "POST" {
+            if let Some(id) = id.strip_suffix("/cancel").filter(|id| valid_id(id)) {
+                if parallel_video::get_run(id, u64::MAX).is_ok() {
+                    return match parallel_video::cancel_run(id) {
+                        Ok(result) => Ok(json_legacy_response(202, result)),
+                        Err(error) => Ok(json_legacy_response(409, json!({"error":error}))),
+                    };
+                }
+            }
         }
     }
     if method == "POST" && path.split('?').next() == Some("/api/models/install") {
@@ -2517,6 +4248,10 @@ async fn legacy_api_request(
             safe_headers.insert(key, value);
         }
     }
+    let request_timeout = if method == "POST" && matches!(route,
+        "/api/video/story-plan" | "/api/video/projects" | "/api/video/projects/update") {
+        3600
+    } else { 300 };
     let payload = worker_request_with_id(
         &worker.0,
         request_id,
@@ -2524,7 +4259,7 @@ async fn legacy_api_request(
         json!({
             "method": method, "path": path, "headers": safe_headers, "body": body
         }),
-        300,
+        request_timeout,
     )
     .await?;
     let response = parse_legacy_response(&worker, payload)?;
@@ -2887,6 +4622,19 @@ fn cancel_worker_request(
     if Uuid::parse_str(&request_id).is_err() {
         return Err("invalid_request".into());
     }
+    let scene_active = worker
+        .0
+        .scene_qualification
+        .lock()
+        .map_err(|_| "unavailable")?
+        .as_deref()
+        == Some(request_id.as_str());
+    if scene_active {
+        worker
+            .0
+            .scene_qualification_cancelled
+            .store(true, Ordering::SeqCst);
+    }
     let pending = worker
         .0
         .pending
@@ -2894,7 +4642,7 @@ fn cancel_worker_request(
         .map_err(|_| "unavailable")?
         .contains_key(&request_id);
     if !pending {
-        return Ok("completed");
+        return Ok(if scene_active { "pending" } else { "completed" });
     }
     let frame = json!({"version": PROTOCOL_VERSION, "request_id": request_id, "type":"cancel"});
     let mut bytes = serde_json::to_vec(&frame).map_err(|_| "invalid_request")?;
@@ -3150,6 +4898,19 @@ fn restart_worker(
 }
 
 pub fn run() {
+    diagnostic_record("application", "started", json!({}));
+    let previous_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        diagnostic_record(
+            "native_panic",
+            "exception",
+            json!({
+                "message":redact_diagnostic_text(&info.to_string()),
+                "backtrace":redact_diagnostic_text(&std::backtrace::Backtrace::force_capture().to_string())
+            }),
+        );
+        previous_panic_hook(info);
+    }));
     let worker = WorkerManager(Arc::new(Inner {
         child: Mutex::new(None),
         pending: Mutex::new(HashMap::new()),
@@ -3161,16 +4922,75 @@ pub fn run() {
         authorizations: Mutex::new(HashMap::new()),
         gguf_jobs: Mutex::new(HashMap::new()),
         gguf_children: Mutex::new(HashMap::new()),
+        parallel_coordinators: Mutex::new(std::collections::HashSet::new()),
+        parallel_jobs: Mutex::new(HashMap::new()),
+        scene_qualification: Mutex::new(None),
+        scene_qualification_cancelled: AtomicBool::new(false),
     }));
     let shutdown_worker = worker.clone();
     let startup_worker = worker.clone();
     tauri::Builder::default()
+        .on_permission_request(|webview, kind| {
+            if kind != tauri::webview::PermissionKind::Microphone {
+                return tauri::webview::PermissionResponse::Default;
+            }
+
+            // Only the bundled Tara UI may request audio capture. The OS still
+            // applies its own microphone privacy grant to the signed app.
+            let url = webview.url().ok();
+            let trusted_origin = url.as_ref().is_some_and(|url| {
+                matches!(
+                    (url.scheme(), url.host_str()),
+                    ("tauri", Some("localhost"))
+                        | ("http", Some("tauri.localhost"))
+                        | ("https", Some("tauri.localhost"))
+                )
+            });
+            let response = if trusted_origin {
+                tauri::webview::PermissionResponse::Allow
+            } else {
+                tauri::webview::PermissionResponse::Deny
+            };
+            eprintln!(
+                "Tara webview microphone permission: origin={}, decision={}",
+                url.map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_else(|| "unavailable".to_owned()),
+                response
+            );
+            response
+        })
         .plugin(tauri_plugin_shell::init())
         .manage(worker.clone())
+        .manage(MediaDownloadTransfers::default())
         .invoke_handler(tauri::generate_handler![
+            parallel_video_asset_put,
+            parallel_video_asset_get,
+            parallel_video_media_asset_ref,
+            parallel_video_plan_create,
+            parallel_video_plan_get,
+            parallel_video_run_create,
+            parallel_video_run_get,
+            parallel_video_run_cancel,
+            parallel_video_run_evaluate,
+            parallel_video_task_accept_result,
             worker_ping,
+            conversation_list,
+            conversation_history,
+            storage_protection_state,
+            set_storage_protection,
+            export_storage_database,
+            begin_media_download,
+            write_media_download_chunk,
+            finish_media_download,
+            cancel_media_download,
             permission_decide,
             cancel_worker_request,
+            qualify_scene_generation,
+            scene_qualification_status,
+            video_flow_comparison,
+            parallel_recovery_status,
+            recover_parallel_run,
+            detect_hardware_changes,
             restart_worker,
             legacy_api_request,
             legacy_api_body_read,
@@ -3183,6 +5003,13 @@ pub fn run() {
         .setup(move |app| {
             spawn_worker(app.handle().clone(), startup_worker.0.clone())
                 .map_err(std::io::Error::other)?;
+            // Storage may not have been configured yet. Run access also reconciles
+            // expired leases once the protected database is available.
+            std::thread::spawn(|| {
+                if let Err(code) = parallel_video::reconcile_leases_on_startup() {
+                    eprintln!("Tara parallel lease recovery: status=unavailable code={code}");
+                }
+            });
             #[cfg(target_os = "macos")]
             if let Some(window) = app.get_webview_window("main") {
                 install_sidebar_titlebar_accessory(&window).map_err(std::io::Error::other)?;
@@ -3227,6 +5054,36 @@ mod api_permission_tests {
     use serde_json::json;
 
     #[test]
+    fn web_access_permission_update_is_an_allowed_settings_mutation() {
+        assert_eq!(
+            api_permission_intent(
+                "POST",
+                "/api/settings/web-permission",
+                r#"{"permission":"web_access.public_get","enabled":true}"#,
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn video_language_routes_are_available_to_the_local_api_broker() {
+        assert_eq!(
+            api_permission_intent("GET", "/api/video/languages", "{}").unwrap(),
+            None
+        );
+        assert_eq!(
+            api_permission_intent(
+                "POST",
+                "/api/video/languages",
+                r#"{"language":"hi","enabled":true}"#
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn conversation_delete_permission_names_the_saved_chat() {
         let (target, question) = api_permission_intent(
             "DELETE",
@@ -3236,10 +5093,11 @@ mod api_permission_tests {
         .unwrap()
         .unwrap();
 
-        assert_eq!(target, "conversation “A saved chat” (23456789)");
+        assert_eq!(target, "conversation “A saved chat”");
         assert!(question.contains("permanently delete this saved conversation"));
         assert!(question.contains("generated files not downloaded"));
         assert!(question.contains("A saved chat"));
+        assert!(!question.contains("chat-123456789"));
     }
 
     #[test]
@@ -3341,11 +5199,22 @@ mod api_permission_tests {
                  "lfs":{"size":103769856,"sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}
             ]
         });
-        let vision = model_candidate(&recent_hub_schema, "Image-text-to-text", "image-text-to-text").unwrap();
+        let vision = model_candidate(
+            &recent_hub_schema,
+            "Image-text-to-text",
+            "image-text-to-text",
+        )
+        .unwrap();
         assert_eq!(vision["gguf_variants"][0]["quant"], "Q8_0");
         assert_eq!(vision["gguf_variants"][0]["size_bytes"], 175054528);
-        assert_eq!(vision["gguf_variants"][0]["files"][0]["sha256"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        assert_eq!(vision["vision_projectors"][0]["sha256"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(
+            vision["gguf_variants"][0]["files"][0]["sha256"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(
+            vision["vision_projectors"][0]["sha256"],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
     }
 }
 

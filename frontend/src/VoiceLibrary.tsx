@@ -5,6 +5,7 @@ type Voice = {
   name: string
   locale: string
   sample?: string
+  preview_label?: string
   source?: string
   engine_voice: string
   installed: boolean
@@ -18,10 +19,20 @@ const regionNames = new Intl.DisplayNames(['en'], { type: 'region' })
 const languageNames = new Intl.DisplayNames(['en'], { type: 'language' })
 const regionLabel = (code: string) => regionNames.of(code) || code
 const languageLabel = (code: string) => languageNames.of(code) || code
+const COUNTRY_PREFERENCE_KEY = 'tara.voice-library.country'
+
+function defaultCountry() {
+  try {
+    const saved = window.localStorage.getItem(COUNTRY_PREFERENCE_KEY)?.toUpperCase()
+    if (saved && /^[A-Z]{2}$/.test(saved)) return saved
+    const locale = new Intl.Locale(Intl.DateTimeFormat().resolvedOptions().locale)
+    return locale.region || ''
+  } catch { return '' }
+}
 
 export default function VoiceLibrary({ mount, initialState }: Props) {
   const [state, setState] = useState(initialState)
-  const [country, setCountry] = useState('')
+  const [country, setCountry] = useState(defaultCountry)
   const [language, setLanguage] = useState('')
   const [pending, setPending] = useState('')
   const voices = state.voices || []
@@ -37,6 +48,7 @@ export default function VoiceLibrary({ mount, initialState }: Props) {
 
   const countries = useMemo(() => [...new Set(voices.map((voice) => localeParts(voice.locale)[1]?.toUpperCase() || '')
     .filter((code) => /^[A-Z]{2}$/.test(code)))].sort((a, b) => regionLabel(a).localeCompare(regionLabel(b))), [voices])
+  const otherCountries = countries.filter((code) => code !== country)
   const filteredCountries = country ? voices.filter((voice) => localeParts(voice.locale)[1]?.toUpperCase() === country) : voices
   const languages = [...new Set(filteredCountries.map((voice) => localeParts(voice.locale)[0]?.toLowerCase() || '')
     .filter((code) => /^[a-z]{2,3}$/.test(code)))].sort((a, b) => languageLabel(a).localeCompare(languageLabel(b)))
@@ -64,11 +76,21 @@ export default function VoiceLibrary({ mount, initialState }: Props) {
   }
 
   return <>
-    <h3>Voice library</h3>
+    <h4>Voice library</h4>
     <p className="settings-note">Filter installed speech voices by country, language, or both.</p>
     <div className="voice-filters">
-      <label>Country<select aria-label="Country" value={country} onChange={(event) => { setCountry(event.currentTarget.value); setLanguage('') }}>
-        <option value="">All countries</option>{countries.map((code) => <option key={code} value={code}>{regionLabel(code)}</option>)}
+      <label>Country<select aria-label="Country" value={country} onChange={(event) => {
+        const selectedCountry = event.currentTarget.value
+        setCountry(selectedCountry)
+        setLanguage('')
+        try {
+          if (selectedCountry) window.localStorage.setItem(COUNTRY_PREFERENCE_KEY, selectedCountry)
+          else window.localStorage.removeItem(COUNTRY_PREFERENCE_KEY)
+        } catch { /* country selection still applies for this view */ }
+      }}>
+        <option value="">All countries</option>
+        {country && <optgroup label="Your country"><option value={country}>{regionLabel(country)}</option></optgroup>}
+        {otherCountries.length > 0 && <optgroup label={country ? 'Other countries' : 'Countries'}>{otherCountries.map((code) => <option key={code} value={code}>{regionLabel(code)}</option>)}</optgroup>}
       </select></label>
       <label>Language<select aria-label="Language" value={language} onChange={(event) => setLanguage(event.currentTarget.value)}>
         <option value="">All languages</option>{languages.map((code) => <option key={code} value={code}>{languageLabel(code)}</option>)}
@@ -80,11 +102,10 @@ export default function VoiceLibrary({ mount, initialState }: Props) {
         const selected = state.selectedVoice === voice.engine_voice
         return <li className="settings-item" key={voice.engine_voice}>
           <div className="settings-item-main">
-            <div className="settings-item-title">{voice.name} · {voice.locale}</div>
-            <div className="settings-item-desc">{voice.sample || voice.source}</div>
+            <button type="button" className="settings-item-title voice-preview-title" aria-label={`Play sample for ${voice.name} (${voice.locale})`} disabled={!voice.installed || Boolean(pending)} onClick={() => void request('preview', voice)}>{pending === `preview:${voice.engine_voice}` ? 'Playing…' : `${voice.name} · ${voice.locale}`}</button>
+            <div className="settings-item-desc">{voice.preview_label || voice.sample || voice.source}</div>
           </div>
           <div className="voice-actions">
-            <button type="button" disabled={!voice.installed || Boolean(pending)} onClick={() => void request('preview', voice)}>{pending === `preview:${voice.engine_voice}` ? 'Playing…' : 'Preview'}</button>
             <button type="button" className={selected ? 'selected' : ''} disabled={selected || !voice.installed || Boolean(pending)} onClick={() => void request('select', voice)}>{pending === `select:${voice.engine_voice}` ? 'Saving…' : selected ? 'Selected' : 'Use voice'}</button>
           </div>
         </li>

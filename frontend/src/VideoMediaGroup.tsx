@@ -3,6 +3,7 @@ import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestTextInput } from './adminRequests'
 import { downloadMediaFile, mediaDownloadHref, useMediaObjectUrl } from './useMediaObjectUrl'
 import { isTauriRuntime } from './isTauriRuntime'
+import { useDismissibleStudioMenus } from './useDismissibleStudioMenus'
 
 type MediaItem = {
   id: string
@@ -23,6 +24,7 @@ function parseItems(mount: HTMLElement): MediaItem[] {
 }
 
 export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
+  useDismissibleStudioMenus(mount)
   const kind = mount.dataset.kind === 'video' ? 'video' : 'image'
   const source = mount.dataset.source === 'generated' ? 'generated' : 'uploaded'
   const [items, setItems] = useState(() => parseItems(mount))
@@ -158,7 +160,11 @@ function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (media
   const portrait = item.kind === 'image' ? dimensions.height > dimensions.width : item.aspect_ratio === '9:16'
   const style = { '--media-ratio': item.kind === 'image' && dimensions.width && dimensions.height ? `${dimensions.width} / ${dimensions.height}` : portrait ? '9 / 16' : '16 / 9' } as CSSProperties
   const className = `studio-media-card ${portrait ? 'studio-media-portrait' : 'studio-media-landscape'}`
-  const action = (event: MouseEvent, name: string) => { event.stopPropagation(); onAction(name) }
+  const action = (event: MouseEvent, name: string) => {
+    event.stopPropagation()
+    event.currentTarget.closest('details')?.removeAttribute('open')
+    onAction(name)
+  }
   const open = () => {
     if (originalUrl) onOpen(originalUrl)
     else { setOpenPending(true); setLoadOriginal(true) }
@@ -189,7 +195,7 @@ function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (media
       <summary title="More actions" aria-label={`More actions for ${item.filename}`}>⋮</summary>
       <div className="studio-media-actions" onClick={(event) => event.stopPropagation()}>
         <button type="button" onClick={(event) => action(event, 'rename')}>Rename</button>
-        <a href={mediaDownloadHref(originalUrl, item.url)} download={item.filename} onClick={download}>Download</a>
+        <a href={mediaDownloadHref(originalUrl, item.url)} download={item.filename} onClick={(event) => { event.currentTarget.closest('details')?.removeAttribute('open'); download(event) }}>Download</a>
         <button type="button" onClick={(event) => action(event, 'trash')}>Move to Bin</button>
       </div>
     </details>

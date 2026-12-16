@@ -12,7 +12,7 @@ export default function UtilityNavigationIcon({ mount }: Props) {
       return () => mount.removeEventListener('click', newChat)
     }
     if (id === 'navVideo') {
-      const openVideo = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:video-new-project-request')
+      const openVideo = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'category-videos', newProject: true })
       mount.addEventListener('click', openVideo)
       return () => mount.removeEventListener('click', openVideo)
     }

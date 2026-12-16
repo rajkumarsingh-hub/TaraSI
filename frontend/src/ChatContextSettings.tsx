@@ -58,7 +58,6 @@ export default function ChatContextSettings({ mount, initialState }: Props) {
   }
 
   return <>
-    <h3>Chat context</h3>
     <p className="settings-note">Choose how much context Tara can use and how many prior turns from this conversation to include. Context choices adapt to the active model’s declared limit.</p>
     <div className="output-directory-grid">
       <label>Context window<select

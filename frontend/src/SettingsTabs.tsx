@@ -3,11 +3,9 @@ import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 const tabs = [
   { id: 'overview', label: 'Overview' },
   { id: 'models', label: 'AI models' },
-  { id: 'voices', label: 'Voice library' },
-  { id: 'profiles', label: 'Speaker profiles' },
   { id: 'skills', label: 'Skills' },
-  { id: 'storage', label: 'Save locations' },
   { id: 'tools', label: 'MCP tools' },
+  { id: 'storage', label: 'Save locations' },
 ] as const
 
 type TabId = typeof tabs[number]['id']
@@ -22,8 +20,21 @@ export default function SettingsTabs({ nav, initialTab }: Props) {
       const tab = (event as CustomEvent<{ tab?: string }>).detail?.tab
       if (tabs.some((item) => item.id === tab)) setActiveTab(tab as TabId)
     }
+    const openPane = (event: Event) => {
+      const pane = (event as CustomEvent<{ pane?: string }>).detail?.pane
+      if (pane !== 'speaker-profiles') return
+      setActiveTab('overview')
+      const CustomEventInFrame = nav.ownerDocument.defaultView?.CustomEvent
+      if (CustomEventInFrame) nav.dispatchEvent(new CustomEventInFrame('tara:settings-tab-state', { detail: { tab: 'overview' } }))
+      const overviewNav = nav.ownerDocument.getElementById('overviewSettingsNav')
+      if (overviewNav && CustomEventInFrame) overviewNav.dispatchEvent(new CustomEventInFrame('tara:settings-open-pane', { detail: { pane } }))
+    }
     nav.addEventListener('tara:settings-tab-state', syncTab)
-    return () => nav.removeEventListener('tara:settings-tab-state', syncTab)
+    nav.addEventListener('tara:settings-open-pane', openPane)
+    return () => {
+      nav.removeEventListener('tara:settings-tab-state', syncTab)
+      nav.removeEventListener('tara:settings-open-pane', openPane)
+    }
   }, [nav])
 
   useEffect(() => {
@@ -47,12 +58,10 @@ export default function SettingsTabs({ nav, initialTab }: Props) {
 
   useEffect(() => {
     if (!mounted.current) { mounted.current = true; return }
-    const labels: Record<TabId, string> = { overview: 'Overview', models: 'AI models', voices: 'Voice library', profiles: 'Speaker profiles', skills: 'Skills', storage: 'Save locations', tools: 'MCP tools' }
+    const labels: Record<TabId, string> = { overview: 'Overview', models: 'AI models', skills: 'Skills', storage: 'Save locations', tools: 'MCP tools' }
     const subtitles: Record<TabId, string> = {
       overview: 'Adjust Tara’s local settings',
       models: 'Browse local AI models and capabilities',
-      voices: 'Adjust Tara’s local settings',
-      profiles: 'Adjust Tara’s local settings',
       skills: 'Manage Tara’s skills and connected tools',
       storage: 'Adjust Tara’s local settings',
       tools: 'Manage Tara’s skills and connected tools',
@@ -71,14 +80,6 @@ export default function SettingsTabs({ nav, initialTab }: Props) {
       nav.dispatchEvent(new CustomEventInFrame('tara:settings-tab-state', { detail: { tab } }))
     }
   }
-
-  useEffect(() => {
-    const button = nav.ownerDocument.getElementById('openProfilesTab')
-    if (!button) return
-    const openProfiles = () => selectTab('profiles')
-    button.addEventListener('click', openProfiles)
-    return () => button.removeEventListener('click', openProfiles)
-  }, [nav])
 
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentTab: TabId) => {
     const currentIndex = tabs.findIndex((tab) => tab.id === currentTab)

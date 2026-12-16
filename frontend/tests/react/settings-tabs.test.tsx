@@ -8,9 +8,10 @@ function setup() {
   const nav = document.createElement('nav')
   const title = document.createElement('h1'); title.id = 'workspaceTitle'
   const subtitle = document.createElement('p'); subtitle.id = 'workspaceSubtitle'
-  for (const id of ['overview', 'models', 'voices', 'profiles', 'skills', 'storage', 'tools']) {
+  for (const id of ['overview', 'models', 'skills', 'storage', 'tools']) {
     const panel = document.createElement('section'); panel.id = `tab-${id}`; document.body.append(panel)
   }
+  const speakerPane = document.createElement('details'); speakerPane.dataset.settingsPane = 'speaker-profiles'; document.body.append(speakerPane)
   const profilesShortcut = document.createElement('button'); profilesShortcut.id = 'openProfilesTab'
   document.body.append(nav, title, subtitle, profilesShortcut)
   return { nav, title, subtitle, profilesShortcut }
@@ -33,16 +34,14 @@ describe('React Settings navigation', () => {
     expect(subtitleEvent.detail.text).toBe('Browse local AI models and capabilities')
   })
 
-  it('supports arrow-key navigation and the speaker-profile shortcut', () => {
+  it('supports arrow-key navigation and opens the speaker-profile overview pane', () => {
     const { nav, profilesShortcut } = setup()
     render(<SettingsTabs nav={nav} initialTab="overview" />, { container: nav })
     fireEvent.keyDown(screen.getByRole('tab', { name: 'Overview' }), { key: 'ArrowRight' })
     expect(nav.dataset.activeTab).toBe('models')
-    const shortcut = vi.fn()
-    profilesShortcut.addEventListener('click', shortcut)
     fireEvent.click(profilesShortcut)
-    expect(nav.dataset.activeTab).toBe('profiles')
-    expect(screen.getByRole('tab', { name: 'Speaker profiles' }).getAttribute('aria-selected')).toBe('true')
+    expect(nav.dataset.activeTab).toBe('overview')
+    expect(document.querySelector<HTMLDetailsElement>('details[data-settings-pane="speaker-profiles"]')?.open).toBe(true)
   })
 
   it('accepts valid tab-state bridge events and ignores invalid section names', () => {

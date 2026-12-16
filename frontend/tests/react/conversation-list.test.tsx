@@ -1,8 +1,15 @@
 import { cleanup, fireEvent, render, screen, waitFor, act } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { invoke } from '@tauri-apps/api/core'
 import ConversationList from '../../src/ConversationList'
 
-afterEach(() => { cleanup(); document.body.replaceChildren(); vi.unstubAllGlobals() })
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
+
+afterEach(() => {
+  cleanup(); document.body.replaceChildren(); vi.unstubAllGlobals()
+  delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+  vi.mocked(invoke).mockReset()
+})
 
 function mountList() {
   const mount = document.createElement('div')
@@ -43,6 +50,7 @@ describe('React conversation sidebar', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Latest chat' }))
     expect(requested).toHaveBeenCalledOnce()
     expect((requested.mock.calls[0][0] as CustomEvent).detail.id).toBe('new')
+    expect((requested.mock.calls[0][0] as CustomEvent).detail.conversation).toEqual({ id: 'new', title: 'Latest chat' })
   })
 
   it('rejects switching chats while a reply is working and keeps the active row selected', () => {
@@ -113,6 +121,41 @@ describe('React conversation sidebar', () => {
     expect((await screen.findByRole('note')).textContent).toContain('Couldn’t load saved conversations')
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     await waitFor(() => expect(document.querySelector('button[title="Recovered chat"]')).not.toBeNull())
+  })
+
+  it('loads persisted titles through typed Tauri IPC on mount before legacy bootstrap runs', async () => {
+    const mount = mountList()
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} })
+    vi.mocked(invoke).mockResolvedValue({ conversations: [{ id: 'saved', title: 'Persisted title', kind: 'chat' }] })
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    stubWindowFetch(fetch as typeof window.fetch)
+    render(<ConversationList mount={mount} />)
+
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('conversation_list'))
+    expect(fetch).not.toHaveBeenCalled()
+    expect(await screen.findByRole('button', { name: 'Persisted title' })).toBeTruthy()
+  })
+
+  it('loads selected conversation history through typed Tauri IPC in the packaged app', async () => {
+    const mount = mountList()
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} })
+    vi.mocked(invoke).mockResolvedValue({ conversations: [], messages: [{ id: 'episode', user: 'Hi', assistant: 'Hello' }] })
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    stubWindowFetch(fetch as typeof window.fetch)
+    render(<ConversationList mount={mount} />)
+
+    let loaded: unknown
+    await act(async () => {
+      document.dispatchEvent(new CustomEvent('tara:conversation-history-load-request', {
+        detail: { id: '0123456789abcdef', resolve: (data: unknown) => { loaded = data } },
+      }))
+    })
+
+    expect(invoke).toHaveBeenCalledWith('conversation_history', { conversationId: '0123456789abcdef' })
+    expect(fetch).not.toHaveBeenCalled()
+    expect(loaded).toEqual({ conversations: [], messages: [{ id: 'episode', user: 'Hi', assistant: 'Hello' }] })
   })
 
   it('requests a native approval with the chat title, removes the row after the API succeeds, and waits for refresh', async () => {

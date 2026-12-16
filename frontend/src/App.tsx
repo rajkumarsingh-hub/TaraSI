@@ -17,6 +17,8 @@ import MicButtonContent from './MicButtonContent'
 import HandsFreeButtonContent from './HandsFreeButtonContent'
 import SendButtonContent from './SendButtonContent'
 import SettingsTabs from './SettingsTabs'
+import OverviewSettingsTabs from './OverviewSettingsTabs'
+import AdminPasswordChange from './AdminPasswordChange'
 import AppearanceSettings from './AppearanceSettings'
 import VideoStudioTabs from './VideoStudioTabs'
 import VoiceInputMode from './VoiceInputMode'
@@ -27,9 +29,9 @@ import VoiceReadinessSettings from './VoiceReadinessSettings'
 import ReviewThresholdSettings from './ReviewThresholdSettings'
 import ModelCapabilityActions from './ModelCapabilityActions'
 import VoiceLibrary from './VoiceLibrary'
+import VideoLanguages from './VideoLanguages'
 import SpeakerModelSettings from './SpeakerModelSettings'
 import SpeakerProfileList from './SpeakerProfileList'
-import SpeakerProfileStatus from './SpeakerProfileStatus'
 import AdminProfileTarget from './AdminProfileTarget'
 import SkillList from './SkillList'
 import SkillDownloadForm from './SkillDownloadForm'
@@ -68,6 +70,7 @@ import SpeakerEnrollmentSelectors, { type EnrollmentSelectorState } from './Spea
 import ProfileNameAfter, { type ProfileNameAfterState } from './ProfileNameAfter'
 import SpeakerRecordingLabel from './SpeakerRecordingLabel'
 import VideoModeSelector from './VideoModeSelector'
+import CategoryVideosPage from './CategoryVideosPage'
 import VideoModeCopy from './VideoModeCopy'
 import VideoDestination from './VideoDestination'
 import VideoOutputControls from './VideoOutputControls'
@@ -108,6 +111,7 @@ import VideoProjectsList from './VideoProjectsList'
 import ChatJobPoller from './ChatJobPoller'
 import ComposerSubmitBridge from './ComposerSubmitBridge'
 import VoiceTranscriptionBridge from './VoiceTranscriptionBridge'
+import StorageProtectionSettings, { StorageProtectionGate } from './StorageProtection'
 
 /**
  * Temporary compatibility surface for the phased migration.
@@ -145,6 +149,8 @@ function App() {
     let sendButtonRoot: Root | undefined
     let jumpLatestButtonRoot: Root | undefined
     let settingsTabsRoot: Root | undefined
+    let overviewSettingsTabsRoot: Root | undefined
+    let adminPasswordChangeRoot: Root | undefined
     let appearanceSettingsRoot: Root | undefined
     let videoStudioTabsRoot: Root | undefined
     let voiceInputModeRoot: Root | undefined
@@ -161,9 +167,9 @@ function App() {
     let profileNameAfterRoot: Root | undefined
     let speakerRecordingLabelRoot: Root | undefined
     let voiceLibraryRoot: Root | undefined
+    let videoLanguagesRoot: Root | undefined
     let speakerModelSettingsRoot: Root | undefined
     let speakerProfileListRoot: Root | undefined
-    let speakerProfileStatusRoot: Root | undefined
     let adminProfileTargetRoot: Root | undefined
     let skillListRoot: Root | undefined
     let skillDownloadFormRoot: Root | undefined
@@ -190,11 +196,15 @@ function App() {
     let composerSubmitBridgeRoot: Root | undefined
     let chatJobPollerRoot: Root | undefined
     let voiceTranscriptionRoot: Root | undefined
+    let storageProtectionRoot: Root | undefined
+    let storageProtectionGateRoot: Root | undefined
+    let storageProtectionGateElement: HTMLElement | null = null
     let conversationHistoryRoot: Root | undefined
     let videoProjectsListRoot: Root | undefined
     let videoProjectSubmitBridgeRoot: Root | undefined
     let videoSetupContentRoot: Root | undefined
     let videoModeSelectorRoot: Root | undefined
+    let categoryVideosPageRoot: Root | undefined
     let videoModeLabelRoot: Root | undefined
     let videoModeHintRoot: Root | undefined
     let videoDestinationRoot: Root | undefined
@@ -241,6 +251,27 @@ function App() {
       const legacyDocument = frame.contentDocument
       const connection = legacyDocument?.getElementById('connection')
       if (!legacyDocument || !connection) return
+
+      if (storageProtectionGateElement?.ownerDocument !== legacyDocument) {
+        storageProtectionGateRoot?.unmount()
+        storageProtectionGateElement?.remove()
+        storageProtectionGateElement = null
+        storageProtectionGateRoot = undefined
+      }
+
+      const storageSettings = legacyDocument.getElementById('storageProtectionSettingsMount')
+      if (storageSettings) {
+        storageProtectionRoot?.unmount()
+        storageProtectionRoot = createRoot(storageSettings)
+        storageProtectionRoot.render(<StorageProtectionSettings mount={storageSettings} />)
+      }
+      if (!storageProtectionGateElement) {
+        storageProtectionGateElement = legacyDocument.createElement('div')
+        storageProtectionGateElement.id = 'storageProtectionGateMount'
+        legacyDocument.body.append(storageProtectionGateElement)
+        storageProtectionGateRoot = createRoot(storageProtectionGateElement)
+      }
+      storageProtectionGateRoot?.render(<StorageProtectionGate mount={storageProtectionGateElement} />)
 
       const toast = legacyDocument.getElementById('toast')
       if (toast) {
@@ -301,10 +332,16 @@ function App() {
       if (settingsTabs) {
         settingsTabsRoot?.unmount()
         const selectedTab = settingsTabs.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.dataset.tab
-        const validTabs = ['overview', 'models', 'voices', 'profiles', 'skills', 'storage', 'tools']
-        const initialTab = validTabs.includes(selectedTab || '') ? selectedTab as 'overview' | 'models' | 'voices' | 'profiles' | 'skills' | 'storage' | 'tools' : 'overview'
+        const validTabs = ['overview', 'models', 'skills', 'tools', 'storage']
+        const initialTab = validTabs.includes(selectedTab || '') ? selectedTab as 'overview' | 'models' | 'skills' | 'tools' | 'storage' : 'overview'
         settingsTabsRoot = createRoot(settingsTabs)
         settingsTabsRoot.render(<SettingsTabs nav={settingsTabs} initialTab={initialTab} />)
+      }
+      const overviewSettingsNav = legacyDocument.getElementById('overviewSettingsNav')
+      if (overviewSettingsNav) {
+        overviewSettingsTabsRoot?.unmount()
+        overviewSettingsTabsRoot = createRoot(overviewSettingsNav)
+        overviewSettingsTabsRoot.render(<OverviewSettingsTabs nav={overviewSettingsNav} />)
       }
       const modelSetupMachineStatus = legacyDocument.getElementById('modelSetupMachine')
       if (modelSetupMachineStatus) {
@@ -392,7 +429,7 @@ function App() {
         const selectedVideoTab = videoStudioTabs.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.id
         const initialVideoTab = selectedVideoTab === 'videoUpdatedPromptTab' ? 'prompt'
           : selectedVideoTab === 'videoProjectsTab' ? 'projects'
-            : selectedVideoTab === 'videoSetupTab' ? 'setup' : 'create'
+            : selectedVideoTab === 'videoSetupTab' ? 'setup' : 'projects'
         videoStudioTabsRoot?.unmount()
         videoStudioTabsRoot = createRoot(videoStudioTabs)
         videoStudioTabsRoot.render(<VideoStudioTabs nav={videoStudioTabs} projectList={legacyDocument.getElementById('videoProjects')} initialTab={initialVideoTab} />)
@@ -406,6 +443,12 @@ function App() {
       }
 
       const videoModeControl = legacyDocument.getElementById('videoModeControl')
+      const categoryVideosPageMount = legacyDocument.getElementById('categoryVideosPageMount')
+      if (categoryVideosPageMount) {
+        categoryVideosPageRoot?.unmount()
+        categoryVideosPageRoot = createRoot(categoryVideosPageMount)
+        categoryVideosPageRoot.render(<CategoryVideosPage mount={categoryVideosPageMount} />)
+      }
       if (videoModeControl) {
         videoModeSelectorRoot?.unmount()
         videoModeSelectorRoot = createRoot(videoModeControl)
@@ -452,7 +495,7 @@ function App() {
       if (videoAudioNote) {
         videoAudioNoteRoot?.unmount()
         videoAudioNoteRoot = createRoot(videoAudioNote)
-        videoAudioNoteRoot.render('Narration and Lip-Sync cannot be selected together. Subtitles are saved as a separate editable track.')
+        videoAudioNoteRoot.render('Audio options follow the project type and are saved with the draft. Subtitles are saved as a separate editable track.')
       }
 
       const videoCharacterChoiceControl = legacyDocument.getElementById('videoCharacterChoiceControl')
@@ -565,12 +608,6 @@ function App() {
         profileAdminActionsRoot?.unmount()
         profileAdminActionsRoot = createRoot(profileAdminActions)
         profileAdminActionsRoot.render(<ProfileAdminActions mount={profileAdminActions} />)
-      }
-      const primaryVoiceStatus = legacyDocument.getElementById('primaryVoiceStatusMount')
-      if (primaryVoiceStatus) {
-        speakerProfileStatusRoot?.unmount()
-        speakerProfileStatusRoot = createRoot(primaryVoiceStatus)
-        speakerProfileStatusRoot.render(<SpeakerProfileStatus mount={primaryVoiceStatus} />)
       }
       const enrollmentToggle = legacyDocument.getElementById('startEnrollmentMount')
       if (enrollmentToggle) {
@@ -708,6 +745,13 @@ function App() {
         voiceLibraryRoot.render(<VoiceLibrary mount={voiceLibrary} initialState={{voices:[],selectedVoice:''}} />)
       }
 
+      const videoLanguages = legacyDocument.getElementById('videoLanguagesSettings')
+      if (videoLanguages) {
+        videoLanguagesRoot?.unmount()
+        videoLanguagesRoot = createRoot(videoLanguages)
+        videoLanguagesRoot.render(<VideoLanguages mount={videoLanguages} />)
+      }
+
       const speakerModelForm = legacyDocument.getElementById('speakerModelForm')
       if (speakerModelForm instanceof legacyDocument.defaultView!.HTMLFormElement) {
         speakerModelSettingsRoot?.unmount()
@@ -740,6 +784,12 @@ function App() {
         } catch { /* use empty options until the settings API supplies them */ }
         adminProfileTargetRoot = createRoot(adminProfileTarget)
         adminProfileTargetRoot.render(<AdminProfileTarget mount={adminProfileTarget} initialState={initialState} />)
+      }
+      const adminPasswordForm = legacyDocument.getElementById('changeAdminPasswordForm')
+      if (adminPasswordForm instanceof legacyDocument.defaultView!.HTMLFormElement) {
+        adminPasswordChangeRoot?.unmount()
+        adminPasswordChangeRoot = createRoot(adminPasswordForm)
+        adminPasswordChangeRoot.render(<AdminPasswordChange mount={adminPasswordForm} />)
       }
 
       const skillsList = legacyDocument.getElementById('skillsList')
@@ -1293,6 +1343,8 @@ function App() {
       sendButtonRoot?.unmount()
       jumpLatestButtonRoot?.unmount()
       settingsTabsRoot?.unmount()
+      overviewSettingsTabsRoot?.unmount()
+      adminPasswordChangeRoot?.unmount()
       appearanceSettingsRoot?.unmount()
       videoStudioTabsRoot?.unmount()
       voiceInputModeRoot?.unmount()
@@ -1310,9 +1362,9 @@ function App() {
       profileNameAfterRoot?.unmount()
       speakerRecordingLabelRoot?.unmount()
       voiceLibraryRoot?.unmount()
+      videoLanguagesRoot?.unmount()
       speakerModelSettingsRoot?.unmount()
       speakerProfileListRoot?.unmount()
-      speakerProfileStatusRoot?.unmount()
       adminProfileTargetRoot?.unmount()
       skillListRoot?.unmount()
       skillDownloadFormRoot?.unmount()
@@ -1331,11 +1383,15 @@ function App() {
       composerSubmitBridgeRoot?.unmount()
       chatJobPollerRoot?.unmount()
       voiceTranscriptionRoot?.unmount()
+      storageProtectionRoot?.unmount()
+      storageProtectionGateRoot?.unmount()
+      storageProtectionGateElement?.remove()
       conversationHistoryRoot?.unmount()
       videoProjectsListRoot?.unmount()
       videoProjectSubmitBridgeRoot?.unmount()
       videoSetupContentRoot?.unmount()
       videoModeSelectorRoot?.unmount()
+      categoryVideosPageRoot?.unmount()
       videoModeLabelRoot?.unmount()
       videoModeHintRoot?.unmount()
       videoDestinationRoot?.unmount()

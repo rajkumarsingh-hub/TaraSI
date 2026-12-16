@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from tara.diagnostics import log_exception, log_event
+from tara.video_rules import rule_type_for_manifest
+
 import hashlib
 import json
 import math
@@ -11,6 +14,9 @@ import queue
 import secrets
 import shutil
 import signal
+import pty
+import select
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -27,12 +33,14 @@ from tara.config import DATA_DIR, Settings
 from tara.artifacts import discard_chat_artifacts
 from tara.memory import Memory
 from tara.mcp import MCPClient, MCPError, validate_server_url
-from tara.languages import LANGUAGES, detect_language_switch, language as get_language
+from tara.languages import LANGUAGES, detect_language_switch, language as get_language, voice_preview_phrases
 from tara.model_discovery import PERMISSIVE_LICENSES, discover_open_model_candidates
 from tara.policy import FolderPolicy
 from tara.tools import _ReadableText, _read_public_url, clean_web_output, display_public_url, redact_trace_text, web_trace_summary
-from tara.voice import Voice, installed_macos_voices
-from tara.speaker import embedding_from_wav, model_status
+from tara.voice import Voice, ffmpeg_executable, installed_macos_voices
+from tara.speaker import model_status
+from tara.speaker import SherpaOnnxSpeakerEmbeddingProvider
+from tara.speech_providers import SpeakerEmbeddingProvider
 from tara.context_window import context_window_options, ollama_model_context_limit
 from tara.model_providers import LlamaCppProvider, OllamaProvider, llama_cpp_models, ollama_for, provider_for_model
 from tara.video import (
@@ -54,6 +62,7 @@ from tara.video import (
     video_character_bin,
     generate_video_prompt,
     generate_video_story_plan,
+    validate_video_rules,
     model_registry,
     model_setup_catalog,
     system_specifications,
@@ -61,17 +70,24 @@ from tara.video import (
     save_video_character,
     save_capability_models,
     video_characters,
+    resolve_character_references,
+    resolve_brief_references,
+    resolve_episode_reference,
     render_video_story_plan,
     selected_video_model,
     video_retake_command,
     video_generation_command,
     video_section_update_command,
+    video_frame_count,
+    video_output_frame_count,
+    video_cast_context,
     build_subtitle_track,
     subtitle_track_score,
     validate_webvtt,
 )
-from tara.video_review import PROMPT_MATCH_THRESHOLD, VideoReviewError, anomaly_windows, replace_best_regions, review_video_file, score_for_window, stitch_best_regions
+from tara.video_review import PROMPT_MATCH_THRESHOLD, VideoReviewError, anomaly_windows, replace_best_regions, review_video_file, review_coverage_complete, score_for_window, stitch_best_regions, transition_passes_approval
 from tara.video_tracks import ensure_selectable_tracks
+from tara.subtitles import validate_srt, write_srt_sidecar
 
 MAX_TEXT = 20_000
 VIDEO_MEDIA_SUFFIXES = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff"}
@@ -109,17 +125,231 @@ def _parse_frame_rate(value: str | None, fallback: int) -> int:
         return fallback
 
 
-def _require_subtitle_free_review(quality_review: dict) -> None:
-    """Fail closed unless the visual reviewer checked every transition and found no captions."""
+def _record_subtitle_review(quality_review: dict) -> None:
+    """Record detected or unverified overlays without discarding the export."""
     transitions = quality_review.get("transitions") if isinstance(quality_review, dict) else None
-    if quality_review.get("status") == "unavailable" or not isinstance(transitions, list) or not transitions:
-        raise RuntimeError("Video export blocked: Tara's visual reviewer could not verify subtitle-free frames.")
-    if any(not isinstance(row.get("burned_subtitles"), bool) for row in transitions):
-        raise RuntimeError("Video export blocked: the reviewer did not explicitly check every frame for burned-in subtitles.")
-    burned_rows = [row for row in transitions if row.get("burned_subtitles")]
+    valid_rows = [row for row in transitions if isinstance(row, dict)] if isinstance(transitions, list) else []
+    burned_rows = [row for row in valid_rows if row.get("burned_subtitles") is True]
     if burned_rows:
         evidence = "; ".join(str(row.get("text_overlay_evidence") or row.get("evidence") or "subtitle-like text detected") for row in burned_rows[:4])
-        raise RuntimeError("Video export blocked: burned-in subtitles remain after reviewer-directed retakes. " + evidence[:600])
+        quality_review["subtitle_free_review_status"] = "attention"
+        quality_review["subtitle_free_review_note"] = "Possible burned captions: " + evidence[:600]
+        return
+    fully_checked = bool(valid_rows) and quality_review.get("status") != "unavailable" and all(isinstance(row.get("burned_subtitles"), bool) for row in valid_rows)
+    if not fully_checked:
+        quality_review["subtitle_free_review_status"] = "unavailable"
+        quality_review["subtitle_free_review_note"] = "The visual reviewer could not verify every frame; captions remain a separate selectable track."
+
+
+def _record_video_review(quality_review: dict, approval_percent: int | None = None) -> None:
+    """Keep review findings and timestamps for later repairs."""
+    threshold = approval_percent if approval_percent is not None else quality_review.get("approval_percent")
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or not 0 <= threshold <= 100:
+        threshold = 95
+    transitions = quality_review.get("transitions")
+    frames_checked = quality_review.get("frames_checked")
+    expected_pairs = frames_checked - 1 if isinstance(frames_checked, int) and not isinstance(frames_checked, bool) else -1
+    complete = review_coverage_complete(quality_review)
+    rows = transitions if isinstance(transitions, list) else []
+    rejected = [item for item in rows if not transition_passes_approval(item, threshold)]
+    fps = max(1, int(quality_review.get("frame_rate") or 1))
+    count = quality_review.get("frame_count", frames_checked)
+    count = count if isinstance(count, int) and count > 0 else 0
+    quality_review["unapproved_timestamps"] = [
+        {"start_seconds": max(0, int(row.get("frame", 0)) - 1) / fps,
+         "end_seconds": min(count, int(row.get("frame", 0)) + 1) / fps}
+        for row in rejected if isinstance(row, dict) and count > 0
+    ]
+    quality_review["unapproved_count"] = len(rejected)
+    quality_review["review_complete"] = complete
+    quality_review["approved"] = complete and not rejected and quality_review.get("status") in {"passed", "repaired"}
+    if not quality_review["approved"] and quality_review.get("status") != "unavailable":
+        quality_review["status"] = "attention"
+    quality_review["adjusted_timestamps"] = [
+        {"start_seconds": int(r["start_pixel_frame"]) / fps, "end_seconds": int(r["end_pixel_frame"]) / fps}
+        for r in quality_review.get("best_regions", []) if "start_pixel_frame" in r and "end_pixel_frame" in r
+    ]
+
+
+def _video_export_context(project: dict, export: dict) -> dict:
+    """Use the generation settings saved with this version when planning repairs."""
+    snapshot = export.get("generation_snapshot")
+    if not isinstance(snapshot, dict):
+        return project
+    result = dict(project)
+    for key in ("prompt", "target_duration", "aspect_ratio", "frame_rate"):
+        if snapshot.get(key) is not None:
+            result[key] = snapshot[key]
+    if isinstance(snapshot.get("manifest"), dict):
+        result["manifest"] = {**snapshot["manifest"], "exports": project["manifest"].get("exports", [])}
+    return result
+
+
+VIDEO_PIPELINE_STEPS = (
+    ("prepare", "Prepare project"),
+    ("load_model", "Load video model"),
+    ("render", "Generate video frames"),
+    ("review", "Review video"),
+    ("export", "Finalize export"),
+)
+
+
+def _video_generation_baseline(width: int, height: int, frame_count: int, frame_rate: int) -> tuple[float, float] | None:
+    """Estimate render and post-render time from prior runs of comparable work."""
+    log_path = DATA_DIR / "video-generation-runs.jsonl"
+    if not log_path.is_file():
+        return None
+    try:
+        rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()[-500:] if line.strip()]
+    except (OSError, json.JSONDecodeError):
+        log_exception("service", "_video_generation_baseline:except:195")
+        return None
+    starts: dict[str, dict] = {}
+    candidates: list[tuple[float, float, int]] = []
+    target_work = max(1.0, width * height * frame_count)
+    for row in rows:
+        job_id = row.get("job_id")
+        if not isinstance(job_id, str):
+            continue
+        if row.get("event") == "generation_started":
+            starts[job_id] = row
+        elif row.get("event") == "generation_complete":
+            start = starts.get(job_id)
+            stages = row.get("stage_seconds") if isinstance(row.get("stage_seconds"), dict) else {}
+            render_seconds = float(stages.get("ltx_render") or 0)
+            total_seconds = float(row.get("total_seconds") or 0)
+            if not start or render_seconds <= 0 or total_seconds < render_seconds:
+                continue
+            try:
+                old_frame_count = int(start.get("frame_count") or video_frame_count(
+                    float(start.get("project_duration_seconds", 0)), int(start.get("frame_rate", 0)),
+                ))
+                old_work = max(1.0, int(start.get("width", 0)) * int(start.get("height", 0)) * old_frame_count)
+                old_scale = target_work / old_work
+                # Prefer matching output dimensions; fall back to scaled history when needed.
+                match_weight = 1 if (int(start.get("width", 0)), int(start.get("height", 0))) == (width, height) else 2
+                candidates.append((render_seconds * old_scale, max(0.0, total_seconds - render_seconds) * old_scale, match_weight))
+            except (TypeError, ValueError, ZeroDivisionError):
+                log_exception("service", "_video_generation_baseline:except:222")
+                continue
+    if not candidates:
+        return None
+    exact = [item for item in candidates if item[2] == 1]
+    selected = (exact or candidates)[-8:]
+    return statistics.median(item[0] for item in selected), statistics.median(item[1] for item in selected)
+
+
+def _parse_duration_seconds(value: str) -> float | None:
+    tqdm_eta = re.search(r"<\s*(?:(\d+):)?(\d{1,2}):(\d{2}(?:\.\d+)?)", value)
+    if tqdm_eta:
+        hours = int(tqdm_eta.group(1) or 0)
+        return hours * 3600 + int(tqdm_eta.group(2)) * 60 + float(tqdm_eta.group(3))
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*(h|hr|hours?|m|min|minutes?|s|sec|seconds?)", value, re.I)
+    if not parts:
+        return None
+    seconds = 0.0
+    for raw, unit in parts:
+        unit = unit.lower()
+        seconds += float(raw) * (3600 if unit.startswith("h") else 60 if unit.startswith("m") else 1)
+    return seconds
+
+
+def _format_elapsed(seconds: float) -> str:
+    whole = max(0, int(round(seconds)))
+    hours, remainder = divmod(whole, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours} hr {minutes} min {seconds} sec"
+    if minutes:
+        return f"{minutes} min {seconds} sec"
+    return f"{seconds} sec"
+
+
+def _process_resource_stats(pid: int) -> dict | None:
+    """Read a process's resident memory and accumulated CPU time without a new dependency."""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "time=", "-o", "rss=", "-p", str(int(pid))],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        fields = result.stdout.split()
+        if len(fields) < 2:
+            return None
+        cpu_text, rss_kb = fields[0], int(fields[1])
+        parts = cpu_text.split(":")
+        cpu_seconds = float(parts[-1])
+        if len(parts) >= 2:
+            cpu_seconds += int(parts[-2]) * 60
+        if len(parts) >= 3:
+            cpu_seconds += int(parts[-3]) * 3600
+        return {"cpu_seconds": cpu_seconds, "rss_mb": round(rss_kb / 1024, 1)}
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError, IndexError):
+        return None
+
+
+def _system_memory_snapshot() -> dict:
+    """Return total RAM and an explicitly approximate available-memory estimate."""
+    snapshot: dict[str, int | str | None] = {
+        "total_mb": None,
+        "available_estimate_mb": None,
+        "availability_method": "unavailable",
+    }
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        total_pages = int(os.sysconf("SC_PHYS_PAGES"))
+        snapshot["total_mb"] = round(page_size * total_pages / (1024 * 1024))
+    except (OSError, ValueError, AttributeError):
+        pass
+    if sys.platform == "darwin":
+        try:
+            result = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2, check=False)
+            page_match = re.search(r"page size of (\d+) bytes", result.stdout)
+            page_size = int(page_match.group(1)) if page_match else int(os.sysconf("SC_PAGE_SIZE"))
+            page_labels = {"Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"}
+            available_pages = 0
+            for line in result.stdout.splitlines():
+                label, sep, raw = line.partition(":")
+                if sep and label.strip() in page_labels:
+                    match = re.search(r"([\d.]+)", raw)
+                    if match:
+                        available_pages += int(float(match.group(1)))
+            if result.returncode == 0:
+                snapshot["available_estimate_mb"] = round(available_pages * page_size / (1024 * 1024))
+                snapshot["availability_method"] = "vm_stat free+inactive+speculative+purgeable pages; approximate"
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            pass
+    return snapshot
+
+
+def _video_pipeline_state(phase: str, percent: int, skip_review: bool = False) -> list[dict]:
+    if phase == "failed":
+        active_index = min(4, max(0, next((index for index, boundary in enumerate((5, 11, 77, 92, 100)) if percent < boundary), 4)))
+    elif phase == "cancelled":
+        active_index = min(4, max(0, next((index for index, boundary in enumerate((5, 11, 77, 92, 100)) if percent < boundary), 4)))
+    else:
+        active_index = next((index for index, (key, _label) in enumerate(VIDEO_PIPELINE_STEPS) if key == phase), len(VIDEO_PIPELINE_STEPS))
+    return [
+        {"id": key, "label": label, "status": "skipped" if skip_review and key == "review" else "complete" if index < active_index or phase == "complete" else "failed" if index == active_index and phase == "failed" else "cancelled" if index == active_index and phase == "cancelled" else "active" if index == active_index else "waiting"}
+        for index, (key, label) in enumerate(VIDEO_PIPELINE_STEPS)
+    ]
+
+
+def _project_subtitles_enabled(project: dict) -> bool:
+    manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
+    if manifest.get("character_video"):
+        return False
+    if "subtitles_requested" in manifest:
+        return bool(manifest.get("subtitles_requested"))
+    story_plan = manifest.get("story_plan") if isinstance(manifest.get("story_plan"), dict) else {}
+    dialogues = story_plan.get("dialogues") if isinstance(story_plan.get("dialogues"), list) else []
+    return bool(manifest.get("narration_requested") or any(isinstance(item, dict) and str(item.get("text") or "").strip() for item in dialogues))
+
+
+def _subtitle_track_has_cues(subtitle_track: str) -> bool:
+    """Return whether a WebVTT track contains timed captions, not just its header."""
+    return any("-->" in line for line in subtitle_track.splitlines())
 
 
 def _application_location() -> Path:
@@ -149,8 +379,9 @@ def _llama_server_executable(settings: Settings | None = None) -> Path | None:
 
 
 class ChatService:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, speaker_provider: SpeakerEmbeddingProvider | None = None):
         self.settings = settings
+        self.speaker_provider = speaker_provider or SherpaOnnxSpeakerEmbeddingProvider()
         self.model_provider = provider_for_model(settings)
         self.video_projects = VideoProjects(DATA_DIR / "video-projects.sqlite")
         self.response_mode = settings.data.get("response_mode", "casual")
@@ -177,6 +408,7 @@ class ChatService:
             self.active_language = "en"
         self.server = None
         self._enrollment_tokens: dict[str, tuple[str, str, str, float, bool, bool]] = {}
+        self._recover_interrupted_video_jobs()
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
             profile = memory.default_speaker_profile()
@@ -297,15 +529,42 @@ class ChatService:
 
     def settings_snapshot(self) -> dict:
         context_limit = self._adapt_context_window_to_active_model(persist=False)
+        video_models = model_registry(self.settings.data)
+        # Model usage is checked only when the user opens AI models. Settings
+        # refreshes elsewhere must not poll Ollama's loaded-model endpoint.
+        model_setup = self.model_setup_snapshot(check_usage=False)
+        runtime_health = self.health()
+        video_model_files_ready = any(
+            item.get("weights_available") and item.get("text_encoder_available")
+            for item in video_models if item.get("id") in {"ltx23_mlx_q4", "ltx25_mlx_q8"}
+        )
+        video_runtime_ready = any(
+            item.get("runtime_available")
+            for item in video_models if item.get("id") in {"ltx23_mlx_q4", "ltx25_mlx_q8"}
+        )
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
             model_path = str(self.settings.data.get("speaker_verification_model", ""))
             installed = installed_macos_voices()
             return {
                 "approvals": memory.approvals(),
+                "web_permissions": memory.web_permissions(),
+                "web_search": {
+                    "provider": self.settings.data.get("web_search_provider", "google"),
+                    "country": self.settings.data.get("web_search_country", "IN"),
+                    "google_cx": self.settings.data.get("web_search_google_cx", ""),
+                    "google_configured": bool(self.settings.data.get("web_search_google_key_configured", False)),
+                    "brave_configured": bool(self.settings.data.get("web_search_brave_key_configured", False)),
+                },
                 "skills": memory.skills(),
                 "mcp_servers": self.mcp_server_status(),
-                "voices": memory.voice_library(installed),
+                "voices": [
+                    {
+                        **voice,
+                        "preview_label": voice_preview_phrases(voice["name"], voice["locale"])[1],
+                    }
+                    for voice in memory.voice_library(installed)
+                ],
                 "primary_voice": memory.primary_voice_profile(),
                 "speaker_profiles": memory.speaker_profiles(),
                 "admin": memory.admin_status(),
@@ -316,6 +575,7 @@ class ChatService:
                 "voice_input_mode": self.voice_input_mode,
                 "speaker_model": model_status(model_path),
                 "application_location": str(_application_location()),
+                "platform": sys.platform,
                 "runtime_location": str(_application_location() / "Contents" / "Frameworks"),
                 "runtime_package_path": str(DATA_DIR / "runtime"),
                 "python_runtime_version": f"{sys.version_info.major}.{sys.version_info.minor}",
@@ -333,8 +593,24 @@ class ChatService:
                 "conversation_history_limit": self.settings.data.get("conversation_history_limit", "all"),
                 "output_directories": self.settings.output_directories,
                 "image_generation_url": self.settings.image_generation_url,
-                "video_models": model_registry(self.settings.data),
-                "model_setup": self.model_setup_snapshot(),
+                "video_models": video_models,
+                "model_setup": model_setup,
+                "software_readiness": {
+                    "local_model_provider": {
+                        "ready": bool(runtime_health.get("ollama_ready") or runtime_health.get("llama_cpp_ready")),
+                        "provider": runtime_health.get("model_provider", ""),
+                        "model": runtime_health.get("model", ""),
+                        "ollama_installed": bool(runtime_health.get("ollama_installed")),
+                        "llama_cpp_installed": bool(runtime_health.get("llama_cpp_installed")),
+                    },
+                    "media_tools": {
+                        "ready": bool(ffmpeg_executable() and shutil.which("ffprobe")),
+                        "ffmpeg": bool(ffmpeg_executable()),
+                        "ffprobe": bool(shutil.which("ffprobe")),
+                    },
+                    "video_runtime": {"ready": video_runtime_ready},
+                    "video_model_files": {"ready": video_model_files_ready},
+                },
                 "ai_model_capabilities": capability_model_catalog(self.settings, available_ollama_model_info(self.settings)),
                 "video_working_directory": str(Path(self.settings.data.get("video_working_directory") or DATA_DIR / "video-work").expanduser()),
                 "ltx_model_path": str(self.settings.data.get("ltx_model_path") or DEFAULT_LTX_MODEL),
@@ -617,8 +893,30 @@ class ChatService:
                 "selected_model_id": selected_model["id"],
                 "generation_enabled": bool(selected_model["generation_enabled"])}
 
+    def _recover_interrupted_video_jobs(self) -> None:
+        """Turn stale generating manifests into visible, retryable interruptions."""
+        try:
+            for project in self.video_projects.list():
+                if project.get("status") != "generating":
+                    continue
+                manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
+                state = dict(manifest.get("generation_state") or {})
+                state.update(
+                    status="interrupted",
+                    progress="Tara closed before this generation finished. The saved prompt is ready to run again.",
+                    updated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    estimated_remaining_seconds=None,
+                )
+                self.video_projects.set_generation_state(project["id"], state)
+                self.video_projects.mark_video_generation_failed(project["id"])
+        except (OSError, ValueError, RuntimeError):
+            # Recovery must not prevent Tara from starting if a stale manifest
+            # cannot be repaired; the project remains available for inspection.
+            log_exception("service", "_recover_interrupted_video_jobs:except:901")
+            return
+
     def create_video_project(self, data: dict) -> dict:
-        return create_project(self.video_projects, self.settings, data)
+        return create_project(self.video_projects, self.settings, data, getattr(self, "media_library", None))
 
     def update_video_project(self, project_id: str, data: dict) -> dict:
         if not isinstance(data, dict):
@@ -638,6 +936,9 @@ class ChatService:
             manifest = current.get("manifest", {})
             prepared["story_plan"] = manifest.get("story_plan")
             prepared["story_plan_prompt_original"] = manifest.get("story_plan_prompt_original", "")
+        prepared = resolve_brief_references(prepared, getattr(self, "media_library", None))
+        prepared = resolve_character_references(prepared, getattr(self, "media_library", None))
+        prepared = resolve_episode_reference(self.settings, prepared, getattr(self, "media_library", None))
         return self.video_projects.update(project_id, prepared, output_path)
 
     def save_video_subtitles(self, project_id: str, export_index: int, content: str) -> dict:
@@ -648,15 +949,18 @@ class ChatService:
         if export_index < 0 or export_index >= len(exports):
             raise ValueError("Choose a generated video version first.")
         export = exports[export_index]
+        if export.get("execution_mode") == "fast":
+            raise ValueError("Fast mode videos do not support subtitles.")
         if export.get("created_by", "tara") == "external":
             raise ValueError("Subtitle editing is available for videos generated by Tara.")
         video_path = Path(str(export.get("path") or "")).expanduser()
         if not video_path.is_file():
             raise ValueError("The video file is not available at its saved location.")
-        track = validate_webvtt(content)
+        track = validate_srt(content)
         ensure_selectable_tracks(video_path, track)
+        subtitle_path = write_srt_sidecar(video_path, track)
         score = subtitle_track_score(project, track)
-        updated = self.video_projects.update_export_subtitles(project_id, export_index, track, str(video_path), score)
+        updated = self.video_projects.update_export_subtitles(project_id, export_index, track, subtitle_path, score)
         return {"project": updated, "export": updated["manifest"]["exports"][export_index]}
 
     def delete_video_project(self, project_id: str, delete_media_files: bool = False) -> dict:
@@ -712,6 +1016,7 @@ class ChatService:
                 path.unlink()
                 deleted_media.append(str(path))
             except OSError:
+                log_exception("service", "delete_video_project:except:1000")
                 failed_media.append(str(path))
         return {"deleted": True, "id": project_id, "deleted_media_files": deleted_media, "kept_media_files": skipped_media, "failed_media_files": failed_media}
 
@@ -719,6 +1024,14 @@ class ChatService:
         return generate_video_prompt(self.settings, data)
 
     def generate_video_story_plan(self, data: dict) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("Provide a video brief.")
+        from tara.video_episodes import analyze_brief_images, analyze_episode_source, brief_video_ids
+        media = getattr(self, "media_library", None)
+        sources = brief_video_ids(data)
+        contexts = [analyze_episode_source(self.settings, source, media)["profile"] for source in sources]
+        images = analyze_brief_images(self.settings, data.get("brief_reference_image_ids") or [], media)
+        data = {**data, "episode_reference": contexts, "reference_images_context": images}
         plan = generate_video_story_plan(self.settings, data)
         profiles = [
             item for item in video_characters(self.settings)
@@ -736,12 +1049,14 @@ class ChatService:
             export_index = int(data.get("export_index", -1))
             start, end = float(data.get("start", -1)), float(data.get("end", -1))
         except (TypeError, ValueError):
+            log_exception("service", "generate_video_section_prompt:except:1024")
             raise ValueError("Enter valid section times in seconds.") from None
         if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or end - start > 5:
             raise ValueError("Choose a valid section up to 5 seconds long.")
         exports = project["manifest"].get("exports", [])
         if export_index < 0 or export_index >= len(exports) or exports[export_index].get("created_by", "tara") != "tara":
             raise ValueError("Choose a video generated and recorded by Tara.")
+        project = _video_export_context(project, exports[export_index])
         brief = str(data.get("prompt", "")).strip()
         if len(brief) < 3 or len(brief) > 4000:
             raise ValueError("Describe the desired section in 3 to 4,000 characters.")
@@ -757,7 +1072,8 @@ class ChatService:
         story_plan = project["manifest"].get("story_plan")
         plan = generate_video_story_plan(
             self.settings,
-            {"prompt": context, "target_duration": end - start, "aspect_ratio": project["aspect_ratio"], "frame_rate": project["frame_rate"], "existing_story_plan": story_plan},
+            {"prompt": context, "target_duration": end - start, "aspect_ratio": project["aspect_ratio"], "frame_rate": project["frame_rate"], "existing_story_plan": story_plan,
+             "category": None if project["manifest"].get("character_video") else project["manifest"].get("category")},
             character_profiles=profiles,
             minimum_duration=0.25,
         )
@@ -766,11 +1082,73 @@ class ChatService:
     def video_character_list(self) -> dict:
         return {"characters": video_characters(self.settings)}
 
+    def video_language_settings(self) -> dict:
+        # Video language availability follows Tara's language catalog, not the
+        # installed macOS TTS voices. Video dialogue/narration is generated
+        # from the selected language instructions, independently of voice setup.
+        available = list(LANGUAGES)
+        supported = [code for code in self.settings.data.get("video_supported_languages", []) if code in available]
+        default_language = str(self.settings.data.get("video_default_language", "")).lower()
+        if default_language not in supported:
+            default_language = ""
+        return {"available_languages": available, "supported_languages": supported, "default_language": default_language}
+
+    def set_video_supported_language(self, data: dict) -> dict:
+        if not isinstance(data, dict):
+            raise ValueError("Choose a language from Tara's language catalog.")
+        code = str(data.get("language", "")).strip().lower()
+        enabled = data.get("enabled") is True
+        make_default = data.get("default") is True
+        available = self.video_language_settings()["available_languages"]
+        if code not in available:
+            raise ValueError("Choose a language from Tara's language catalog.")
+        supported = {value for value in self.settings.data.get("video_supported_languages", []) if value in available}
+        if enabled or make_default:
+            supported.add(code)
+        else:
+            supported.discard(code)
+        self.settings.data["video_supported_languages"] = sorted(supported)
+        if make_default:
+            self.settings.data["video_default_language"] = code
+        elif not enabled and self.settings.data.get("video_default_language") == code:
+            self.settings.data["video_default_language"] = next(iter(sorted(supported)), "")
+            if not self.settings.data["video_default_language"]:
+                self.settings.data.pop("video_default_language", None)
+        elif enabled and self.settings.data.get("video_default_language") not in supported:
+            self.settings.data["video_default_language"] = code
+        self.settings.save()
+        return self.video_language_settings()
+
     def video_character_bin(self) -> dict:
         return {"characters": video_character_bin(self.settings)}
 
     def save_video_character(self, data: dict) -> dict:
         return save_video_character(self.settings, data)
+
+    def start_character_video_generation(self, character_id: str) -> dict:
+        character = next((item for item in video_characters(self.settings) if item["id"] == character_id), None)
+        if character is None:
+            raise ValueError("That saved character was not found.")
+        specs = character.get("video_specs") if isinstance(character.get("video_specs"), dict) else {}
+        prompt = (
+            f"Create a clean character reference video featuring only {character['name']}. "
+            f"Visual identity: {character['description']}. "
+            f"Character acting and dialogue style: {character.get('dialogue_style') or 'natural, expressive, and consistent'}. "
+            f"Character voice: {character.get('voice_name') or 'none'}. "
+            f"Voice direction: {character.get('voice_description') or 'none'}. "
+            f"Character video guidance: {character.get('video_guidance') or 'Show a clear full-body view, then a calm three-quarter view, with a simple uncluttered background.'} "
+            "Keep the same face, body proportions, colors, clothing, and accessories throughout. Show a slow, subtle turn and natural idle motion. "
+            "No text, captions, logos, additional characters, cuts, or scene changes."
+        )
+        project = self.create_video_project({
+            "title": f"Character - {character['name']}", "mode": "script", "prompt": prompt,
+            "target_duration": 4, "aspect_ratio": specs.get("aspect_ratio", "9:16"),
+            "frame_rate": specs.get("frame_rate", "24"), "resolution": specs.get("resolution", "576p"),
+            "character_ids": [character_id], "generation_flow": "fast",
+            "character_video": True,
+        })
+        job = self.start_video_generation(project["id"], character_id=character_id, execution_mode="fast")
+        return {**job, "project_id": project["id"]}
 
     def delete_video_character(self, character_id: str) -> dict:
         delete_video_character(self.settings, character_id)
@@ -801,7 +1179,7 @@ class ChatService:
             self._adapt_context_window_to_active_model()
         return assignments
 
-    def model_setup_snapshot(self) -> dict:
+    def model_setup_snapshot(self, *, check_usage: bool = True) -> dict:
         """Show detected requirements, adapter status, and optional Hub authentication."""
         result = model_setup_catalog(self.settings.data)
         token_file = Path.home() / ".cache" / "huggingface" / "token"
@@ -817,7 +1195,11 @@ class ChatService:
         selected_is_llama = self.settings.model.startswith("llama.cpp:")
         selected_llama_id = self.settings.model.removeprefix("llama.cpp:") if selected_is_llama else ""
         registered_llama_models = llama_cpp_models(self.settings)
-        running_models = self.model_provider.running_models() if selected_is_llama else self._running_ollama_models()
+        running_models = self._running_ollama_models() if check_usage else None
+        llama_running_models = (
+            self.model_provider.running_models()
+            if check_usage and selected_is_llama else None
+        )
         result["text_model"] = {
             "runner_installed": bool(shutil.which("ollama") or Path("/opt/homebrew/bin/ollama").is_file() or Path("/Applications/Ollama.app/Contents/Resources/ollama").is_file()),
             "selected": self.settings.model,
@@ -833,7 +1215,7 @@ class ChatService:
             "runtime_installed": bool(self.settings.data.get("llama_server_path") or shutil.which("llama-server")),
             "models": registered_llama_models,
             "selected": selected_llama_id,
-            "running_models": sorted(running_models) if selected_is_llama and running_models is not None else [],
+            "running_models": sorted(llama_running_models) if llama_running_models is not None else [],
         }
         return result
 
@@ -1261,19 +1643,79 @@ class ChatService:
     def acknowledge_video_model_terms(self, data: dict) -> dict:
         return acknowledge_model_terms(self.settings, data)
 
-    def start_video_generation(self, project_id: str) -> dict:
+    def start_video_generation(self, project_id: str, character_id: str = "", comparison: bool = False, execution_mode: str = "current") -> dict:
+        if not isinstance(execution_mode, str) or execution_mode not in {"current", "fast"}:
+            raise ValueError("Choose a supported generation flow.")
+        fast = execution_mode == "fast"
         project = self.video_projects.get(project_id)
         if project is None:
             raise ValueError("That saved project was not found.")
+        if project["manifest"].get("character_video"):
+            fast = True
+            execution_mode = "fast"
+        if comparison and (project["status"] != "generated" or float(project["target_duration"]) > 6):
+            raise ValueError("Comparison runs require a generated project of at most 6 seconds.")
+        if project["status"] != "draft" and not comparison:
+            raise ValueError("Only a saved draft can be generated.")
         output_directory = self.settings.output_directories.get("videos", "")
         if not output_directory:
             raise ValueError("Choose a writable Videos export location in Tara Settings before generating a video.")
         safe_title = re.sub(r"[^A-Za-z0-9_-]+", "-", project["title"]).strip("-")[:48] or "video"
         output_path = Path(output_directory).expanduser() / f"{safe_title}-{uuid.uuid4().hex[:8]}.mp4"
-        command = video_generation_command(self.settings.data, project, output_path)
+        render_manifest = resolve_character_references(project["manifest"], getattr(self, "media_library", None))
+        render_manifest = resolve_episode_reference(self.settings, render_manifest, getattr(self, "media_library", None))
+        render_project = {**project, "status": "draft", "manifest": render_manifest}
+        if fast:
+            manifest = dict(render_project["manifest"])
+            plan = dict(manifest.get("story_plan") or {})
+            if not manifest.get("lip_synced_requested"):
+                plan["dialogues"] = []
+            if not manifest.get("narration_requested"):
+                plan["narration"] = []
+            manifest.update(subtitles_requested=False, story_plan=plan)
+            render_project["manifest"] = manifest
+        command = video_generation_command(self.settings.data, render_project, output_path)
+        if fast:
+            manifest = render_project["manifest"]
+            audio_options = {
+                "synchronized character dialogue": bool(manifest.get("lip_synced_requested")),
+                "off screen narration": bool(manifest.get("narration_requested")),
+                "ambient sound": bool(manifest.get("ambience_requested")),
+            }
+            enabled = ", ".join(name for name, active in audio_options.items() if active) or "none"
+            disabled = ", ".join(name for name, active in audio_options.items() if not active) or "none"
+            prompt_index = command.index("--prompt") + 1
+            command[prompt_index] = (
+                f"Fast mode audio constraints. Enabled: {enabled}. Disabled: {disabled}. "
+                "Use only enabled audio types. No subtitles, captions or on screen text.\n\n"
+                + command[prompt_index]
+            )
+            from tara.video_rules import enforce_rule_block, rule_type_for_manifest
+            command[prompt_index] = enforce_rule_block(command[prompt_index], rule_type_for_manifest(manifest))
+            if not any(audio_options.values()) and "--no-audio" not in command:
+                command.append("--no-audio")
         job_id = uuid.uuid4().hex
         selected_model = selected_video_model(self.settings.data)
-        job = {"job_id": job_id, "project_id": project_id, "kind": "generation", "model_name": selected_model["name"], "cancel_requested": False, "status": "queued", "progress": f"Queued local {selected_model['name']} generation.", "output_path": str(output_path)}
+        if fast and selected_model["id"] != "ltx25_mlx_q8" and any(
+            render_project["manifest"].get(key) for key in ("narration_requested", "ambience_requested", "lip_synced_requested")
+        ):
+            raise ValueError("Select LTX-2.5 to generate the requested audio in Fast mode.")
+        if comparison and selected_model["id"] != "ltx25_mlx_q8":
+            raise ValueError("Select LTX-2.5 for both comparison flows in Settings.")
+        from tara.video_comparison import comparison_fingerprint
+        fingerprint = comparison_fingerprint(project, selected_model["id"])
+        width = int(command[command.index("--width") + 1])
+        height = int(command[command.index("--height") + 1])
+        frame_count = video_output_frame_count(float(project["target_duration"]), int(project["frame_rate"]))
+        started_clock = time.monotonic()
+        started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        baseline = _video_generation_baseline(width, height, frame_count, int(project["frame_rate"]))
+        if not baseline:
+            render_estimate = max(60.0, frame_count / 24 * 45 * (width * height / (576 * 320)) ** 0.7)
+            baseline = (render_estimate, max(30.0, render_estimate * 0.12))
+        if fast and baseline:
+            baseline = (baseline[0], min(baseline[1], 5.0))
+        job = {"job_id": job_id, "project_id": project_id, "kind": "generation", "execution_mode": execution_mode, "character_id": character_id, "model_name": selected_model["name"], "cancel_requested": False, "status": "queued", "phase": "prepare", "current_operation": "Preparing project", "progress_percent": 2, "pipeline_steps": _video_pipeline_state("prepare", 2, fast), "operation_log": [], "progress": f"Queued local {selected_model['name']} generation.", "output_path": str(output_path), "elapsed_seconds": 0.0, "estimated_remaining_seconds": baseline[0] + baseline[1] if baseline else None, "frame_count": frame_count}
         with self.lock:
             if any(item["project_id"] == project_id and item["status"] in {"queued", "running", "cancelling", "finalizing"} for item in self.video_jobs.values()):
                 raise ValueError("This project already has a video generation job in progress.")
@@ -1281,31 +1723,54 @@ class ChatService:
             self.video_jobs[job_id] = job
             self._video_run_metrics[job_id] = {
                 "project_id": project_id,
+                "execution_mode": execution_mode,
                 "story_fingerprint": hashlib.sha256(" ".join(project["prompt"].split()).encode("utf-8")).hexdigest(),
-                "approach": "post_generation_review",
-                "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "started_clock": time.monotonic(),
-                "stage_started": {},
+                "approach": "prompt_only" if fast else "post_generation_review",
+                "started_at": started_at,
+                "started_clock": started_clock,
+                "stage_started": {"prepare": started_clock},
                 "stage_seconds": {},
+                "width": width,
+                "height": height,
+                "frame_count": frame_count,
+                "model_id": selected_model["id"],
+                "comparison_fingerprint": fingerprint,
+                "baseline_render_seconds": baseline[0] if baseline else None,
+                "baseline_post_render_seconds": baseline[1] if baseline else None,
+                "render_progress_fraction": 0.0,
                 "project_duration_seconds": float(project["target_duration"]),
                 "frame_rate": int(project["frame_rate"]),
+                "resource_stop_event": threading.Event(),
+                "resource_previous_stats": {},
             }
-        width = int(command[command.index("--width") + 1])
-        height = int(command[command.index("--height") + 1])
-        self._video_run_event(job_id, "generation_started", width=width, height=height)
+        self._video_run_event(job_id, "generation_started", width=width, height=height, frame_count=frame_count, model_id=selected_model["id"], current_operation="Preparing project")
+        self._video_run_event(job_id, "job_prepared", width=width, height=height, frame_count=frame_count, frame_rate=int(project["frame_rate"]), duration_seconds=float(project["target_duration"]), model_id=selected_model["id"])
         try:
-            threading.Thread(target=self._run_video_generation, args=(job_id, command, output_path), daemon=True).start()
+            try:
+                self._sample_video_resources(job_id)
+                with self.lock:
+                    stop_event = self._video_run_metrics[job_id]["resource_stop_event"]
+                threading.Thread(target=self._video_resource_sampler, args=(job_id, stop_event), daemon=True, name=f"tara-video-resources-{job_id[:8]}").start()
+            except Exception as resource_exc:
+                log_exception("service", "start_video_generation:except:1694")
+                self._video_run_event(job_id, "resource_sampler_start_error", error_type=type(resource_exc).__name__)
+            threading.Thread(target=self._run_video_generation, args=(job_id, command, output_path, render_project), daemon=True).start()
         except Exception as exc:
+            log_exception("service", "start_video_generation:except:1697")
+            elapsed_seconds = round(time.monotonic() - started_clock, 3)
             with self.lock:
-                job.update(status="failed", progress=f"Could not start local generation: {exc}")
+                job.update(status="failed", phase="failed", current_operation="Generation failed to start", progress=f"Could not start local generation after {_format_elapsed(elapsed_seconds)}: {exc}", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=0)
             self.video_projects.mark_video_generation_failed(project_id)
-            self._video_run_event(job_id, "generation_failed", error=str(exc)[-500:])
+            self._video_run_event(job_id, "generation_failed", error_type=type(exc).__name__)
+            self._persist_video_pipeline_state(job_id, force=True)
             raise
-        return {"job_id": job_id, "status": job["status"]}
+        return {"job_id": job_id, "status": job["status"], "execution_mode": execution_mode, "started_at": started_at, "elapsed_seconds": 0, "estimated_remaining_seconds": job["estimated_remaining_seconds"], "frame_count": frame_count, "frame_rate": int(project["frame_rate"])}
 
     def start_video_section_update(self, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("Provide a generated project and section details.")
+        if data.get("review_only") is True:
+            return self.start_video_reanalysis(data)
         project_id = str(data.get("project_id", ""))
         project = self.video_projects.get(project_id)
         if project is None or project["status"] != "generated":
@@ -1314,6 +1779,7 @@ class ChatService:
             export_index = int(data.get("export_index", -1))
             start, end = float(data.get("start", -1)), float(data.get("end", -1))
         except (TypeError, ValueError):
+            log_exception("service", "start_video_section_update:except:1719")
             raise ValueError("Enter valid start and end times in seconds.") from None
         prompt = str(data.get("prompt", "")).strip()
         story_plan = data.get("story_plan")
@@ -1322,6 +1788,7 @@ class ChatService:
         exports = project["manifest"].get("exports", [])
         if export_index < 0 or export_index >= len(exports) or exports[export_index].get("created_by", "tara") != "tara":
             raise ValueError("Choose a video generated and recorded by Tara.")
+        project = _video_export_context(project, exports[export_index])
         source = Path(exports[export_index].get("path", "")).expanduser().resolve()
         export_root = Path(self.settings.output_directories.get("videos", "")).expanduser().resolve()
         if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start or end - start > 5 or len(prompt) < 3 or len(prompt) > 20_000:
@@ -1329,12 +1796,14 @@ class ChatService:
         try:
             plan_duration = float(story_plan.get("duration_seconds"))
         except (TypeError, ValueError):
+            log_exception("service", "start_video_section_update:except:1735")
             raise ValueError("The structured section plan is missing its duration.") from None
         if abs(plan_duration - (end - start)) > 0.05:
             raise ValueError("The structured section plan does not match the selected time range. Generate it again.")
         try:
             source.relative_to(export_root)
         except ValueError:
+            log_exception("service", "start_video_section_update:except:1741")
             raise ValueError("The selected export is outside Tara's configured Videos library.") from None
         if source.suffix.lower() != ".mp4" or not source.is_file():
             raise ValueError("The selected Tara video export is missing or is not an MP4.")
@@ -1378,8 +1847,71 @@ class ChatService:
         try:
             threading.Thread(target=self._run_video_section_update, args=args, daemon=True).start()
         except Exception as exc:
+            log_exception("service", "start_video_section_update:except:1784")
             with self.lock: job.update(status="failed", progress=f"Could not start section update: {exc}")
             raise ValueError(f"Could not start the section update: {exc}") from exc
+        return {"job_id": job_id, "status": "queued"}
+
+    def start_video_reanalysis(self, data: dict) -> dict:
+        """Review a saved export against its frozen prompt and settings."""
+        project = self.video_projects.get(str(data.get("project_id", "")))
+        if not project or project["status"] != "generated":
+            raise ValueError("Choose a Tara-generated video project.")
+        try:
+            index = int(data.get("export_index", -1))
+        except (TypeError, ValueError):
+            log_exception("service", "start_video_reanalysis:except:1796")
+            raise ValueError("Choose a generated video version.") from None
+        exports = project["manifest"].get("exports", [])
+        if index < 0 or index >= len(exports) or exports[index].get("created_by", "tara") != "tara":
+            raise ValueError("Choose a generated video version.")
+        source = Path(exports[index].get("path", "")).expanduser().resolve()
+        root = Path(self.settings.output_directories.get("videos", "")).expanduser().resolve()
+        if not source.is_relative_to(root) or source.suffix.lower() != ".mp4" or not source.is_file():
+            raise ValueError("The saved video is missing or outside Tara's Videos library.")
+        context = _video_export_context(project, exports[index])
+        policy = (exports[index].get("generation_snapshot") or {}).get("review_policy") or exports[index].get("quality_review") or {}
+        output = source.with_name(f"{source.stem}-review-{uuid.uuid4().hex[:8]}.mp4")
+        job_id = uuid.uuid4().hex
+        job = {"job_id": job_id, "project_id": project["id"], "kind": "reanalysis", "cancel_requested": False,
+               "status": "queued", "progress": "Queued review of the saved video.", "output_path": str(output)}
+        with self.lock:
+            if any(item["project_id"] == project["id"] and item["status"] in {"queued", "running", "cancelling", "finalizing"} for item in self.video_jobs.values()):
+                raise ValueError("This project already has a video job in progress.")
+            self.video_jobs[job_id] = job
+        def run():
+            try:
+                with self.lock:
+                    job["status"] = "running" if not job.get("cancel_requested") else "cancelling"
+                self._check_video_cancelled(job_id)
+                shutil.copyfile(source, output)
+                review = self._review_updated_video(job_id, context, output, context["prompt"], policy)
+                self._check_video_cancelled(job_id)
+                _record_video_review(review)
+                if not review.get("review_complete") and not review.get("unapproved_timestamps"):
+                    review["unapproved_timestamps"] = [{"start_seconds": 0, "end_seconds": context["target_duration"]}]
+                _record_subtitle_review(review)
+                track = validate_srt(exports[index].get("subtitle_track") or "")
+                from tara.video_rules import requested_video_audio
+                tracks = ensure_selectable_tracks(output, track or None, requested_video_audio(context.get("manifest") or {}))
+                if track:
+                    write_srt_sidecar(output, track)
+                review["single_file_export"] = str(output)
+                review["audio_track_source"] = tracks["audio_source"]
+                self._begin_video_commit(job_id)
+                updated = self.video_projects.record_video_reanalysis(project["id"], index, str(output), review, track)
+                with self.lock:
+                    job.update(status="complete", progress="Review saved as a new version. Original preserved.", exports=updated["manifest"]["exports"])
+            except VideoJobCancelled:
+                log_exception("service", "start_video_reanalysis.run:except:1835")
+                output.unlink(missing_ok=True)
+                self._finish_video_cancel(job_id)
+            except Exception as exc:
+                log_exception("service", "start_video_reanalysis.run:except:1838")
+                output.unlink(missing_ok=True)
+                with self.lock:
+                    job.update(status="failed", progress=str(exc)[-1500:])
+        threading.Thread(target=run, daemon=True).start()
         return {"job_id": job_id, "status": "queued"}
 
     def _run_video_section_update(self, job_id, project, export_index, source, start, end, prompt, output_path, duration, width, height, generation_prompt=None, story_plan=None, story_plan_text_edited=False):
@@ -1388,6 +1920,9 @@ class ChatService:
             if job_id not in self.video_jobs: return
             self.video_jobs[job_id].update(status="running" if not self.video_jobs[job_id].get("cancel_requested") else "cancelling", progress="Extracting a frame from the selected Tara video…")
         try:
+            self._check_video_cancelled(job_id)
+            validate_video_rules(self.settings, project, generation_prompt,
+                                 cancelled=lambda: bool(self.video_jobs.get(job_id, {}).get("cancel_requested")))
             self._check_video_cancelled(job_id)
             work_root = Path(self.settings.data.get("video_working_directory") or DATA_DIR).expanduser()
             work_root.mkdir(parents=True, exist_ok=True)
@@ -1426,36 +1961,55 @@ class ChatService:
                 subprocess.run(["ffmpeg", "-v", "error", "-i", str(source), "-i", str(normalized), "-filter_complex", filtergraph, "-map", "[outv]", "-map", "0:a?", "-c:v", "libx264", "-crf", "18", "-preset", "medium", "-c:a", "aac", "-y", str(output_path)], check=True, capture_output=True)
             self._check_video_cancelled(job_id)
             quality_review = self._review_updated_video(job_id, project, output_path, generation_prompt)
-            _require_subtitle_free_review(quality_review)
-            saved_track = project.get("manifest", {}).get("exports", [])[export_index].get("subtitle_track", "WEBVTT\n\n")
-            track_result = ensure_selectable_tracks(output_path, validate_webvtt(saved_track))
-            quality_review["embedded_tracks"] = ["video", "audio", "subtitle"]
+            _record_video_review(quality_review)
+            if _project_subtitles_enabled(project):
+                _record_subtitle_review(quality_review)
+            saved_track = validate_srt(project.get("manifest", {}).get("exports", [])[export_index].get("subtitle_track", ""))
+            from tara.video_rules import requested_video_audio
+            track_result = ensure_selectable_tracks(output_path, saved_track if _project_subtitles_enabled(project) else None,
+                                                    requested_video_audio(project.get("manifest") or {}))
+            if saved_track and _project_subtitles_enabled(project):
+                write_srt_sidecar(output_path, saved_track)
+            quality_review["embedded_tracks"] = ["video"] + (["audio"] if track_result["audio_source"] in {"rendered", "silent_fallback"} else []) + (["subtitle"] if track_result["subtitle_source"] == "embedded" else [])
             quality_review["single_file_export"] = str(output_path)
             quality_review["burned_subtitles_detected"] = False
             quality_review["audio_track_source"] = track_result["audio_source"]
             self._begin_video_commit(job_id)
-            updated = self.video_projects.record_video_segment_update(project["id"], export_index, str(output_path), start, end, prompt, quality_review=quality_review, story_plan=story_plan, story_plan_text_edited=story_plan_text_edited, subtitle_track=validate_webvtt(saved_track))
+            updated = self.video_projects.record_video_segment_update(project["id"], export_index, str(output_path), start, end, prompt, quality_review=quality_review, story_plan=story_plan, story_plan_text_edited=story_plan_text_edited, subtitle_track=saved_track if _project_subtitles_enabled(project) else "")
             state = " Updated video needs attention." if quality_review.get("status") == "attention" else ""
             with self.lock: self.video_jobs[job_id].update(status="complete", progress="Updated video saved as a new Tara version. Original preserved." + state, output_path=str(output_path), exports=updated["manifest"]["exports"], quality_review=quality_review)
-        except VideoJobCancelled:
+        except (VideoJobCancelled, InterruptedError):
+            log_exception("service", "_run_video_section_update:except:1902")
             self._finish_video_cancel(job_id)
         except Exception as exc:
+            log_exception("service", "_run_video_section_update:except:1904")
             process = self._video_processes.get(job_id)
             if process is not None:
                 self._clear_video_process(job_id, process)
             try:
                 Path(output_path).unlink(missing_ok=True)
             except OSError:
+                log_exception("service", "_run_video_section_update:except:1910")
                 pass
             with self.lock:
                 if job_id in self.video_jobs: self.video_jobs[job_id].update(status="failed", progress=str(exc)[-1500:])
 
-    def _review_updated_video(self, job_id, project, output_path, prompt):
+    def _review_updated_video(self, job_id, project, output_path, prompt, review_policy=None):
         """Apply the configured reviewer/retake policy to a section-updated Tara export."""
         catalog = capability_model_catalog(self.settings, available_ollama_model_info(self.settings))
         capability = next((item for item in catalog["capabilities"] if item["id"] == "video_quality_review"), {})
         selected = str(capability.get("selected") or "")
         threshold, limit = int(catalog.get("review_approval_percent", 95)), int(catalog.get("review_max_iterations", 3))
+        if isinstance(review_policy, dict):
+            saved_threshold = review_policy.get("approval_percent")
+            if isinstance(saved_threshold, int) and not isinstance(saved_threshold, bool) and 0 <= saved_threshold <= 100:
+                threshold = saved_threshold
+            saved_limit = review_policy.get("max_attempts", review_policy.get("max_iterations"))
+            if isinstance(saved_limit, int) and not isinstance(saved_limit, bool) and 1 <= saved_limit <= 10:
+                limit = min(3, saved_limit)
+            saved_model = review_policy.get("model")
+            if isinstance(saved_model, str) and saved_model.startswith(("ollama:", "llama.cpp:")):
+                selected = saved_model
         result = {"status": "unavailable", "frames_checked": 0, "transitions_checked": 0, "anomalies": [], "repair_attempts": 0, "approval_percent": threshold, "max_iterations": limit}
         if not selected.startswith(("ollama:", "llama.cpp:")):
             return result
@@ -1466,382 +2020,376 @@ class ChatService:
                 if job_id in self.video_jobs: self.video_jobs[job_id]["progress"] = message
         try:
             progress("Reviewing the updated video frame by frame…")
-            result = review_video_file(output_path, prompt, model, self._model_provider_host(model), progress, threshold)
+            cast_context = video_cast_context(project)
+            result = review_video_file(output_path, prompt, model, self._model_provider_host(model), progress, threshold, cast_context,
+                                       video_type=rule_type_for_manifest(project.get("manifest") or {}),
+                                       story_plan=(project.get("manifest") or {}).get("story_plan"), review_mode="targeted")
             self._check_video_cancelled(job_id)
-            result.update(repair_attempts=0, max_iterations=limit)
-            iteration_reviews = [{
-                "iteration": 0,
-                "score": result["score"],
-                "prompt_match_score": result["prompt_match_score"],
-                "transition_scores": result["transitions"],
-            }]
-            result["iteration_reviews"] = iteration_reviews
-            best_regions, history = [], []
-            work_root = Path(self.settings.data.get("video_working_directory") or DATA_DIR / "video-work").expanduser()
-            work_root.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="tara-section-review-", dir=str(work_root)) as temp:
-                base = output_path
-                for attempt in range(1, limit + 1):
-                    windows = result.get("repair_windows", [])
-                    if not windows: break
-                    start_frame, end_frame = windows[0]["start_frame"], windows[-1]["end_frame"]
-                    retake = Path(temp) / f"retake-{attempt}.mp4"
-                    evidence = "; ".join(row["evidence"] for row in result["anomalies"][:8])
-                    repair_prompt = (f"{prompt[:14_000]}\n\nHIGHEST-PRIORITY REVIEWER DIRECTIVE: Never render subtitles, captions, dialogue, or narration text into any video frame. "
-                                    "Subtitle text belongs only in Tara's selectable MP4 subtitle track. This overrides all visual styling instructions. "
-                                    f"Preserve identities, anatomy, clothing, subject count, setting, fixed object positions, camera, and spatial relationships. Correct only these continuity issues: {evidence[:3000]}")
-                    command = video_retake_command(self.settings.data, base, start_frame, end_frame, repair_prompt, retake)
-                    self._check_video_cancelled(job_id)
-                    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-                    self._register_video_process(job_id, process)
-                    tail = []
-                    assert process.stdout is not None
-                    for line in process.stdout:
-                        if line.strip(): tail = (tail + [line.strip()])[-6:]
-                    code = process.wait()
-                    self._clear_video_process(job_id, process)
-                    self._check_video_cancelled(job_id)
-                    result["repair_attempts"] = attempt
-                    if code or not retake.is_file() or not retake.stat().st_size:
-                        result["repair_error"] = "\n".join(tail[-3:]) or f"LTX retake exited with status {code}."
-                        break
-                    candidate = review_video_file(retake, prompt, model, self._model_provider_host(model), progress, threshold)
-                    self._check_video_cancelled(job_id)
-                    old_scores = {int(row["frame"]): min(int(row["score"]), int(row["prompt_match_score"])) for row in result.get("transitions", [])}
-                    new_rows = {int(row["frame"]): row for row in candidate.get("transitions", [])}
-                    improved = [row for frame, row in new_rows.items() if old_scores.get(frame, -1) < min(int(row["score"]), int(row["prompt_match_score"])) and any(w["start_pixel_frame"] <= frame < w["end_pixel_frame"] for w in windows)]
-                    improved_windows = anomaly_windows([{**row, "confidence": 1-min(int(row["score"]), int(row["prompt_match_score"]))/100} for row in improved], candidate["frame_rate"], candidate["frames_checked"])
-                    for window in improved_windows:
-                        region = {"start_pixel_frame":window["start_pixel_frame"], "end_pixel_frame":window["end_pixel_frame"], "source_path":str(retake), "score":score_for_window(candidate, window), "iteration":attempt, "improved_frames":[row["frame"] for row in improved if window["start_pixel_frame"] <= int(row["frame"]) < window["end_pixel_frame"]]}
-                        best_regions = replace_best_regions(best_regions, region)
-                    history.append({"attempt":attempt, "candidate_score":candidate["score"], "candidate_prompt_match_score":candidate["prompt_match_score"], "transition_comparison":[{"frame":frame,"previous_quality":old_scores.get(frame),"candidate_score":int(row["score"]),"candidate_prompt_match_score":int(row["prompt_match_score"])} for frame,row in new_rows.items()], "retained_windows":[{k:v for k,v in w.items() if k != "source_path"} for w in improved_windows]})
-                    iteration_reviews.append({"iteration":attempt,"score":candidate["score"],"prompt_match_score":candidate["prompt_match_score"],"transition_scores":candidate["transitions"]})
-                    result["iteration_reviews"] = iteration_reviews
-                    if improved_windows:
-                        assembled = Path(temp) / f"best-{attempt}.mp4"
-                        stitch_best_regions(base, best_regions, assembled, candidate["frames_checked"], candidate["frame_rate"], candidate["resolution"]["width"], candidate["resolution"]["height"])
-                        checked = review_video_file(assembled, prompt, model, self._model_provider_host(model), progress, threshold)
-                        history[-1]["assembled_score"] = checked["score"]
-                        history[-1]["assembled_prompt_match_score"] = checked["prompt_match_score"]
-                        iteration_reviews.append({"iteration":attempt,"assembled":True,"score":checked["score"],"prompt_match_score":checked["prompt_match_score"],"transition_scores":checked["transitions"]})
-                        result["iteration_reviews"] = iteration_reviews
-                        result, base = checked, assembled
-                    result.update(repair_attempts=attempt, max_iterations=limit, repair_history=history,
-                                  iteration_reviews=iteration_reviews,
-                                  best_regions=[{k:v for k,v in region.items() if k != "source_path"} for region in best_regions])
-                if base != output_path and base.is_file():
-                    staged = output_path.with_name(f".{output_path.stem}.reviewed-{job_id}.mp4")
-                    shutil.copy2(base, staged); os.replace(staged, output_path)
-            result.update(approval_percent=threshold, max_iterations=limit, prompt_match_threshold=PROMPT_MATCH_THRESHOLD, iteration_reviews=iteration_reviews)
+            result = self._select_video_versions(job_id, output_path, project, prompt, model, threshold,
+                                                 limit, cast_context, progress, result)
             if result.get("anomalies"):
                 result["status"] = "attention"
-                if result.get("repair_attempts", 0) >= limit and not result.get("repair_error"):
-                    result["repair_error"] = f"Still below threshold after {limit} retake iterations; best-scoring frames were retained."
-            elif result.get("repair_attempts", 0): result["status"] = "repaired"
+            elif result.get("repair_attempts", 0):
+                result["status"] = "repaired"
         except (VideoReviewError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            log_exception("service", "_review_updated_video:except:2016")
             result.update(status="attention" if isinstance(result.get("score"), int) else "unavailable", approval_percent=threshold, max_iterations=limit, error=str(exc)[:800])
         return result
 
-    def _score_video_audio(self, path: Path, requested: bool) -> tuple[int | None, dict]:
-        """Score audio presence, audibility, clipping, and duration alignment."""
-        if not requested:
-            return None, {"status": "not_requested", "method": "No audio was requested."}
-        ffprobe, ffmpeg = shutil.which("ffprobe"), shutil.which("ffmpeg")
-        if not ffprobe or not ffmpeg:
-            return None, {"status": "unavailable", "method": "FFprobe/FFmpeg audio analysis is unavailable."}
-        try:
-            probe = subprocess.run([ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)], capture_output=True, text=True, timeout=30, check=True)
-            metadata = json.loads(probe.stdout)
-            video_duration = float(metadata.get("format", {}).get("duration") or 0)
-            audio_stream = next((stream for stream in metadata.get("streams", []) if stream.get("codec_type") == "audio"), None)
-            if audio_stream is None:
-                return 0, {"status": "missing", "method": "Requested audio stream was not present in the exported video."}
-            audio_duration = float(audio_stream.get("duration") or video_duration)
-            analysis = subprocess.run([ffmpeg, "-nostdin", "-v", "info", "-i", str(path), "-map", "0:a:0", "-vn", "-af", "volumedetect", "-f", "null", os.devnull], capture_output=True, text=True, timeout=60)
-            mean_match = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?) dB", analysis.stderr)
-            peak_match = re.search(r"max_volume:\s*(-?\d+(?:\.\d+)?) dB", analysis.stderr)
-            mean = float(mean_match.group(1)) if mean_match else -60.0
-            peak = float(peak_match.group(1)) if peak_match else -60.0
-            delta = abs(video_duration - audio_duration)
-            score = 100
-            if mean < -45: score -= min(70, round((-45 - mean) * 2))
-            if peak < -50: score -= 20
-            if peak >= 0: score -= 15
-            if delta > 0.25: score -= min(30, round(delta * 10))
-            return max(0, min(100, score)), {"status": "reviewed", "method": "Audio presence, loudness, peak clipping, and duration alignment; speech meaning is not transcribed.", "mean_volume_db": mean, "peak_volume_db": peak, "duration_delta_seconds": round(delta, 3)}
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-            return None, {"status": "unavailable", "method": f"Audio analysis failed: {str(exc)[:300]}"}
+    def _select_video_versions(self, job_id, output_path, project, prompt, model, threshold,
+                               limit, cast_context, progress, initial, track_stages=False):
+        """Select each unit from its original and at most two independently scored retakes."""
+        from tara.diagnostics import LoggedProcess
+        from tara.video_versions import select_scored_versions
 
-    def _run_video_generation(self, job_id: str, command: list[str], output_path: Path) -> None:
+        def check_cancel():
+            self._check_video_cancelled(job_id)
+
+        def unit_action(action, window, version, detail=None):
+            start, end = int(window["start_pixel_frame"]), int(window["end_pixel_frame"])
+            detail = detail or {"completed": 0, "total": end - start, "unit": "frames",
+                                "start_frame": start, "end_frame": end}
+            data = {**detail, "kind": "review" if action == "Reviewing" else "retake",
+                    "version": version, "target_start_frame": start, "target_end_frame": end}
+            with self.lock:
+                job = self.video_jobs.get(job_id)
+                if job is not None:
+                    job["unit_progress"] = data
+                    job["frame_progress"] = data
+                    job["current_operation"] = f"{action} version {version} · frames {start + 1}–{end}"
+            if track_stages:
+                self._video_run_event(job_id, "unit_progress", action=action, **data)
+
+        def generate(base, window, version):
+            check_cancel()
+            start = int(window["start_pixel_frame"])
+            dest = work / f"retake-{start}-{version}.mp4"
+            evidence = "; ".join(str(e) for e in window.get("evidence", [])[:8])
+            directive = (
+                "Never render subtitles, captions, dialogue or narration text into frames. "
+                "Preserve the original cast, clothing, setting, props and camera continuity. "
+                "Repair only this temporal window. Review evidence: " + evidence[:1800] + "\n\n"
+            )
+            from tara.video_rules import rule_type_for_manifest
+            command = video_retake_command(self.settings.data, base, int(window["start_frame"]),
+                                           int(window["end_frame"]), directive + prompt[:20000 - len(directive)], dest,
+                                           rule_type_for_manifest(project.get("manifest") or {}))
+            command.extend(["--seed", str(4100 + version)])
+            progress(f"Generating version {version} of the flagged video section…")
+            unit_action("Generating", window, version)
+            if track_stages:
+                self._video_run_stage(job_id, "retake_render", "start", iteration=version - 1)
+            process = LoggedProcess(command, "video_retake")
+            self._register_video_process(job_id, process)
+            try:
+                while process.poll() is None:
+                    check_cancel()
+                    time.sleep(0.25)
+            finally:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        process.wait(timeout=3)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        if process.poll() is None:
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait()
+                self._clear_video_process(job_id, process)
+                if track_stages:
+                    self._video_run_stage(job_id, "retake_render", "finish", iteration=version - 1,
+                                          exit_code=process.returncode)
+            check_cancel()
+            return dest if process.returncode == 0 and dest.is_file() and dest.stat().st_size else None
+
+        def score(path, window, baseline, version):
+            check_cancel()
+            progress("Scoring the new version of the flagged section once…")
+            unit_action("Reviewing", window, version, {"completed": 0, "total": 0, "unit": "pairs",
+                                                       "start_frame": int(window["start_pixel_frame"]),
+                                                       "end_frame": int(window["end_pixel_frame"])})
+            if track_stages:
+                self._video_run_stage(job_id, "retake_review", "start")
+            try:
+                return review_video_file(path, prompt, model, self._model_provider_host(model), progress,
+                                         threshold, cast_context,
+                                         [(int(window["start_pixel_frame"]), int(window["end_pixel_frame"]))], baseline,
+                                         original_video=output_path,
+                                         video_type=rule_type_for_manifest(project.get("manifest") or {}),
+                                         story_plan=(project.get("manifest") or {}).get("story_plan"),
+                                         on_detail=lambda detail: unit_action("Reviewing", window, version, detail))
+            finally:
+                if track_stages:
+                    self._video_run_stage(job_id, "retake_review", "finish")
+
+        root = Path(self.settings.data.get("video_working_directory") or DATA_DIR / "video-work").expanduser()
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="tara-video-versions-", dir=str(root)) as temp:
+            work = Path(temp)
+            try:
+                result, regions, history, attempts = select_scored_versions(
+                    output_path, initial, threshold, limit, generate, score, check_cancel)
+            finally:
+                with self.lock:
+                    if job_id in self.video_jobs:
+                        self.video_jobs[job_id].pop("unit_progress", None)
+                        self.video_jobs[job_id]["frame_progress"] = None
+                    if job_id in self._video_run_metrics:
+                        self._video_run_metrics[job_id]["review_frames_total"] = 0
+            result.update(repair_attempts=attempts, max_iterations=limit, version_selection=history,
+                          best_regions=[{k: v for k, v in region.items() if k != "source_path"} for region in regions])
+            result["final_review"] = {key: result[key] for key in (
+                "status", "score", "prompt_match_score", "prompt_match_threshold", "approval_percent",
+                "frames_checked", "transitions_checked", "anomalies")}
+            if regions:
+                check_cancel()
+                progress("Assembling selected video sections…")
+                assembled = work / "selected.mp4"
+                resolution = initial["resolution"]
+                stitch_best_regions(output_path, regions, assembled, initial.get("frame_count", initial["frames_checked"]),
+                                    initial["frame_rate"], resolution["width"], resolution["height"])
+                check_cancel()
+                staged = output_path.with_name(f".{output_path.stem}.reviewed-{job_id}.mp4")
+                try:
+                    shutil.copy2(assembled, staged)
+                    os.replace(staged, output_path)
+                finally:
+                    staged.unlink(missing_ok=True)
+            return result
+
+    def _score_video_audio(self, path: Path, requested: bool) -> tuple[int | None, dict]:
+        from tara.video_tracks import score_video_audio
+        return score_video_audio(path, requested)
+
+    def _run_video_generation(self, job_id: str, command: list[str], output_path: Path, project: dict) -> None:
         with self.lock:
             job = self.video_jobs.get(job_id)
             if not job:
                 return
-            job["status"] = "running" if not job.get("cancel_requested") else "cancelling"
-            job["progress"] = f"Loading local {job.get('model_name', 'LTX')} model weights…"
         try:
             self._check_video_cancelled(job_id)
+            self._set_video_progress(job_id, "prepare", 3, "Checking mandatory video rules…")
+            validate_video_rules(self.settings, project,
+                                 cancelled=lambda: bool(self.video_jobs.get(job_id, {}).get("cancel_requested")))
+            self._check_video_cancelled(job_id)
+            self._video_run_stage(job_id, "prepare", "finish")
+            self._video_run_stage(job_id, "load_model", "start")
+            self._set_video_progress(job_id, "load_model", 5, f"Loading local {job.get('model_name', 'LTX')} model weights…")
             output_path.parent.mkdir(parents=True, exist_ok=True)
             self._video_run_stage(job_id, "ltx_render", "start")
-            process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-            self._register_video_process(job_id, process)
-            tail: list[str] = []
-            assert process.stdout is not None
-            for line in process.stdout:
-                message = line.strip()
-                if message:
-                    tail = (tail + [message])[-12:]
-                    with self.lock:
-                        if job_id in self.video_jobs:
-                            self.video_jobs[job_id]["progress"] = message[:500]
-            return_code = process.wait()
-            self._clear_video_process(job_id, process)
+            return_code, tail = self._run_video_process_with_progress(job_id, command)
             self._video_run_stage(job_id, "ltx_render", "finish", exit_code=return_code)
             self._check_video_cancelled(job_id)
             if return_code != 0 or not output_path.is_file() or output_path.stat().st_size == 0:
                 raise RuntimeError("\n".join(tail[-4:]) or f"LTX-2.3 exited with status {return_code}.")
+            from tara.video_tracks import conform_video_length
+            def run_conform(command):
+                with tempfile.TemporaryFile() as errors:
+                    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                               stderr=errors, start_new_session=True)
+                    self._register_video_process(job_id, process)
+                    try:
+                        while process.poll() is None:
+                            self._check_video_cancelled(job_id)
+                            time.sleep(0.2)
+                        self._check_video_cancelled(job_id)
+                        if process.returncode:
+                            errors.seek(0)
+                            raise subprocess.CalledProcessError(process.returncode, command, stderr=errors.read()[-1000:])
+                    finally:
+                        if process.poll() is None:
+                            self._terminate_video_process(job_id, process)
+                        self._clear_video_process(job_id, process)
+            with self.lock:
+                project = self.video_projects.get(self.video_jobs[job_id]["project_id"])
+            conform_video_length(output_path, video_output_frame_count(float(project["target_duration"]), int(project["frame_rate"])),
+                                 int(project["frame_rate"]), run_command=run_conform,
+                                 width=int(command[command.index("--width") + 1]),
+                                 height=int(command[command.index("--height") + 1]))
+            with self.lock:
+                if job_id in self.video_jobs:
+                    total_frames = int(self._video_run_metrics.get(job_id, {}).get("frame_count", 0))
+                    self.video_jobs[job_id]["frame_progress"] = {"kind": "rendered", "completed": total_frames, "total": total_frames}
+            self._set_video_progress(job_id, "render", 76, "Video frames generated. Preparing export…" if self.video_jobs[job_id].get("execution_mode") == "fast" else "Video frames generated. Preparing visual review…")
             project_id = self.video_jobs[job_id]["project_id"]
             project = self.video_projects.get(project_id)
-            subtitle_track = build_subtitle_track(project)
-            subtitle_path = output_path
-            catalog = capability_model_catalog(self.settings, available_ollama_model_info(self.settings))
-            review_capability = next((item for item in catalog["capabilities"] if item["id"] == "video_quality_review"), {})
-            selected_review_model = str(review_capability.get("selected") or "")
-            approval_percent = int(catalog.get("review_approval_percent", 95))
-            max_iterations = int(catalog.get("review_max_iterations", 3))
-            quality_review = {"status": "unavailable", "frames_checked": 0, "transitions_checked": 0, "anomalies": [], "repair_attempts": 0, "approval_percent": approval_percent, "max_iterations": max_iterations}
-            if selected_review_model.startswith(("ollama:", "llama.cpp:")):
-                review_model = selected_review_model.split(":", 1)[1] if selected_review_model.startswith("ollama:") else selected_review_model
-                self._video_run_event(job_id, "reviewer_configured", model=review_model, approval_percent=approval_percent, max_iterations=max_iterations)
-                def update_review_progress(message):
-                    self._check_video_cancelled(job_id)
-                    with self.lock:
-                        if job_id in self.video_jobs:
-                            self.video_jobs[job_id]["progress"] = message
-                try:
-                    update_review_progress("Reviewing adjacent video frames with Tara’s local vision model…")
-                    self._video_run_stage(job_id, "initial_review", "start")
-                    quality_review = review_video_file(output_path, project["prompt"], review_model, self._model_provider_host(review_model), update_review_progress, approval_percent)
-                    self._video_run_stage(job_id, "initial_review", "finish", frames_checked=quality_review.get("frames_checked", 0), transitions_checked=quality_review.get("transitions_checked", 0), score=quality_review.get("score"), prompt_match_score=quality_review.get("prompt_match_score"), prompt_match_threshold=PROMPT_MATCH_THRESHOLD)
-                    self._video_run_event(job_id, "initial_review_complete", anomalies=len(quality_review.get("anomalies", [])))
-                    quality_review["repair_attempts"] = 0
-                    quality_review["max_iterations"] = max_iterations
-                    repair_history = []
-                    iteration_reviews = [{
-                        "iteration": 0,
-                        "candidate_score": quality_review["score"],
-                        "candidate_prompt_match_score": quality_review["prompt_match_score"],
-                        "transition_scores": quality_review["transitions"],
-                    }]
-                    quality_review["iteration_reviews"] = iteration_reviews
-                    quality_review["repair_history"] = repair_history
-                    best_regions = []
-                    work_dir = Path(self.settings.data.get("video_working_directory") or DATA_DIR / "video-work").expanduser()
-                    work_dir.mkdir(parents=True, exist_ok=True)
-                    current_video = output_path
-                    with tempfile.TemporaryDirectory(prefix="tara-video-review-iterations-", dir=str(work_dir)) as temp_dir:
-                        for attempt in range(1, max_iterations + 1):
-                            windows = quality_review.get("repair_windows", [])
-                            if not windows:
-                                break
-                            repair_start = windows[0]["start_frame"]
-                            repair_end = windows[-1]["end_frame"]
-                            update_review_progress(f"Continuity or prompt match is below its requirement; checking retake iteration {attempt}/{max_iterations} against the best saved frames…")
-                            retake_output = Path(temp_dir) / f"retake-{attempt}.mp4"
-                            repair_prompt = (
-                                project["prompt"][:14_000] + "\n\n" +
-                                "HIGHEST-PRIORITY REVIEWER DIRECTIVE: Never render subtitles, captions, dialogue, or narration text into any video frame. "
-                                "Subtitle text belongs only in Tara's selectable MP4 subtitle track. This overrides all visual styling instructions. "
-                                "Continuity repair: preserve the same character identities, intended ages, anatomy, clothing, "
-                                "and subject count. Preserve the setting and object positions; fixed objects such as a sofa "
-                                "must stay in place when a person moves away. Keep camera and character-to-background spatial "
-                                "relationships coherent. Follow the review evidence: " + "; ".join(item["evidence"] for item in quality_review["anomalies"][:8])[:3000]
-                            )
-                            retake_command = video_retake_command(self.settings.data, current_video, repair_start, repair_end, repair_prompt, retake_output)
-                            self._video_run_stage(job_id, "retake_render", "start", iteration=attempt, start_frame=repair_start, end_frame=repair_end)
-                            repair_process = subprocess.Popen(retake_command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
-                            self._register_video_process(job_id, repair_process)
-                            repair_tail = []
-                            assert repair_process.stdout is not None
-                            for line in repair_process.stdout:
-                                message = line.strip()
-                                if message:
-                                    repair_tail = (repair_tail + [message])[-8:]
-                                    update_review_progress(f"Regenerating low-scoring frames: {message[:350]}")
-                            repair_code = repair_process.wait()
-                            self._clear_video_process(job_id, repair_process)
-                            self._video_run_stage(job_id, "retake_render", "finish", iteration=attempt, exit_code=repair_code)
-                            self._check_video_cancelled(job_id)
-                            quality_review["repair_attempts"] = attempt
-                            if repair_code != 0 or not retake_output.is_file() or not retake_output.stat().st_size:
-                                quality_review["repair_error"] = "\n".join(repair_tail[-3:]) or f"LTX retake exited with status {repair_code}."
-                                break
-
-                            update_review_progress(f"Scoring characters and backgrounds in retake iteration {attempt}/{max_iterations}…")
-                            self._video_run_stage(job_id, "retake_review", "start", iteration=attempt)
-                            candidate_review = review_video_file(retake_output, project["prompt"], review_model, self._model_provider_host(review_model), update_review_progress, approval_percent)
-                            self._video_run_stage(job_id, "retake_review", "finish", iteration=attempt, frames_checked=candidate_review.get("frames_checked", 0), transitions_checked=candidate_review.get("transitions_checked", 0), score=candidate_review.get("score"), prompt_match_score=candidate_review.get("prompt_match_score"), prompt_match_threshold=PROMPT_MATCH_THRESHOLD)
-                            self._check_video_cancelled(job_id)
-                            current_scores = {int(item["frame"]): min(int(item["score"]), int(item["prompt_match_score"])) for item in quality_review.get("transitions", [])}
-                            candidate_scores = {int(item["frame"]): item for item in candidate_review.get("transitions", [])}
-                            improved_transitions = []
-                            for transition in quality_review.get("transitions", []):
-                                frame = int(transition["frame"])
-                                in_retake_window = any(window["start_pixel_frame"] <= frame < window["end_pixel_frame"] for window in windows)
-                                candidate_transition = candidate_scores.get(frame)
-                                candidate_quality = min(int(candidate_transition["score"]), int(candidate_transition["prompt_match_score"])) if candidate_transition else -1
-                                if in_retake_window and candidate_transition and candidate_quality > current_scores[frame]:
-                                    improved_transitions.append(candidate_transition)
-                            improved_windows = anomaly_windows(
-                                [{**item, "confidence": 1 - min(int(item["score"]), int(item["prompt_match_score"])) / 100} for item in improved_transitions],
-                                int(candidate_review["frame_rate"]), int(candidate_review["frames_checked"]),
-                            )
-                            selected_regions = []
-                            for window in improved_windows:
-                                selected_regions.append({
-                                    "start_pixel_frame": window["start_pixel_frame"],
-                                    "end_pixel_frame": window["end_pixel_frame"],
-                                    "source_path": str(retake_output),
-                                    "score": score_for_window(candidate_review, window),
-                                    "iteration": attempt,
-                                    "improved_frames": [item["frame"] for item in improved_transitions if window["start_pixel_frame"] <= int(item["frame"]) < window["end_pixel_frame"]],
-                                })
-                            history_entry = {
-                                "attempt": attempt,
-                                "candidate_score": candidate_review["score"],
-                                "candidate_window_scores": [score_for_window(candidate_review, window) for window in windows],
-                                "transition_scores": [
-                                    {"frame": frame, "previous_quality": current_scores.get(frame), "candidate_score": int(item["score"]), "candidate_prompt_match_score": int(item["prompt_match_score"]), "candidate_quality": min(int(item["score"]), int(item["prompt_match_score"]))}
-                                    for frame, item in candidate_scores.items()
-                                ],
-                                "candidate_transitions": candidate_review["transitions"],
-                                "candidate_prompt_match_score": candidate_review["prompt_match_score"],
-                                "retained_windows": [
-                                    {key: item[key] for key in ("start_pixel_frame", "end_pixel_frame", "score", "iteration", "improved_frames")}
-                                    for item in selected_regions
-                                ],
-                                "candidate_anomalies": candidate_review["anomalies"],
-                            }
-                            iteration_reviews.append({
-                                "iteration": attempt,
-                                "candidate_score": candidate_review["score"],
-                                "candidate_prompt_match_score": candidate_review["prompt_match_score"],
-                                "transition_scores": candidate_review["transitions"],
-                            })
-                            quality_review["iteration_reviews"] = iteration_reviews
-                            if selected_regions:
-                                for region in selected_regions:
-                                    best_regions = replace_best_regions(best_regions, region)
-                                current_video = Path(temp_dir) / f"best-assembled-{attempt}.mp4"
-                                stitch_best_regions(
-                                    output_path, best_regions, current_video,
-                                    candidate_review["frames_checked"], candidate_review["frame_rate"],
-                                    candidate_review["resolution"]["width"], candidate_review["resolution"]["height"],
-                                )
-                                update_review_progress(f"Rechecking the assembled best-scoring frames after iteration {attempt}/{max_iterations}…")
-                                self._video_run_stage(job_id, "assembled_review", "start", iteration=attempt)
-                                current_review = review_video_file(current_video, project["prompt"], review_model, self._model_provider_host(review_model), update_review_progress, approval_percent)
-                                self._video_run_stage(job_id, "assembled_review", "finish", iteration=attempt, frames_checked=current_review.get("frames_checked", 0), transitions_checked=current_review.get("transitions_checked", 0), score=current_review.get("score"), prompt_match_score=current_review.get("prompt_match_score"), prompt_match_threshold=PROMPT_MATCH_THRESHOLD)
-                                history_entry["assembled_score"] = current_review["score"]
-                                history_entry["assembled_prompt_match_score"] = current_review["prompt_match_score"]
-                                history_entry["assembled_anomalies"] = current_review["anomalies"]
-                                iteration_reviews.append({
-                                    "iteration": attempt,
-                                    "assembled": True,
-                                    "score": current_review["score"],
-                                    "prompt_match_score": current_review["prompt_match_score"],
-                                    "transition_scores": current_review["transitions"],
-                                })
-                                quality_review["iteration_reviews"] = iteration_reviews
-                                repair_history.append(history_entry)
-                                quality_review = current_review
-                            else:
-                                repair_history.append(history_entry)
-                            quality_review["repair_attempts"] = attempt
-                            quality_review["max_iterations"] = max_iterations
-                            quality_review["repair_history"] = repair_history
-                            quality_review["iteration_reviews"] = iteration_reviews
-                            quality_review["best_regions"] = [
-                                {key: region[key] for key in ("start_pixel_frame", "end_pixel_frame", "score", "iteration", "improved_frames")}
-                                for region in best_regions
-                            ]
-                            quality_review["final_review"] = {
-                                "status": quality_review["status"],
-                                "score": quality_review["score"],
-                                "prompt_match_score": quality_review["prompt_match_score"],
-                                "prompt_match_threshold": PROMPT_MATCH_THRESHOLD,
-                                "approval_percent": approval_percent,
-                                "frames_checked": quality_review["frames_checked"],
-                                "transitions_checked": quality_review["transitions_checked"],
-                                "anomalies": quality_review["anomalies"],
-                            }
-                        quality_review["iteration_reviews"] = iteration_reviews
-                        if current_video != output_path and current_video.is_file():
-                            staged_output = output_path.with_name(f".{output_path.stem}.reviewed-{job_id}.mp4")
-                            shutil.copy2(current_video, staged_output)
-                            os.replace(staged_output, output_path)
-                    if quality_review.get("anomalies"):
-                        quality_review["status"] = "attention"
-                        if quality_review["repair_attempts"] >= max_iterations and not quality_review.get("repair_error"):
-                            quality_review["repair_error"] = f"The clip still scored at or below the approval threshold after {max_iterations} retake iterations; best-scoring frames were retained."
-                    elif quality_review["repair_attempts"]:
-                        quality_review["status"] = "repaired"
-                except (VideoReviewError, OSError, ValueError, subprocess.SubprocessError) as review_exc:
-                    self._video_run_close_open_stages(job_id)
-                    self._video_run_event(job_id, "review_error", error=str(review_exc)[:300])
-                    had_score = isinstance(quality_review.get("score"), int)
-                    quality_review.update(
-                        status="attention" if had_score else "unavailable",
-                        frames_checked=quality_review.get("frames_checked", 0),
-                        transitions_checked=quality_review.get("transitions_checked", 0),
-                        anomalies=quality_review.get("anomalies", []),
-                        repair_attempts=quality_review.get("repair_attempts", 0),
-                        approval_percent=approval_percent,
-                        max_iterations=max_iterations,
-                        error=str(review_exc)[:800],
-                    )
+            include_subtitles = self.video_jobs[job_id].get("execution_mode") != "fast" and _project_subtitles_enabled(project)
+            self._video_run_stage(job_id, "subtitle_track", "start", requested=include_subtitles)
+            subtitle_track = build_subtitle_track(project) if include_subtitles else ""
+            if not _subtitle_track_has_cues(subtitle_track):
+                subtitle_track = ""
+            self._video_run_stage(job_id, "subtitle_track", "finish", cues=len(subtitle_track.splitlines()) if subtitle_track else 0, requested=include_subtitles)
+            subtitle_path = ""
+            fast = self.video_jobs[job_id].get("execution_mode") == "fast"
+            if fast:
+                approval_percent = 0
+                quality_review = {"status": "not_requested", "frames_checked": 0, "transitions_checked": 0,
+                                  "anomalies": [], "repair_attempts": 0}
+                self._video_run_event(job_id, "review_skipped", operation="Fast mode: visual review and retakes skipped")
             else:
-                self._video_run_event(job_id, "reviewer_unavailable", selected_model=selected_review_model or None, approval_percent=approval_percent, max_iterations=max_iterations)
-            _require_subtitle_free_review(quality_review)
-            audio_requested = bool(
-                project["manifest"].get("narration_requested")
-                or project["manifest"].get("ambience_requested")
-                or project["manifest"].get("lip_synced_requested")
-                or (project["manifest"].get("story_plan") or {}).get("dialogues")
-            )
-            track_result = ensure_selectable_tracks(output_path, subtitle_track)
-            audio_score, audio_review = self._score_video_audio(output_path, audio_requested or track_result["audio_source"] == "rendered")
+                catalog = capability_model_catalog(self.settings, available_ollama_model_info(self.settings))
+                review_capability = next((item for item in catalog["capabilities"] if item["id"] == "video_quality_review"), {})
+                selected_review_model = str(review_capability.get("selected") or "")
+                approval_percent = int(catalog.get("review_approval_percent", 95))
+                max_iterations = int(catalog.get("review_max_iterations", 3))
+                quality_review = {"status": "unavailable", "frames_checked": 0, "transitions_checked": 0, "anomalies": [], "repair_attempts": 0, "approval_percent": approval_percent, "max_iterations": max_iterations}
+                if selected_review_model.startswith(("ollama:", "llama.cpp:")):
+                    review_model = selected_review_model.split(":", 1)[1] if selected_review_model.startswith("ollama:") else selected_review_model
+                    self._video_run_event(job_id, "reviewer_configured", model=review_model, approval_percent=approval_percent, max_iterations=max_iterations)
+                    self._video_run_stage(job_id, "initial_review", "start")
+                    last_review_bucket = -1
+                    def update_review_progress(message):
+                        nonlocal last_review_bucket
+                        self._check_video_cancelled(job_id)
+                        match = re.search(r"(?:video frames|key moments:)\s+(\d+)/(\d+)", message, re.I)
+                        if match:
+                            completed, total = int(match.group(1)), max(1, int(match.group(2)))
+                            with self.lock:
+                                metrics = self._video_run_metrics.get(job_id)
+                                if metrics is not None:
+                                    metrics["review_frames_done"] = completed
+                                    metrics["review_frames_total"] = total
+                                    metrics["review_progress_clock"] = time.monotonic()
+                                job = self.video_jobs.get(job_id)
+                                if job is not None:
+                                    job["frame_progress"] = {"kind": "review", "completed": completed, "total": total}
+                            percent = 78 + 13 * min(1.0, completed / total)
+                            bucket = min(10, int(completed / total * 10))
+                            if bucket > last_review_bucket:
+                                last_review_bucket = bucket
+                                self._video_run_event(job_id, "review_progress", operation="Review generated frames", frames_completed=completed, frames_total=total, progress_percent=round(completed / total * 100, 1))
+                        else:
+                            percent = None
+                        self._set_video_progress(job_id, "review", percent, message)
+                    def initial_detail(detail):
+                        with self.lock:
+                            job = self.video_jobs.get(job_id)
+                            if job is not None:
+                                data = {**detail, "kind": "review", "version": 1}
+                                job["unit_progress"] = data
+                                job["frame_progress"] = data
+                                job["current_operation"] = f"Reviewing original · frames {detail['start_frame'] + 1}–{detail['end_frame']}"
+                    try:
+                        self._set_video_progress(job_id, "review", 78, "Reviewing adjacent video frames with Tara’s local vision model…")
+                        cast_context = video_cast_context(project)
+                        quality_review = review_video_file(output_path, project["prompt"], review_model, self._model_provider_host(review_model), update_review_progress, approval_percent, cast_context,
+                            on_detail=initial_detail, video_type=rule_type_for_manifest(project.get("manifest") or {}),
+                            story_plan=(project.get("manifest") or {}).get("story_plan"), review_mode="targeted")
+                        with self.lock:
+                            if job_id in self.video_jobs:
+                                self.video_jobs[job_id].pop("unit_progress", None)
+                        self._video_run_stage(job_id, "initial_review", "finish", frames_checked=quality_review.get("frames_checked", 0), transitions_checked=quality_review.get("transitions_checked", 0), score=quality_review.get("score"), prompt_match_score=quality_review.get("prompt_match_score"), prompt_match_threshold=approval_percent)
+                        self._video_run_event(job_id, "initial_review_complete", anomalies=len(quality_review.get("anomalies", [])))
+                        quality_review = self._select_video_versions(
+                            job_id, output_path, project, project["prompt"], review_model, approval_percent,
+                            max_iterations, cast_context, update_review_progress, quality_review, track_stages=True,
+                        )
+                        if quality_review.get("anomalies"):
+                            quality_review["status"] = "attention"
+                            if quality_review["repair_attempts"] >= max_iterations and not quality_review.get("repair_error"):
+                                quality_review["repair_error"] = f"The clip still scored below the approval requirements after {max_iterations} versions; best-scoring frames were retained."
+                        elif quality_review["repair_attempts"]:
+                            quality_review["status"] = "repaired"
+                    except (VideoReviewError, OSError, ValueError, subprocess.SubprocessError) as review_exc:
+                        log_exception("service", "_run_video_generation:except:2256")
+                        self._video_run_close_open_stages(job_id)
+                        self._video_run_event(job_id, "review_error", error_type=type(review_exc).__name__)
+                        had_score = isinstance(quality_review.get("score"), int)
+                        quality_review.update(
+                            status="attention" if had_score else "unavailable",
+                            frames_checked=quality_review.get("frames_checked", 0),
+                            transitions_checked=quality_review.get("transitions_checked", 0),
+                            anomalies=quality_review.get("anomalies", []),
+                            repair_attempts=quality_review.get("repair_attempts", 0),
+                            approval_percent=approval_percent,
+                            max_iterations=max_iterations,
+                            error=str(review_exc)[:800],
+                        )
+                else:
+                    self._video_run_event(job_id, "reviewer_unavailable", selected_model=selected_review_model or None, approval_percent=approval_percent, max_iterations=max_iterations)
+                    self._set_video_progress(job_id, "review", 91, "Visual review is unavailable; saving the best available video…")
+                _record_video_review(quality_review, approval_percent)
+                if _subtitle_track_has_cues(subtitle_track):
+                    if quality_review.get("status") == "unavailable":
+                        # The WebVTT captions remain a selectable track; the renderer is
+                        # instructed never to burn text into frames. An unavailable local
+                        # reviewer must not discard a complete optional-subtitle export.
+                        quality_review["subtitle_free_review_status"] = "unavailable"
+                        quality_review["subtitle_free_review_note"] = "The visual reviewer could not verify the frames; captions remain in a separate track."
+                    else:
+                        _record_subtitle_review(quality_review)
+            from tara.video_rules import requested_video_audio
+            audio_requested = requested_video_audio(project["manifest"])
+            self._video_run_stage(job_id, "final_export", "start")
+            self._set_video_progress(job_id, "export", 92, "Finalizing the video and selectable tracks…")
+            self._video_run_stage(job_id, "mux_tracks", "start", subtitle_requested=bool(subtitle_track))
+            if fast:
+                from tara.video_tracks import finalize_fast_video
+                track_result = finalize_fast_video(output_path, audio_requested)
+            else:
+                track_result = ensure_selectable_tracks(output_path, subtitle_track or None, audio_requested)
+            self._video_run_stage(job_id, "mux_tracks", "finish", audio_source=track_result.get("audio_source"), subtitle_source=track_result.get("subtitle_source"))
+            if not fast:
+                self._video_run_stage(job_id, "audio_review", "start", audio_requested=audio_requested)
+            audio_score, audio_review = (None, {"status": "not_requested"}) if fast else self._score_video_audio(output_path, audio_requested or track_result["audio_source"] == "rendered")
+            if not fast:
+                self._video_run_stage(job_id, "audio_review", "finish", audio_score=audio_score, audio_present=bool(audio_review.get("present")))
+            self._set_video_progress(job_id, "export", 96, "Checking audio and subtitle tracks…")
             audio_review["track_source"] = track_result["audio_source"]
             audio_review["single_file"] = True
-            quality_review["embedded_tracks"] = ["video", "audio", "subtitle"]
+            quality_review["embedded_tracks"] = ["video"] + (["audio"] if track_result["audio_source"] in {"rendered", "silent_fallback"} else []) + (["subtitle"] if track_result["subtitle_source"] == "embedded" else [])
             quality_review["single_file_export"] = str(output_path)
-            quality_review["burned_subtitles_detected"] = False
-            subtitle_score = subtitle_track_score(project, subtitle_track)
+            quality_review["burned_subtitles_detected"] = None if fast else False
+            subtitle_score = subtitle_track_score(project, subtitle_track) if subtitle_track else None
             quality_review.update(audio_score=audio_score, audio_review=audio_review,
                                   subtitle_score=subtitle_score,
-                                  subtitle_review_method="WebVTT cue timing and planned dialogue coverage")
+                                  subtitle_review_method="SRT cue timing and planned dialogue coverage" if subtitle_track else "No subtitle cues were requested or available for this video.")
             self._begin_video_commit(job_id)
+            if subtitle_track and track_result.get("subtitle_source") == "embedded":
+                subtitle_path = write_srt_sidecar(output_path, subtitle_track)
+            self._video_run_stage(job_id, "save_project_export", "start")
             self.video_projects.record_video_export(project_id, str(output_path), quality_review,
-                                                    subtitle_track, str(subtitle_path))
+                                                    subtitle_track, str(subtitle_path) if subtitle_track else "",
+                                                    comparison=self._comparison_metrics(job_id),
+                                                    **({"execution_mode": "fast"} if fast else {}))
+            self._set_video_progress(job_id, "export", 98, "Saving the generated video to your library…")
+            generated_media = None
             try:
                 from tara.media_library import register_generated_file
-                register_generated_file(output_path, output_path.name, "video")
+                generated_media = register_generated_file(output_path, output_path.name, "video")
             except Exception:
+                log_exception("service", "_run_video_generation:except:2317")
                 pass
-            self.settings.data["video_generation_validated"] = True
+            character_id = str(self.video_jobs.get(job_id, {}).get("character_id") or "")
+            if character_id and generated_media:
+                with self.lock:
+                    profiles = video_characters(self.settings)
+                    for profile in profiles:
+                        if profile["id"] == character_id:
+                            profile["generated_media_id"] = generated_media["id"]
+                    self.settings.data["video_characters"] = profiles
+                    self.settings.save()
+            if not fast:
+                self.settings.data["video_generation_validated"] = True
             self.settings.save()
+            self._video_run_stage(job_id, "save_project_export", "finish", export_recorded=True)
+            self._video_run_stage(job_id, "final_export", "finish")
             with self.lock:
                 score_text = f" Continuity {quality_review['score']}/100 (threshold {quality_review['approval_percent']}%)." if isinstance(quality_review.get("score"), int) else ""
-                prompt_text = f" Prompt match {quality_review['prompt_match_score']}% (required {PROMPT_MATCH_THRESHOLD}%; model estimate)." if isinstance(quality_review.get("prompt_match_score"), int) else ""
-                status_text = {"passed": "Frame review passed.", "repaired": f"Frame review passed after {quality_review.get('repair_attempts', 0)} retake(s).", "attention": "Frame review is still below the approval threshold; inspect the saved clip.", "unavailable": "Local frame review was unavailable; inspect the saved clip."}.get(quality_review.get("status"), "Frame review completed.")
+                prompt_text = f" Prompt match {quality_review['prompt_match_score']}% (required {approval_percent}%; model estimate)." if isinstance(quality_review.get("prompt_match_score"), int) else ""
+                status_text = {"passed": "Frame review passed.", "repaired": f"Frame review passed after {quality_review.get('repair_attempts', 0)} retake(s).", "attention": "Frame review is still below the approval threshold; inspect the saved clip.", "unavailable": "Local frame review was unavailable; inspect the saved clip.", "not_requested": "Fast mode: visual review and retakes skipped."}.get(quality_review.get("status"), "Frame review completed.")
                 track_scores = f" Audio {quality_review['audio_score']}/100." if isinstance(quality_review.get("audio_score"), int) else ""
                 track_scores += f" Subtitles {quality_review['subtitle_score']}/100." if isinstance(quality_review.get("subtitle_score"), int) else ""
                 status_text += score_text + prompt_text + track_scores
-                self.video_jobs[job_id].update(status="complete", progress=f"Video generated. {status_text}", output_path=str(output_path), quality_review=quality_review)
-                self._video_run_event(job_id, "generation_complete", quality_status=quality_review.get("status"), score=quality_review.get("score"), prompt_match_score=quality_review.get("prompt_match_score"), audio_score=quality_review.get("audio_score"), subtitle_score=quality_review.get("subtitle_score"), prompt_match_threshold=PROMPT_MATCH_THRESHOLD, transitions_checked=quality_review.get("transitions_checked", 0), repair_attempts=quality_review.get("repair_attempts", 0))
-        except VideoJobCancelled:
+                elapsed_seconds = round(time.monotonic() - self._video_run_metrics[job_id]["started_clock"], 3)
+                total_frames = int(self._video_run_metrics[job_id].get("frame_count", 0))
+                self.video_jobs[job_id].update(status="complete", phase="complete", current_operation="Generation complete", progress_percent=100, pipeline_steps=_video_pipeline_state("complete", 100, fast), progress=f"Video generated in {_format_elapsed(elapsed_seconds)}. {status_text}", output_path=str(output_path), quality_review=quality_review, elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=0, frame_progress={"kind": "rendered", "completed": total_frames, "total": total_frames})
+                self._video_run_event(job_id, "generation_complete", quality_status=quality_review.get("status"), score=quality_review.get("score"), prompt_match_score=quality_review.get("prompt_match_score"), audio_score=quality_review.get("audio_score"), subtitle_score=quality_review.get("subtitle_score"), subtitle_free_review_status=quality_review.get("subtitle_free_review_status"), prompt_match_threshold=approval_percent, transitions_checked=quality_review.get("transitions_checked", 0), repair_attempts=quality_review.get("repair_attempts", 0))
+            self._persist_video_pipeline_state(job_id, force=True)
+        except (VideoJobCancelled, InterruptedError):
+            log_exception("service", "_run_video_generation:except:2344")
             self._finish_video_cancel(job_id)
         except Exception as exc:
+            log_exception("service", "_run_video_generation:except:2346")
             process = self._video_processes.get(job_id)
             if process is not None:
                 self._clear_video_process(job_id, process)
@@ -1849,32 +2397,351 @@ class ChatService:
             try:
                 output_path.unlink(missing_ok=True)
             except OSError:
+                log_exception("service", "_run_video_generation:except:2353")
                 pass
             self.video_projects.mark_video_generation_failed(self.video_jobs[job_id]["project_id"])
             with self.lock:
                 if job_id in self.video_jobs:
-                    self.video_jobs[job_id].update(status="failed", progress=str(exc)[-1500:])
+                    metrics = self._video_run_metrics.get(job_id, {})
+                    elapsed_seconds = round(time.monotonic() - metrics["started_clock"], 3) if metrics.get("started_clock") else float(self.video_jobs[job_id].get("elapsed_seconds", 0))
+                    self.video_jobs[job_id].update(status="failed", phase="failed", current_operation="Generation failed", pipeline_steps=_video_pipeline_state("failed", float(self.video_jobs[job_id].get("progress_percent", 0)), self.video_jobs[job_id].get("execution_mode") == "fast"), progress=f"Generation failed after {_format_elapsed(elapsed_seconds)}. {str(exc)[-1400:]}", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
             self._video_run_close_open_stages(job_id)
-            self._video_run_event(job_id, "generation_failed", error=str(exc)[-500:])
+            self._video_run_event(job_id, "generation_failed", error_type=type(exc).__name__)
+            self._persist_video_pipeline_state(job_id, force=True)
+
+    def _set_video_progress(self, job_id: str, phase: str, percent: float | None, message: str) -> None:
+        with self.lock:
+            job = self.video_jobs.get(job_id)
+            if not job:
+                return
+            phase_order = {"prepare": 0, "load_model": 1, "render": 2, "review": 3, "export": 4, "complete": 5}
+            current_phase = str(job.get("phase", "prepare"))
+            if phase in phase_order and current_phase in phase_order and phase_order[phase] < phase_order[current_phase]:
+                phase = current_phase
+            current_percent = float(job.get("progress_percent", 0))
+            percent = current_percent if percent is None else max(current_percent, min(99.0, max(0.0, float(percent))))
+            if phase == "complete":
+                percent = 100
+            if job.get("cancel_requested"):
+                job["status"] = "cancelling"
+            elif job.get("status") == "queued":
+                job["status"] = "running"
+            metrics = self._video_run_metrics.get(job_id)
+            if metrics and phase == "render":
+                metrics.setdefault("render_started_clock", time.monotonic())
+            elif metrics and phase == "review":
+                metrics.setdefault("review_started_clock", time.monotonic())
+            elif metrics and phase == "export":
+                metrics.setdefault("export_started_clock", time.monotonic())
+            lowered = message.casefold()
+            if phase == "render":
+                operation = next((label for needle, label in (("denois", "Denoising video latents"), ("upscal", "Upscaling video latents"), ("decod", "Decoding generated media"), ("encod", "Encoding prompt or media"), ("prompt", "Encoding prompt"), ("load", "Loading model components"), ("writ", "Writing candidate video")) if needle in lowered), "Generating video frames")
+            elif phase == "load_model":
+                operation = "Loading video model"
+            elif phase == "review":
+                operation = "Reviewing frames and continuity"
+                if "assembl" in lowered:
+                    operation = "Assembling selected sections"
+                elif "retake" in lowered or "regenerat" in lowered:
+                    operation = "Regenerating flagged frames"
+                elif "recheck" in lowered or "rechecking" in lowered:
+                    operation = "Checking assembled retakes"
+            elif phase == "export":
+                operation = "Finalizing and verifying export"
+                if "subtitle" in lowered:
+                    operation = "Building subtitle track"
+                elif "audio" in lowered or "track" in lowered:
+                    operation = "Verifying audio and subtitle tracks"
+                elif "saving" in lowered:
+                    operation = "Saving video to library"
+            elif phase == "prepare":
+                operation = "Preparing project"
+            else:
+                operation = message[:160]
+            job.update(phase=phase, current_operation=operation, progress_percent=percent, pipeline_steps=_video_pipeline_state(phase, int(percent), job.get("execution_mode") == "fast"), progress=message[:500])
+        self._persist_video_pipeline_state(job_id)
+
+    def _persist_video_pipeline_state(self, job_id: str, *, force: bool = False) -> None:
+        with self.lock:
+            job = self.video_jobs.get(job_id)
+            metrics = self._video_run_metrics.get(job_id)
+            if not job:
+                return
+            now = time.monotonic()
+            phase = str(job.get("phase", "prepare"))
+            percent = float(job.get("progress_percent", 0))
+            if metrics:
+                previous = metrics.get("last_manifest_checkpoint")
+                if not force and previous and previous[0] == phase and now - previous[1] < 8 and abs(percent - previous[2]) < 2:
+                    return
+                metrics["last_manifest_checkpoint"] = (phase, now, percent)
+                elapsed = max(0.0, now - float(metrics.get("started_clock", now)))
+            elif force:
+                elapsed = max(0.0, float(job.get("elapsed_seconds", 0)))
+            else:
+                return
+            state = {
+                "job_id": job_id,
+                "execution_mode": str(job.get("execution_mode", "current")),
+                "status": str(job.get("status", "running")),
+                "phase": phase,
+                "progress": str(job.get("progress", ""))[:500],
+                "progress_percent": round(percent, 1),
+                "pipeline_steps": job.get("pipeline_steps", []),
+                "current_operation": job.get("current_operation", ""),
+                "operation_log": job.get("operation_log", [])[-500:],
+                "resource_snapshot": job.get("resource_snapshot"),
+                "frame_progress": job.get("frame_progress"),
+                "elapsed_seconds": round(elapsed, 1),
+                "estimated_remaining_seconds": job.get("estimated_remaining_seconds"),
+                "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            }
+            project_id = str(job.get("project_id", ""))
+        if project_id:
+            try:
+                self.video_projects.set_generation_state(project_id, state)
+            except (OSError, ValueError, RuntimeError):
+                log_exception("service", "_persist_video_pipeline_state:except:2454")
+                pass
+
+    def _run_video_process_with_progress(self, job_id: str, command: list[str]) -> tuple[int, list[str]]:
+        """Run the renderer on a pseudo-terminal so its real step progress reaches the API."""
+        master, slave = pty.openpty()
+        process = None
+        tail: list[str] = []
+        pending = ""
+        load_model_finished = False
+        last_logged_render_bucket = -1
+        env = dict(os.environ)
+        env.setdefault("TERM", "dumb")
+        env.setdefault("COLUMNS", "120")
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave,
+                bufsize=0, start_new_session=True, env=env,
+            )
+            os.close(slave)
+            self._register_video_process(job_id, process)
+            self._set_video_progress(job_id, "load_model", 5, "Launching the local generation pipeline…")
+
+            def finish_model_loading() -> None:
+                nonlocal load_model_finished
+                if load_model_finished:
+                    return
+                self._video_run_stage(job_id, "load_model", "finish")
+                load_model_finished = True
+
+            def accept_line(raw: str) -> None:
+                nonlocal last_logged_render_bucket
+                message = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", raw).strip()
+                if not message:
+                    return
+                tail.append(message)
+                del tail[:-12]
+                percent_match = re.search(r"(\d{1,3}(?:\.\d+)?)%\|", message)
+                step_match = re.search(r"\b(\d+)\s*/\s*(\d+)\s*\[", message)
+                if not percent_match and not step_match:
+                    log_event("ltx", "renderer_output", "line", job_id=job_id, text=message)
+                lowered = message.casefold()
+                sample_fraction = None
+                if percent_match:
+                    sample_fraction = max(0.0, min(1.0, float(percent_match.group(1)) / 100))
+                if step_match and int(step_match.group(2)) > 0:
+                    sample_fraction = max(0.0, min(1.0, int(step_match.group(1)) / int(step_match.group(2))))
+                if sample_fraction is not None and ("denois" in lowered or step_match):
+                    finish_model_loading()
+                    bucket = min(20, int(sample_fraction * 20))
+                    if bucket > last_logged_render_bucket:
+                        last_logged_render_bucket = bucket
+                        self._video_run_event(job_id, "render_progress", operation="Denoise video latents", progress_percent=round(sample_fraction * 100, 1))
+                    with self.lock:
+                        metrics = self._video_run_metrics.get(job_id)
+                        if metrics:
+                            metrics["render_progress_fraction"] = max(float(metrics.get("render_progress_fraction", 0)), sample_fraction)
+                            eta = _parse_duration_seconds(message)
+                            if eta is not None and ("<" in message or re.search(r"remaining", message, re.I)):
+                                metrics["renderer_eta_seconds"] = eta
+                    self._set_video_progress(job_id, "render", 12 + sample_fraction * 64, message)
+                elif re.search(r"remaining", message, re.I) and (eta := _parse_duration_seconds(message)) is not None:
+                    with self.lock:
+                        metrics = self._video_run_metrics.get(job_id)
+                        if metrics:
+                            metrics["renderer_eta_seconds"] = eta
+                            baseline_render = metrics.get("baseline_render_seconds")
+                            render_elapsed = max(0.0, time.monotonic() - float(metrics.get("render_started_clock", time.monotonic())))
+                            if baseline_render:
+                                metrics["render_progress_fraction"] = max(float(metrics.get("render_progress_fraction", 0)), min(0.94, render_elapsed / max(1.0, float(baseline_render))))
+                    self._set_video_progress(job_id, "render", 12, message)
+                elif message.startswith("[") and "]" in message:
+                    label = message[1:message.find("]")].casefold()
+                    if "load" in label:
+                        self._video_run_event(job_id, "renderer_operation", operation="Load model components")
+                        self._set_video_progress(job_id, "load_model", 8, message)
+                    elif "decod" in label:
+                        self._video_run_event(job_id, "renderer_operation", operation="Decode generated media")
+                        finish_model_loading()
+                        with self.lock:
+                            metrics = self._video_run_metrics.get(job_id)
+                            if metrics is not None:
+                                metrics["render_postprocess_started"] = True
+                                metrics["renderer_eta_seconds"] = None
+                            job = self.video_jobs.get(job_id)
+                            if job is not None:
+                                job["estimated_remaining_seconds"] = max(5.0, float((metrics or {}).get("baseline_post_render_seconds") or 15.0))
+                                job["frame_progress"] = None
+                        self._set_video_progress(job_id, "render", 75, message)
+                    elif "denois" in lowered or "encod" in lowered or "prompt" in lowered:
+                        finish_model_loading()
+                        operation = "Encode prompt" if "prompt" in lowered or "encod" in lowered else "Denoise video latents"
+                        self._video_run_event(job_id, "renderer_operation", operation=operation)
+                        self._set_video_progress(job_id, "render", 12, message)
+                    else:
+                        with self.lock:
+                            if job_id in self.video_jobs:
+                                self.video_jobs[job_id]["progress"] = message[:500]
+
+            while True:
+                self._check_video_cancelled(job_id)
+                readable, _, _ = select.select([master], [], [], 0.25)
+                if readable:
+                    try:
+                        chunk = os.read(master, 8192)
+                    except OSError:
+                        log_exception("service", "_run_video_process_with_progress:except:2557")
+                        break
+                    if not chunk:
+                        break
+                    pending += chunk.decode("utf-8", errors="replace")
+                    pieces = re.split(r"[\r\n]", pending)
+                    pending = pieces.pop()
+                    for piece in pieces:
+                        accept_line(piece)
+                elif process.poll() is not None:
+                    break
+            if pending:
+                accept_line(pending)
+            return_code = process.wait()
+            finish_model_loading()
+            return return_code, tail
+        except BaseException:
+            log_exception("service", "_run_video_process_with_progress:except:2573")
+            if process is not None and process.poll() is None:
+                self._terminate_video_process(job_id, process)
+                process.wait()
+            raise
+        finally:
+            if process is not None:
+                self._clear_video_process(job_id, process)
+            for descriptor in (master, slave):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    log_exception("service", "_run_video_process_with_progress:except:2584")
+                    pass
+
+    def _video_resource_sampler(self, job_id: str, stop_event: threading.Event) -> None:
+        """Sample host and worker resources during video work, then exit with the job."""
+        while not stop_event.wait(15):
+            try:
+                self._sample_video_resources(job_id)
+            except Exception as exc:
+                log_exception("service", "_video_resource_sampler:except:2592")
+                self._video_run_event(job_id, "resource_sample_error", error_type=type(exc).__name__)
+
+    def _sample_video_resources(self, job_id: str) -> None:
+        with self.lock:
+            metrics = self._video_run_metrics.get(job_id)
+            job = self.video_jobs.get(job_id)
+            if metrics is None or job is None:
+                return
+            phase = str(job.get("phase", "prepare"))
+            renderer = self._video_processes.get(job_id)
+            renderer_pid = renderer.pid if renderer and renderer.poll() is None else None
+            previous = dict(metrics.get("resource_previous_stats", {}))
+        now = time.monotonic()
+        process_rows = {"worker": _process_resource_stats(os.getpid())}
+        if renderer_pid:
+            process_rows["renderer"] = _process_resource_stats(renderer_pid)
+        snapshot = {
+            "sampled_at": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "phase": phase,
+            "cpu_count": os.cpu_count(),
+            "gpu_memory_mb": None,
+            "gpu_memory_method": "not exposed by the active local runtime",
+            "processes": {},
+        }
+        snapshot.update(_system_memory_snapshot())
+        for name, stats in process_rows.items():
+            if not stats:
+                continue
+            prior = previous.get(name)
+            elapsed = now - float(prior["sampled_clock"]) if prior else 0.0
+            cpu_percent = None
+            if prior and elapsed > 0:
+                cpu_percent = round(max(0.0, stats["cpu_seconds"] - float(prior["cpu_seconds"])) / elapsed * 100, 1)
+            snapshot["processes"][name] = {"rss_mb": stats["rss_mb"], "cpu_percent_interval": cpu_percent}
+            stats["sampled_clock"] = now
+        with self.lock:
+            metrics = self._video_run_metrics.get(job_id)
+            job = self.video_jobs.get(job_id)
+            if metrics is None or job is None:
+                return
+            metrics["resource_previous_stats"] = process_rows
+            observations = metrics.setdefault("comparison_resources", {"sample_count": 0})
+            observations["sample_count"] += 1
+            available = snapshot.get("available_estimate_mb")
+            if isinstance(available, (int, float)):
+                observations["min_available_mb"] = min(observations.get("min_available_mb", available), available)
+            for name, row in snapshot["processes"].items():
+                rss = row.get("rss_mb")
+                if isinstance(rss, (int, float)):
+                    key = f"peak_{name}_rss_mb"
+                    observations[key] = max(observations.get(key, rss), rss)
+            job["resource_snapshot"] = snapshot
+        self._video_run_event(job_id, "resource_sample", phase=phase, resource_snapshot=snapshot)
+
+    def _comparison_metrics(self, job_id):
+        with self.lock:
+            metrics = self._video_run_metrics.get(job_id) or {}
+            stages = dict(metrics.get("stage_seconds") or {})
+            now = time.monotonic()
+            for name, since in (metrics.get("stage_started") or {}).items():
+                stages[name] = stages.get(name, 0) + max(0, now - since)
+            return {"fingerprint": metrics.get("comparison_fingerprint"), "model_id": metrics.get("model_id"),
+                    "total_seconds": round(max(0, now - metrics.get("started_clock", now)), 3),
+                    "prepare_seconds": stages.get("prepare"), "render_seconds": stages.get("ltx_render"),
+                    "review_seconds": sum(stages.get(k, 0) for k in ("initial_review", "retake_render", "retake_review", "assembled_review")),
+                    "export_seconds": stages.get("final_export"),
+                    "resources": dict(metrics.get("comparison_resources") or {}),
+                    "basis": "Wall time through export registration; media indexing may finish afterward."}
 
     def _video_run_event(self, job_id: str, event: str, **fields) -> None:
-        """Append privacy-conscious A/B telemetry; never make logging a render dependency."""
+        """Append privacy-conscious operation diagnostics; never make logging a render dependency."""
         with self.lock:
             metrics = self._video_run_metrics.get(job_id)
             if metrics is None:
                 return
+            safe_fields = {
+                key: value for key, value in fields.items()
+                if (not any(token in key.casefold() for token in ("content", "token", "secret", "password", "credential", "path", "body"))
+                    and not ("prompt" in key.casefold() and key not in {"prompt_match_score", "prompt_match_threshold"}))
+                and key not in {"error", "message", "command", "stdout", "stderr"}
+            }
+            log_event("video_pipeline", event, "recorded", job_id=job_id,
+                      project_id=metrics["project_id"], details=safe_fields)
             row = {
                 "schema_version": 1,
                 "event": event,
                 "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                 "job_id": job_id,
                 "project_id": metrics["project_id"],
+                "execution_mode": metrics.get("execution_mode", "current"),
                 "story_fingerprint": metrics["story_fingerprint"],
                 "approach": metrics["approach"],
                 "project_duration_seconds": metrics["project_duration_seconds"],
                 "frame_rate": metrics["frame_rate"],
                 "stage_seconds": dict(metrics["stage_seconds"]),
-                **fields,
+                **safe_fields,
             }
             if event in {"generation_complete", "generation_failed", "generation_cancelled"}:
                 row["total_seconds"] = round(time.monotonic() - metrics["started_clock"], 3)
@@ -1884,9 +2751,19 @@ class ChatService:
                 with (DATA_DIR / "video-generation-runs.jsonl").open("a", encoding="utf-8") as log:
                     log.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
             except OSError:
+                log_exception("service", "_video_run_event:except:2695")
                 pass
+            job = self.video_jobs.get(job_id)
+            if job is not None:
+                operation_log = job.setdefault("operation_log", [])
+                operation_log.append({key: row[key] for key in ("event", "timestamp") if key in row} | safe_fields)
+                del operation_log[:-500]
             if event in {"generation_complete", "generation_failed", "generation_cancelled"}:
+                stop_event = metrics.get("resource_stop_event")
+                if isinstance(stop_event, threading.Event):
+                    stop_event.set()
                 self._video_run_metrics.pop(job_id, None)
+        self._persist_video_pipeline_state(job_id)
 
     def _video_run_stage(self, job_id: str, stage: str, action: str, **fields) -> None:
         with self.lock:
@@ -1913,7 +2790,80 @@ class ChatService:
     def video_job(self, job_id: str) -> dict | None:
         with self.lock:
             job = self.video_jobs.get(job_id)
-            return dict(job) if job else None
+            if not job:
+                return None
+            snapshot = dict(job)
+            snapshot["processing_mode"] = "serial" if job.get("status") in {"queued", "running"} else "idle"
+            snapshot["processing_measuring"] = False
+            metrics = self._video_run_metrics.get(job_id)
+            if metrics and job.get("status") not in {"complete", "failed", "cancelled"}:
+                elapsed = max(0.0, time.monotonic() - metrics["started_clock"])
+                phase = str(job.get("phase", "prepare"))
+                if phase == "render":
+                    render_started = float(metrics.get("render_started_clock", metrics["started_clock"]))
+                    render_elapsed = max(0.0, time.monotonic() - render_started)
+                    baseline_render = metrics.get("baseline_render_seconds")
+                    fraction = float(metrics.get("render_progress_fraction", 0.0))
+                    postprocessing = bool(metrics.get("render_postprocess_started"))
+                    if postprocessing:
+                        fraction = max(fraction, 0.94)
+                    elif baseline_render:
+                        fraction = max(fraction, min(0.94, render_elapsed / max(1.0, float(baseline_render))))
+                    elif metrics.get("renderer_eta_seconds") is not None and render_elapsed > 0:
+                        renderer_eta = max(0.0, float(metrics["renderer_eta_seconds"]))
+                        fraction = max(fraction, min(0.94, render_elapsed / (render_elapsed + renderer_eta)))
+                    remaining_render = max(0.0, float(baseline_render) * (1 - fraction)) if baseline_render and not postprocessing else None
+                    renderer_eta = None if postprocessing else metrics.get("renderer_eta_seconds")
+                    total_frames = int(metrics.get("frame_count", 0))
+                    job["frame_progress"] = None if postprocessing else {"kind": "render_estimate", "completed": round(total_frames * fraction), "total": total_frames}
+                    if renderer_eta is not None:
+                        remaining_render = min(remaining_render, float(renderer_eta)) if remaining_render is not None else float(renderer_eta)
+                    elif fraction > 0.02 and remaining_render is None:
+                        remaining_render = render_elapsed * (1 - fraction) / fraction
+                    if postprocessing:
+                        job["progress_percent"] = max(float(job.get("progress_percent", 75)), 75.0)
+                        job["pipeline_steps"] = _video_pipeline_state("render", int(job["progress_percent"]), job.get("execution_mode") == "fast")
+                        job["estimated_remaining_seconds"] = max(5.0, float(metrics.get("baseline_post_render_seconds") or 15.0))
+                    elif remaining_render is not None:
+                        estimated_post = float(metrics.get("baseline_post_render_seconds") or 0)
+                        if job.get("execution_mode") == "fast":
+                            estimated_post = 5.0
+                        elif not estimated_post:
+                            estimated_total_render = float(baseline_render or (render_elapsed + remaining_render))
+                            estimated_post = max(30.0, estimated_total_render * 0.12)
+                        metrics["estimated_post_render_seconds"] = estimated_post
+                        job["progress_percent"] = max(float(job.get("progress_percent", 12)), min(74.0, 12 + fraction * 64))
+                        job["pipeline_steps"] = _video_pipeline_state("render", int(job["progress_percent"]), job.get("execution_mode") == "fast")
+                        job["estimated_remaining_seconds"] = remaining_render + estimated_post
+                elif phase == "review":
+                    review_elapsed = max(0.0, time.monotonic() - float(metrics.get("review_started_clock", time.monotonic())))
+                    post = max(1.0, float(metrics.get("baseline_post_render_seconds") or metrics.get("estimated_post_render_seconds") or 60.0))
+                    # Pairwise visual review has no reliable duration bound; do
+                    # not turn an expired render-based estimate into a false 0s.
+                    job["estimated_remaining_seconds"] = max(5.0, post - review_elapsed, review_elapsed * 0.15)
+                    if metrics.get("review_frames_total"):
+                        frames_done = int(metrics.get("review_frames_done", 0))
+                        frames_total = int(metrics["review_frames_total"])
+                        review_fraction = min(1.0, frames_done / max(1, frames_total))
+                        job["progress_percent"] = max(float(job.get("progress_percent", 78)), min(91.0, 78 + review_fraction * 13))
+                        job["pipeline_steps"] = _video_pipeline_state("review", int(job["progress_percent"]), job.get("execution_mode") == "fast")
+                        job["frame_progress"] = job.get("unit_progress") or {"kind": "review", "completed": frames_done, "total": frames_total}
+                elif phase == "export":
+                    export_elapsed = max(0.0, time.monotonic() - float(metrics.get("export_started_clock", time.monotonic())))
+                    post = max(1.0, float(metrics.get("baseline_post_render_seconds") or metrics.get("estimated_post_render_seconds") or 60.0))
+                    fraction = min(0.95, export_elapsed / post)
+                    job["progress_percent"] = max(float(job.get("progress_percent", 92)), min(98.0, 92 + fraction * 6))
+                    job["pipeline_steps"] = _video_pipeline_state("export", job["progress_percent"], job.get("execution_mode") == "fast")
+                    job["estimated_remaining_seconds"] = max(5.0, post - export_elapsed, export_elapsed * 0.15)
+                snapshot["elapsed_seconds"] = round(elapsed, 1)
+                snapshot["estimated_remaining_seconds"] = job.get("estimated_remaining_seconds")
+                snapshot["progress_percent"] = job.get("progress_percent", snapshot.get("progress_percent"))
+                snapshot["pipeline_steps"] = job.get("pipeline_steps", snapshot.get("pipeline_steps"))
+                snapshot["frame_progress"] = job.get("frame_progress", snapshot.get("frame_progress"))
+                snapshot["current_operation"] = job.get("current_operation", snapshot.get("current_operation", ""))
+                snapshot["operation_log"] = list(job.get("operation_log", []))[-500:]
+                snapshot["resource_snapshot"] = job.get("resource_snapshot")
+            return snapshot
 
     def cancel_video_job(self, job_id: str) -> dict:
         """Request cancellation and return immediately while the worker stops its process."""
@@ -1927,13 +2877,16 @@ class ChatService:
                 raise ValueError("Only a queued or running video job can be cancelled.")
             job["cancel_requested"] = True
             job["status"] = "cancelling"
+            job["current_operation"] = "Stopping generation safely"
             job["progress"] = "Cancellation requested. Stopping the local process…"
             process = self._video_processes.get(job_id)
             snapshot = dict(job)
+        self._video_run_event(job_id, "cancellation_requested", current_operation="Stopping generation safely")
         if process is not None:
             try:
                 threading.Thread(target=self._terminate_video_process, args=(job_id, process), daemon=True, name=f"tara-video-cancel-{job_id[:8]}").start()
             except Exception:
+                log_exception("service", "cancel_video_job:except:2827")
                 self._terminate_video_process(job_id, process)
         return snapshot
 
@@ -1943,19 +2896,24 @@ class ChatService:
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except (AttributeError, OSError):
+            log_exception("service", "_terminate_video_process:except:2836")
             try:
                 process.terminate()
             except (AttributeError, OSError):
+                log_exception("service", "_terminate_video_process:except:2839")
                 pass
         try:
             process.wait(timeout=3)
         except (subprocess.TimeoutExpired, TypeError):
+            log_exception("service", "_terminate_video_process:except:2843")
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except (AttributeError, OSError):
+                log_exception("service", "_terminate_video_process:except:2846")
                 try:
                     process.kill()
                 except (AttributeError, OSError):
+                    log_exception("service", "_terminate_video_process:except:2849")
                     pass
         with self.lock:
             if self._video_processes.get(job_id) is process:
@@ -1969,6 +2927,7 @@ class ChatService:
             try:
                 threading.Thread(target=self._terminate_video_process, args=(job_id, process), daemon=True).start()
             except Exception:
+                log_exception("service", "_register_video_process:except:2862")
                 self._terminate_video_process(job_id, process)
 
     def _clear_video_process(self, job_id: str, process: subprocess.Popen) -> None:
@@ -2003,19 +2962,25 @@ class ChatService:
         try:
             output_path.unlink(missing_ok=True)
         except OSError:
+            log_exception("service", "_finish_video_cancel:except:2896")
             pass
         if kind == "generation":
             try:
                 self.video_projects.mark_video_generation_failed(project_id)
             except ValueError:
+                log_exception("service", "_finish_video_cancel:except:2901")
                 pass
         with self.lock:
             if job_id in self.video_jobs:
                 note = "Generation cancelled; the project is a draft again." if kind == "generation" else "Section update cancelled; the original video is preserved."
-                self.video_jobs[job_id].update(status="cancelled", progress=note, output_path="")
+                metrics = self._video_run_metrics.get(job_id, {})
+                elapsed_seconds = round(time.monotonic() - metrics["started_clock"], 3) if metrics.get("started_clock") else float(self.video_jobs[job_id].get("elapsed_seconds", 0))
+                current = self.video_jobs[job_id]
+                current.update(status="cancelled", phase="cancelled", current_operation="Generation cancelled", pipeline_steps=_video_pipeline_state("cancelled", float(current.get("progress_percent", 0)), current.get("execution_mode") == "fast"), progress=f"{note} Elapsed {_format_elapsed(elapsed_seconds)}.", output_path="", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
         if kind == "generation":
             self._video_run_close_open_stages(job_id)
             self._video_run_event(job_id, "generation_cancelled")
+            self._persist_video_pipeline_state(job_id, force=True)
 
     def set_tts_voice(self, voice_name: str) -> None:
         if voice_name not in {voice["id"] for voice in installed_macos_voices()}:
@@ -2068,8 +3033,8 @@ class ChatService:
             memory.close()
         current = str(self.settings.data.get("speaker_verification_model", ""))
         current_hash = str(self.settings.data.get("speaker_verification_model_sha256", ""))
-        if any(profile["enrolled"] or profile["pending_languages"] for profile in profiles) and (str(Path(current).expanduser().resolve()) != str(path) or current_hash != model_hash):
-            raise ValueError("Enrolled voice profiles are locked to their verification model. The model cannot be changed after enrollment.")
+        if any(profile["enrolled"] or profile["pending_languages"] for profile in profiles) and current_hash != model_hash:
+            raise ValueError("Enrolled voice profiles are locked to their verification model weights. You can relink the same ONNX model, but cannot select different model contents after enrollment.")
         self.settings.data["speaker_verification_model"] = str(path)
         self.settings.data["speaker_verification_model_sha256"] = model_hash
         self.settings.save()
@@ -2120,7 +3085,7 @@ class ChatService:
         if enrollment[2] != model_hash:
             self._enrollment_tokens.pop(token, None)
             raise ValueError("The speaker model changed during enrollment. Start this enrollment again.")
-        embedding = embedding_from_wav(wav_path, model_path)
+        embedding = self.speaker_provider.embedding_from_wav(wav_path, model_path)
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
             result = memory.add_speaker_sample(profile_id, language, embedding, model_hash, required_samples=3)
@@ -2223,13 +3188,13 @@ class ChatService:
     def identify_voice(self, wav_path: Path, language: str | None = None) -> dict:
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
-            status = model_status(str(self.settings.data.get("speaker_verification_model", "")))
+            status = self.speaker_provider.model_status(str(self.settings.data.get("speaker_verification_model", "")))
             if not status["runtime_available"] or not status.get("numpy_available", False) or not status["model_available"]:
                 raise ValueError("Voice input is locked until the local speaker-verification runtime and ONNX model are installed.")
             model_hash = _file_sha256(Path(status["model_path"]))
             if model_hash != self.settings.data.get("speaker_verification_model_sha256"):
                 raise ValueError("The local speaker model changed after enrollment. Restore the selected model before using voice input.")
-            vector = embedding_from_wav(wav_path, status["model_path"])
+            vector = self.speaker_provider.embedding_from_wav(wav_path, status["model_path"])
             profile, matched_language, _score = memory.identify_speaker(
                 vector, model_hash, float(self.settings.data.get("speaker_match_threshold", 0.52)), language=language
             )
@@ -2245,11 +3210,9 @@ class ChatService:
         self.active_profile_id = profile["id"]
         return match
 
-    def preview_speaker_enrollment(self, wav_path: Path, profile_id: str, language: str, password: str) -> dict:
+    def preview_speaker_enrollment(self, wav_path: Path, profile_id: str, language: str) -> dict:
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
-            if not memory.verify_admin_password(password):
-                raise ValueError("The admin password is incorrect.")
             expected = next((item for item in memory.speaker_profiles() if item["id"] == profile_id), None)
             if not expected or language not in expected["languages"]:
                 raise ValueError("Choose a completed language enrollment to preview.")
@@ -2280,6 +3243,23 @@ class ChatService:
         finally:
             memory.close()
 
+    def change_admin_password(self, current_password: str, new_password: str) -> None:
+        if not 8 <= len(new_password) <= 20:
+            raise ValueError("The new password must be 8–20 characters long.")
+        if not re.search(r"[A-Z]", new_password):
+            raise ValueError("The new password must include an uppercase letter.")
+        if not re.search(r"[a-z]", new_password):
+            raise ValueError("The new password must include a lowercase letter.")
+        if not re.search(r"[0-9]", new_password):
+            raise ValueError("The new password must include a number.")
+        if not re.search(r"[^A-Za-z0-9]", new_password):
+            raise ValueError("The new password must include a special character.")
+        memory = Memory(DATA_DIR / "memory.sqlite")
+        try:
+            memory.change_admin_password(current_password, new_password)
+        finally:
+            memory.close()
+
     def set_speech_recognition_language(self, language: str) -> str:
         get_language(language)
         with self.lock:
@@ -2302,10 +3282,12 @@ class ChatService:
             memory.close()
 
     def preview_voice(self, voice_name: str) -> None:
-        if voice_name not in {voice["id"] for voice in installed_macos_voices()}:
+        voice = next((voice for voice in installed_macos_voices() if voice["id"] == voice_name), None)
+        if not voice:
             raise ValueError("That macOS voice is no longer installed.")
+        greeting, label = voice_preview_phrases(voice["name"], voice["locale"])
         threading.Thread(target=Voice(voice_name, self.settings.voice_rate).speak,
-                         args=(f"Hey, I am Tara. This is the {voice_name} voice.",), daemon=True).start()
+                         args=(f"{greeting} {label}",), daemon=True).start()
 
     def _language_voice(self, language_code: str) -> str:
         preferred = self.settings.voice_name
@@ -2318,6 +3300,8 @@ class ChatService:
         return localized or preferred
 
     def set_approval(self, approval_key: str, enabled: bool) -> None:
+        if approval_key.startswith(("internet.search:", "internet.fetch:", "skill.download:")):
+            raise ValueError("Web access is managed by protocol permissions; per-URL approvals are disabled.")
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
             approval = next((item for item in memory.approvals() if item["key"] == approval_key), None)
@@ -2326,6 +3310,41 @@ class ChatService:
             memory.set_approval(approval_key, approval["label"], enabled)
         finally:
             memory.close()
+
+    def set_web_permission(self, permission: str, enabled: bool) -> None:
+        memory = Memory(DATA_DIR / "memory.sqlite")
+        try:
+            memory.set_web_permission(permission, enabled)
+        finally:
+            memory.close()
+
+    def set_web_search_settings(self, payload: dict) -> None:
+        provider = str(payload.get("provider", "google")).strip().lower()
+        if provider not in {"google", "brave", "disabled"}:
+            raise ValueError("Choose Google Custom Search, Brave Search, or Disabled.")
+        country = str(payload.get("country", "IN")).strip().upper()
+        if len(country) != 2 or not country.isalpha():
+            raise ValueError("Country must be a two-letter code, such as IN or US.")
+        cx = str(payload.get("google_cx", "")).strip()
+        if len(cx) > 256 or any(ord(ch) < 32 for ch in cx):
+            raise ValueError("Google Search Engine ID is invalid.")
+        memory = Memory(DATA_DIR / "memory.sqlite")
+        try:
+            credential = payload.get("api_key")
+            if credential:
+                credential_provider = "google" if provider == "google" else "brave"
+                memory.web_search_credentials(credential_provider, key=str(credential))
+                self.settings.data[f"web_search_{credential_provider}_key_configured"] = True
+            if payload.get("clear_key") is True:
+                credential_provider = "google" if provider == "google" else "brave"
+                memory.web_search_credentials(credential_provider, clear=True)
+                self.settings.data[f"web_search_{credential_provider}_key_configured"] = False
+        finally:
+            memory.close()
+        self.settings.data["web_search_provider"] = provider
+        self.settings.data["web_search_country"] = country
+        self.settings.data["web_search_google_cx"] = cx
+        self.settings.save()
 
     def set_skill(self, skill_id: str, enabled: bool) -> None:
         memory = Memory(DATA_DIR / "memory.sqlite")
@@ -2383,23 +3402,27 @@ class ChatService:
     def download_skill(self, url: str, name: str) -> str:
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
-            allowed = memory.skill_enabled("internet_read")
-        finally:
-            memory.close()
-        if not allowed:
-            raise ValueError("Enable Internet reading in Settings before downloading a skill.")
-        if urlparse(url).scheme not in {"http", "https"}:
-            raise ValueError("Tara downloads skills from public HTTP or HTTPS URLs.")
-        body = _read_public_url(url, 32_000)
-        if b"\0" in body:
-            raise ValueError("Only plain-text skill instructions can be added.")
-        content = body.decode("utf-8", errors="replace")
-        if "<html" in content[:1000].lower():
-            parser = _ReadableText(); parser.feed(content); content = "\n".join(parser.parts)
-        if not content.strip():
-            raise ValueError("That page has no readable skill instructions.")
-        memory = Memory(DATA_DIR / "memory.sqlite")
-        try:
+            if not memory.skill_enabled("internet_read"):
+                raise ValueError("Enable Internet reading in Settings before downloading a skill.")
+            if urlparse(url).scheme not in {"http", "https"}:
+                raise ValueError("Tara downloads skills from public HTTP or HTTPS URLs.")
+            from tara.tools import _validate_web_url
+            _parsed, private_host = _validate_web_url(url)
+            memory.authorize_web_request(url, "GET", private_host=private_host)
+
+            def authorize_redirect(target: str, method: str, *, private_host: bool = False) -> str:
+                from tara.tools import _validate_web_url
+                _target, target_private = _validate_web_url(target)
+                return memory.authorize_web_request(target, method, private_host=target_private)
+
+            body = _read_public_url(url, 32_000, authorize=authorize_redirect)
+            if b"\0" in body:
+                raise ValueError("Only plain-text skill instructions can be added.")
+            content = body.decode("utf-8", errors="replace")
+            if "<html" in content[:1000].lower():
+                parser = _ReadableText(); parser.feed(content); content = "\n".join(parser.parts)
+            if not content.strip():
+                raise ValueError("That page has no readable skill instructions.")
             return memory.add_skill(name, content, url)
         finally:
             memory.close()
@@ -2409,13 +3432,14 @@ class ChatService:
             return self.active_profile_id
         return self.default_user_id
 
-    def create_conversation(self, kind: str = "chat", title: str = "New Chat") -> dict:
-        conversation_id = uuid.uuid4().hex
+    def create_conversation(self, kind: str = "chat", title: str = "New Chat", conversation_id: str = "") -> dict:
+        if conversation_id and not re.fullmatch(r"[a-f0-9]{32}", conversation_id):
+            raise ValueError("The video conversation identifier is invalid.")
+        conversation_id = conversation_id or uuid.uuid4().hex
         kind = "video" if kind == "video" else "chat"
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
-            memory.create_conversation(conversation_id, title, self.current_user_id(), kind=kind)
-            created = next(item for item in memory.conversations(self.current_user_id()) if item["id"] == conversation_id)
+            created = memory.create_conversation(conversation_id, title, self.current_user_id(), kind=kind)
         finally:
             memory.close()
         return created
@@ -2440,6 +3464,10 @@ class ChatService:
     def delete_conversation(self, conversation_id: str) -> dict:
         if not re.fullmatch(r"(?:[a-f0-9]{16,64}|video_[a-f0-9]{16,64}|default)", conversation_id):
             raise ValueError("Choose a saved conversation to delete.")
+        linked_projects = [project for project in self.video_projects.list()
+                           if project.get("manifest", {}).get("conversation_id") == conversation_id]
+        if any(project.get("status") not in {"draft", "generated"} for project in linked_projects):
+            raise ValueError("A video conversation with an active generation cannot be deleted.")
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
             memory.user_id = self.current_user_id()
@@ -2448,7 +3476,9 @@ class ChatService:
             outcomes.extend(version.get("assistant", "") for episode in episodes for version in episode.get("versions", []))
             if not memory.delete_conversation(conversation_id, self.current_user_id()):
                 raise ValueError("That saved conversation no longer exists.")
-            return {"deleted": True, "id": conversation_id, "temporary_artifacts_removed": discard_chat_artifacts(outcomes)}
+            for project in linked_projects:
+                self.video_projects.delete(project["id"])
+            return {"deleted": True, "id": conversation_id, "temporary_artifacts_removed": discard_chat_artifacts(outcomes), "video_projects_removed": len(linked_projects)}
         finally:
             memory.close()
 
@@ -2806,6 +3836,7 @@ class ChatService:
             )
             with self.lock:
                 job["agent"] = agent
+            completed = False
             while not job["cancel"].is_set():
                 reply = agent.handle(
                     text,
@@ -2836,7 +3867,16 @@ class ChatService:
                 with self.lock:
                     directions = agent.drain_directions()
                     job["speech_interrupt"].clear()
-                if directions and not job["cancel"].is_set():
+                    cancelled = job["cancel"].is_set()
+                    if not directions and not cancelled:
+                        # Mark completion while holding the same lock used by
+                        # interrupt_or_start_turn. A direction arriving at the
+                        # end of a reply now either gets queued before this
+                        # check or starts a new turn after the job is done.
+                        job["status"] = "done"
+                        self._emit(job_id, "complete")
+                        completed = True
+                if directions and not cancelled:
                     for direction in directions:
                         self._switch_language_if_requested(direction)
                     job["language"] = self.active_language
@@ -2844,14 +3884,13 @@ class ChatService:
                     self._emit(job_id, "status", text="Tara is adjusting to your update…")
                     continue
                 break
-            if job["cancel"].is_set():
+            if not completed:
                 with self.lock:
                     job["status"] = "done"
-                    self._emit(job_id, "cancelled", text="Tara stopped this turn.")
-            else:
-                with self.lock:
-                    job["status"] = "done"
-                    self._emit(job_id, "complete")
+                    if job["cancel"].is_set():
+                        self._emit(job_id, "cancelled", text="Tara stopped this turn.")
+                    else:
+                        self._emit(job_id, "complete")
         except Exception as exc:
             with self.lock:
                 if job_id in self.jobs:

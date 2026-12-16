@@ -11,6 +11,7 @@ import mimetypes
 import re
 import shutil
 import subprocess
+import tempfile
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -54,38 +55,45 @@ def _image_kind(data: bytes) -> str:
 
 
 def _normalize_image(data: bytes) -> tuple[bytes, str] | None:
-    """Decode less common local image formats and normalize to Ollama-friendly PNG/JPEG."""
+    """Decode less common local image formats with macOS ImageIO via sips."""
+    sips = shutil.which("sips")
+    if not sips:
+        return None
     try:
-        from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSize, Qt
-        from PySide6.QtGui import QImageReader
-
-        source = QBuffer()
-        source.setData(QByteArray(data))
-        if not source.open(QIODevice.OpenModeFlag.ReadOnly):
-            return None
-        reader = QImageReader()
-        reader.setDevice(source)
-        reader.setAutoTransform(True)
-        dimensions = reader.size()
-        if dimensions.isValid():
-            pixels = dimensions.width() * dimensions.height()
-            if pixels > 50_000_000:
+        with tempfile.TemporaryDirectory(prefix="tara-image-") as temporary:
+            source = Path(temporary) / "source-image"
+            output = Path(temporary) / "normalized.png"
+            source.write_bytes(data)
+            dimensions = subprocess.run(
+                [sips, "-g", "pixelWidth", "-g", "pixelHeight", str(source)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if dimensions.returncode != 0:
                 return None
-            if max(dimensions.width(), dimensions.height()) > 2048:
-                reader.setScaledSize(dimensions.scaled(QSize(2048, 2048), Qt.AspectRatioMode.KeepAspectRatio))
-        image = reader.read()
-        source.close()
-        if image.isNull():
+            values = {
+                key: int(value)
+                for key, value in re.findall(r"(pixelWidth|pixelHeight):\s*(\d+)", dimensions.stdout)
+            }
+            width, height = values.get("pixelWidth", 0), values.get("pixelHeight", 0)
+            if not width or not height or width * height > 50_000_000:
+                return None
+            converted = subprocess.run(
+                [sips, "-s", "format", "png", "-Z", "2048", str(source), "--out", str(output)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if converted.returncode != 0 or not output.is_file() or output.stat().st_size > MAX_ATTACHMENT_BYTES * 2:
+                return None
+            image = output.read_bytes()
+        if not image.startswith(b"\x89PNG\r\n\x1a\n"):
             return None
-        fmt = b"PNG" if image.hasAlphaChannel() else b"JPEG"
-        mime = "image/png" if fmt == b"PNG" else "image/jpeg"
-        output = QByteArray()
-        target = QBuffer(output)
-        if not target.open(QIODevice.OpenModeFlag.WriteOnly) or not image.save(target, fmt):
-            return None
-        target.close()
-        return bytes(output), mime
-    except (ImportError, OSError, RuntimeError, ValueError):
+        return image, "image/png"
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
         return None
 
 

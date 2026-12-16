@@ -51,6 +51,7 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to stage the verified llama.cpp runtime
   --add-data "$ConfigExample;." `
   --add-data "$ScriptsDirectory;scripts" `
   --add-data "$ModelAdaptersDirectory;tara/model_adapters" `
+  --add-data "$PSScriptRoot/tara/video_rules_data;tara/video_rules_data" `
   --collect-data certifi `
   --specpath $SpecDirectory `
   --workpath $PyInstallerWork `

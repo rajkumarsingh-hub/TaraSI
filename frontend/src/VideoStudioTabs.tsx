@@ -1,19 +1,18 @@
 import { useEffect, useState, type KeyboardEvent } from 'react'
 
 const tabs = [
-  { id: 'create', elementId: 'videoCreateTab', label: 'Create', panel: 'videoCreatePanel' },
   { id: 'prompt', elementId: 'videoUpdatedPromptTab', label: 'Story plan', panel: 'videoUpdatedPromptPanel' },
   { id: 'projects', elementId: 'videoProjectsTab', label: 'Saved projects', panel: 'videoProjectsPanel' },
   { id: 'setup', elementId: 'videoSetupTab', label: 'Local Setup', panel: 'videoSetupPanel' },
 ] as const
 
 type TabId = typeof tabs[number]['id']
-type PaneId = TabId | 'library'
+type PaneId = TabId | 'library' | 'create'
 
 export default function VideoStudioTabs({ nav, projectList, initialTab }: { nav: HTMLElement; projectList?: HTMLElement | null; initialTab: PaneId }) {
   const [activeTab, setActiveTab] = useState<PaneId>(() => {
     const current = nav.dataset.activePane
-    return current === 'library' || tabs.some((tab) => tab.id === current) ? current as PaneId : initialTab
+    return current === 'library' || current === 'create' || tabs.some((tab) => tab.id === current) ? current as PaneId : initialTab
   })
   const [promptDisabled, setPromptDisabled] = useState(true)
   const [projectCount, setProjectCount] = useState('0')
@@ -24,11 +23,11 @@ export default function VideoStudioTabs({ nav, projectList, initialTab }: { nav:
       // emits tara:video-pane-state. Prefer that request over the old tab's
       // aria-selected value while the React state update is committing.
       const requestedPane = nav.dataset.activePane
-      if (requestedPane === 'library' || tabs.some((tab) => tab.id === requestedPane)) {
+      if (requestedPane === 'library' || requestedPane === 'create' || tabs.some((tab) => tab.id === requestedPane)) {
         setActiveTab(requestedPane as PaneId)
       }
       const selected = tabs.find((tab) => nav.querySelector<HTMLElement>(`#${tab.elementId}`)?.getAttribute('aria-selected') === 'true')
-      if (requestedPane !== 'library' && !tabs.some((tab) => tab.id === requestedPane)) {
+      if (requestedPane !== 'library' && requestedPane !== 'create' && !tabs.some((tab) => tab.id === requestedPane)) {
         if (selected) setActiveTab(selected.id)
         else if (activeTab !== 'library') setActiveTab('library')
       }
@@ -45,7 +44,7 @@ export default function VideoStudioTabs({ nav, projectList, initialTab }: { nav:
   useEffect(() => {
     const onPaneState = (event: Event) => {
       const pane = (event as CustomEvent<{ pane?: string }>).detail?.pane
-      if (pane === 'library' || tabs.some((tab) => tab.id === pane)) setActiveTab(pane as PaneId)
+      if (pane === 'library' || pane === 'create' || tabs.some((tab) => tab.id === pane)) setActiveTab(pane as PaneId)
     }
     nav.addEventListener('tara:video-pane-state', onPaneState)
     return () => nav.removeEventListener('tara:video-pane-state', onPaneState)
@@ -58,13 +57,15 @@ export default function VideoStudioTabs({ nav, projectList, initialTab }: { nav:
       const panel = document.getElementById(tab.panel)
       if (panel) panel.hidden = activeTab !== tab.id
     }
+    const editor = document.getElementById('videoCreatePanel')
+    if (editor) editor.hidden = activeTab !== 'create'
     const library = document.getElementById('studioLibraryPanel')
     if (library) library.hidden = activeTab !== 'library'
     document.getElementById('videoContent')?.scrollTo({ top: 0 })
   }, [activeTab, nav])
 
   useEffect(() => {
-    if (activeTab === 'library') return
+    if (activeTab === 'library' || activeTab === 'create') return
     const tab = tabs.find((item) => item.id === activeTab)
     const button = tab && nav.querySelector<HTMLButtonElement>(`#${tab.elementId}`)
     if (!button) return

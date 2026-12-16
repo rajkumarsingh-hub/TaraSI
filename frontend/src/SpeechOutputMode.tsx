@@ -45,7 +45,6 @@ export default function SpeechOutputMode({ mount, initialMode }: Props) {
   }
 
   return <>
-    <h3>Voice replies</h3>
     <label>Speech output<select
       id="speechOutputModeSelect"
       aria-label="Speech output"

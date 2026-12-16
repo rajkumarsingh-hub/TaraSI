@@ -4,7 +4,9 @@ import { dispatchBridgeEvent } from './bridgeEvent'
 export type ReadinessItem = {
   key: string
   label: string
+  category?: string
   ready: boolean
+  unavailable?: boolean
   readyText: string
   missingText: string
   instructions: string
@@ -40,7 +42,7 @@ export default function VoiceReadinessSettings({ mount, initialState }: Props) {
   }, [mount])
 
   const requestCopy = async (item: ReadinessItem) => {
-    const text = item.ready ? 'This requirement is ready on this Mac.' : item.instructions
+    const text = item.instructions
     try {
       if (mount.ownerDocument.defaultView?.navigator.clipboard?.writeText) await mount.ownerDocument.defaultView.navigator.clipboard.writeText(text)
       else throw new Error('Browser clipboard access is unavailable.')
@@ -57,16 +59,33 @@ export default function VoiceReadinessSettings({ mount, initialState }: Props) {
     dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Instructions copied.' })
   }
 
-  const readyCount = state.requirements.filter((item) => item.ready).length
-  const progress = state.requirements.length ? Math.round(readyCount / state.requirements.length * 100) : 0
+  const openSpeakerProfiles = () => {
+    const settingsNav = mount.ownerDocument.querySelector<HTMLElement>('.settings-tabs[role="tablist"]')
+    if (settingsNav) dispatchBridgeEvent(settingsNav, 'tara:settings-open-pane', { pane: 'speaker-profiles' })
+  }
+
+  const categoryItems = (category?: string) => state.requirements.filter((item) => item.category === category)
 
   return <>
-    <h3>Local voice enrollment readiness</h3>
-    <p className="settings-note">Tara checks each local requirement and shows which step needs attention.</p>
+    <p className="settings-note">Tara checks the software and model files used by each capability. Select an item to see setup steps. The copy button copies those steps whether the item is ready or missing.</p>
     <div className="readiness-list">
-      {state.requirements.map((item) => {
+      {state.requirements.map((item, index) => {
         const isExpanded = expanded.has(item.key)
-        return <div className={`readiness-item${item.ready ? ' ready' : ' blocked'}${isExpanded ? ' expanded' : ''}`} key={item.key}>
+        const previousCategory = index > 0 ? state.requirements[index - 1].category : undefined
+        return <div key={item.key}>
+          {item.category && item.category !== previousCategory && (() => {
+            const items = categoryItems(item.category)
+            const ready = items.filter((entry) => entry.ready).length
+            const percent = items.length ? Math.round(ready / items.length * 100) : 0
+            const unavailable = items.length > 0 && items.every((entry) => entry.unavailable)
+            const status = unavailable ? 'Not available in this build' : ready === items.length ? 'Ready' : ready > 0 ? 'Partially ready' : 'Set up when needed'
+            return <div className="readiness-category-heading">
+              <h4 className="readiness-category">{item.category}</h4>
+              <span className="readiness-category-status">{status} · {ready}/{items.length}</span>
+              <div className="readiness-category-progress" role="progressbar" aria-label={`${item.category} readiness`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}><span style={{ width: `${percent}%` }} /></div>
+            </div>
+          })()}
+          <div className={`readiness-item${item.ready ? ' ready' : ' blocked'}${isExpanded ? ' expanded' : ''}`}>
           <button
             type="button"
             className="readiness-header"
@@ -87,16 +106,14 @@ export default function VoiceReadinessSettings({ mount, initialState }: Props) {
             <div className="readiness-copy-row">
               <button type="button" className="readiness-copy" title="Copy instructions" aria-label={`Copy ${item.label} instructions`} onClick={() => requestCopy(item)}>{copyIcon}</button>
             </div>
-            <div className="readiness-instructions-text">{item.ready ? 'This requirement is ready on this Mac.' : item.instructions}</div>
+            <div className="readiness-instructions-text">{item.instructions}</div>
+          </div>
           </div>
         </div>
       })}
     </div>
-    <div className="readiness-progress" role="progressbar" aria-label="Voice enrollment readiness" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
-      <span style={{ width: `${progress}%` }} />
-    </div>
     <p className="settings-note" aria-live="polite">{state.summary}</p>
-    <p className="settings-note">{state.installationNote}</p>
-    <button className="memory-close" type="button" onClick={() => dispatchBridgeEvent(mount.ownerDocument.querySelector('.settings-tabs') || mount, 'tara:settings-tab-request', { tab: 'profiles' })}>Open speaker profiles</button>
+    <p className="settings-note installation-path-note">{state.installationNote}</p>
+    <button className="memory-close" type="button" onClick={openSpeakerProfiles}>Open speaker profiles</button>
   </>
 }

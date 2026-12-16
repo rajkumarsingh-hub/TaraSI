@@ -10,7 +10,7 @@ from unittest import mock
 
 import tara.video
 from tara.config import Settings
-from tara.service import ChatService, _require_subtitle_free_review
+from tara.service import ChatService, _record_subtitle_review
 from tara.video import system_specifications
 
 
@@ -49,15 +49,15 @@ class VideoServiceTests(unittest.TestCase):
         self.assertEqual(specs["memory_gb"], 8.0)
         self.assertEqual(specs["free_disk_gb"], 10.0)
 
-    def test_video_export_requires_reviewer_to_confirm_every_frame_is_subtitle_free(self):
-        passing={"status":"passed","transitions":[{"frame":0,"burned_subtitles":False,"text_overlay_evidence":"none visible"}]}
-        _require_subtitle_free_review(passing)
-        with self.assertRaisesRegex(RuntimeError,"reviewer could not verify"):
-            _require_subtitle_free_review({"status":"unavailable","transitions":[]})
-        with self.assertRaisesRegex(RuntimeError,"did not explicitly check"):
-            _require_subtitle_free_review({"status":"passed","transitions":[{"frame":0}]})
-        with self.assertRaisesRegex(RuntimeError,"burned-in subtitles remain"):
-            _require_subtitle_free_review({"status":"attention","transitions":[{"frame":0,"burned_subtitles":True,"text_overlay_evidence":"caption across lower frame"}]})
+    def test_subtitle_review_records_findings_without_blocking_export(self):
+        unavailable = {"status":"unavailable","transitions":[]}
+        _record_subtitle_review(unavailable)
+        self.assertEqual(unavailable["subtitle_free_review_status"],"unavailable")
+        detected = {"status":"attention","transitions":[{"frame":0,"burned_subtitles":True,
+                     "text_overlay_evidence":"caption across lower frame"}]}
+        _record_subtitle_review(detected)
+        self.assertEqual(detected["subtitle_free_review_status"],"attention")
+        self.assertIn("caption",detected["subtitle_free_review_note"])
 
     def test_context_window_tracks_active_model_limit_and_restores_user_preference(self):
         self.settings.data["context_window"] = 262144
@@ -335,10 +335,10 @@ class VideoServiceTests(unittest.TestCase):
         self.assertEqual(self.settings.model,"qwen3.5:9b")
 
     def test_video_review_threshold_is_saved_through_model_capability_settings(self):
-        saved=self.service.set_model_capabilities({"review_approval_percent":91,"review_max_iterations":6})
+        saved=self.service.set_model_capabilities({"review_approval_percent":91,"review_max_iterations":3})
         self.assertEqual(saved,{})
         self.assertEqual(self.settings.data["video_review_approval_percent"],91)
-        self.assertEqual(self.settings.data["video_review_max_iterations"],6)
+        self.assertEqual(self.settings.data["video_review_max_iterations"],3)
 
     def test_video_generation_starts_local_job_and_marks_project_generating(self):
         project = self.service.create_video_project({"mode": "script", "prompt": "Short motion", "target_duration": 4})
@@ -348,7 +348,7 @@ class VideoServiceTests(unittest.TestCase):
             def __init__(self, target, args, daemon): self.target, self.args = target, args
             def start(self): started.append((self.target, self.args))
 
-        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root / "out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), mock.patch("tara.service.threading.Thread", ImmediateThread):
+        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root / "out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX","id":"ltx25_mlx_q8"}), mock.patch("tara.service.threading.Thread", ImmediateThread):
             result = self.service.start_video_generation(project["id"])
         self.assertEqual(result["status"], "queued")
         self.assertEqual(len(started), 1)
@@ -440,7 +440,7 @@ class VideoServiceTests(unittest.TestCase):
             def __init__(self, target, args, daemon): self.target, self.args = target, args
             def start(self): started.append((self.target, self.args))
 
-        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root / "out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), mock.patch("tara.service.threading.Thread", DeferredThread):
+        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root / "out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX","id":"ltx25_mlx_q8"}), mock.patch("tara.service.threading.Thread", DeferredThread):
             self.service.start_video_generation(project["id"])
             with self.assertRaisesRegex(ValueError, "already has a video generation job"):
                 self.service.start_video_generation(project["id"])
@@ -504,7 +504,7 @@ class VideoServiceTests(unittest.TestCase):
             return mock.Mock(stdout="")
         command=lambda settings,project,source,start,end,prompt,frame,generated:["ltx","--output",str(generated)]
         passing_review={"status":"passed","transitions":[{"frame":0,"burned_subtitles":False,"text_overlay_evidence":"none visible"}],"anomalies":[]}
-        track_result={"audio_source":"silent_fallback","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}
+        track_result={"audio_source":"silent_fallback","subtitle_source":"none","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}
         with mock.patch("tara.service.video_section_update_command",side_effect=command), mock.patch("tara.service.subprocess.Popen",Process), mock.patch("tara.service.subprocess.run",side_effect=fake_run), mock.patch.object(self.service,"_review_updated_video",return_value=passing_review), mock.patch("tara.service.ensure_selectable_tracks",return_value=track_result) as mux:
             self.service._run_video_section_update(job_id,project,0,source,1,2,"new shot",output,4,512,288)
         self.assertEqual(self.service.video_job(job_id)["status"],"complete",self.service.video_job(job_id))
@@ -533,30 +533,45 @@ class VideoServiceTests(unittest.TestCase):
         self.assertEqual(self.service.video_job(job_id)["status"],"failed")
         self.assertEqual(len(self.service.video_projects.get(project["id"])["manifest"]["exports"]),1)
 
-    def test_section_update_reviewer_retains_best_iteration_and_uses_configured_limit(self):
+    def test_section_update_reviewer_selects_best_version_without_rescoring(self):
+        from tara.video_review import summarize_review
         video = self.granted / "updated.mp4"
-        video.write_bytes(b"initial")
+        video.write_bytes(b"original")
         job_id = "section-review-best"
         self.service.video_jobs[job_id] = {"job_id":job_id,"status":"running","progress":""}
-        catalog = {"capabilities":[{"id":"video_quality_review","selected":"ollama:reviewer"}],"review_approval_percent":95,"review_max_iterations":3}
+        catalog = {"capabilities":[{"id":"video_quality_review","selected":"ollama:reviewer"}],
+                   "review_approval_percent":95,"review_max_iterations":3}
+        template = {"frames_checked":32,"frame_rate":24,"resolution":{"width":64,"height":64}}
+        def assessment(score):
+            rows = [{"frame":i,"score":score if 8 <= i < 23 else 100,"prompt_match_score":100,
+                     "burned_subtitles":False} for i in range(31)]
+            return summarize_review(template,rows,95)
+        reviews = []
         def review(path, *args, **kwargs):
-            name = Path(path).name
-            score = 87 if name == "updated.mp4" else (93 if "retake-1" in name or "best-1" in name else 91)
-            return {"status":"attention","score":score,"prompt_match_score":score,"frames_checked":32,"transitions_checked":1,"frame_rate":24,"resolution":{"width":64,"height":64},"transitions":[{"frame":16,"score":score,"prompt_match_score":score,"burned_subtitles":False,"text_overlay_evidence":"none visible"}],"repair_windows":[{"start_frame":0,"end_frame":3,"start_pixel_frame":8,"end_pixel_frame":24}],"anomalies":[{"evidence":"shape drift"}]}
+            reviews.append(Path(path).name)
+            return assessment(87 if Path(path) == video else 93 if "-2" in Path(path).stem else 91)
         class Process:
-            def __init__(self, command, **kwargs):
-                Path(command[-1]).write_bytes(f"retake-{Path(command[-1]).stem[-1]}".encode())
-                self.stdout = io.StringIO("")
-            def wait(self): return 0
-        def stitch(base, regions, output, *args): Path(output).write_bytes(Path(regions[0]["source_path"]).read_bytes())
-        with mock.patch("tara.service.capability_model_catalog",return_value=catalog), mock.patch("tara.service.review_video_file",side_effect=review), mock.patch("tara.service.video_retake_command",side_effect=lambda settings,base,start,end,prompt,out:["ltx",str(out)]), mock.patch("tara.service.subprocess.Popen",Process), mock.patch("tara.service.stitch_best_regions",side_effect=stitch):
+            returncode = 0
+            def __init__(self, command, operation): Path(command[1]).write_bytes(Path(command[1]).stem.encode())
+            def poll(self): return 0
+        bases = []
+        def command(settings, base, start, end, prompt, output):
+            bases.append(base)
+            return ["ltx",str(output)]
+        def stitch(base, regions, output, *args):
+            Path(output).write_bytes(Path(regions[0]["source_path"]).read_bytes())
+        with mock.patch("tara.service.capability_model_catalog",return_value=catalog), \
+             mock.patch("tara.service.review_video_file",side_effect=review), \
+             mock.patch("tara.service.video_retake_command",side_effect=command), \
+             mock.patch("tara.diagnostics.LoggedProcess",Process), \
+             mock.patch("tara.service.stitch_best_regions",side_effect=stitch):
             result = self.service._review_updated_video(job_id,{"prompt":"fox"},video,"fox")
-        self.assertEqual(result["max_iterations"],3)
-        self.assertEqual(result["repair_attempts"],3)
-        self.assertEqual(result["best_regions"][0]["iteration"],1)
-        self.assertEqual(result["best_regions"][0]["score"],93)
-        self.assertEqual(video.read_bytes(),b"retake-1")
+        self.assertEqual(bases,[video,video])
+        self.assertEqual(len(reviews),3)
+        self.assertEqual(result["version_selection"][0]["selected_version"],2)
+        self.assertEqual(result["repair_attempts"],2)
         self.assertEqual(result["status"],"attention")
+        self.assertTrue(video.read_bytes().endswith(b"-2"))
 
     def test_model_discovery_snapshot_starts_an_overdue_enabled_scan(self):
         with mock.patch.object(self.service,"_start_model_discovery",return_value=True) as start:
@@ -774,7 +789,7 @@ class VideoServiceTests(unittest.TestCase):
             def __init__(self, **kwargs): pass
             def start(self): raise RuntimeError("thread unavailable")
 
-        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), mock.patch("tara.service.threading.Thread", BrokenThread):
+        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX","id":"ltx25_mlx_q8"}), mock.patch("tara.service.threading.Thread", BrokenThread):
             with self.assertRaisesRegex(RuntimeError, "thread unavailable"):
                 self.service.start_video_generation(project["id"])
         self.assertEqual(self.service.video_projects.get(project["id"])["status"], "draft")
@@ -787,7 +802,7 @@ class VideoServiceTests(unittest.TestCase):
 
     def test_video_job_success_records_export_and_marks_validation_complete(self):
         project = self.service.create_video_project({"mode": "script", "prompt": "Short motion", "target_duration": 4})
-        command = lambda settings, project, output: ["ltx-2-mlx", "--width", "576", "--height", "320", str(output)]
+        command = lambda settings, project, output: ["ltx-2-mlx", "--width", "576", "--height", "320", "--frames", "97", str(output)]
 
         class CompletedProcess:
             def __init__(self, args, **kwargs): self.stdout = io.StringIO("loading local model\nrendering frames\n")
@@ -804,7 +819,7 @@ class VideoServiceTests(unittest.TestCase):
             def __init__(self, target, args, daemon): self.target, self.args = target, args
             def start(self): self.target(*self.args)
 
-        with mock.patch("tara.service.available_ollama_model_info", return_value=[{"name":"qwen3.5:4b","capabilities":["vision"]}]), mock.patch("tara.service.capability_model_catalog",return_value={"capabilities":[{"id":"video_quality_review","selected":"ollama:qwen3.5:4b"}],"review_approval_percent":95,"review_max_iterations":3}), mock.patch("tara.service.review_video_file",return_value={"status":"passed","score":98,"prompt_match_score":98,"approval_percent":95,"max_iterations":3,"frames_checked":2,"transitions_checked":1,"transitions":[{"frame":1,"score":98,"prompt_match_score":98,"burned_subtitles":False,"text_overlay_evidence":"none visible"}],"anomalies":[],"repair_windows":[]}), mock.patch("tara.service.ensure_selectable_tracks",return_value={"audio_source":"silent_fallback","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}), mock.patch.object(self.service,"_score_video_audio",return_value=(None,{"status":"not_requested"})), mock.patch("tara.media_library.register_generated_file"), mock.patch("tara.service.video_generation_command", side_effect=command_for_project), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), mock.patch("tara.service.subprocess.run"), mock.patch("tara.service.subprocess.Popen", CompletedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
+        with mock.patch("tara.service.available_ollama_model_info", return_value=[{"name":"qwen3.5:4b","capabilities":["vision"]}]), mock.patch("tara.service.capability_model_catalog",return_value={"capabilities":[{"id":"video_quality_review","selected":"ollama:qwen3.5:4b"}],"review_approval_percent":95,"review_max_iterations":3}), mock.patch("tara.service.review_video_file",return_value={"status":"passed","score":98,"prompt_match_score":98,"approval_percent":95,"max_iterations":3,"frames_checked":2,"frame_rate":24,"resolution":{"width":576,"height":320},"prompt_match_threshold":98,"transitions_checked":1,"transitions":[{"frame":0,"score":98,"prompt_match_score":98,"burned_subtitles":False,"text_overlay_evidence":"none visible"}],"anomalies":[],"repair_windows":[]}), mock.patch("tara.service.ensure_selectable_tracks",return_value={"audio_source":"silent_fallback","subtitle_source":"none","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}), mock.patch.object(self.service,"_score_video_audio",return_value=(None,{"status":"not_requested"})), mock.patch("tara.media_library.register_generated_file"), mock.patch("tara.service.video_generation_command", side_effect=command_for_project), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX","id":"ltx25_mlx_q8"}), mock.patch("tara.service.subprocess.run"), mock.patch("tara.service.subprocess.Popen", CompletedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
             result = self.service.start_video_generation(project["id"])
         job = self.service.video_job(result["job_id"])
         self.assertEqual(job["status"], "complete", job)
@@ -813,147 +828,58 @@ class VideoServiceTests(unittest.TestCase):
         self.assertEqual(len(self.service.video_projects.get(project["id"])["manifest"]["exports"]), 1)
         self.assertTrue(self.settings.data["video_generation_validated"])
 
-    def test_video_job_retakes_and_rereviews_high_confidence_temporal_anomaly(self):
-        project = self.service.create_video_project({"mode": "script", "prompt": "A fox walking beside a stream", "target_duration": 4})
-        invocations=[]
-
-        class CompletedProcess:
-            def __init__(self,args,**kwargs):
-                self.args=args
-                self.stdout=io.StringIO("rendering\n")
-                invocations.append(args)
-            def wait(self):
-                Path(self.args[-1]).write_bytes(b"candidate mp4")
-                return 0
-
-        class ImmediateThread:
-            def __init__(self,target,args,daemon): self.target,self.args=target,args
-            def start(self): self.target(*self.args)
-
-        attention={"status":"attention","model":"qwen3.5:4b","score":72,"approval_percent":95,"frames_checked":97,"frame_count":97,"frame_rate":24,"resolution":{"width":576,"height":320},"transitions_checked":96,
-                   "prompt_match_score":72,"transitions":[{"frame":40,"score":72,"prompt_match_score":72,"burned_subtitles":False,"text_overlay_evidence":"none visible","kind":"limb_loss","evidence":"A foreleg disappears."}],
-                   "anomalies":[{"frame":40,"score":72,"kind":"limb_loss","evidence":"A foreleg disappears."}],
-                   "repair_windows":[{"start_frame":4,"end_frame":8,"start_pixel_frame":31,"end_pixel_frame":63}]}
-        passed={"status":"passed","model":"qwen3.5:4b","score":98,"prompt_match_score":98,"approval_percent":95,"frames_checked":97,"frame_count":97,"frame_rate":24,"resolution":{"width":576,"height":320},"transitions_checked":96,"transitions":[{"frame":40,"score":98,"prompt_match_score":98,"burned_subtitles":False,"text_overlay_evidence":"none visible"}],"anomalies":[],"repair_windows":[]}
-        def stitch(base,regions,output,*args):
-            Path(output).write_bytes(Path(regions[-1]["source_path"]).read_bytes())
-        with mock.patch("tara.service.available_ollama_model_info",return_value=[{"name":"qwen3.5:4b","capabilities":["vision"]}]), \
-             mock.patch("tara.service.video_generation_command",side_effect=lambda settings, project, output: ["ltx-2-mlx", "--width", "576", "--height", "320", str(output)]), \
-             mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), \
-             mock.patch("tara.service.video_retake_command",side_effect=lambda settings, source, start, end, prompt, output: ["ltx-2-mlx","retake",str(output)]), \
-             mock.patch("tara.service.review_video_file",side_effect=[attention,passed,passed]) as reviewer, \
-             mock.patch("tara.service.stitch_best_regions",side_effect=stitch), \
-             mock.patch("tara.service.ensure_selectable_tracks",return_value={"audio_source":"silent_fallback","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}), \
-             mock.patch.object(self.service,"_score_video_audio",return_value=(None,{"status":"not_requested"})), \
-             mock.patch("tara.media_library.register_generated_file"), \
-             mock.patch("tara.service.subprocess.run"), \
-             mock.patch("tara.service.subprocess.Popen",CompletedProcess), \
-             mock.patch("tara.service.threading.Thread",ImmediateThread):
-            result=self.service.start_video_generation(project["id"])
-
-        job=self.service.video_job(result["job_id"])
-        exports=self.service.video_projects.get(project["id"])["manifest"]["exports"]
-        self.assertEqual(job["status"],"complete",job)
-        self.assertEqual(job["quality_review"]["status"],"repaired")
-        self.assertEqual(job["quality_review"]["score"],98)
-        self.assertEqual(job["quality_review"]["approval_percent"],95)
-        self.assertEqual(job["quality_review"]["max_iterations"],3)
-        self.assertEqual(job["quality_review"]["repair_attempts"],1)
-        self.assertEqual(job["quality_review"]["final_review"]["status"],"passed")
-        self.assertEqual(reviewer.call_count,3)
-        self.assertEqual(len(invocations),2)
-        self.assertEqual(exports[-1]["quality_review"]["status"],"repaired")
-        self.assertTrue(Path(job["output_path"]).is_file())
-
-    def test_video_worker_retains_best_scoring_iteration_instead_of_last(self):
-        project=self.service.create_video_project({"mode":"script","prompt":"A fox","target_duration":4})
-        process_count=[]
-        class SuccessfulProcess:
-            def __init__(self,args,**kwargs): self.args=args;self.stdout=io.StringIO("");process_count.append(args)
-            def wait(self):
-                if "retake" in self.args:
-                    Path(self.args[-1]).write_bytes(f"retake-{len(process_count)-1}".encode())
-                else:Path(self.args[-1]).write_bytes(b"initial video")
-                return 0
-        class ImmediateThread:
-            def __init__(self,target,args,daemon): self.target,self.args=target,args
-            def start(self): self.target(*self.args)
+    def test_video_worker_stops_after_first_approved_retake(self):
+        from tara.video_review import summarize_review
+        video = self.granted / "candidate.mp4"
+        video.write_bytes(b"original")
+        job_id = "review-approval"
+        self.service.video_jobs[job_id] = {"job_id":job_id,"status":"running","progress":""}
+        template = {"frames_checked":32,"frame_rate":24,"resolution":{"width":64,"height":64}}
         def assessment(score):
-            besting={"frame":16,"score":score,"prompt_match_score":score,"character_score":score,"background_score":score,"burned_subtitles":False,"text_overlay_evidence":"none visible","evidence":"The foreleg changes shape."}
-            still_low={"frame":45,"score":65,"prompt_match_score":65,"character_score":65,"background_score":65,"burned_subtitles":False,"text_overlay_evidence":"none visible","evidence":"The tail still merges with grass."}
-            return {"status":"attention","model":"qwen3.5:4b","score":min(score,65),"prompt_match_score":score,"approval_percent":95,"frame_rate":24,
-                    "frames_checked":97,"frame_count":97,"resolution":{"width":576,"height":320},
-                    "transitions_checked":96,"transitions":[besting,still_low],"anomalies":[besting,still_low],
-                    "repair_windows":[{"start_frame":1,"end_frame":8,"start_pixel_frame":8,"end_pixel_frame":60}]}
-        reviews=[assessment(87),assessment(93),assessment(93),assessment(91),assessment(91)]
-        stitched=[]
-        def keep_candidate_segment(base,regions,output,*args):
-            data=Path(regions[-1]["source_path"]).read_bytes();Path(output).write_bytes(data);stitched.append((str(output),data))
-        with mock.patch("tara.service.available_ollama_model_info",return_value=[{"name":"qwen3.5:4b","capabilities":["vision"]}]), \
-             mock.patch("tara.service.video_generation_command",side_effect=lambda settings,project,output:["ltx","--width","576","--height","320",str(output)]), \
-             mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), \
-             mock.patch("tara.service.video_retake_command",side_effect=lambda settings,source,start,end,prompt,output:["ltx","retake",str(output)]) as retake, \
-             mock.patch("tara.service.review_video_file",side_effect=reviews), \
-             mock.patch("tara.service.stitch_best_regions",side_effect=keep_candidate_segment) as stitch, \
-             mock.patch("tara.service.ensure_selectable_tracks",return_value={"audio_source":"silent_fallback","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}), \
-             mock.patch.object(self.service,"_score_video_audio",return_value=(None,{"status":"not_requested"})), \
-             mock.patch("tara.media_library.register_generated_file"), \
-             mock.patch("tara.service.subprocess.run"), \
-             mock.patch("tara.service.subprocess.Popen",SuccessfulProcess), \
-             mock.patch("tara.service.threading.Thread",ImmediateThread):
-            started=self.service.start_video_generation(project["id"])
-        job=self.service.video_job(started["job_id"])
-        self.assertEqual(job["status"],"complete",job)
-        self.assertEqual(job["quality_review"]["status"],"attention")
-        self.assertEqual(job["quality_review"]["score"],65)
-        self.assertEqual(job["quality_review"]["repair_attempts"],3)
-        self.assertEqual(len(job["quality_review"]["repair_history"]),3)
-        self.assertEqual(retake.call_count,3)
-        self.assertEqual(stitch.call_count,1)
-        self.assertEqual(stitched[0][1],b"retake-1")
-        self.assertEqual([
-            next(item["candidate_quality"] for item in history["transition_scores"] if item["frame"]==16)
-            for history in job["quality_review"]["repair_history"]
-        ],[93,91,91])
-        self.assertEqual(job["quality_review"]["best_regions"][0]["iteration"],1)
-        self.assertEqual(job["quality_review"]["best_regions"][0]["improved_frames"],[16])
-        self.assertEqual(job["quality_review"]["best_regions"][0]["score"],93)
-        self.assertEqual(Path(job["output_path"]).read_bytes(),b"retake-1")
+            rows = [{"frame":i,"score":score if 8 <= i < 23 else 100,"prompt_match_score":100,
+                     "burned_subtitles":False} for i in range(31)]
+            return summarize_review(template,rows,95)
+        class Process:
+            returncode = 0
+            def __init__(self, command, operation): Path(command[1]).write_bytes(b"retake")
+            def poll(self): return 0
+        def stitch(base, regions, output, *args):
+            Path(output).write_bytes(Path(regions[0]["source_path"]).read_bytes())
+        with mock.patch("tara.service.video_retake_command",side_effect=lambda settings,base,start,end,prompt,out:["ltx",str(out)]), \
+             mock.patch("tara.service.review_video_file",return_value=assessment(98)) as review, \
+             mock.patch("tara.diagnostics.LoggedProcess",Process), \
+             mock.patch("tara.service.stitch_best_regions",side_effect=stitch):
+            result = self.service._select_video_versions(job_id,video,{"prompt":"fox"},"fox","reviewer",
+                95,3,"",lambda _: None,assessment(80))
+        self.assertEqual(review.call_count,1)
+        self.assertEqual(result["version_selection"][0]["selected_version"],2)
+        self.assertTrue(result["version_selection"][0]["approved"])
+        self.assertEqual(video.read_bytes(),b"retake")
 
-    def test_video_worker_obeys_configured_review_iteration_limit(self):
-        project=self.service.create_video_project({"mode":"script","prompt":"A child walks away from a sofa","target_duration":4})
-        self.settings.data["video_review_max_iterations"]=2
-        self.settings.save()
-        class SuccessfulProcess:
-            def __init__(self,args,**kwargs): self.args=args;self.stdout=io.StringIO("")
-            def wait(self): Path(self.args[-1]).write_bytes(b"rendered video");return 0
-        class ImmediateThread:
-            def __init__(self,target,args,daemon): self.target,self.args=target,args
-            def start(self): self.target(*self.args)
+    def test_video_worker_respects_version_limit(self):
+        from tara.video_review import summarize_review
+        video = self.granted / "candidate.mp4"
+        video.write_bytes(b"original")
+        job_id = "review-limit"
+        self.service.video_jobs[job_id] = {"job_id":job_id,"status":"running","progress":""}
+        template = {"frames_checked":32,"frame_rate":24,"resolution":{"width":64,"height":64}}
         def assessment(score):
-            item={"frame":16,"score":score,"prompt_match_score":score,"character_score":score,"background_score":score,"burned_subtitles":False,"text_overlay_evidence":"none visible","evidence":"The sofa moves with the child."}
-            return {"status":"attention","model":"qwen3.5:4b","score":score,"prompt_match_score":score,"approval_percent":95,"frame_rate":24,"frames_checked":97,
-                    "transitions_checked":96,"transitions":[item],"anomalies":[item],"repair_windows":[{"start_frame":1,"end_frame":5,"start_pixel_frame":8,"end_pixel_frame":40}]}
-        with mock.patch("tara.service.available_ollama_model_info",return_value=[{"name":"qwen3.5:4b","capabilities":["vision"]}]), \
-             mock.patch("tara.service.video_generation_command",side_effect=lambda settings,project,output:["ltx","--width","576","--height","320",str(output)]), \
-             mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), \
-             mock.patch("tara.service.video_retake_command",side_effect=lambda settings,source,start,end,prompt,output:["ltx","retake",str(output)]) as retake, \
-             mock.patch("tara.service.review_video_file",side_effect=[assessment(70),assessment(69),assessment(68)]), \
-             mock.patch("tara.service.ensure_selectable_tracks",return_value={"audio_source":"silent_fallback","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}), \
-             mock.patch.object(self.service,"_score_video_audio",return_value=(None,{"status":"not_requested"})), \
-             mock.patch("tara.media_library.register_generated_file"), \
-             mock.patch("tara.service.subprocess.run"), \
-             mock.patch("tara.service.subprocess.Popen",SuccessfulProcess), \
-             mock.patch("tara.service.threading.Thread",ImmediateThread):
-            started=self.service.start_video_generation(project["id"])
-        job=self.service.video_job(started["job_id"])
-        self.assertIn("quality_review",job,job)
-        review=job["quality_review"]
-        self.assertEqual(review["max_iterations"],2)
-        self.assertEqual(review["repair_attempts"],2)
-        self.assertEqual(retake.call_count,2)
-        self.assertEqual(review["score"],70)
-        self.assertEqual(review["status"],"attention")
+            rows = [{"frame":i,"score":score if 8 <= i < 23 else 100,"prompt_match_score":100,
+                     "burned_subtitles":False} for i in range(31)]
+            return summarize_review(template,rows,95)
+        class Process:
+            returncode = 0
+            def __init__(self, command, operation): Path(command[1]).write_bytes(b"retake")
+            def poll(self): return 0
+        with mock.patch("tara.service.video_retake_command",side_effect=lambda settings,base,start,end,prompt,out:["ltx",str(out)]), \
+             mock.patch("tara.service.review_video_file",return_value=assessment(70)) as review, \
+             mock.patch("tara.diagnostics.LoggedProcess",Process):
+            result = self.service._select_video_versions(job_id,video,{"prompt":"fox"},"fox","reviewer",
+                95,2,"",lambda _: None,assessment(80))
+        self.assertEqual(review.call_count,1)
+        self.assertEqual(result["repair_attempts"],1)
+        self.assertEqual(result["version_selection"][0]["selected_version"],1)
+        self.assertEqual(video.read_bytes(),b"original")
 
     def test_video_job_failure_returns_project_to_draft(self):
         project = self.service.create_video_project({"mode": "script", "prompt": "Short motion", "target_duration": 4})
@@ -966,7 +892,7 @@ class VideoServiceTests(unittest.TestCase):
             def __init__(self, target, args, daemon): self.target, self.args = target, args
             def start(self): self.target(*self.args)
 
-        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), mock.patch("tara.service.subprocess.Popen", FailedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
+        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX","id":"ltx25_mlx_q8"}), mock.patch("tara.service.subprocess.Popen", FailedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
             result = self.service.start_video_generation(project["id"])
         self.assertEqual(self.service.video_job(result["job_id"])["status"], "failed")
         self.assertEqual(self.service.video_projects.get(project["id"])["status"], "draft")
@@ -988,7 +914,7 @@ class VideoServiceTests(unittest.TestCase):
                 output_path.append(self.args[2])
                 self.target(*self.args)
 
-        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), mock.patch("tara.service.available_ollama_model_info",return_value=[]), mock.patch("tara.service.subprocess.Popen", CompletedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
+        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX","id":"ltx25_mlx_q8"}), mock.patch("tara.service.available_ollama_model_info",return_value=[]), mock.patch("tara.service.subprocess.Popen", CompletedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
             result = self.service.start_video_generation(project["id"])
         self.assertIn("progress", self.service.video_job(result["job_id"]))
 
@@ -1018,7 +944,7 @@ class VideoServiceTests(unittest.TestCase):
                 jobs.hidden_checks = 2
                 self.target(*self.args)
 
-        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX"}), mock.patch("tara.service.subprocess.Popen", FailedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
+        with mock.patch("tara.service.video_generation_command", return_value=["ltx-2-mlx", "--width", "576", "--height", "320", str(self.root/"out.mp4")]), mock.patch("tara.service.selected_video_model",return_value={"name":"LTX","id":"ltx25_mlx_q8"}), mock.patch("tara.service.subprocess.Popen", FailedProcess), mock.patch("tara.service.threading.Thread", ImmediateThread):
             result = self.service.start_video_generation(project["id"])
         self.assertEqual(jobs[result["job_id"]]["status"], "running")
         self.assertEqual(self.service.video_projects.get(project["id"])["status"], "draft")

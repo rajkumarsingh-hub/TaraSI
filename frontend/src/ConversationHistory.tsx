@@ -150,7 +150,7 @@ function HistoryTurn({ entry, conversationId }: { entry: HistoryEntry; conversat
     data-conversation-id={conversationId}
   >
     {entry.live
-      ? liveMessages.map(message => <MessageRow key={message.id} rowId={message.id} role={message.role} text={message.text} attachments={message.attachments} createdAt={createdAt} versionState={{ count: 0, index: 0 }} versions={[]} editDisabled deleteDisabled onRef={rowRef(message.id)} />)
+      ? liveMessages.map(message => <MessageRow key={message.id} rowId={message.id} role={message.role} text={message.text} attachments={message.attachments} createdAt={createdAt} replyInProgress={message.role === 'assistant'} versionState={{ count: 0, index: 0 }} versions={[]} editDisabled deleteDisabled onRef={rowRef(message.id)} />)
       : <>
         <MessageRow rowId={`user:${entry.id}`} role="user" text={entry.user || ''} createdAt={createdAt} versionState={{ count: versionEntries.length, index: versionIndex }} versions={versionEntries} editDisabled={attachedFiles} deleteDisabled={false} onRef={ignoreRef} />
         {!hideSavedAssistant && <MessageRow rowId={`assistant:${entry.id}`} role="assistant" text={entry.assistant || ''} actions={entry.actions} durationSeconds={entry.duration_seconds || 0} createdAt={createdAt} versionState={{ count: 0, index: 0 }} versions={[]} deleteDisabled={false} onRef={ignoreRef} />}
@@ -158,8 +158,9 @@ function HistoryTurn({ entry, conversationId }: { entry: HistoryEntry; conversat
   </section>
 }
 
-function MessageRow({ rowId, role, text, attachments = [], actions = [], durationSeconds = 0, createdAt, versionState, versions, editDisabled = true, deleteDisabled = true, onRef }: {
+function MessageRow({ rowId, role, text, attachments = [], actions = [], durationSeconds = 0, createdAt, replyInProgress = false, versionState, versions, editDisabled = true, deleteDisabled = true, onRef }: {
   rowId: string; role: 'user' | 'assistant'; text: string; attachments?: File[]; actions?: Array<Record<string, unknown>>; durationSeconds?: number; createdAt: number
+  replyInProgress?: boolean
   versionState: { count: number; index: number }; versions: Array<{ user?: string; assistant?: string; created_at?: number; duration_seconds?: number }>
   editDisabled?: boolean; deleteDisabled?: boolean; onRef: (node: HTMLElement | null) => void
 }) {
@@ -209,7 +210,7 @@ function MessageRow({ rowId, role, text, attachments = [], actions = [], duratio
     }
   }, [rowId])
 
-  return <article ref={rowRef} className={`message ${role}`} data-react-message-row={rowId}>
+  return <article ref={rowRef} className={`message ${role}`} data-react-message-row={rowId} data-reply-in-progress={String(replyInProgress)}>
     {role === 'assistant' && <div className="avatar"><AssistantAvatar /></div>}
     <div className="message-content">
       <div className="speaker">{role === 'assistant' ? 'Tara' : 'You'}</div>

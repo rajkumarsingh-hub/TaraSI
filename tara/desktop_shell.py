@@ -8,7 +8,7 @@ import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPointF, QSize, QTimer, QUrl, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QSize, QThread, QTimer, QUrl, Qt, Signal
 from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMainWindow, QMessageBox, QVBoxLayout, QWidget
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEnginePermission, QWebEngineProfile, QWebEngineSettings
@@ -40,8 +40,25 @@ if sys.platform == "darwin":
             self.owner._toggle_sidebar_from_titlebar()
 
 from tara.config import load
-from tara.runtime import RuntimeManager, StartupWorker
+from tara.runtime import RuntimeManager
 from tara.webapp import ChatService, make_handler
+
+
+class StartupWorker(QThread):
+    status = Signal(str)
+    failed = Signal(str)
+    ready = Signal()
+
+    def __init__(self, runtime: RuntimeManager):
+        super().__init__()
+        self.runtime = runtime
+
+    def run(self) -> None:
+        try:
+            self.runtime.start(self.status)
+            self.ready.emit()
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class LocalPage(QWebEnginePage):

@@ -7,15 +7,19 @@ import time
 import hashlib
 import shutil
 import os
+from typing import Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
 from tara.model_providers import LlamaCppProvider, ollama_for
 
 TARA_MODEL_ROOT = Path.home() / ".tara" / "models" / "llama_cpp"
+
+
+class StatusSink(Protocol):
+    def emit(self, status: str) -> None: ...
 
 
 class LlamaCppRuntime:
@@ -126,7 +130,7 @@ class RuntimeManager:
         except (OSError, TimeoutError, ValueError, RuntimeError):
             return None
 
-    def start(self, status: Signal) -> None:
+    def start(self, status: StatusSink) -> None:
         if self.settings.model.startswith("llama.cpp:"):
             self.llama_runtime = LlamaCppRuntime(self.settings)
             self.llama_runtime.start(status)
@@ -177,21 +181,3 @@ class RuntimeManager:
                 self.process.kill()
                 self.process.wait(timeout=2)
             self.process = None
-
-
-class StartupWorker(QThread):
-    status = Signal(str)
-    failed = Signal(str)
-    ready = Signal()
-
-    def __init__(self, runtime: RuntimeManager):
-        super().__init__()
-        self.runtime = runtime
-
-    def run(self) -> None:
-        try:
-            self.runtime.start(self.status)
-            self.ready.emit()
-        except Exception as exc:
-            self.failed.emit(str(exc))
-

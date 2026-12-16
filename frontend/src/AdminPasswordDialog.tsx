@@ -35,7 +35,7 @@ export default function AdminPasswordDialog({ mount }: { mount: HTMLElement }) {
     finish(null)
   }}>
     {request && <>
-      <div className="memory-head"><strong>{request.action}</strong><button type="button" className="memory-close" onClick={() => finish(null)}>Cancel</button></div>
+      <div className="memory-head"><strong>{request.action}</strong></div>
       <div className="memory-body">
         <form onSubmit={(event) => {
           event.preventDefault()
@@ -44,7 +44,7 @@ export default function AdminPasswordDialog({ mount }: { mount: HTMLElement }) {
           finish(password)
         }}>
           <label>Admin password<input ref={inputRef} type="password" autoComplete="current-password" required style={{ width: '100%', margin: '8px 0 14px' }} /></label>
-          <button type="submit" className="profile-start-button">Continue</button>
+          <div className="tara-confirm-actions"><button type="button" onClick={() => finish(null)}>Cancel</button><button type="submit" className="confirm-yes">Confirm</button></div>
         </form>
       </div>
     </>}

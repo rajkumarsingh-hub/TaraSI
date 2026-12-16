@@ -205,7 +205,13 @@ def _write_upload_wav(body: bytes, content_type: str, directory: Path) -> Path:
         raise ValueError("No audio was recorded.")
     if len(body) > MAX_AUDIO:
         raise ValueError("That recording is too large. Try a shorter voice message.")
-    suffix = ".m4a" if "mp4" in content_type else ".webm"
+    normalized_type = content_type.lower()
+    if "mp4" in normalized_type or body[4:8] == b"ftyp":
+        suffix = ".m4a"
+    elif "webm" in normalized_type or body[:4] == b"\x1aE\xdf\xa3":
+        suffix = ".webm"
+    else:
+        suffix = ".audio"
     source = directory / f"recording{suffix}"
     wav = directory / "recording.wav"
     ffmpeg = ffmpeg_executable()
@@ -288,6 +294,7 @@ def _enroll_upload(body: bytes, content_type: str, service: ChatService, profile
 
 def make_handler(service: ChatService, media_library: MediaLibrary | None = None):
     media_library = media_library or MediaLibrary(DATA_DIR / "media-library")
+    service.media_library = media_library
     class Handler(BaseHTTPRequestHandler):
         server_version = "TaraLocal/1.0"
 
@@ -401,7 +408,17 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             if parsed.path == "/api/media":
                 kind = str(parse_qs(parsed.query).get("kind", [""])[0])
                 try:
-                    self._json(200, media_library.list(kind))
+                    result = media_library.list(kind)
+                    if kind == "video":
+                        character_profiles = service.video_character_list().get("characters", [])
+                        character_bin = service.video_character_bin().get("characters", [])
+                        character_media_ids = {
+                            str(item.get("generated_media_id"))
+                            for item in [*character_profiles, *character_bin]
+                            if isinstance(item, dict) and item.get("generated_media_id")
+                        }
+                        result["generated"] = [item for item in result.get("generated", []) if item.get("id") not in character_media_ids]
+                    self._json(200, result)
                 except ValueError as exc:
                     self._json(400, {"error": str(exc)})
                 return
@@ -495,7 +512,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     self._json(500, {"error": str(exc)})
                 return
             if parsed.path == "/api/models/setup":
-                self._json(200, service.model_setup_snapshot())
+                check_usage = parse_qs(parsed.query).get("check_usage", ["0"])[0] == "1"
+                self._json(200, service.model_setup_snapshot(check_usage=check_usage))
                 return
             if parsed.path.startswith("/api/models/install/"):
                 job_id = parsed.path.rsplit("/", 1)[-1]
@@ -520,6 +538,19 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 except Exception as exc:
                     self._json(500, {"error": str(exc)})
                 return
+            if parsed.path == "/api/video/rules":
+                from tara.video_rules import applicable_rules, video_rule_catalog
+                query = parse_qs(parsed.query)
+                video_type = query.get("type", [""])[0]
+                try:
+                    if query.get("details", [""])[0] == "1":
+                        self._json(200, video_rule_catalog())
+                        return
+                    rules = applicable_rules(video_type)
+                    self._json(200, {"loaded": True, "rule_count": len(rules)})
+                except (OSError, ValueError) as exc:
+                    self._json(500, {"error": str(exc)})
+                return
             if parsed.path == "/api/video/projects":
                 try:
                     self._json(200, service.video_project_list())
@@ -528,6 +559,9 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 return
             if parsed.path == "/api/video/characters":
                 self._json(200, service.video_character_list())
+                return
+            if parsed.path == "/api/video/languages":
+                self._json(200, service.video_language_settings())
                 return
             if parsed.path.startswith("/api/video/jobs/"):
                 job_id = parsed.path.rsplit("/", 1)[-1]
@@ -622,7 +656,7 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     return
                 if parsed.path == "/api/conversations":
                     data = json.loads(self._body(10_000))
-                    self._json(201, {"conversation": service.create_conversation(str(data.get("kind", "chat")), str(data.get("title", "New Chat")))})
+                    self._json(201, {"conversation": service.create_conversation(str(data.get("kind", "chat")), str(data.get("title", "New Chat")), str(data.get("conversation_id", "")))})
                     return
                 if parsed.path == "/api/conversations/rename":
                     data = json.loads(self._body(10_000))
@@ -653,13 +687,27 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     data = json.loads(self._body(80_000))
                     self._json(200, service.generate_video_story_plan(data))
                     return
+                if parsed.path == "/api/video/languages":
+                    data = json.loads(self._body(10_000))
+                    self._json(200, service.set_video_supported_language(data))
+                    return
                 if parsed.path == "/api/video/segments/prompt":
                     data = json.loads(self._body(20_000))
                     self._json(200, service.generate_video_section_prompt(data))
                     return
                 if parsed.path == "/api/video/characters":
                     data = json.loads(self._body(20_000))
+                    reference_images = data.get("reference_images", [])
+                    if not isinstance(reference_images, list) or any((media_item := media_library.get(str(item))) is None or media_item.get("kind") != "image" for item in reference_images):
+                        raise ValueError("Choose valid uploaded character images.")
+                    reference_video = str(data.get("reference_video") or "")
+                    if reference_video and ((item := media_library.get(reference_video)) is None or item.get("kind") != "video"):
+                        raise ValueError("Choose a valid uploaded character video.")
                     self._json(201, {"character": service.save_video_character(data)})
+                    return
+                if parsed.path == "/api/video/characters/generate":
+                    data = json.loads(self._body(10_000))
+                    self._json(202, service.start_character_video_generation(str(data.get("id") or "")))
                     return
                 if parsed.path == "/api/video/characters/delete":
                     data = json.loads(self._body(10_000))
@@ -681,7 +729,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     return
                 if parsed.path == "/api/video/generate":
                     data = json.loads(self._body(10_000))
-                    result = service.start_video_generation(str(data.get("project_id", "")))
+                    result = service.start_video_generation(str(data.get("project_id", "")), comparison=data.get("comparison") is True,
+                                                            execution_mode=data.get("execution_mode", "current"))
                     self._json(202, result)
                     return
                 if parsed.path == "/api/video/subtitles":
@@ -770,6 +819,16 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 if parsed.path == "/api/settings/approval":
                     data = json.loads(self._body(10_000))
                     service.set_approval(str(data.get("key", "")), bool(data.get("enabled")))
+                    self._json(200, {"saved": True})
+                    return
+                if parsed.path == "/api/settings/web-permission":
+                    data = json.loads(self._body(10_000))
+                    service.set_web_permission(str(data.get("permission", "")), data.get("enabled") is True)
+                    self._json(200, {"saved": True})
+                    return
+                if parsed.path == "/api/settings/web-search":
+                    data = json.loads(self._body(10_000))
+                    service.set_web_search_settings(data)
                     self._json(200, {"saved": True})
                     return
                 if parsed.path == "/api/settings/skill":
@@ -867,9 +926,7 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                         wav = _write_upload_wav(
                             self._body(MAX_AUDIO), self.headers.get("Content-Type", ""), Path(raw_directory)
                         )
-                        result = service.preview_speaker_enrollment(
-                            wav, profile_id, language, self.headers.get("X-Tara-Admin-Password", "")
-                        )
+                        result = service.preview_speaker_enrollment(wav, profile_id, language)
                     self._json(200, result)
                     return
                 if parsed.path == "/api/voice/enrollments/export":
@@ -907,6 +964,13 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     data = json.loads(self._body(10_000))
                     profile = service.transfer_admin(str(data.get("profile_id", "")), str(data.get("password", "")))
                     self._json(200, {"profile": profile})
+                    return
+                if parsed.path == "/api/voice/admin/password":
+                    data = json.loads(self._body(10_000))
+                    if str(data.get("new_password", "")) != str(data.get("confirm_password", "")):
+                        raise ValueError("The new passwords do not match.")
+                    service.change_admin_password(str(data.get("current_password", "")), str(data.get("new_password", "")))
+                    self._json(200, {"changed": True})
                     return
                 if parsed.path == "/api/voice/language":
                     data = json.loads(self._body(10_000))
@@ -1015,7 +1079,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             except (ValueError, json.JSONDecodeError) as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:
-                self._json(500, {"error": str(exc)})
+                detail = " ".join(str(exc).split())[:500] or f"{type(exc).__name__} (no further detail)."
+                self._json(500, {"error": detail})
 
         def do_DELETE(self) -> None:
             parsed = urlparse(self.path)

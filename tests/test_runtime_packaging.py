@@ -2,6 +2,8 @@ import hashlib
 import importlib.util
 import io
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -20,6 +22,23 @@ STAGE_SPEC.loader.exec_module(STAGE)
 
 
 class RuntimePackagingTests(unittest.TestCase):
+    def test_model_supervisor_imports_without_the_legacy_qt_runtime(self):
+        code = """import sys
+class BlockQt:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == 'PySide6' or fullname.startswith('PySide6.'):
+            raise AssertionError('model supervisor imported the legacy Qt runtime')
+sys.meta_path.insert(0, BlockQt())
+import tara.runtime
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_windows_portable_build_stages_runtime_next_to_executable(self):
         with tempfile.TemporaryDirectory() as temporary:
             repo = Path(temporary)

@@ -32,7 +32,7 @@ function projectStatus(mount: HTMLElement) {
     ? ` · prompt match ${quality?.prompt_match_score}% (required ${quality?.prompt_match_threshold ?? 98}%; model estimate)` : ''
   const trackScores = `${Number.isInteger(quality?.audio_score) ? ` · audio ${quality?.audio_score}/100` : ''}${Number.isInteger(quality?.subtitle_score) ? ` · subtitles ${quality?.subtitle_score}/100` : ''}`
   const review = quality?.status === 'passed' ? ` · Frame review passed${score} (${quality.transitions_checked} transitions)`
-    : quality?.status === 'repaired' ? ` · Frame review passed after ${quality.repair_attempts}/${quality.max_iterations ?? 3} retake iteration(s)${score}`
+    : quality?.status === 'repaired' ? ` · Frame review passed after up to ${1 + (quality.repair_attempts ?? 0)} versions per section${score}`
       : quality?.status === 'attention' ? ` · Frame review needs attention${score}`
         : quality?.status === 'unavailable' ? ' · Frame review unavailable' : ''
   return {

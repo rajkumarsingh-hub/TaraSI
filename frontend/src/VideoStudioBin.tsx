@@ -3,10 +3,11 @@ import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
 import { downloadMediaFile } from './useMediaObjectUrl'
 import { isTauriRuntime } from './isTauriRuntime'
+import { readVideoConversationBin, writeVideoConversationBin, VIDEO_CONVERSATION_BIN_EVENT, type BinnedVideoConversation } from './videoConversationBin'
 
 type BinItem = {
   id: string
-  _type: 'Image' | 'Video' | 'Character'
+  _type: 'Image' | 'Video' | 'Character' | 'Video conversation'
   kind?: 'image' | 'video'
   filename?: string
   name?: string
@@ -19,7 +20,7 @@ function readItems(mount: HTMLElement): BinItem[] {
 }
 
 export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
-  const [items, setItems] = useState(() => readItems(mount))
+  const [items, setItems] = useState(() => [...readItems(mount), ...readVideoConversationBin(mount.ownerDocument.defaultView?.localStorage).map(item => ({ ...item, _type: 'Video conversation' as const, name: item.title }))])
   const [pending, setPending] = useState('')
   useEffect(() => {
     const update = (event: Event) => {
@@ -27,7 +28,12 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
       if (Array.isArray(next)) setItems(next)
     }
     mount.addEventListener('tara:studio-bin-update', update)
-    return () => mount.removeEventListener('tara:studio-bin-update', update)
+    const updateConversations = (event: Event) => {
+      const conversations = (event as CustomEvent<{ items?: BinnedVideoConversation[] }>).detail?.items
+      if (Array.isArray(conversations)) setItems(current => [...current.filter(item => item._type !== 'Video conversation'), ...conversations.map(item => ({ ...item, _type: 'Video conversation' as const, name: item.title }))])
+    }
+    mount.ownerDocument.addEventListener(VIDEO_CONVERSATION_BIN_EVENT, updateConversations)
+    return () => { mount.removeEventListener('tara:studio-bin-update', update); mount.ownerDocument.removeEventListener(VIDEO_CONVERSATION_BIN_EVENT, updateConversations) }
   }, [mount])
 
   useEffect(() => {
@@ -45,7 +51,7 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
           ...(characters.characters || []).map((item: Omit<BinItem, '_type'>) => ({ ...item, _type: 'Character' as const })),
         ]
         mount.dataset.items = JSON.stringify(next)
-        setItems(next)
+        setItems([...next, ...readVideoConversationBin(mount.ownerDocument.defaultView?.localStorage).map(item => ({ ...item, _type: 'Video conversation' as const, name: item.title }))])
       } catch (error) {
         dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : 'Could not load Temporary Bin.' })
       }
@@ -64,6 +70,31 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
   }, [mount])
 
   const action = async (name: string, item: BinItem) => {
+    if (item._type === 'Video conversation') {
+      const conversations = readVideoConversationBin(mount.ownerDocument.defaultView?.localStorage)
+      if (name === 'restore') {
+        writeVideoConversationBin(mount.ownerDocument, conversations.filter(conversation => conversation.id !== item.id))
+        setItems(current => current.filter(entry => entry.id !== item.id || entry._type !== 'Video conversation'))
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${item.name || 'Video conversation'} restored to its library.` })
+        return
+      }
+      if (name === 'delete') {
+        if (!await requestConfirmation(mount.ownerDocument, `Permanently delete “${item.name || 'Video conversation'}”?`, 'This cannot be undone.')) return
+        setPending(`Video conversation-${item.id}`)
+        try {
+          const response = await fetch(`/api/conversations/${encodeURIComponent(item.id)}`, { method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: item.name || 'Video conversation' }) })
+          const result = await response.json()
+          if (!response.ok) throw new Error(result.error || 'Could not permanently delete the conversation.')
+          writeVideoConversationBin(mount.ownerDocument, conversations.filter(conversation => conversation.id !== item.id))
+          setItems(current => current.filter(entry => entry.id !== item.id || entry._type !== 'Video conversation'))
+          dispatchBridgeEvent(mount.ownerDocument, 'tara:conversation-deleted', { id: item.id, wasActive: false, title: item.name || 'Video conversation' })
+          dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `Permanently deleted “${item.name || 'Video conversation'}”.` })
+        } catch (error) {
+          dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+        } finally { setPending('') }
+        return
+      }
+    }
     if (name === 'download' && item._type === 'Character') {
       const blob = new Blob([JSON.stringify(item, null, 2)], { type: 'application/json' })
       const url = URL.createObjectURL(blob)
@@ -113,7 +144,9 @@ function BinEntry({ item, pending, onAction }: { item: BinItem; pending: boolean
   return <div className="studio-bin-item">
     <div>{label}<small>{item._type} · moved {new Date((item.deleted_at || 0) * 1000).toLocaleString()}</small></div>
     <div className="studio-bin-actions">
-      {item._type === 'Character'
+      {item._type === 'Video conversation'
+        ? null
+        : item._type === 'Character'
         ? <button type="button" onClick={() => onAction('download')}>Download JSON</button>
         : isTauriRuntime()
           ? <button type="button" onClick={download}>Download</button>

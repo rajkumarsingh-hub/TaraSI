@@ -36,10 +36,10 @@ export default function TextPromptDialog({ mount }: { mount: HTMLElement }) {
     finish(null)
   }}>
     {request && <>
-      <div className="memory-head"><strong id="textPromptHeading">{request.message}</strong><button type="button" className="memory-close" onClick={() => finish(null)}>Cancel</button></div>
+      <div className="memory-head"><strong id="textPromptHeading">{request.message}</strong></div>
       <div className="memory-body"><form onSubmit={(event) => { event.preventDefault(); finish(inputRef.current?.value ?? '') }}>
         <input ref={inputRef} type="text" aria-label={request.message} defaultValue={request.initialValue} style={{ width: '100%', margin: '8px 0 14px' }} />
-        <div className="tara-confirm-actions"><button type="submit" className="confirm-yes">Continue</button></div>
+        <div className="tara-confirm-actions"><button type="button" onClick={() => finish(null)}>Cancel</button><button type="submit" className="confirm-yes">Confirm</button></div>
       </form></div>
     </>}
   </dialog>

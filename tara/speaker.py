@@ -4,12 +4,26 @@ from __future__ import annotations
 
 import array
 import math
+import sys
 import wave
 from pathlib import Path
+
+from tara.config import DATA_DIR
+from tara.speech_providers import SpeakerEmbeddingProvider
+
+
+def _add_user_runtime_to_path() -> None:
+    """Expose explicitly installed optional voice packages to frozen workers."""
+    runtime = DATA_DIR / "runtime"
+    if runtime.is_dir():
+        runtime_path = str(runtime.resolve())
+        if runtime_path not in sys.path:
+            sys.path.insert(0, runtime_path)
 
 
 def model_status(model_path: str) -> dict:
     path = Path(model_path).expanduser() if model_path else None
+    _add_user_runtime_to_path()
     try:
         import sherpa_onnx  # noqa: F401
         runtime = True
@@ -29,6 +43,7 @@ def model_status(model_path: str) -> dict:
 
 
 def embedding_from_wav(wav_path: Path, model_path: str) -> list[float]:
+    _add_user_runtime_to_path()
     try:
         import sherpa_onnx
         import numpy as np
@@ -61,3 +76,13 @@ def embedding_from_wav(wav_path: Path, model_path: str) -> list[float]:
     vector = [float(value) for value in extractor.compute(stream)]
     norm = math.sqrt(sum(value * value for value in vector)) or 1.0
     return [value / norm for value in vector]
+
+
+class SherpaOnnxSpeakerEmbeddingProvider:
+    """Current local CPU speaker engine, exposed through the provider contract."""
+
+    def model_status(self, model_path: str) -> dict:
+        return model_status(model_path)
+
+    def embedding_from_wav(self, wav_path: Path, model_path: str) -> list[float]:
+        return embedding_from_wav(wav_path, model_path)

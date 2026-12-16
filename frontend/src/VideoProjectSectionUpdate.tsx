@@ -1,17 +1,19 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 
 type StoryPlan = Record<string, unknown>
 type VersionOption = { index: number; label: string }
+type SectionExport = { created_by?: string; quality_review?: { unapproved_timestamps?: Array<{ start_seconds: number; end_seconds: number }>; adjusted_timestamps?: Array<{ start_seconds: number; end_seconds: number }> } }
 
-export default function VideoProjectSectionUpdate({ mount }: { mount: HTMLElement }) {
-  let exports: Array<{ created_by?: string }> = []
+export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsData }: { mount: HTMLElement; onUpdated?: () => void; exportsData?: SectionExport[] }) {
+  let exports: SectionExport[] = []
   try {
     const parsed = JSON.parse(mount.dataset.exports || '[]')
     if (Array.isArray(parsed)) exports = parsed
   } catch { /* An invalid manifest leaves section updates unavailable. */ }
+  if (exportsData) exports = exportsData
   const versions: VersionOption[] = exports.flatMap((item, index) => item.created_by !== 'external' ? [{ index, label: `Version ${index + 1}` }] : [])
-  const [version, setVersion] = useState(String(versions[0]?.index ?? 0))
+  const [version, setVersion] = useState(String(versions.at(-1)?.index ?? 0))
   const [start, setStart] = useState('0')
   const [end, setEnd] = useState('2')
   const [prompt, setPrompt] = useState('')
@@ -23,6 +25,10 @@ export default function VideoProjectSectionUpdate({ mount }: { mount: HTMLElemen
   const [planPrompt, setPlanPrompt] = useState('')
   const [status, setStatus] = useState('Creates a new version and preserves the original. Select a section up to 5 seconds.')
   const activeJobId = useRef('')
+  const lastVersionIndex = versions.at(-1)?.index
+  useEffect(() => {
+    if (lastVersionIndex !== undefined) setVersion(String(lastVersionIndex))
+  }, [lastVersionIndex])
   const post = async (url: string, body: unknown) => {
     const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
     const result = await response.json()
@@ -43,6 +49,7 @@ export default function VideoProjectSectionUpdate({ mount }: { mount: HTMLElemen
         setStatus(`Section update completed: ${job.output_path || job.progress || 'Video saved.'}`)
         setUpdating(false); setCancelVisible(false); setCancelling(false); activeJobId.current = ''
         dispatchBridgeEvent(mount.ownerDocument, 'tara:video-projects-refresh-request')
+        onUpdated?.()
         return
       }
       if (job.status === 'failed' || job.status === 'cancelled') {
@@ -75,6 +82,16 @@ export default function VideoProjectSectionUpdate({ mount }: { mount: HTMLElemen
       void pollJob(result.job_id)
     } catch (error) { setStatus(`Section update could not start. ${error instanceof Error ? error.message : String(error)}`); setUpdating(false) }
   }
+  const reviewSaved = async () => {
+    if (updating || planning) return
+    setUpdating(true)
+    setStatus('Reviewing the saved video against its finalized prompt and settings…')
+    try {
+      const result = await post('/api/video/segments/update', { project_id: mount.dataset.projectId, export_index: Number(version), review_only: true })
+      activeJobId.current = result.job_id; setCancelVisible(true); setCancelling(false)
+      void pollJob(result.job_id)
+    } catch (error) { setStatus(`Review could not start. ${error instanceof Error ? error.message : String(error)}`); setUpdating(false) }
+  }
   const cancel = async () => {
     if (cancelling) return
     setCancelling(true)
@@ -85,13 +102,30 @@ export default function VideoProjectSectionUpdate({ mount }: { mount: HTMLElemen
   }
 
   if (!versions.length) return null
+  const quality = exports[Number(version)]?.quality_review
+  const flagged = quality?.unapproved_timestamps || []
+  const adjusted = quality?.adjusted_timestamps || []
+  const selectRange = (range: { start_seconds: number; end_seconds: number }) => {
+    setStart(range.start_seconds.toFixed(2))
+    setEnd(Math.min(range.end_seconds, range.start_seconds + 5).toFixed(2))
+    setPrompt('Repair the flagged section using the saved story, cast, setting and visual direction. Preserve continuity with neighboring shots.')
+    invalidatePlan()
+  }
   return <div className="video-section-update">
     <strong>Update a section</strong>
     <select aria-label="Tara-generated video version" value={version} onChange={(event) => { setVersion(event.target.value); invalidatePlan() }}>
       {versions.map((item) => <option key={item.index} value={item.index}>{item.label}</option>)}
     </select>
+    <button type="button" className="video-secondary" disabled={planning || updating || cancelling} onClick={reviewSaved}>Review and repair version</button>
     <input type="number" min="0" step="0.1" value={start} aria-label="Section start in seconds" onChange={(event) => { setStart(event.target.value); invalidatePlan() }} />
-    <input type="number" min="0.1" max="5" step="0.1" value={end} aria-label="Section end in seconds" onChange={(event) => { setEnd(event.target.value); invalidatePlan() }} />
+    <input type="number" min="0.1" step="0.1" value={end} aria-label="Section end in seconds" onChange={(event) => { setEnd(event.target.value); invalidatePlan() }} />
+    {(flagged.length > 0 || adjusted.length > 0) && <details style={{ gridColumn: '1 / -1' }}>
+      <summary>{flagged.length} unapproved ranges · {adjusted.length} adjusted ranges</summary>
+      <div style={{ maxHeight: 180, overflowY: 'auto' }}>
+        {flagged.map((range, index) => <button type="button" className="video-secondary" key={`flag-${index}`} onClick={() => selectRange(range)}>Repair {range.start_seconds.toFixed(2)}–{range.end_seconds.toFixed(2)}s</button>)}
+        {adjusted.map((range, index) => <button type="button" className="video-secondary" key={`adjust-${index}`} onClick={() => selectRange(range)}>Adjusted {range.start_seconds.toFixed(2)}–{range.end_seconds.toFixed(2)}s</button>)}
+      </div>
+    </details>}
     <textarea maxLength={4000} placeholder="Describe the change; Tara will write a timed shot and dialogue plan" aria-label="Replacement section brief and generated story plan" value={prompt} onChange={(event) => setPrompt(event.target.value)} />
     <button type="button" className="video-secondary" disabled={planning || updating || cancelling} onClick={plan}>
       {planning ? 'Generating section plan…' : 'Generate section timeline and dialogue with Tara'}

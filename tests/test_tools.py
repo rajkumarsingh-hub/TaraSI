@@ -5,10 +5,16 @@ from pathlib import Path
 from tara.config import Settings
 from tara.memory import Memory
 from tara.policy import FolderPolicy
-from tara.tools import Toolbox
+from tara.tools import Toolbox, web_search_request
 
 
 class ToolTests(unittest.TestCase):
+    def test_search_request_preserves_topic_and_requested_period(self):
+        query, provider, url = web_search_request("latest Bollywood songs from 2024")
+        self.assertEqual(query, "latest Bollywood songs from 2024")
+        self.assertEqual(provider, "Bing RSS")
+        self.assertIn("latest+Bollywood+songs+from+2024", url)
+
     def test_read_only_folder_cannot_be_written(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

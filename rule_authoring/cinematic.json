@@ -1,0 +1,10 @@
+[
+  ["cinematic_composition", "Stage each shot for a clear visual subject and dramatic focus. Use foreground, middle ground and background when useful; preserve intentional headroom and look room."],
+  ["cinematic_lens", "Choose a consistent camera perspective and lens feel for each shot. Use shot size, perspective and depth of field to express the story; keep essential action in focus."],
+  ["cinematic_camera", "Motivate camera movement by action or emotion. Specify its direction and pace; use a locked camera when movement adds nothing. Avoid unmotivated zooms or drifting."],
+  ["cinematic_lighting", "Describe the motivated key light, direction, softness and contrast. Preserve light sources and shadow direction across reverse angles until a visible or planned change."],
+  ["cinematic_blocking", "Block actors and props in a readable space. Match eyelines, positions and movement across cuts; preserve the line of action or establish a clear camera move across it."],
+  ["cinematic_edit", "Plan cuts around story beats and match action, gaze and screen direction across adjacent shots. Establish changed locations or time clearly; avoid gratuitous cuts."],
+  ["cinematic_grade", "Maintain a coherent cinematic palette, exposure and contrast across shots. Use deliberate grading changes only when the story establishes the shift."],
+  ["cinematic_sound", "When audio is enabled, place dialogue, ambience and effects at their story sources and match perspective to the scene. Keep dialogue intelligible and preserve the selected audio settings."]
+]

@@ -68,10 +68,26 @@ export default function AppearanceSettings({ mount }: { mount: HTMLElement }) {
   }
 
   return <>
-    <h3>Appearance</h3>
-    <label>Theme<select id="themeSelect" aria-label="Theme" value={theme} disabled={saving} onChange={(event) => requestTheme(event.target.value as Theme)}>
+    <p className="settings-note">Choose a visual theme. System follows your Mac’s appearance setting.</p>
+    <div className="theme-choice-grid" role="group" aria-label="Visual theme">
+      {options.map((option) => <button
+        key={option.value}
+        type="button"
+        className={`theme-choice theme-choice-${option.value}${theme === option.value ? ' selected' : ''}`}
+        aria-pressed={theme === option.value}
+        disabled={saving}
+        onClick={() => void requestTheme(option.value)}
+      >
+        <span className="theme-preview" aria-hidden="true">
+          <span className="theme-preview-rail" />
+          <span className="theme-preview-content"><span /><span /><span /></span>
+        </span>
+        <strong>{option.label}</strong>
+        <span className="theme-choice-description">{option.value === 'system' ? 'Match Mac appearance' : `${option.label} colors`}</span>
+      </button>)}
+    </div>
+    <select className="visually-hidden" id="themeSelect" aria-label="Theme" value={theme} disabled={saving} onChange={(event) => void requestTheme(event.target.value as Theme)} tabIndex={-1} aria-hidden="true">
       {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-    </select></label>
-    <p className="settings-note">System follows your Mac’s appearance setting.</p>
+    </select>
   </>
 }

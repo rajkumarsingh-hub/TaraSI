@@ -8,24 +8,42 @@ use getrandom::getrandom;
 #[cfg(not(target_os = "macos"))]
 use keyring::Entry;
 use pbkdf2::pbkdf2_hmac;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    io::{Read, Write},
+    sync::{Mutex, OnceLock, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 const KEY_SERVICE: &str = "com.tara.desktop.database";
+const PENDING_EPISODE_OUTCOME: &str = "Tara was interrupted before finishing this reply.";
+static SECURE_CREDENTIAL_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+fn database_error(code: &'static str, error: impl std::fmt::Debug) -> &'static str {
+    crate::diagnostic_record(
+        "sqlite",
+        "error",
+        json!({
+            "code":code, "message":crate::redact_diagnostic_text(&format!("{error:?}")),
+            "backtrace":crate::redact_diagnostic_text(&std::backtrace::Backtrace::force_capture().to_string())
+        }),
+    );
+    code
+}
 
 #[cfg(target_os = "macos")]
-fn read_secure_credential(account: &str) -> Result<Option<String>, String> {
+fn read_secure_credential_uncached(account: &str) -> Result<Option<String>, String> {
     match security_framework::passwords::get_generic_password(KEY_SERVICE, account) {
         Ok(bytes) => String::from_utf8(bytes)
             .map(Some)
@@ -40,7 +58,7 @@ fn read_secure_credential(account: &str) -> Result<Option<String>, String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_secure_credential(account: &str) -> Result<Option<String>, String> {
+fn read_secure_credential_uncached(account: &str) -> Result<Option<String>, String> {
     let entry = Entry::new(KEY_SERVICE, account).map_err(|error| {
         eprintln!("Tara credential entry setup failed for {account}: {error}");
         "secure_credential_store_unavailable".to_owned()
@@ -56,7 +74,7 @@ fn read_secure_credential(account: &str) -> Result<Option<String>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn write_secure_credential(account: &str, value: &str) -> Result<(), String> {
+fn write_secure_credential_uncached(account: &str, value: &str) -> Result<(), String> {
     security_framework::passwords::set_generic_password(KEY_SERVICE, account, value.as_bytes())
         .map_err(|error| {
             eprintln!("Tara Keychain credential write failed for {account}: {error}");
@@ -64,8 +82,35 @@ fn write_secure_credential(account: &str, value: &str) -> Result<(), String> {
         })
 }
 
+#[cfg(target_os = "macos")]
+fn delete_secure_credential_uncached(account: &str) -> Result<(), String> {
+    match security_framework::passwords::delete_generic_password(KEY_SERVICE, account) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == -25300 => Ok(()),
+        Err(error) => {
+            eprintln!("Tara Keychain credential delete failed for {account}: {error}");
+            Err("secure_credential_store_unavailable".to_owned())
+        }
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
-fn write_secure_credential(account: &str, value: &str) -> Result<(), String> {
+fn delete_secure_credential_uncached(account: &str) -> Result<(), String> {
+    let entry = Entry::new(KEY_SERVICE, account).map_err(|error| {
+        eprintln!("Tara credential entry setup failed for {account}: {error}");
+        "secure_credential_store_unavailable"
+    })?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => {
+            eprintln!("Tara credential delete failed for {account}: {error}");
+            Err("secure_credential_store_unavailable".to_owned())
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_secure_credential_uncached(account: &str, value: &str) -> Result<(), String> {
     let entry = Entry::new(KEY_SERVICE, account).map_err(|error| {
         eprintln!("Tara credential entry setup failed for {account}: {error}");
         "secure_credential_store_unavailable".to_owned()
@@ -76,9 +121,42 @@ fn write_secure_credential(account: &str, value: &str) -> Result<(), String> {
     })
 }
 
+fn read_secure_credential(account: &str) -> Result<Option<String>, String> {
+    let cache = SECURE_CREDENTIAL_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache
+        .lock()
+        .map_err(|_| "secure_credential_store_unavailable".to_owned())?;
+    if let Some(value) = cache.get(account) {
+        return Ok(value.clone());
+    }
+    let value = read_secure_credential_uncached(account)?;
+    cache.insert(account.to_owned(), value.clone());
+    Ok(value)
+}
+
+fn write_secure_credential(account: &str, value: &str) -> Result<(), String> {
+    write_secure_credential_uncached(account, value)?;
+    SECURE_CREDENTIAL_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| "secure_credential_store_unavailable".to_owned())?
+        .insert(account.to_owned(), Some(value.to_owned()));
+    Ok(())
+}
+
+fn delete_secure_credential(account: &str) -> Result<(), String> {
+    delete_secure_credential_uncached(account)?;
+    SECURE_CREDENTIAL_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| "secure_credential_store_unavailable".to_owned())?
+        .remove(account);
+    Ok(())
+}
+
 static DATABASE_KEY_CACHE: OnceLock<Mutex<HashMap<&'static str, String>>> = OnceLock::new();
 
-fn data_root() -> Result<PathBuf, String> {
+pub(crate) fn data_root() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("TARA_DATA_DIR") {
         return Ok(PathBuf::from(path));
     }
@@ -96,7 +174,507 @@ pub(crate) enum Database {
     MigrationTest,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorageProtection {
+    Encrypted,
+    Plaintext,
+}
+
+static STORAGE_MODE_LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+
+fn protection_path() -> Result<PathBuf, String> {
+    Ok(data_root()?.join("storage-protection.json"))
+}
+
+fn database_paths(root: &Path, database: Database) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let (plain_name, encrypted_name, recovery_name) = match database {
+        Database::Memory => ("memory.sqlite", "memory.sqlite", "memory.sqlite"),
+        Database::VideoProjects => (
+            "video-projects.sqlite",
+            "video-projects.sqlite",
+            "video-projects.sqlite",
+        ),
+        Database::MediaLibrary => (
+            "media-library/library.sqlite3",
+            "media-library/library.sqlite3",
+            "media-library.library.sqlite3",
+        ),
+        #[cfg(test)]
+        Database::MigrationTest => return Err("invalid_request".to_owned()),
+    };
+    Ok((
+        root.join(plain_name),
+        root.join("secure").join(encrypted_name),
+        root.join("backups/storage-protection").join(recovery_name),
+    ))
+}
+
+fn configured_protection() -> Result<Option<StorageProtection>, String> {
+    let path = protection_path()?;
+    match fs::read(&path) {
+        Ok(bytes) => {
+            let data: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| "storage_protection_config_invalid".to_owned())?;
+            return match data.get("mode").and_then(Value::as_str) {
+                Some("encrypted") => Ok(Some(StorageProtection::Encrypted)),
+                Some("plaintext") => Ok(Some(StorageProtection::Plaintext)),
+                _ => Err("storage_protection_config_invalid".to_owned()),
+            };
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err("storage_protection_config_unavailable".to_owned()),
+    }
+    // Existing files do not imply the user has chosen a mode. In particular,
+    // legacy encrypted databases must still be gated so the user can opt out
+    // and have them safely decrypted before Tara starts opening them.
+    Ok(None)
+}
+
+fn detected_existing_protection() -> Result<Option<StorageProtection>, String> {
+    let root = data_root()?;
+    let mut has_plain = false;
+    let mut has_encrypted = false;
+    for database in [
+        Database::Memory,
+        Database::VideoProjects,
+        Database::MediaLibrary,
+    ] {
+        let (plain, encrypted, _) = database_paths(&root, database)?;
+        has_plain |= has_sqlite_artifacts(&plain);
+        has_encrypted |= has_sqlite_artifacts(&encrypted);
+    }
+    match (has_plain, has_encrypted) {
+        (false, false) => Ok(None),
+        (true, false) => Ok(Some(StorageProtection::Plaintext)),
+        (false, true) => Ok(Some(StorageProtection::Encrypted)),
+        // A missing mode file with both active forms present is ambiguous.
+        // Stop instead of silently selecting one and risking data loss.
+        (true, true) => Err("storage_transition_existing_data_conflict".to_owned()),
+    }
+}
+
+pub(crate) fn protection_state() -> Result<Value, String> {
+    let mode = configured_protection()?;
+    let root = data_root()?;
+    let mut encrypted_databases = Vec::new();
+    let mut plaintext_databases = Vec::new();
+    for (database, name) in [
+        (Database::Memory, "memory"),
+        (Database::VideoProjects, "video"),
+        (Database::MediaLibrary, "media"),
+    ] {
+        let (plain, encrypted, _) = database_paths(&root, database)?;
+        if has_sqlite_artifacts(&plain) {
+            plaintext_databases.push(name);
+        }
+        if has_sqlite_artifacts(&encrypted) {
+            encrypted_databases.push(name);
+        }
+    }
+    Ok(json!({
+        "mode": mode.map(|mode| match mode {
+            StorageProtection::Encrypted => "encrypted",
+            StorageProtection::Plaintext => "plaintext",
+        }),
+        "requires_choice": mode.is_none(),
+        "databases": ["memory", "video", "media"],
+        "encrypted_databases": encrypted_databases,
+        "plaintext_databases": plaintext_databases
+    }))
+}
+
+pub(crate) fn set_protection(mode: &str) -> Result<Value, String> {
+    let requested = match mode {
+        "encrypted" => StorageProtection::Encrypted,
+        "plaintext" => StorageProtection::Plaintext,
+        _ => return Err("invalid_request".to_owned()),
+    };
+    let lock = STORAGE_MODE_LOCK.get_or_init(|| RwLock::new(()));
+    let _guard = lock
+        .write()
+        .map_err(|_| "storage_transition_unavailable".to_owned())?;
+    let current = configured_protection()?;
+    if let Some(current) = current {
+        if current == requested {
+            write_protection(requested)?;
+            return Ok(protection_state()?);
+        }
+        match (current, requested) {
+            (StorageProtection::Plaintext, StorageProtection::Encrypted) => {
+                encrypt_all_databases()?
+            }
+            (StorageProtection::Encrypted, StorageProtection::Plaintext) => {
+                decrypt_all_databases()?
+            }
+            _ => {}
+        }
+    } else {
+        match (detected_existing_protection()?, requested) {
+            (Some(StorageProtection::Encrypted), StorageProtection::Plaintext) => {
+                decrypt_all_databases()?
+            }
+            (Some(StorageProtection::Plaintext), StorageProtection::Encrypted) => {
+                encrypt_all_databases()?
+            }
+            (Some(_), _) | (None, _) => {}
+        }
+    }
+    write_protection(requested)?;
+    if requested == StorageProtection::Encrypted {
+        retire_plaintext_databases()?;
+    }
+    Ok(protection_state()?)
+}
+
+pub(crate) fn export_database(database: &str, encrypted_export: bool) -> Result<Value, String> {
+    let database = match database {
+        "memory" => Database::Memory,
+        "video" => Database::VideoProjects,
+        "media" => Database::MediaLibrary,
+        _ => return Err("invalid_request".to_owned()),
+    };
+    let lock = STORAGE_MODE_LOCK.get_or_init(|| RwLock::new(()));
+    let _guard = lock
+        .read()
+        .map_err(|_| "storage_transition_unavailable".to_owned())?;
+    let (source_path, protection) = active_database_path(database)?;
+    let source = open_encrypted(&source_path, database)?;
+    source
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|_| "database_checkpoint_failed")?;
+    verify_integrity(&source)?;
+    let fingerprint = database_fingerprint(&source)?;
+    let export_mode = if encrypted_export {
+        StorageProtection::Encrypted
+    } else {
+        StorageProtection::Plaintext
+    };
+    let target = data_root()?
+        .join("temp/storage-exports")
+        .join(format!("{}.sqlite", Uuid::new_v4()));
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|_| "database_export_stage_create_failed")?;
+        set_private_directory(parent)?;
+    }
+    match (protection, export_mode) {
+        (StorageProtection::Encrypted, StorageProtection::Encrypted)
+        | (StorageProtection::Plaintext, StorageProtection::Plaintext) => {
+            fs::copy(&source_path, &target).map_err(|_| "database_export_failed")?;
+        }
+        (_, StorageProtection::Encrypted) => {
+            let key = database_key(database, true)?;
+            ensure_export(&source, &target, &key)?;
+            verify_export(&target, &key, &fingerprint)?;
+        }
+        (_, StorageProtection::Plaintext) => {
+            export_plaintext(&source, &target)?;
+            verify_plaintext_export(&target, &fingerprint)?;
+        }
+    }
+    set_private_file(&target)?;
+    let bytes = fs::read(&target).map_err(|_| "database_export_failed")?;
+    fs::remove_file(&target).map_err(|_| "database_export_cleanup_failed")?;
+    remove_database_sidecars(&target);
+    let name = match database {
+        Database::Memory => "tara-memory",
+        Database::VideoProjects => "tara-video-projects",
+        Database::MediaLibrary => "tara-media-library",
+        #[cfg(test)]
+        Database::MigrationTest => unreachable!(),
+    };
+    Ok(json!({
+        "filename": format!("{name}-{}.sqlite", if encrypted_export { "encrypted" } else { "plaintext" }),
+        "content_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+        "encrypted": encrypted_export
+    }))
+}
+
+fn write_protection(mode: StorageProtection) -> Result<(), String> {
+    let path = protection_path()?;
+    let parent = path.parent().ok_or("storage_directory_unavailable")?;
+    fs::create_dir_all(parent).map_err(|_| "storage_directory_unavailable")?;
+    set_private_directory(parent)?;
+    let stage = stage_path(&path);
+    let value = match mode {
+        StorageProtection::Encrypted => "encrypted",
+        StorageProtection::Plaintext => "plaintext",
+    };
+    fs::write(&stage, format!("{{\"version\":1,\"mode\":\"{value}\"}}\n"))
+        .map_err(|_| "storage_protection_save_failed")?;
+    set_private_file(&stage)?;
+    fs::rename(&stage, &path).map_err(|_| "storage_protection_save_failed")?;
+    set_private_file(&path)
+}
+
+fn active_database_path(database: Database) -> Result<(PathBuf, StorageProtection), String> {
+    let mode = configured_protection()?.ok_or("storage_mode_choice_required")?;
+    let root = data_root()?;
+    let (plain, encrypted, _) = database_paths(&root, database)?;
+    Ok((
+        if mode == StorageProtection::Encrypted {
+            encrypted
+        } else {
+            plain
+        },
+        mode,
+    ))
+}
+
+fn encrypt_all_databases() -> Result<(), String> {
+    let root = data_root()?;
+    let mut staged = Vec::new();
+    for database in [
+        Database::Memory,
+        Database::VideoProjects,
+        Database::MediaLibrary,
+    ] {
+        let (plain, encrypted, recovery) = database_paths(&root, database)?;
+        if !has_sqlite_artifacts(&plain) {
+            continue;
+        }
+        if let Some(parent) = encrypted.parent() {
+            fs::create_dir_all(parent).map_err(|_| "database_directory_unavailable")?;
+        }
+        if let Some(parent) = recovery.parent() {
+            fs::create_dir_all(parent).map_err(|_| "backup_directory_unavailable")?;
+            set_private_directory(parent)?;
+        }
+        let key = database_key(database, true)?;
+        let source = open_plaintext_source(&plain)?;
+        source
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|_| "database_checkpoint_failed")?;
+        verify_integrity(&source)?;
+        let fingerprint = database_fingerprint(&source)?;
+        let destination_stage = stage_path(&encrypted);
+        let recovery_stage = stage_path(&recovery);
+        ensure_export(&source, &destination_stage, &key)?;
+        ensure_export(&source, &recovery_stage, &key)?;
+        verify_export(&destination_stage, &key, &fingerprint)?;
+        verify_export(&recovery_stage, &key, &fingerprint)?;
+        staged.push((
+            destination_stage,
+            encrypted,
+            recovery_stage,
+            recovery,
+            key,
+            fingerprint,
+        ));
+    }
+
+    for (destination_stage, destination, recovery_stage, recovery, key, fingerprint) in staged {
+        promote_verified_stage(&recovery_stage, &recovery, &key, &fingerprint)?;
+        promote_verified_stage(&destination_stage, &destination, &key, &fingerprint)?;
+    }
+    Ok(())
+}
+
+fn promote_verified_stage(
+    stage: &Path,
+    target: &Path,
+    key: &str,
+    fingerprint: &[(String, i64, String)],
+) -> Result<(), String> {
+    if target.exists() {
+        if verify_export(target, key, fingerprint).is_ok() {
+            if stage.exists() {
+                fs::remove_file(stage).map_err(|_| "database_migration_stage_cleanup_failed")?;
+            }
+            return Ok(());
+        }
+        archive_encrypted_conflict(target, key)?;
+        fs::remove_file(target).map_err(|_| "storage_transition_existing_data_conflict")?;
+        remove_database_sidecars(target);
+    }
+    promote_stage(stage, target)?;
+    verify_export(target, key, fingerprint)
+}
+
+fn archive_encrypted_conflict(target: &Path, key: &str) -> Result<(), String> {
+    let db = open_keyed_database(target, key)?;
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|_| "database_checkpoint_failed")?;
+    verify_integrity(&db)?;
+    drop(db);
+    let parent = target
+        .parent()
+        .ok_or_else(|| "storage_transition_existing_data_conflict".to_owned())?;
+    let archive_dir = parent.join("conflicts");
+    fs::create_dir_all(&archive_dir).map_err(|_| "backup_directory_unavailable")?;
+    set_private_directory(&archive_dir)?;
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let archive = archive_dir.join(format!("{name}.{}.replaced", Uuid::new_v4()));
+    fs::copy(target, &archive).map_err(|_| "database_recovery_copy_failed")?;
+    set_private_file(&archive)?;
+    verify_keyed_integrity(&archive, key)?;
+    Ok(())
+}
+
+fn remove_database_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(sidecar));
+    }
+}
+
+fn decrypt_all_databases() -> Result<(), String> {
+    let root = data_root()?;
+    let mut staged = Vec::new();
+    for database in [
+        Database::Memory,
+        Database::VideoProjects,
+        Database::MediaLibrary,
+    ] {
+        let (plain, encrypted, recovery) = database_paths(&root, database)?;
+        if !has_sqlite_artifacts(&encrypted) {
+            continue;
+        }
+        let key = database_key(database, false)?;
+        let source = open_keyed_database(&encrypted, &key)?;
+        source
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|_| "database_checkpoint_failed")?;
+        verify_integrity(&source)?;
+        let fingerprint = database_fingerprint(&source)?;
+        if let Some(parent) = plain.parent() {
+            fs::create_dir_all(parent).map_err(|_| "database_directory_unavailable")?;
+            set_private_directory(parent)?;
+        }
+        if let Some(parent) = recovery.parent() {
+            fs::create_dir_all(parent).map_err(|_| "backup_directory_unavailable")?;
+            set_private_directory(parent)?;
+        }
+        let plain_stage = stage_path(&plain);
+        if plain_stage.exists() {
+            verify_plaintext_export(&plain_stage, &fingerprint)?;
+        } else {
+            export_plaintext(&source, &plain_stage)?;
+        }
+        verify_plaintext_export(&plain_stage, &fingerprint)?;
+        staged.push((plain_stage, plain, encrypted, recovery, key, fingerprint));
+    }
+
+    for (plain_stage, plain, encrypted, recovery, key, fingerprint) in staged {
+        // The encrypted live file remains intact as the recovery copy after
+        // the mode flips. Also retain a dated transition snapshot.
+        preserve_encrypted_recovery(&encrypted, &recovery, &key)?;
+        if plain.exists() {
+            if verify_plaintext_fingerprint(&plain, &fingerprint).is_ok() {
+                fs::remove_file(&plain_stage)
+                    .map_err(|_| "database_migration_stage_cleanup_failed")?;
+                continue;
+            }
+            return Err("storage_transition_existing_data_conflict".to_owned());
+        }
+        promote_stage(&plain_stage, &plain)?;
+        verify_plaintext_export(&plain, &fingerprint)?;
+    }
+    Ok(())
+}
+
+fn open_keyed_database(path: &Path, key: &str) -> Result<Connection, String> {
+    let db = Connection::open(path).map_err(|_| "database_open_failed")?;
+    db.execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
+        .map_err(|_| "database_key_rejected")?;
+    db.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map_err(|_| "database_key_rejected_or_corrupt")?;
+    db.busy_timeout(Duration::from_secs(10))
+        .map_err(|_| "database_configuration_failed")?;
+    db.execute_batch("PRAGMA cipher_memory_security = ON; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;")
+        .map_err(|_| "database_configuration_failed")?;
+    Ok(db)
+}
+
+fn export_plaintext(source: &Connection, target: &Path) -> Result<(), String> {
+    if target.exists() {
+        return Err("storage_transition_staging_conflict".to_owned());
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|_| "database_export_stage_create_failed")?;
+    set_private_file(target)?;
+    source
+        .execute(
+            "ATTACH DATABASE ?1 AS storage_plain KEY ''",
+            [target.to_string_lossy().as_ref()],
+        )
+        .map_err(|_| "database_export_attach_failed")?;
+    let result = source
+        .execute_batch("SELECT sqlcipher_export('storage_plain');")
+        .map_err(|_| "database_export_failed".to_owned());
+    let detach = source
+        .execute_batch("DETACH DATABASE storage_plain")
+        .map_err(|_| "database_export_detach_failed".to_owned());
+    result?;
+    detach?;
+    set_private_file(target)
+}
+
+fn verify_plaintext_export(
+    path: &Path,
+    fingerprint: &[(String, i64, String)],
+) -> Result<(), String> {
+    let db = open_plaintext_source(path)?;
+    verify_integrity(&db)?;
+    if database_fingerprint(&db)? != fingerprint {
+        return Err("database_migration_verification_failed".to_owned());
+    }
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .map_err(|_| "database_checkpoint_failed")?;
+    drop(db);
+    set_private_file(path)
+}
+
+fn verify_plaintext_fingerprint(
+    path: &Path,
+    fingerprint: &[(String, i64, String)],
+) -> Result<(), String> {
+    verify_plaintext_export(path, fingerprint)
+}
+
+fn preserve_encrypted_recovery(source: &Path, recovery: &Path, key: &str) -> Result<(), String> {
+    if recovery.exists() {
+        return verify_keyed_integrity(recovery, key);
+    }
+    fs::copy(source, recovery).map_err(|_| "database_recovery_copy_failed")?;
+    set_private_file(recovery)?;
+    verify_keyed_integrity(recovery, key)
+}
+
+fn retire_plaintext_databases() -> Result<(), String> {
+    let root = data_root()?;
+    for database in [
+        Database::Memory,
+        Database::VideoProjects,
+        Database::MediaLibrary,
+    ] {
+        let (plain, encrypted, _) = database_paths(&root, database)?;
+        if !plain.exists() || !encrypted.exists() {
+            continue;
+        }
+        let key = database_key(database, false)?;
+        verify_keyed_integrity(&encrypted, &key)?;
+        fs::remove_file(&plain).map_err(|_| "plaintext_retirement_failed")?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = plain.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = fs::remove_file(PathBuf::from(sidecar));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value, String> {
+    let mode_guard = STORAGE_MODE_LOCK.get_or_init(|| RwLock::new(()));
+    let _mode_guard = mode_guard
+        .read()
+        .map_err(|_| "storage_transition_unavailable".to_owned())?;
+    let protection = configured_protection()?.ok_or("storage_mode_choice_required")?;
     let data_root = data_root()?;
     let plaintext = data_root.join("media-library/library.sqlite3");
     let encrypted = data_root.join("secure/media-library/library.sqlite3");
@@ -112,10 +690,16 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
             | "restore"
             | "get"
             | "delete_permanently"
+            | "parallel_asset_get"
+            | "parallel_asset_ref"
+            | "parallel_asset_handle"
     ) {
         return Err("unsupported_storage_operation".to_owned());
     }
-    if operation == "initialize" && has_sqlite_artifacts(&plaintext) {
+    if operation == "initialize"
+        && protection == StorageProtection::Encrypted
+        && has_sqlite_artifacts(&plaintext)
+    {
         migrate_plaintext_database(&plaintext, &encrypted, &recovery, Database::MediaLibrary)?;
     }
 
@@ -126,7 +710,7 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
             filename TEXT NOT NULL, mime_type TEXT NOT NULL, file_name TEXT NOT NULL,
             thumbnail_name TEXT NOT NULL DEFAULT '', width INTEGER, height INTEGER,
             aspect_ratio TEXT NOT NULL DEFAULT '16:9', created_at REAL NOT NULL,
-            deleted_at REAL
+            deleted_at REAL, content_hash TEXT NOT NULL DEFAULT ''
         );",
     )
     .map_err(|_| "media_database_schema_failed".to_owned())?;
@@ -144,6 +728,23 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
         db.execute("ALTER TABLE media ADD COLUMN deleted_at REAL", [])
             .map_err(|_| "media_database_schema_failed".to_owned())?;
     }
+    let has_content_hash: bool = db
+        .prepare("PRAGMA table_info(media)")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|_| "media_database_schema_failed".to_owned())?
+        .iter()
+        .any(|column| column == "content_hash");
+    if !has_content_hash {
+        db.execute(
+            "ALTER TABLE media ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''",
+            [],
+        )
+        .map_err(|_| "media_database_schema_failed".to_owned())?;
+    }
 
     match operation {
         "initialize" => Ok(json!({"ok": true})),
@@ -158,6 +759,7 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
             let width = payload.get("width").and_then(Value::as_i64);
             let height = payload.get("height").and_then(Value::as_i64);
             let aspect_ratio = required_string(payload, "aspect_ratio", 16)?;
+            let content_hash = required_string(payload, "content_hash", 80)?;
             let created_at = payload
                 .get("created_at")
                 .and_then(Value::as_f64)
@@ -166,6 +768,11 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
                 || !matches!(source, "uploaded" | "generated")
                 || !safe_media_filename(&filename)
                 || !safe_media_filename(&file_name)
+                || !content_hash.starts_with("sha256:")
+                || content_hash.len() != 71
+                || !content_hash[7..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
                 || Path::new(file_name)
                     .file_stem()
                     .and_then(|stem| stem.to_str())
@@ -176,7 +783,7 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
                 return Err("invalid_request".to_owned());
             }
             db.execute(
-                "INSERT INTO media VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL)",
+                "INSERT INTO media (id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at,content_hash) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12)",
                 params![
                     id,
                     kind,
@@ -188,7 +795,8 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
                     width,
                     height,
                     aspect_ratio,
-                    created_at
+                    created_at,
+                    content_hash
                 ],
             )
             .map_err(|_| "media_record_write_failed".to_owned())?;
@@ -197,9 +805,9 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
         "list" => {
             let kind = required_string(payload, "kind", 8)?;
             let sql = if kind == "bin" {
-                "SELECT id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at FROM media WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
+                "SELECT id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at,content_hash FROM media WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
             } else if matches!(kind, "image" | "video") {
-                "SELECT id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at FROM media WHERE kind=?1 AND deleted_at IS NULL ORDER BY rowid ASC"
+                "SELECT id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at,content_hash FROM media WHERE kind=?1 AND deleted_at IS NULL ORDER BY rowid ASC"
             } else {
                 return Err("invalid_request".to_owned());
             };
@@ -271,11 +879,80 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
                 Ok(json!({"ok":true,"media":media_row(&db,&id)?.ok_or("media_not_found")?}))
             }
         }
-        "get" | "delete_permanently" => {
+        "get"
+        | "parallel_asset_get"
+        | "parallel_asset_ref"
+        | "parallel_asset_handle"
+        | "delete_permanently" => {
             let id = media_id(payload)?;
             let row = media_row(&db, &id)?;
             if operation == "get" {
                 return Ok(json!({"ok":true,"media":row}));
+            }
+            if operation == "parallel_asset_ref" {
+                let row = row.ok_or("media_not_found")?;
+                let file_name = required_string(&row, "file_name", 260)?;
+                let stored_hash = row
+                    .get("content_hash")
+                    .and_then(Value::as_str)
+                    .filter(|hash| hash.starts_with("sha256:") && hash.len() == 71);
+                let content_hash = if let Some(hash) = stored_hash {
+                    hash.to_owned()
+                } else {
+                    let hash = hash_media_file(&data_root, file_name)?;
+                    db.execute(
+                        "UPDATE media SET content_hash=?1 WHERE id=?2 AND content_hash=''",
+                        params![hash, id],
+                    )
+                    .map_err(|_| "media_record_write_failed")?;
+                    hash
+                };
+                return Ok(json!({
+                    "ok":true,
+                    "asset_ref":{"asset_id":format!("media:{id}"),"content_hash":content_hash},
+                    "media":row
+                }));
+            }
+            if operation == "parallel_asset_get" {
+                let row = row.ok_or("media_not_found")?;
+                let file_name = required_string(&row, "file_name", 260)?;
+                let expected_hash = required_string(payload, "content_hash", 80)?;
+                let actual_hash = hash_media_file(&data_root, file_name)?;
+                if actual_hash != expected_hash {
+                    return Err("parallel_asset_integrity_check_failed".to_owned());
+                }
+                return Ok(json!({
+                    "ok":true,
+                    "asset_id":format!("media:{id}"),
+                    "content_hash":actual_hash,
+                    "media":row
+                }));
+            }
+            if operation == "parallel_asset_handle" {
+                let row = row.ok_or("media_not_found")?;
+                let file_name = required_string(&row, "file_name", 260)?;
+                let expected_hash = required_string(payload, "content_hash", 80)?;
+                let media_root = data_root.join("media-library/files");
+                let root = fs::canonicalize(&media_root).map_err(|_| "media_not_found")?;
+                let path =
+                    fs::canonicalize(media_root.join(file_name)).map_err(|_| "media_not_found")?;
+                if !path.starts_with(&root)
+                    || hash_media_file(
+                        &data_root,
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .ok_or("media_not_found")?,
+                    )? != expected_hash
+                {
+                    return Err("parallel_asset_integrity_check_failed".to_owned());
+                }
+                return Ok(json!({
+                    "ok":true,
+                    "asset_id":format!("media:{id}"),
+                    "content_hash":expected_hash,
+                    "file_path":path.to_string_lossy(),
+                    "media":row
+                }));
             }
             let row = row.ok_or("media_not_found")?;
             if row.get("deleted_at").is_none_or(Value::is_null) {
@@ -291,7 +968,97 @@ pub(crate) fn media_operation(operation: &str, payload: &Value) -> Result<Value,
     }
 }
 
+fn parallel_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn parallel_event(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    task_id: Option<&str>,
+    event_type: &str,
+    metadata: Value,
+    now: f64,
+) -> Result<i64, String> {
+    let sequence: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM parallel_video_events WHERE run_id=?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| "parallel_event_read_failed")?;
+    let mut event = json!({"schema_version":1,"run_id":run_id,"sequence":sequence,
+        "event_type":event_type,"timestamp_unix_seconds":now,"metadata":metadata});
+    if let Some(task_id) = task_id {
+        event["task_id"] = json!(task_id);
+    }
+    let serialized = serde_json::to_string(&event).map_err(|_| "invalid_request")?;
+    tx.execute(
+        "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,?3,?4,?5)",
+        params![run_id, sequence, event_type, serialized, now],
+    )
+    .map_err(|error| database_error("parallel_event_write_failed", error))?;
+    Ok(sequence)
+}
+
+fn parallel_token_matches(token: &str, stored_hash: &str) -> bool {
+    let actual = format!("sha256:{:x}", Sha256::digest(token.as_bytes()));
+    bool::from(actual.as_bytes().ct_eq(stored_hash.as_bytes()))
+}
+
+fn parallel_active_task(
+    tx: &Transaction<'_>,
+    run_id: &str,
+    task_id: &str,
+    lease_id: &str,
+    token: &str,
+) -> Result<Value, String> {
+    let (run_status, task_status, envelope, token_hash, lease_status, expires_at): (
+        String,
+        String,
+        String,
+        String,
+        String,
+        f64,
+    ) = tx
+        .query_row(
+            "SELECT r.status,t.status,t.envelope,l.token_hash,l.status,l.expires_at
+         FROM parallel_video_runs r JOIN parallel_video_tasks t ON t.run_id=r.run_id
+         JOIN parallel_video_task_leases l ON l.run_id=t.run_id AND l.task_id=t.task_id
+         WHERE r.run_id=?1 AND t.task_id=?2 AND l.lease_id=?3",
+            params![run_id, task_id, lease_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .map_err(|_| "parallel_lease_access_denied")?;
+    if run_status != "running"
+        || task_status != "running"
+        || lease_status != "active"
+        || expires_at <= parallel_now()
+        || !parallel_token_matches(token, &token_hash)
+    {
+        return Err("parallel_lease_access_denied".to_owned());
+    }
+    serde_json::from_str(&envelope).map_err(|_| "parallel_task_storage_invalid".to_owned())
+}
+
 pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value, String> {
+    let mode_guard = STORAGE_MODE_LOCK.get_or_init(|| RwLock::new(()));
+    let _mode_guard = mode_guard
+        .read()
+        .map_err(|_| "storage_transition_unavailable".to_owned())?;
+    let protection = configured_protection()?.ok_or("storage_mode_choice_required")?;
     let data_root = data_root()?;
     let plaintext = data_root.join("video-projects.sqlite");
     let encrypted = data_root.join("secure/video-projects.sqlite");
@@ -306,13 +1073,41 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
             | "list"
             | "set_status"
             | "update_manifest"
+            | "scene_qualification_put"
+            | "scene_qualification_get"
+            | "scene_profile_record"
+            | "scene_benchmark_put"
+            | "parallel_asset_put"
+            | "parallel_asset_get"
+            | "parallel_plan_create"
+            | "parallel_plan_get"
+            | "parallel_run_create"
+            | "parallel_run_get"
+            | "parallel_run_cancel"
+            | "parallel_recoverable_runs"
+            | "parallel_run_recover"
+            | "parallel_run_record_evaluation"
+            | "parallel_run_gpu_latest"
+            | "parallel_task_claim_attempt"
+            | "parallel_lease_issue"
+            | "parallel_lease_heartbeat"
+            | "parallel_lease_cancel_ack"
+            | "parallel_leases_reconcile"
+            | "parallel_task_asset_authorize"
+            | "parallel_task_lease_context"
+            | "parallel_task_progress"
+            | "parallel_artifact_record"
+            | "parallel_task_accept_result"
     ) {
         return Err("unsupported_storage_operation".to_owned());
     }
-    if operation == "initialize" && has_sqlite_artifacts(&plaintext) {
+    if operation == "initialize"
+        && protection == StorageProtection::Encrypted
+        && has_sqlite_artifacts(&plaintext)
+    {
         migrate_plaintext_database(&plaintext, &encrypted, &recovery, Database::VideoProjects)?;
     }
-    let db = open_encrypted(&encrypted, Database::VideoProjects)?;
+    let mut db = open_encrypted(&encrypted, Database::VideoProjects)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS video_projects (
             id TEXT PRIMARY KEY, title TEXT NOT NULL, mode TEXT NOT NULL,
@@ -323,8 +1118,248 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
         );",
     )
     .map_err(|_| "video_database_schema_failed".to_owned())?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS parallel_video_runs (
+            run_id TEXT PRIMARY KEY, plan_id TEXT NOT NULL, plan_version INTEGER NOT NULL,
+            plan_hash TEXT NOT NULL, execution_mode TEXT NOT NULL,
+            status TEXT NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS parallel_video_tasks (
+            run_id TEXT NOT NULL, task_id TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL, status TEXT NOT NULL, envelope TEXT NOT NULL,
+            result TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+            PRIMARY KEY(run_id, task_id),
+            FOREIGN KEY(run_id) REFERENCES parallel_video_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS parallel_video_events (
+            run_id TEXT NOT NULL, sequence INTEGER NOT NULL, event_type TEXT NOT NULL,
+            event TEXT NOT NULL, created_at REAL NOT NULL,
+            PRIMARY KEY(run_id, sequence),
+            FOREIGN KEY(run_id) REFERENCES parallel_video_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS parallel_video_run_evaluations (
+            run_id TEXT NOT NULL, sequence INTEGER NOT NULL,
+            snapshot TEXT NOT NULL, policy TEXT NOT NULL, created_at REAL NOT NULL,
+            PRIMARY KEY(run_id, sequence),
+            FOREIGN KEY(run_id) REFERENCES parallel_video_runs(run_id) ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS parallel_video_assets (
+            asset_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL UNIQUE,
+            media_type TEXT NOT NULL, content TEXT NOT NULL, created_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS parallel_video_task_leases (
+            lease_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT NOT NULL,
+            owner_id TEXT NOT NULL, token_hash TEXT NOT NULL, status TEXT NOT NULL,
+            issued_at REAL NOT NULL, heartbeat_at REAL NOT NULL, expires_at REAL NOT NULL,
+            ended_at REAL,
+            FOREIGN KEY(run_id,task_id) REFERENCES parallel_video_tasks(run_id,task_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS parallel_video_active_task_lease
+            ON parallel_video_task_leases(run_id,task_id)
+            WHERE status IN ('active','cancel_requested');
+        CREATE TABLE IF NOT EXISTS parallel_video_artifacts (
+            asset_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, task_id TEXT NOT NULL,
+            content_hash TEXT NOT NULL, relative_path TEXT NOT NULL, created_at REAL NOT NULL,
+            UNIQUE(run_id,task_id),
+            FOREIGN KEY(run_id,task_id) REFERENCES parallel_video_tasks(run_id,task_id)
+        );",
+    )
+    .map_err(|_| "video_database_schema_failed".to_owned())?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS parallel_video_plans (
+            plan_id TEXT NOT NULL, plan_version INTEGER NOT NULL,
+            content_hash TEXT NOT NULL, manifest TEXT NOT NULL,
+            created_at REAL NOT NULL, PRIMARY KEY(plan_id, plan_version)
+        );",
+    )
+    .map_err(|_| "video_database_schema_failed".to_owned())?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scene_qualifications (
+            project_id TEXT PRIMARY KEY REFERENCES video_projects(id) ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL, report TEXT NOT NULL, created_at REAL NOT NULL
+        );",
+    )
+    .map_err(|_| "video_database_schema_failed".to_owned())?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scene_machine_profile (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), fingerprint TEXT NOT NULL,
+            hardware TEXT NOT NULL, updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS scene_benchmarks (
+            benchmark_key TEXT PRIMARY KEY, hardware_fingerprint TEXT NOT NULL,
+            benchmark TEXT NOT NULL, created_at REAL NOT NULL
+        );",
+    )
+    .map_err(|_| "video_database_schema_failed")?;
     match operation {
         "initialize" => Ok(json!({"ok":true,"fts_available":has_fts(&db)})),
+        "scene_profile_record" => {
+            let fingerprint = required_string(payload, "hardware_fingerprint", 80)?;
+            if !fingerprint.starts_with("sha256:") || fingerprint.len() != 71 {
+                return Err("invalid_request".into());
+            }
+            let hardware = serde_json::to_string(
+                payload
+                    .get("hardware")
+                    .filter(|v| v.is_object())
+                    .ok_or("invalid_request")?,
+            )
+            .map_err(|_| "invalid_request")?;
+            let now = payload["created_at"].as_f64().ok_or("invalid_request")?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "video_project_write_failed")?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT fingerprint FROM scene_machine_profile WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| "video_database_read_failed")?;
+            let changed = previous.as_deref().is_some_and(|old| old != fingerprint);
+            let recorded = previous.is_none();
+            if changed {
+                tx.execute("DELETE FROM scene_benchmarks", [])
+                    .map_err(|_| "video_project_write_failed")?;
+            }
+            tx.execute("INSERT INTO scene_machine_profile(singleton,fingerprint,hardware,updated_at) VALUES (1,?1,?2,?3)
+                ON CONFLICT(singleton) DO UPDATE SET fingerprint=excluded.fingerprint,hardware=excluded.hardware,updated_at=excluded.updated_at",
+                params![fingerprint,hardware,now]).map_err(|_| "video_project_write_failed")?;
+            let benchmark: Option<String> = if let Some(key) = payload["benchmark_key"].as_str() {
+                tx.query_row("SELECT benchmark FROM scene_benchmarks WHERE benchmark_key=?1 AND hardware_fingerprint=?2",
+                    params![key,fingerprint], |row| row.get(0)).optional().map_err(|_| "video_database_read_failed")?
+            } else {
+                None
+            };
+            tx.commit().map_err(|_| "video_project_write_failed")?;
+            Ok(
+                json!({"ok":true,"hardware_changed":changed,"hardware_recorded":recorded,
+                "benchmark":benchmark.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())}),
+            )
+        }
+        "scene_benchmark_put" => {
+            let key = required_string(payload, "benchmark_key", 80)?;
+            let fingerprint = required_string(payload, "hardware_fingerprint", 80)?;
+            let benchmark = payload
+                .get("benchmark")
+                .filter(|v| v.is_object())
+                .ok_or("invalid_request")?;
+            let raw = serde_json::to_string(benchmark).map_err(|_| "invalid_request")?;
+            if raw.len() > 4096 || !key.starts_with("sha256:") || key.len() != 71 {
+                return Err("invalid_request".into());
+            }
+            let now = payload["created_at"].as_f64().ok_or("invalid_request")?;
+            let current: Option<String> = db
+                .query_row(
+                    "SELECT fingerprint FROM scene_machine_profile WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| "video_database_read_failed")?;
+            if current.as_deref() != Some(fingerprint) {
+                return Err("scene_hardware_changed".into());
+            }
+            db.execute("INSERT INTO scene_benchmarks(benchmark_key,hardware_fingerprint,benchmark,created_at) VALUES (?1,?2,?3,?4)
+                ON CONFLICT(benchmark_key) DO UPDATE SET hardware_fingerprint=excluded.hardware_fingerprint,benchmark=excluded.benchmark,created_at=excluded.created_at",
+                params![key,fingerprint,raw,now]).map_err(|_| "video_project_write_failed")?;
+            Ok(json!({"ok":true}))
+        }
+        "scene_qualification_put" => {
+            let id = video_id(payload)?;
+            let fingerprint = required_string(payload, "fingerprint", 80)?;
+            let report = serde_json::to_string(
+                payload
+                    .get("report")
+                    .filter(|v| v.is_object())
+                    .ok_or("invalid_request")?,
+            )
+            .map_err(|_| "invalid_request")?;
+            if report.len() > 16384 {
+                return Err("invalid_request".to_owned());
+            }
+            let now = payload["created_at"].as_f64().ok_or("invalid_request")?;
+            video_row(&db, &id)?;
+            db.execute("INSERT INTO scene_qualifications(project_id,fingerprint,report,created_at) VALUES (?1,?2,?3,?4)
+                ON CONFLICT(project_id) DO UPDATE SET fingerprint=excluded.fingerprint,report=excluded.report,created_at=excluded.created_at",
+                params![id,fingerprint,report,now]).map_err(|_| "video_project_write_failed")?;
+            Ok(json!({"ok":true}))
+        }
+        "scene_qualification_get" => {
+            let id = video_id(payload)?;
+            let row = db.query_row("SELECT fingerprint,report,created_at FROM scene_qualifications WHERE project_id=?1",
+                [&id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,f64>(2)?))).optional()
+                .map_err(|_| "video_database_read_failed")?;
+            let result = match row {
+                Some((fingerprint, report, created_at)) => json!({"fingerprint":fingerprint,
+                    "report":serde_json::from_str::<Value>(&report).map_err(|_| "invalid_request")?,"created_at":created_at}),
+                None => Value::Null,
+            };
+            Ok(json!({"ok":true,"qualification":result}))
+        }
+        "parallel_asset_put" => {
+            let asset_id = required_string(payload, "asset_id", 80)?;
+            let content_hash = required_string(payload, "content_hash", 80)?;
+            let content = payload.get("content").ok_or("parallel_asset_invalid")?;
+            let media_type = required_string(payload, "media_type", 64)?;
+            let created_at = payload
+                .get("created_at")
+                .and_then(Value::as_f64)
+                .ok_or("invalid_request")?;
+            let content_json =
+                serde_json::to_string(content).map_err(|_| "parallel_asset_invalid")?;
+            if content_json.len() > 2 * 1024 * 1024 {
+                return Err("parallel_asset_too_large".to_owned());
+            }
+            let actual_hash = format!("sha256:{:x}", Sha256::digest(content_json.as_bytes()));
+            if !asset_id.starts_with("sha256:")
+                || asset_id != content_hash
+                || actual_hash != content_hash
+                || media_type != "application/json"
+            {
+                return Err("parallel_asset_hash_mismatch".to_owned());
+            }
+            let inserted = db.execute(
+                "INSERT OR IGNORE INTO parallel_video_assets (asset_id,content_hash,media_type,content,created_at) VALUES (?1,?2,?3,?4,?5)",
+                params![asset_id, content_hash, media_type, content_json, created_at],
+            )
+            .map_err(|_| "parallel_asset_write_failed")?;
+            let stored: String = db
+                .query_row(
+                    "SELECT content FROM parallel_video_assets WHERE asset_id=?1 AND content_hash=?2",
+                    params![asset_id, content_hash],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_asset_write_failed")?;
+            if stored != content_json {
+                return Err("parallel_asset_hash_conflict".to_owned());
+            }
+            Ok(
+                json!({"ok":true,"asset_id":asset_id,"content_hash":content_hash,"deduplicated":inserted == 0}),
+            )
+        }
+        "parallel_asset_get" => {
+            let asset_id = required_string(payload, "asset_id", 80)?;
+            let content_hash = required_string(payload, "content_hash", 80)?;
+            let (media_type, raw) = db
+                .query_row(
+                    "SELECT media_type,content FROM parallel_video_assets WHERE asset_id=?1 AND content_hash=?2",
+                    params![asset_id, content_hash],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(|_| "parallel_asset_not_found")?;
+            if raw.len() > 2 * 1024 * 1024
+                || format!("sha256:{:x}", Sha256::digest(raw.as_bytes())) != content_hash
+            {
+                return Err("parallel_asset_integrity_check_failed".to_owned());
+            }
+            let content: Value =
+                serde_json::from_str(&raw).map_err(|_| "parallel_asset_storage_invalid")?;
+            Ok(
+                json!({"ok":true,"asset_id":asset_id,"content_hash":content_hash,"media_type":media_type,"content":content}),
+            )
+        }
         "create" => {
             let values = video_values(payload)?;
             db.execute(
@@ -383,10 +1418,10 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
         "set_status" => {
             let id = video_id(payload)?;
             let status = required_string(payload, "status", 16)?;
-            if !matches!(status, "draft" | "generating") {
+            if !matches!(status, "draft" | "generated" | "generating") {
                 return Err("invalid_request".to_owned());
             }
-            let changed = db.execute("UPDATE video_projects SET status=?1,updated_at=?2 WHERE id=?3 AND ((status='draft' AND ?1='generating') OR (status='generating' AND ?1='draft'))",params![status,payload.get("updated_at").and_then(Value::as_f64).ok_or("invalid_request")?,id]).map_err(|_|"video_project_write_failed")?;
+            let changed = db.execute("UPDATE video_projects SET status=?1,updated_at=?2 WHERE id=?3 AND ((status IN ('draft','generated') AND ?1='generating') OR (status='generating' AND ?1 IN ('draft','generated')))",params![status,payload.get("updated_at").and_then(Value::as_f64).ok_or("invalid_request")?,id]).map_err(|_|"video_project_write_failed")?;
             if changed != 1 {
                 return Err("video_project_state_conflict".to_owned());
             }
@@ -422,25 +1457,1644 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
             }
             Ok(json!({"ok":true,"project":video_row(&db,&id)?}))
         }
+        "parallel_plan_create" => {
+            let plan = payload
+                .get("plan")
+                .filter(|value| value.is_object())
+                .ok_or("invalid_request")?;
+            let plan_id = required_string(plan, "plan_id", 64)?;
+            let plan_version = plan
+                .get("plan_version")
+                .and_then(Value::as_u64)
+                .filter(|version| *version == 1)
+                .ok_or("invalid_request")?;
+            let content_hash = required_string(plan, "content_hash", 80)?;
+            let manifest = serde_json::to_string(plan).map_err(|_| "invalid_request")?;
+            let created_at = payload
+                .get("created_at")
+                .and_then(Value::as_f64)
+                .ok_or("invalid_request")?;
+            db.execute(
+                "INSERT INTO parallel_video_plans (plan_id,plan_version,content_hash,manifest,created_at) VALUES (?1,?2,?3,?4,?5)",
+                params![plan_id, plan_version, content_hash, manifest, created_at],
+            )
+            .map_err(|_| "parallel_plan_write_failed".to_owned())?;
+            Ok(json!({"ok":true}))
+        }
+        "parallel_plan_get" => {
+            let plan_id = required_string(payload, "plan_id", 64)?;
+            let plan_version = payload
+                .get("plan_version")
+                .and_then(Value::as_u64)
+                .filter(|version| *version == 1)
+                .ok_or("parallel_plan_not_found")?;
+            let manifest = db
+                .query_row(
+                    "SELECT manifest FROM parallel_video_plans WHERE plan_id=?1 AND plan_version=?2",
+                    params![plan_id, plan_version],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| "parallel_plan_not_found")?;
+            let plan: Value =
+                serde_json::from_str(&manifest).map_err(|_| "parallel_plan_storage_invalid")?;
+            Ok(json!({"ok":true,"plan":plan}))
+        }
+        "parallel_run_create" => {
+            let run = payload
+                .get("run")
+                .filter(|value| value.is_object())
+                .ok_or("invalid_request")?;
+            let run_id = required_string(run, "run_id", 64)?;
+            let plan_ref = run
+                .get("plan_ref")
+                .filter(|value| value.is_object())
+                .ok_or("invalid_request")?;
+            let plan_id = required_string(plan_ref, "plan_id", 64)?;
+            let plan_version = plan_ref
+                .get("plan_version")
+                .and_then(Value::as_u64)
+                .ok_or("invalid_request")?;
+            let plan_hash = required_string(plan_ref, "content_hash", 80)?;
+            let execution_mode = required_string(run, "execution_mode", 24)?;
+            let status = required_string(run, "status", 24)?;
+            if execution_mode != "parallel"
+                || status != "prepared"
+                || run.get("schema_version").and_then(Value::as_u64) != Some(1)
+            {
+                return Err("invalid_request".to_owned());
+            }
+            let created_at = run
+                .get("created_at_unix_seconds")
+                .and_then(Value::as_u64)
+                .ok_or("invalid_request")? as f64;
+            let tasks = payload
+                .get("tasks")
+                .and_then(Value::as_array)
+                .ok_or("invalid_request")?;
+            let events = payload
+                .get("events")
+                .and_then(Value::as_array)
+                .ok_or("invalid_request")?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_run_write_failed")?;
+            tx.execute(
+                "INSERT INTO parallel_video_runs (run_id,plan_id,plan_version,plan_hash,execution_mode,status,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?7)",
+                params![run_id, plan_id, plan_version, plan_hash, execution_mode, status, created_at],
+            ).map_err(|_| "parallel_run_write_failed")?;
+            for task in tasks {
+                if task.get("run_id").and_then(Value::as_str) != Some(run_id)
+                    || task.get("status").and_then(Value::as_str) != Some("planned")
+                    || task.get("schema_version").and_then(Value::as_u64) != Some(1)
+                {
+                    return Err("parallel_task_invalid".to_owned());
+                }
+                let task_id = required_string(task, "task_id", 64)?;
+                let idempotency_key = required_string(task, "idempotency_key", 256)?;
+                let kind = required_string(task, "kind", 32)?;
+                let envelope = serde_json::to_string(task).map_err(|_| "invalid_request")?;
+                tx.execute(
+                    "INSERT INTO parallel_video_tasks (run_id,task_id,idempotency_key,kind,status,envelope,result,created_at,updated_at) VALUES (?1,?2,?3,?4,'planned',?5,NULL,?6,?6)",
+                    params![run_id, task_id, idempotency_key, kind, envelope, created_at],
+                ).map_err(|_| "parallel_task_write_failed")?;
+            }
+            let mut expected_sequence = 1_u64;
+            for event in events {
+                if event.get("run_id").and_then(Value::as_str) != Some(run_id)
+                    || event.get("schema_version").and_then(Value::as_u64) != Some(1)
+                    || event.get("sequence").and_then(Value::as_u64) != Some(expected_sequence)
+                {
+                    return Err("parallel_event_invalid".to_owned());
+                }
+                let sequence = expected_sequence as i64;
+                let event_type = required_string(event, "event_type", 64)?;
+                let event_json = serde_json::to_string(event).map_err(|_| "invalid_request")?;
+                tx.execute(
+                    "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,?3,?4,?5)",
+                    params![run_id, sequence, event_type, event_json, created_at],
+                ).map_err(|error| database_error("parallel_event_write_failed", error))?;
+                expected_sequence += 1;
+            }
+            tx.commit().map_err(|_| "parallel_run_write_failed")?;
+            Ok(json!({"ok":true}))
+        }
+        "parallel_run_get" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let after = payload
+                .get("after_sequence")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(i64::MAX as u64) as i64;
+            let mut run = db.query_row(
+                "SELECT run_id,plan_id,plan_version,plan_hash,execution_mode,status,created_at,updated_at FROM parallel_video_runs WHERE run_id=?1",
+                [&run_id], |row| Ok(json!({
+                    "run_id":row.get::<_,String>(0)?, "plan_id":row.get::<_,String>(1)?,
+                    "plan_version":row.get::<_,u64>(2)?, "plan_hash":row.get::<_,String>(3)?,
+                    "execution_mode":row.get::<_,String>(4)?, "status":row.get::<_,String>(5)?,
+                    "created_at_unix_seconds":row.get::<_,f64>(6)?, "updated_at_unix_seconds":row.get::<_,f64>(7)?
+                })),
+            ).map_err(|_| "parallel_run_not_found")?;
+            let latest_sequence: u64 = db
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence),0) FROM parallel_video_events WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_event_read_failed")?;
+            run["latest_event_sequence"] = json!(latest_sequence);
+            let mut task_statement = db.prepare("SELECT envelope,status,result FROM parallel_video_tasks WHERE run_id=?1 ORDER BY created_at,task_id").map_err(|_| "parallel_run_read_failed")?;
+            let task_rows = task_statement
+                .query_map([&run_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(|_| "parallel_run_read_failed")?;
+            let mut tasks = Vec::new();
+            for row in task_rows {
+                let (envelope, status, result) = row.map_err(|_| "parallel_run_read_failed")?;
+                let mut task = serde_json::from_str::<Value>(&envelope)
+                    .map_err(|_| "parallel_run_storage_invalid")?;
+                task["status"] = json!(status);
+                task["result"] = match result {
+                    Some(raw) => {
+                        serde_json::from_str(&raw).map_err(|_| "parallel_run_storage_invalid")?
+                    }
+                    None => Value::Null,
+                };
+                tasks.push(task);
+            }
+            let mut event_statement = db.prepare("SELECT event FROM parallel_video_events WHERE run_id=?1 AND sequence>?2 ORDER BY sequence").map_err(|_| "parallel_run_read_failed")?;
+            let event_rows = event_statement
+                .query_map(params![run_id, after], |row| row.get::<_, String>(0))
+                .map_err(|_| "parallel_run_read_failed")?;
+            let mut events = Vec::new();
+            for row in event_rows {
+                events.push(
+                    serde_json::from_str::<Value>(&row.map_err(|_| "parallel_run_read_failed")?)
+                        .map_err(|_| "parallel_run_storage_invalid")?,
+                );
+            }
+            let latest_evaluation = db.query_row(
+                "SELECT snapshot,policy FROM parallel_video_run_evaluations WHERE run_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [&run_id],
+                |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)),
+            ).optional().map_err(|_| "parallel_run_read_failed")?;
+            if let Some((snapshot, policy)) = latest_evaluation {
+                run["latest_resource_snapshot"] =
+                    serde_json::from_str(&snapshot).map_err(|_| "parallel_run_storage_invalid")?;
+                run["latest_scheduler_policy"] =
+                    serde_json::from_str(&policy).map_err(|_| "parallel_run_storage_invalid")?;
+            } else {
+                run["latest_resource_snapshot"] = Value::Null;
+                run["latest_scheduler_policy"] = Value::Null;
+            }
+            Ok(json!({"ok":true,"run":run,"tasks":tasks,"events":events}))
+        }
+        "parallel_run_gpu_latest" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let raw = db.query_row(
+                "SELECT e.event FROM parallel_video_events e JOIN parallel_video_tasks t
+                 ON t.run_id=e.run_id AND t.task_id=json_extract(e.event,'$.task_id')
+                 WHERE e.run_id=?1 AND e.event_type='task_gpu_sample' AND t.status='running'
+                 ORDER BY e.sequence DESC LIMIT 1", [run_id], |row| row.get::<_, String>(0)
+            ).optional().map_err(|_| "parallel_event_read_failed")?;
+            let event = raw.map(|value| serde_json::from_str::<Value>(&value)).transpose()
+                .map_err(|_| "parallel_run_storage_invalid")?;
+            Ok(json!({"event":event}))
+        }
+        "parallel_recoverable_runs" => {
+            let project_id = required_string(payload, "project_id", 128)?;
+            let mut statement = db.prepare(
+                "SELECT r.run_id,p.manifest FROM parallel_video_runs r JOIN parallel_video_plans p
+                 ON p.plan_id=r.plan_id AND p.plan_version=r.plan_version
+                 WHERE r.status='recovery_required' ORDER BY r.updated_at DESC"
+            ).map_err(|_| "parallel_run_read_failed")?;
+            let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|_| "parallel_run_read_failed")?;
+            let mut runs = Vec::new();
+            for row in rows {
+                let (run_id, raw) = row.map_err(|_| "parallel_run_read_failed")?;
+                let plan: Value = serde_json::from_str(&raw).map_err(|_| "parallel_plan_storage_invalid")?;
+                if plan["project_id"].as_str() != Some(project_id) { continue; }
+                let mut leases = db.prepare(
+                    "SELECT owner_id,status FROM parallel_video_task_leases WHERE run_id=?1
+                     AND status IN ('active','cancel_requested','orphaned','orphaned_cancel')"
+                ).map_err(|_| "parallel_lease_read_failed")?;
+                let owners = leases.query_map([&run_id], |row| Ok(json!({"owner_id":row.get::<_, String>(0)?,"status":row.get::<_, String>(1)?})))
+                    .map_err(|_| "parallel_lease_read_failed")?
+                    .collect::<Result<Vec<_>, _>>().map_err(|_| "parallel_lease_read_failed")?;
+                runs.push(json!({"run_id":run_id,"owners":owners}));
+            }
+            Ok(json!({"runs":runs}))
+        }
+        "parallel_run_recover" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let confirmed = payload["stopped_owners"].as_array().ok_or("parallel_recovery_confirmation_required")?;
+            let now = parallel_now();
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_run_write_failed")?;
+            let status: String = tx.query_row("SELECT status FROM parallel_video_runs WHERE run_id=?1",
+                [run_id], |row| row.get(0)).map_err(|_| "parallel_run_not_found")?;
+            if status != "recovery_required" { return Err("parallel_run_not_recoverable".into()); }
+            let leases = {
+                let mut stmt = tx.prepare("SELECT lease_id,owner_id,status FROM parallel_video_task_leases
+                    WHERE run_id=?1 AND status IN ('active','cancel_requested','orphaned','orphaned_cancel')")
+                    .map_err(|_| "parallel_lease_read_failed")?;
+                let rows = stmt.query_map([run_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+                    .map_err(|_| "parallel_lease_read_failed")?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|_| "parallel_lease_read_failed")?
+            };
+            for (_, owner, status) in &leases {
+                if status != "orphaned" || !confirmed.iter().any(|v| v.as_str() == Some(owner.as_str())) {
+                    return Err("parallel_recovery_confirmation_required".into());
+                }
+            }
+            // An export may already have registered an external side effect. Never replay it.
+            let export_started: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM parallel_video_task_leases l JOIN parallel_video_tasks t
+                 ON t.run_id=l.run_id AND t.task_id=l.task_id
+                 WHERE l.run_id=?1 AND t.kind='finalize_export'", [run_id], |row| row.get(0)
+            ).map_err(|_| "parallel_lease_read_failed")?;
+            if export_started != 0 { return Err("parallel_export_reconciliation_required".into()); }
+            let tasks = {
+                let mut stmt = tx.prepare("SELECT kind,status,envelope FROM parallel_video_tasks WHERE run_id=?1 ORDER BY rowid DESC")
+                    .map_err(|_| "parallel_task_read_failed")?;
+                let rows = stmt.query_map([run_id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+                    .map_err(|_| "parallel_task_read_failed")?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(|_| "parallel_task_read_failed")?
+            };
+            let mut prior: Option<String> = None;
+            let mut rebuilding = false;
+            for kind in ["generate_full_clip", "review_full_clip", "finalize_export"] {
+                let (_, task_status, raw) = tasks.iter().find(|(k, _, _)| k == kind)
+                    .ok_or("parallel_task_storage_invalid")?;
+                let mut task: Value = serde_json::from_str(raw).map_err(|_| "parallel_task_storage_invalid")?;
+                if task_status == "succeeded" && !rebuilding {
+                    if kind == "finalize_export" { return Err("parallel_export_reconciliation_required".into()); }
+                    prior = Some(task["task_id"].as_str().ok_or("parallel_task_storage_invalid")?.to_owned());
+                    continue;
+                }
+                if !matches!(task_status.as_str(), "interrupted" | "cancelled" | "planned") {
+                    return Err("parallel_task_not_recoverable".into());
+                }
+                rebuilding = true;
+                let task_id = uuid::Uuid::new_v4().simple().to_string();
+                let attempt = task["target"]["attempt"].as_u64().ok_or("parallel_task_storage_invalid")? + 1;
+                task["task_id"] = json!(task_id);
+                task["idempotency_key"] = json!(format!("{run_id}/{task_id}/{attempt}/{kind}"));
+                task["target"]["attempt"] = json!(attempt);
+                task["depends_on_task_ids"] = json!(prior.iter().cloned().collect::<Vec<_>>());
+                task["status"] = json!("planned");
+                task["result"] = Value::Null;
+                task["created_at_unix_seconds"] = json!(now);
+                tx.execute("INSERT INTO parallel_video_tasks (run_id,task_id,idempotency_key,kind,status,envelope,result,created_at,updated_at)
+                    VALUES (?1,?2,?3,?4,'planned',?5,NULL,?6,?6)",
+                    params![run_id,task_id,task["idempotency_key"].as_str().ok_or("parallel_task_storage_invalid")?,kind,
+                        serde_json::to_string(&task).map_err(|_| "parallel_task_storage_invalid")?,now])
+                    .map_err(|_| "parallel_task_write_failed")?;
+                parallel_event(&tx, run_id, Some(&task_id), "task_planned", json!({"kind":kind,"attempt":attempt}), now)?;
+                prior = Some(task_id);
+            }
+            for (lease_id, _, _) in leases {
+                tx.execute("UPDATE parallel_video_task_leases SET status='stopped',ended_at=?1 WHERE lease_id=?2 AND status='orphaned'",
+                    params![now,lease_id]).map_err(|_| "parallel_lease_write_failed")?;
+            }
+            tx.execute("UPDATE parallel_video_runs SET status='prepared',updated_at=?1 WHERE run_id=?2", params![now,run_id])
+                .map_err(|_| "parallel_run_write_failed")?;
+            parallel_event(&tx, run_id, None, "run_recovered", json!({"status":"prepared","operator_confirmed_stopped":true}), now)?;
+            tx.commit().map_err(|_| "parallel_run_write_failed")?;
+            Ok(json!({"ok":true,"status":"prepared"}))
+        }
+        "parallel_run_cancel" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_run_write_failed")?;
+            let status = tx
+                .query_row(
+                    "SELECT status FROM parallel_video_runs WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| "parallel_run_not_found")?;
+            if status == "cancelled" {
+                tx.commit().map_err(|_| "parallel_run_write_failed")?;
+                return Ok(json!({"ok":true,"status":"cancelled","already_terminal":true}));
+            }
+            if status == "cancelling" {
+                tx.commit().map_err(|_| "parallel_run_write_failed")?;
+                return Ok(json!({"ok":true,"status":"cancelling","already_terminal":false}));
+            }
+            if status == "running" {
+                let now = parallel_now();
+                tx.execute(
+                    "UPDATE parallel_video_runs SET status='cancelling',updated_at=?1 WHERE run_id=?2",
+                    params![now, run_id],
+                ).map_err(|_| "parallel_run_write_failed")?;
+                parallel_event(
+                    &tx,
+                    run_id,
+                    None,
+                    "run_cancel_requested",
+                    json!({"status":"cancelling"}),
+                    now,
+                )?;
+                let tasks = {
+                    let mut stmt = tx.prepare(
+                        "SELECT task_id,status FROM parallel_video_tasks WHERE run_id=?1 AND status IN ('planned','running') ORDER BY task_id"
+                    ).map_err(|_| "parallel_task_read_failed")?;
+                    let rows = stmt
+                        .query_map([run_id], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
+                        .map_err(|_| "parallel_task_read_failed")?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| "parallel_task_read_failed")?
+                };
+                for (task_id, task_status) in tasks {
+                    if task_status == "planned" {
+                        tx.execute(
+                            "UPDATE parallel_video_tasks SET status='cancelled',updated_at=?1 WHERE run_id=?2 AND task_id=?3",
+                            params![now, run_id, task_id],
+                        ).map_err(|_| "parallel_task_write_failed")?;
+                        parallel_event(
+                            &tx,
+                            run_id,
+                            Some(&task_id),
+                            "task_cancelled",
+                            json!({"reason":"run_cancelled"}),
+                            now,
+                        )?;
+                    } else {
+                        let changed = tx.execute(
+                            "UPDATE parallel_video_task_leases SET status='cancel_requested',expires_at=MIN(expires_at,?1) WHERE run_id=?2 AND task_id=?3 AND status='active'",
+                            params![now + 10.0, run_id, task_id],
+                        ).map_err(|_| "parallel_lease_write_failed")?;
+                        if changed != 1 {
+                            return Err("parallel_active_lease_missing".to_owned());
+                        }
+                        tx.execute(
+                            "UPDATE parallel_video_tasks SET status='cancel_requested',updated_at=?1 WHERE run_id=?2 AND task_id=?3",
+                            params![now, run_id, task_id],
+                        ).map_err(|_| "parallel_task_write_failed")?;
+                        parallel_event(
+                            &tx,
+                            run_id,
+                            Some(&task_id),
+                            "task_cancel_requested",
+                            json!({"status":"cancel_requested"}),
+                            now,
+                        )?;
+                    }
+                }
+                let pending: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM parallel_video_tasks WHERE run_id=?1 AND status IN ('running','cancel_requested')",
+                    [run_id], |row| row.get(0),
+                ).map_err(|_| "parallel_task_read_failed")?;
+                if pending == 0 {
+                    tx.execute("UPDATE parallel_video_runs SET status='cancelled',updated_at=?1 WHERE run_id=?2",
+                        params![now, run_id]).map_err(|_| "parallel_run_write_failed")?;
+                    parallel_event(
+                        &tx,
+                        run_id,
+                        None,
+                        "run_terminal",
+                        json!({"status":"cancelled"}),
+                        now,
+                    )?;
+                }
+                tx.commit().map_err(|_| "parallel_run_write_failed")?;
+                return Ok(
+                    json!({"ok":true,"status":if pending == 0 {"cancelled"} else {"cancelling"},"already_terminal":false}),
+                );
+            }
+            if status != "prepared" {
+                return Err("parallel_run_cancel_state_conflict".to_owned());
+            }
+            let planned_task_ids = {
+                let mut statement = tx.prepare("SELECT task_id FROM parallel_video_tasks WHERE run_id=?1 AND status='planned' ORDER BY task_id").map_err(|_| "parallel_task_read_failed")?;
+                let rows = statement
+                    .query_map([&run_id], |row| row.get::<_, String>(0))
+                    .map_err(|_| "parallel_task_read_failed")?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "parallel_task_read_failed")?
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as f64;
+            tx.execute(
+                "UPDATE parallel_video_runs SET status='cancelled',updated_at=?1 WHERE run_id=?2",
+                params![now, run_id],
+            )
+            .map_err(|_| "parallel_run_write_failed")?;
+            tx.execute("UPDATE parallel_video_tasks SET status='cancelled',updated_at=?1 WHERE run_id=?2 AND status='planned'", params![now,run_id]).map_err(|_| "parallel_task_write_failed")?;
+            let last: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence),0) FROM parallel_video_events WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_event_read_failed")?;
+            let mut sequence = last + 1;
+            let mut append_event = |event_type: &str, metadata: Value| -> Result<(), String> {
+                let event = json!({"schema_version":1,"run_id":run_id,"sequence":sequence,"event_type":event_type,"timestamp_unix_seconds":now,"metadata":metadata});
+                let serialized = serde_json::to_string(&event).map_err(|_| "invalid_request")?;
+                tx.execute("INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,?3,?4,?5)", params![run_id,sequence,event_type,serialized,now]).map_err(|error| database_error("parallel_event_write_failed", error))?;
+                sequence += 1;
+                Ok(())
+            };
+            append_event("run_cancel_requested", json!({"status":"cancelling"}))?;
+            for task_id in planned_task_ids {
+                append_event(
+                    "task_cancelled",
+                    json!({"task_id":task_id,"status":"cancelled"}),
+                )?;
+            }
+            append_event("run_terminal", json!({"status":"cancelled"}))?;
+            drop(append_event);
+            tx.commit().map_err(|_| "parallel_run_write_failed")?;
+            Ok(json!({"ok":true,"status":"cancelled","already_terminal":false}))
+        }
+        "parallel_run_record_evaluation" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let snapshot = payload
+                .get("snapshot")
+                .filter(|value| value.is_object())
+                .ok_or("parallel_resource_snapshot_invalid")?;
+            let policy = payload
+                .get("policy")
+                .filter(|value| value.is_object())
+                .ok_or("parallel_scheduler_policy_invalid")?;
+            let events = payload
+                .get("events")
+                .and_then(Value::as_array)
+                .filter(|events| (1..=2).contains(&events.len()))
+                .ok_or("parallel_event_invalid")?;
+            let created_at = payload
+                .get("created_at")
+                .and_then(Value::as_f64)
+                .ok_or("invalid_request")?;
+            let mut snapshot = snapshot.clone();
+            let policy_json = serde_json::to_string(policy).map_err(|_| "invalid_request")?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_run_write_failed")?;
+            let status = tx
+                .query_row(
+                    "SELECT status FROM parallel_video_runs WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| "parallel_run_not_found")?;
+            if !matches!(status.as_str(), "prepared" | "running") {
+                return Err("parallel_run_evaluation_state_conflict".to_owned());
+            }
+            let last: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence),0) FROM parallel_video_events WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_event_read_failed")?;
+            let previous: Option<String> = tx.query_row(
+                "SELECT snapshot FROM parallel_video_run_evaluations WHERE run_id=?1 ORDER BY sequence DESC LIMIT 1",
+                [&run_id], |row| row.get(0),
+            ).optional().map_err(|_| "parallel_run_read_failed")?;
+            let previous = previous
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or(Value::Null);
+            let count = previous["observations"]["sample_count"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let min_available = match (
+                previous["observations"]["min_available_memory_bytes"].as_u64(),
+                snapshot["available_memory_estimate_bytes"].as_u64(),
+            ) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let peak_worker_rss = match (
+                previous["observations"]["peak_worker_rss_bytes"].as_u64(),
+                snapshot["worker_process"]["rss_bytes"].as_u64(),
+            ) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            snapshot["observations"] = json!({"sample_count":count,"min_available_memory_bytes":min_available,"peak_worker_rss_bytes":peak_worker_rss});
+            let snapshot_json = serde_json::to_string(&snapshot).map_err(|_| "invalid_request")?;
+            for (index, event) in events.iter().enumerate() {
+                let expected = last + index as i64 + 1;
+                if event.get("schema_version").and_then(Value::as_u64) != Some(1)
+                    || event.get("run_id").and_then(Value::as_str) != Some(run_id)
+                {
+                    return Err("parallel_event_invalid".to_owned());
+                }
+                let event_type = required_string(event, "event_type", 64)?;
+                let expected_type = if index == 0 {
+                    "resource_sampled"
+                } else {
+                    "scheduler_policy_evaluated"
+                };
+                if event_type != expected_type {
+                    return Err("parallel_event_invalid".to_owned());
+                }
+                let mut event = event.clone();
+                event["sequence"] = json!(expected);
+                if index == 0 {
+                    event["metadata"] = snapshot.clone();
+                }
+                let event_json = serde_json::to_string(&event).map_err(|_| "invalid_request")?;
+                tx.execute(
+                    "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,?3,?4,?5)",
+                    params![run_id, expected, event_type, event_json, created_at],
+                ).map_err(|error| database_error("parallel_event_write_failed", error))?;
+            }
+            tx.execute(
+                "INSERT INTO parallel_video_run_evaluations (run_id,sequence,snapshot,policy,created_at) VALUES (?1,?2,?3,?4,?5)",
+                params![run_id,last+events.len() as i64,snapshot_json,policy_json,created_at],
+            ).map_err(|_| "parallel_run_write_failed")?;
+            tx.execute(
+                "UPDATE parallel_video_runs SET updated_at=?1 WHERE run_id=?2",
+                params![created_at, run_id],
+            )
+            .map_err(|_| "parallel_run_write_failed")?;
+            tx.commit().map_err(|_| "parallel_run_write_failed")?;
+            Ok(json!({"ok":true,"event_sequence":last+events.len() as i64}))
+        }
+        "parallel_lease_issue" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let task_id = required_string(payload, "task_id", 64)?;
+            let lease_id = required_string(payload, "lease_id", 64)?;
+            let owner_id = required_string(payload, "owner_id", 128)?;
+            let token_hash = required_string(payload, "token_hash", 80)?;
+            let snapshot = payload
+                .get("snapshot")
+                .filter(|value| value.is_object())
+                .ok_or("parallel_resource_snapshot_invalid")?;
+            let available = snapshot
+                .get("available_memory_estimate_bytes")
+                .and_then(Value::as_u64);
+            let total = snapshot.get("total_memory_bytes").and_then(Value::as_u64);
+            if !token_hash.starts_with("sha256:")
+                || token_hash.len() != 71
+                || !available.is_some_and(|bytes| {
+                    bytes >= 4 * 1024_u64.pow(3) && total.is_some_and(|total| bytes >= total / 5)
+                })
+            {
+                return Err("parallel_lease_resources_unavailable".to_owned());
+            }
+            let now = parallel_now();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_run_write_failed")?;
+            let run_status: String = tx
+                .query_row(
+                    "SELECT status FROM parallel_video_runs WHERE run_id=?1",
+                    [run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_run_not_found")?;
+            if !matches!(run_status.as_str(), "prepared" | "running") {
+                return Err("parallel_run_not_claimable".to_owned());
+            }
+            let (task_status, envelope): (String, String) = tx.query_row(
+                "SELECT status,envelope FROM parallel_video_tasks WHERE run_id=?1 AND task_id=?2",
+                params![run_id, task_id], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).map_err(|_| "parallel_task_not_found")?;
+            if task_status != "planned" {
+                return Err("parallel_task_not_claimable".to_owned());
+            }
+            let envelope: Value =
+                serde_json::from_str(&envelope).map_err(|_| "parallel_task_storage_invalid")?;
+            let dependencies = envelope
+                .get("depends_on_task_ids")
+                .and_then(Value::as_array)
+                .ok_or("parallel_task_storage_invalid")?;
+            for dependency in dependencies {
+                let dependency_id = dependency.as_str().ok_or("parallel_task_storage_invalid")?;
+                let (status, kind, result): (String, String, Option<String>) = tx.query_row(
+                    "SELECT status,kind,result FROM parallel_video_tasks WHERE run_id=?1 AND task_id=?2",
+                    params![run_id, dependency_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                ).map_err(|_| "parallel_task_dependency_not_ready")?;
+                if status != "succeeded" {
+                    return Err("parallel_task_dependency_not_ready".to_owned());
+                }
+                if kind == "review_full_clip"
+                    && result
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|result| result.get("review").cloned())
+                        .and_then(|review| review.get("approved").and_then(Value::as_bool))
+                        .is_none()
+                {
+                    return Err("parallel_result_review_invalid".to_owned());
+                }
+            }
+            let busy: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM parallel_video_task_leases WHERE status IN ('active','cancel_requested','orphaned','orphaned_cancel')",
+                [], |row| row.get(0),
+            ).map_err(|_| "parallel_lease_read_failed")?;
+            if busy != 0 {
+                return Err("parallel_lease_capacity_busy".to_owned());
+            }
+            let expires_at = now + 30.0;
+            tx.execute(
+                "INSERT INTO parallel_video_task_leases (lease_id,run_id,task_id,owner_id,token_hash,status,issued_at,heartbeat_at,expires_at) VALUES (?1,?2,?3,?4,?5,'active',?6,?6,?7)",
+                params![lease_id, run_id, task_id, owner_id, token_hash, now, expires_at],
+            ).map_err(|_| "parallel_lease_write_failed")?;
+            tx.execute(
+                "UPDATE parallel_video_runs SET status='running',updated_at=?1 WHERE run_id=?2",
+                params![now, run_id],
+            )
+            .map_err(|_| "parallel_run_write_failed")?;
+            tx.execute("UPDATE parallel_video_tasks SET status='running',updated_at=?1 WHERE run_id=?2 AND task_id=?3",
+                params![now, run_id, task_id]).map_err(|_| "parallel_task_write_failed")?;
+            parallel_event(&tx, run_id, None, "resource_sampled", snapshot.clone(), now)?;
+            if run_status == "prepared" {
+                parallel_event(
+                    &tx,
+                    run_id,
+                    None,
+                    "run_started",
+                    json!({"status":"running"}),
+                    now,
+                )?;
+            }
+            parallel_event(
+                &tx,
+                run_id,
+                Some(task_id),
+                "lease_issued",
+                json!({"lease_id":lease_id,"owner_id":owner_id,"expires_at":expires_at}),
+                now,
+            )?;
+            parallel_event(
+                &tx,
+                run_id,
+                Some(task_id),
+                "task_started",
+                json!({"status":"running"}),
+                now,
+            )?;
+            tx.commit().map_err(|_| "parallel_lease_write_failed")?;
+            Ok(json!({"ok":true,"claimed":true,"lease_id":lease_id,"expires_at":expires_at}))
+        }
+        "parallel_lease_heartbeat" | "parallel_lease_cancel_ack" => {
+            let lease_id = required_string(payload, "lease_id", 64)?;
+            let token = required_string(payload, "token", 128)?;
+            let now = parallel_now();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_lease_write_failed")?;
+            let (run_id, task_id, token_hash, status, expires_at): (String,String,String,String,f64) = tx.query_row(
+                "SELECT run_id,task_id,token_hash,status,expires_at FROM parallel_video_task_leases WHERE lease_id=?1",
+                [lease_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+            ).map_err(|_| "parallel_lease_not_found")?;
+            if !parallel_token_matches(token, &token_hash) {
+                return Err("parallel_lease_access_denied".to_owned());
+            }
+            if operation == "parallel_lease_heartbeat" {
+                if !matches!(status.as_str(), "active" | "cancel_requested") || now >= expires_at {
+                    return Err("parallel_lease_expired".to_owned());
+                }
+                let next_expiry = if status == "active" {
+                    now + 30.0
+                } else {
+                    expires_at
+                };
+                tx.execute(
+                    "UPDATE parallel_video_task_leases SET heartbeat_at=?1,expires_at=?2 WHERE lease_id=?3",
+                    params![now,next_expiry,lease_id],
+                ).map_err(|_| "parallel_lease_write_failed")?;
+                parallel_event(
+                    &tx,
+                    &run_id,
+                    Some(&task_id),
+                    "lease_heartbeat",
+                    json!({"lease_id":lease_id,"status":status,"expires_at":next_expiry}),
+                    now,
+                )?;
+                tx.commit().map_err(|_| "parallel_lease_write_failed")?;
+                return Ok(json!({"ok":true,"status":status,"expires_at":next_expiry}));
+            }
+            if !matches!(
+                status.as_str(),
+                "cancel_requested" | "orphaned" | "orphaned_cancel"
+            ) {
+                return Err("parallel_lease_state_conflict".to_owned());
+            }
+            let cancelled = status != "orphaned";
+            let task_terminal = if cancelled {
+                "cancelled"
+            } else {
+                "interrupted"
+            };
+            tx.execute("UPDATE parallel_video_task_leases SET status='stopped',ended_at=?1 WHERE lease_id=?2",
+                params![now,lease_id]).map_err(|_| "parallel_lease_write_failed")?;
+            tx.execute("UPDATE parallel_video_tasks SET status=?1,updated_at=?2 WHERE run_id=?3 AND task_id=?4",
+                params![task_terminal,now,run_id,task_id]).map_err(|_| "parallel_task_write_failed")?;
+            parallel_event(
+                &tx,
+                &run_id,
+                Some(&task_id),
+                "lease_stopped",
+                json!({"lease_id":lease_id,"status":task_terminal}),
+                now,
+            )?;
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM parallel_video_task_leases WHERE run_id=?1 AND status IN ('active','cancel_requested','orphaned','orphaned_cancel')",
+                [&run_id], |row| row.get(0),
+            ).map_err(|_| "parallel_lease_read_failed")?;
+            if remaining == 0 && cancelled {
+                let terminal = "cancelled";
+                tx.execute(
+                    "UPDATE parallel_video_runs SET status=?1,updated_at=?2 WHERE run_id=?3 AND status IN ('cancelling','recovery_required')",
+                    params![terminal,now,run_id],
+                ).map_err(|_| "parallel_run_write_failed")?;
+                parallel_event(
+                    &tx,
+                    &run_id,
+                    None,
+                    "run_terminal",
+                    json!({"status":terminal}),
+                    now,
+                )?;
+            }
+            tx.commit().map_err(|_| "parallel_lease_write_failed")?;
+            Ok(json!({"ok":true,"status":"stopped"}))
+        }
+        "parallel_leases_reconcile" => {
+            let now = parallel_now();
+            let run_filter = payload.get("run_id").and_then(Value::as_str);
+            let restart = payload.get("restart").and_then(Value::as_bool) == Some(true);
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_lease_write_failed")?;
+            let expired = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT lease_id,run_id,task_id,status FROM parallel_video_task_leases
+                     WHERE status IN ('active','cancel_requested') AND (expires_at<=?1 OR ?3=1)
+                     AND (?2 IS NULL OR run_id=?2) ORDER BY expires_at",
+                    )
+                    .map_err(|_| "parallel_lease_read_failed")?;
+                let rows = stmt
+                    .query_map(params![now, run_filter, restart], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(|_| "parallel_lease_read_failed")?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| "parallel_lease_read_failed")?
+            };
+            for (lease_id, run_id, task_id, status) in &expired {
+                let orphan = if status == "cancel_requested" {
+                    "orphaned_cancel"
+                } else {
+                    "orphaned"
+                };
+                tx.execute(
+                    "UPDATE parallel_video_task_leases SET status=?1 WHERE lease_id=?2",
+                    params![orphan, lease_id],
+                )
+                .map_err(|_| "parallel_lease_write_failed")?;
+                tx.execute("UPDATE parallel_video_tasks SET status='interrupted',updated_at=?1 WHERE run_id=?2 AND task_id=?3",
+                    params![now,run_id,task_id]).map_err(|_| "parallel_task_write_failed")?;
+                tx.execute("UPDATE parallel_video_runs SET status='recovery_required',updated_at=?1 WHERE run_id=?2",
+                    params![now,run_id]).map_err(|_| "parallel_run_write_failed")?;
+                parallel_event(
+                    &tx,
+                    run_id,
+                    Some(task_id),
+                    "lease_orphaned",
+                    json!({"lease_id":lease_id,"previous_status":status}),
+                    now,
+                )?;
+                let planned = {
+                    let mut stmt = tx.prepare(
+                        "SELECT task_id FROM parallel_video_tasks WHERE run_id=?1 AND status='planned' ORDER BY task_id"
+                    ).map_err(|_| "parallel_task_read_failed")?;
+                    let rows = stmt
+                        .query_map([run_id], |row| row.get::<_, String>(0))
+                        .map_err(|_| "parallel_task_read_failed")?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| "parallel_task_read_failed")?
+                };
+                for planned_id in planned {
+                    tx.execute("UPDATE parallel_video_tasks SET status='cancelled',updated_at=?1 WHERE run_id=?2 AND task_id=?3",
+                        params![now,run_id,planned_id]).map_err(|_| "parallel_task_write_failed")?;
+                    parallel_event(
+                        &tx,
+                        run_id,
+                        Some(&planned_id),
+                        "task_cancelled",
+                        json!({"reason":if restart {"application_restarted"} else {"worker_lease_expired"}}),
+                        now,
+                    )?;
+                }
+                parallel_event(
+                    &tx,
+                    run_id,
+                    None,
+                    "run_recovery_required",
+                    json!({"reason":if restart {"application_restarted"} else {"worker_lease_expired"}}),
+                    now,
+                )?;
+            }
+            tx.commit().map_err(|_| "parallel_lease_write_failed")?;
+            Ok(json!({"ok":true,"orphaned_count":expired.len()}))
+        }
+        "parallel_task_claim_attempt" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let task_id = required_string(payload, "task_id", 64)?;
+            let snapshot = payload
+                .get("snapshot")
+                .filter(|value| value.is_object())
+                .ok_or("parallel_resource_snapshot_invalid")?;
+            let now = payload
+                .get("created_at")
+                .and_then(Value::as_f64)
+                .ok_or("invalid_request")?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_run_write_failed")?;
+            let run_status = tx
+                .query_row(
+                    "SELECT status FROM parallel_video_runs WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| "parallel_run_not_found")?;
+            let (task_status, task_envelope) = tx
+                .query_row(
+                    "SELECT status,envelope FROM parallel_video_tasks WHERE run_id=?1 AND task_id=?2",
+                    params![run_id, task_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .map_err(|_| "parallel_task_not_found")?;
+            let task_envelope: Value = serde_json::from_str(&task_envelope)
+                .map_err(|_| "parallel_task_storage_invalid")?;
+            let dependencies = task_envelope
+                .get("depends_on_task_ids")
+                .and_then(Value::as_array)
+                .ok_or("parallel_task_storage_invalid")?;
+            let mut dependencies_ready = true;
+            let mut review_gate_failed = false;
+            for dependency in dependencies {
+                let dependency_id = dependency.as_str().ok_or("parallel_task_storage_invalid")?;
+                let dependency_row = tx
+                    .query_row(
+                        "SELECT status,kind,result FROM parallel_video_tasks WHERE run_id=?1 AND task_id=?2",
+                        params![run_id, dependency_id],
+                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+                    )
+                    .optional()
+                    .map_err(|_| "parallel_task_read_failed")?;
+                let Some((dependency_status, dependency_kind, dependency_result)) = dependency_row
+                else {
+                    dependencies_ready = false;
+                    break;
+                };
+                if dependency_status != "succeeded" {
+                    dependencies_ready = false;
+                    break;
+                }
+                if dependency_kind == "review_full_clip" {
+                    let approved = dependency_result
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .and_then(|result| result.get("review").cloned())
+                        .and_then(|review| review.get("approved").and_then(Value::as_bool));
+                    if approved.is_none() {
+                        dependencies_ready = false;
+                        review_gate_failed = true;
+                        break;
+                    }
+                }
+            }
+            let active_task_count: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM parallel_video_tasks WHERE run_id=?1 AND status='running'",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_task_read_failed")?;
+            let reason = if run_status != "running" {
+                "run_not_running"
+            } else if task_status != "planned" {
+                "task_not_planned"
+            } else if review_gate_failed {
+                "review_not_approved"
+            } else if !dependencies_ready {
+                "dependencies_not_complete"
+            } else if active_task_count > 0 {
+                "ltx25_single_task_limit"
+            } else {
+                // No lease may be issued until a reviewed activation path exists.
+                "dispatch_disabled"
+            };
+            let last: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence),0) FROM parallel_video_events WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_event_read_failed")?;
+            let resource_event = json!({"schema_version":1,"run_id":run_id,"sequence":last+1,"event_type":"resource_sampled","timestamp_unix_seconds":now,"metadata":snapshot});
+            let denied_event = json!({"schema_version":1,"run_id":run_id,"task_id":task_id,"sequence":last+2,"event_type":"task_claim_denied","timestamp_unix_seconds":now,"metadata":{"reason":reason,"run_status":run_status,"task_status":task_status,"dependencies_ready":dependencies_ready,"review_gate_failed":review_gate_failed,"active_task_count":active_task_count,"lease_issued":false}});
+            for (event, event_type) in [
+                (&resource_event, "resource_sampled"),
+                (&denied_event, "task_claim_denied"),
+            ] {
+                let serialized = serde_json::to_string(event).map_err(|_| "invalid_request")?;
+                tx.execute(
+                    "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,?3,?4,?5)",
+                    params![run_id, event["sequence"].as_i64().ok_or("parallel_event_invalid")?, event_type, serialized, now],
+                ).map_err(|error| database_error("parallel_event_write_failed", error))?;
+            }
+            tx.execute(
+                "UPDATE parallel_video_runs SET updated_at=?1 WHERE run_id=?2",
+                params![now, run_id],
+            )
+            .map_err(|_| "parallel_run_write_failed")?;
+            tx.commit().map_err(|_| "parallel_run_write_failed")?;
+            Ok(json!({"ok":true,"claimed":false,"reason":reason,"event_sequence":last+2}))
+        }
+        "parallel_task_lease_context" | "parallel_task_progress" | "parallel_artifact_record" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let task_id = required_string(payload, "task_id", 64)?;
+            let lease_id = required_string(payload, "lease_id", 64)?;
+            let token = required_string(payload, "token", 128)?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_lease_write_failed")?;
+            let task = parallel_active_task(&tx, run_id, task_id, lease_id, token)?;
+            if operation == "parallel_task_progress" {
+                if let Some(gpu) = payload.get("gpu_sample").filter(|value| value.is_object()) {
+                    if task["kind"] != "generate_full_clip" { return Err("parallel_gpu_sample_invalid".into()); }
+                    let bytes = |key: &str| gpu[key].as_u64().filter(|n| *n <= (1_u64 << 50));
+                    let (Some(active), Some(cache), Some(peak), Some(limit), Some(count)) =
+                        (bytes("active_bytes"), bytes("cache_bytes"), bytes("peak_bytes"),
+                         bytes("recommended_bytes"), gpu["process_count"].as_u64()) else {
+                        return Err("parallel_gpu_sample_invalid".into());
+                    };
+                    if limit == 0 || !(1..=2).contains(&count) { return Err("parallel_gpu_sample_invalid".into()); }
+                    parallel_event(&tx, run_id, Some(task_id), "task_gpu_sample", json!({
+                        "active_bytes":active,"cache_bytes":cache,"peak_bytes":peak,
+                        "recommended_bytes":limit,"process_count":count
+                    }), parallel_now())?;
+                    tx.commit().map_err(|_| "parallel_event_write_failed")?;
+                    return Ok(json!({"ok":true}));
+                }
+                if let Some(profile) = payload.get("profile").filter(|value| value.is_object()) {
+                    if task["kind"] != "generate_full_clip" { return Err("parallel_profile_invalid".into()); }
+                    let phase = profile["phase"].as_str().filter(|phase|
+                        matches!(*phase, "model_load" | "prompt_encoding" | "asset_handoff"))
+                        .ok_or("parallel_profile_invalid")?;
+                    let seconds = profile["seconds"].as_f64().filter(|n| n.is_finite() && *n >= 0.0 && *n <= 86400.0)
+                        .ok_or("parallel_profile_invalid")?;
+                    parallel_event(&tx, run_id, Some(task_id), "task_profile",
+                        json!({"phase":phase,"seconds":seconds}), parallel_now())?;
+                    tx.commit().map_err(|_| "parallel_event_write_failed")?;
+                    return Ok(json!({"ok":true}));
+                }
+                let percent = payload["percent"]
+                    .as_u64()
+                    .filter(|n| *n <= 100)
+                    .ok_or("parallel_progress_invalid")?;
+                let phase = match task["kind"].as_str() {
+                    Some("generate_full_clip") => "render",
+                    Some("review_full_clip") => "review",
+                    Some("finalize_export") => "export",
+                    _ => return Err("parallel_progress_invalid".to_owned()),
+                };
+                let operation = payload["operation"].as_str().unwrap_or(phase);
+                if operation != phase
+                    && !(phase == "render"
+                        && matches!(
+                            operation,
+                            "render_serial"
+                                | "render_parallel"
+                                | "render_audio"
+                                | "render_assemble"
+                        ))
+                    && !(phase == "review"
+                        && matches!(
+                            operation,
+                            "retake"
+                                | "retake_overlap"
+                                | "recheck"
+                                | "review_probe"
+                                | "review_parallel"
+                                | "review_serial"
+                                | "review_seams"
+                                | "repair_seams"
+                                | "recheck_seams"
+                        ))
+                {
+                    return Err("parallel_progress_invalid".to_owned());
+                }
+                let attempt = payload["attempt"]
+                    .as_u64()
+                    .filter(|n| *n <= 10)
+                    .unwrap_or(0);
+                let mut measurement = if matches!(
+                    operation,
+                    "review_probe" | "review_parallel" | "review_serial"
+                ) {
+                    let seconds = |key: &str| {
+                        payload["review_measurement"][key]
+                            .as_f64()
+                            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 86400.0)
+                    };
+                    json!({"serial_batch_seconds":seconds("serial_batch_seconds"),
+                           "parallel_pair_seconds":seconds("parallel_pair_seconds")})
+                } else if operation == "recheck"
+                    && payload["review_measurement"]["overlap_seconds"].is_number()
+                {
+                    let measurement = &payload["review_measurement"];
+                    let seconds = |key: &str| {
+                        measurement[key]
+                            .as_f64()
+                            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 86400.0)
+                    };
+                    json!({"serial_estimate_seconds":seconds("serial_estimate_seconds"),
+                           "overlap_seconds":seconds("overlap_seconds"),
+                           "overlap_accepted":measurement["overlap_accepted"].as_bool(),
+                           "render_peak_delta_bytes":measurement["render_peak_delta_bytes"].as_u64()})
+                } else {
+                    Value::Null
+                };
+                if let Some(detail) = payload["review_measurement"]["frame_detail"].as_object() {
+                    let number = |key: &str| detail.get(key).and_then(Value::as_u64).filter(|n| *n <= 10_000_000);
+                    let kind = detail.get("kind").and_then(Value::as_str);
+                    let unit = detail.get("unit").and_then(Value::as_str);
+                    if let (Some(completed), Some(total), Some(start), Some(end), Some(version),
+                            Some(target_start), Some(target_end)) =
+                        (number("completed"), number("total"), number("start_frame"), number("end_frame"),
+                         number("version"), number("target_start_frame").or(number("start_frame")),
+                         number("target_end_frame").or(number("end_frame")))
+                    {
+                        if completed > total || start >= end || target_start >= target_end
+                            || !(1..=3).contains(&version)
+                            || !matches!(kind, Some("review" | "retake"))
+                            || !matches!(unit, Some("pairs" | "frames"))
+                        {
+                            return Err("parallel_progress_invalid".to_owned());
+                        }
+                        if !measurement.is_object() { measurement = json!({}); }
+                        measurement["frame_detail"] = json!({"kind":kind,"unit":unit,"completed":completed,
+                            "total":total,"start_frame":start,"end_frame":end,"version":version,
+                            "target_start_frame":target_start,"target_end_frame":target_end});
+                    }
+                }
+                parallel_event(
+                    &tx,
+                    run_id,
+                    Some(task_id),
+                    "task_progress",
+                    json!({"phase":phase,"operation":operation,"percent":percent,"attempt":attempt,"review_measurement":measurement}),
+                    parallel_now(),
+                )?;
+                tx.commit()
+                    .map_err(|error| database_error("parallel_event_write_failed", error))?;
+                return Ok(json!({"ok":true}));
+            }
+            if operation == "parallel_task_lease_context" {
+                tx.commit().map_err(|_| "parallel_lease_write_failed")?;
+                return Ok(json!({"ok":true,"task":task}));
+            }
+            let stem = match task.get("kind").and_then(Value::as_str) {
+                Some("generate_full_clip") => "candidate",
+                Some("review_full_clip") => "reviewed",
+                Some("finalize_export") => "export",
+                _ => return Err("parallel_artifact_scope_invalid".to_owned()),
+            };
+            let content_hash = required_string(payload, "content_hash", 80)?;
+            if !content_hash.starts_with("sha256:")
+                || content_hash.len() != 71
+                || !content_hash[7..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err("parallel_artifact_hash_invalid".to_owned());
+            }
+            let asset_id = format!("{stem}:{run_id}:{task_id}");
+            let filename = if stem == "export" {
+                format!("export-{run_id}.mp4")
+            } else if stem == "reviewed" {
+                "reviewed.mp4".to_owned()
+            } else {
+                "candidate.mp4".to_owned()
+            };
+            let relative_path = format!("parallel-video/runs/{run_id}/{task_id}/{filename}");
+            let now = parallel_now();
+            tx.execute(
+                "INSERT INTO parallel_video_artifacts (asset_id,run_id,task_id,content_hash,relative_path,created_at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![asset_id,run_id,task_id,content_hash,relative_path,now],
+            ).map_err(|_| "parallel_artifact_write_failed")?;
+            parallel_event(
+                &tx,
+                run_id,
+                Some(task_id),
+                "artifact_stored",
+                json!({"asset_id":asset_id,"content_hash":content_hash}),
+                now,
+            )?;
+            tx.commit().map_err(|_| "parallel_artifact_write_failed")?;
+            Ok(json!({"ok":true,"asset_ref":{"asset_id":asset_id,"content_hash":content_hash}}))
+        }
+        "parallel_task_asset_authorize" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let task_id = required_string(payload, "task_id", 64)?;
+            let asset_id = required_string(payload, "asset_id", 160)?;
+            let content_hash = required_string(payload, "content_hash", 80)?;
+            let lease_id = required_string(payload, "lease_id", 64)?;
+            let token = required_string(payload, "token", 128)?;
+            let now = payload
+                .get("created_at")
+                .and_then(Value::as_f64)
+                .ok_or("invalid_request")?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_task_read_failed")?;
+            let run_status: String = tx
+                .query_row(
+                    "SELECT status FROM parallel_video_runs WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_run_not_found")?;
+            let (task_status, envelope): (String, String) = tx
+                .query_row(
+                    "SELECT status,envelope FROM parallel_video_tasks WHERE run_id=?1 AND task_id=?2",
+                    params![run_id, task_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|_| "parallel_task_not_found")?;
+            if run_status != "running" || task_status != "running" {
+                return Err("parallel_task_asset_access_denied".to_owned());
+            }
+            let (token_hash, lease_status, expires_at): (String,String,f64) = tx.query_row(
+                "SELECT token_hash,status,expires_at FROM parallel_video_task_leases WHERE lease_id=?1 AND run_id=?2 AND task_id=?3",
+                params![lease_id,run_id,task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).map_err(|_| "parallel_task_asset_access_denied")?;
+            if lease_status != "active"
+                || expires_at <= parallel_now()
+                || !parallel_token_matches(token, &token_hash)
+            {
+                return Err("parallel_task_asset_access_denied".to_owned());
+            }
+            let envelope: Value =
+                serde_json::from_str(&envelope).map_err(|_| "parallel_task_storage_invalid")?;
+            let permitted = envelope
+                .get("input_refs")
+                .and_then(Value::as_array)
+                .is_some_and(|refs| {
+                    refs.iter().any(|reference| {
+                        reference.get("asset_id").and_then(Value::as_str) == Some(asset_id)
+                            && reference.get("content_hash").and_then(Value::as_str)
+                                == Some(content_hash)
+                    })
+                });
+            if !permitted {
+                return Err("parallel_task_asset_access_denied".to_owned());
+            }
+            let sequence: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence),0)+1 FROM parallel_video_events WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_event_read_failed")?;
+            let event = json!({"schema_version":1,"run_id":run_id,"task_id":task_id,"sequence":sequence,"event_type":"task_asset_accessed","timestamp_unix_seconds":now,"metadata":{"asset_id":asset_id,"content_hash":content_hash}});
+            let event_json = serde_json::to_string(&event).map_err(|_| "invalid_request")?;
+            tx.execute(
+                "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,'task_asset_accessed',?3,?4)",
+                params![run_id, sequence, event_json, now],
+            )
+            .map_err(|error| database_error("parallel_event_write_failed", error))?;
+            tx.commit().map_err(|_| "parallel_task_read_failed")?;
+            Ok(json!({"ok":true,"authorized":true}))
+        }
+        "parallel_task_accept_result" => {
+            let run_id = required_string(payload, "run_id", 64)?;
+            let task_id = required_string(payload, "task_id", 64)?;
+            let status = required_string(payload, "status", 16)?;
+            let lease_id = required_string(payload, "lease_id", 64)?;
+            let lease_token = required_string(payload, "lease_token", 128)?;
+            if !matches!(status, "succeeded" | "failed") {
+                return Err("parallel_result_status_invalid".to_owned());
+            }
+            let result = payload
+                .get("result")
+                .filter(|value| value.is_object())
+                .ok_or("parallel_result_invalid")?;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as f64;
+            let result_json =
+                serde_json::to_string(result).map_err(|_| "parallel_result_invalid")?;
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| "parallel_task_write_failed")?;
+            let run_status = tx
+                .query_row(
+                    "SELECT status FROM parallel_video_runs WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(|_| "parallel_run_not_found")?;
+            let (task_status, envelope, stored_result) = tx
+                .query_row("SELECT status,envelope,result FROM parallel_video_tasks WHERE run_id=?1 AND task_id=?2", params![run_id, task_id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, Option<String>>(2)?)))
+                .map_err(|_| "parallel_task_not_found")?;
+            let envelope: Value =
+                serde_json::from_str(&envelope).map_err(|_| "parallel_task_storage_invalid")?;
+            if result.get("run_id").and_then(Value::as_str) != Some(run_id)
+                || result.get("task_id").and_then(Value::as_str) != Some(task_id)
+                || result.get("idempotency_key") != envelope.get("idempotency_key")
+                || result.get("plan_ref") != envelope.get("plan_ref")
+                || result.get("status").and_then(Value::as_str) != Some(status)
+            {
+                return Err("parallel_result_scope_mismatch".to_owned());
+            }
+            let (lease_hash, lease_status, lease_expiry): (String,String,f64) = tx.query_row(
+                "SELECT token_hash,status,expires_at FROM parallel_video_task_leases WHERE lease_id=?1 AND run_id=?2 AND task_id=?3",
+                params![lease_id,run_id,task_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).map_err(|_| "parallel_lease_access_denied")?;
+            if !parallel_token_matches(lease_token, &lease_hash) {
+                return Err("parallel_lease_access_denied".to_owned());
+            }
+            if task_status != "running" {
+                if matches!(task_status.as_str(), "succeeded" | "failed")
+                    && lease_status == "completed"
+                    && task_status == status
+                    && stored_result
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        .as_ref()
+                        == Some(result)
+                {
+                    tx.commit().map_err(|_| "parallel_task_write_failed")?;
+                    return Ok(json!({"ok":true,"status":status,"already_accepted":true}));
+                }
+                return Err("parallel_task_state_conflict".to_owned());
+            }
+            if run_status != "running" {
+                return Err("parallel_run_not_running".to_owned());
+            }
+            if lease_status != "active" || lease_expiry <= now {
+                return Err("parallel_lease_expired".to_owned());
+            }
+            let updated = tx
+                .execute("UPDATE parallel_video_tasks SET status=?1,result=?2,updated_at=?3 WHERE run_id=?4 AND task_id=?5 AND status='running'", params![status, result_json, now, run_id, task_id])
+                .map_err(|_| "parallel_task_write_failed")?;
+            if updated != 1 {
+                return Err("parallel_task_state_conflict".to_owned());
+            }
+            tx.execute(
+                "UPDATE parallel_video_task_leases SET status='completed',ended_at=?1 WHERE lease_id=?2 AND status='active'",
+                params![now,lease_id],
+            ).map_err(|_| "parallel_lease_write_failed")?;
+            let mut sequence: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence),0)+1 FROM parallel_video_events WHERE run_id=?1",
+                    [&run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "parallel_event_read_failed")?;
+            let event_type = if status == "succeeded" {
+                "task_succeeded"
+            } else {
+                "task_failed"
+            };
+            let event = json!({"schema_version":1,"run_id":run_id,"task_id":task_id,"sequence":sequence,"event_type":event_type,"timestamp_unix_seconds":now,"metadata":{"status":status}});
+            let event_json = serde_json::to_string(&event).map_err(|_| "invalid_request")?;
+            tx.execute("INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,?3,?4,?5)", params![run_id, sequence, event_type, event_json, now])
+                .map_err(|error| database_error("parallel_event_write_failed", error))?;
+            sequence += 1;
+            let released = json!({"schema_version":1,"run_id":run_id,"task_id":task_id,"sequence":sequence,
+                "event_type":"lease_completed","timestamp_unix_seconds":now,"metadata":{"lease_id":lease_id}});
+            let released_json = serde_json::to_string(&released).map_err(|_| "invalid_request")?;
+            tx.execute(
+                "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,'lease_completed',?3,?4)",
+                params![run_id,sequence,released_json,now],
+            ).map_err(|error| database_error("parallel_event_write_failed", error))?;
+            let mut run_status_after = "running";
+            if status == "failed" {
+                tx.execute(
+                    "UPDATE parallel_video_runs SET status='failed',updated_at=?1 WHERE run_id=?2 AND status='running'",
+                    params![now, run_id],
+                ).map_err(|_| "parallel_run_write_failed")?;
+                let cancelled_task_ids = {
+                    let mut statement = tx.prepare(
+                        "SELECT task_id FROM parallel_video_tasks WHERE run_id=?1 AND status='planned' ORDER BY task_id",
+                    ).map_err(|_| "parallel_task_read_failed")?;
+                    let rows = statement
+                        .query_map([&run_id], |row| row.get::<_, String>(0))
+                        .map_err(|_| "parallel_task_read_failed")?;
+                    rows.collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| "parallel_task_read_failed")?
+                };
+                tx.execute(
+                    "UPDATE parallel_video_tasks SET status='cancelled',updated_at=?1 WHERE run_id=?2 AND status='planned'",
+                    params![now, run_id],
+                ).map_err(|_| "parallel_task_write_failed")?;
+                for cancelled_task_id in cancelled_task_ids {
+                    sequence += 1;
+                    let cancelled = json!({"schema_version":1,"run_id":run_id,"task_id":cancelled_task_id,"sequence":sequence,"event_type":"task_cancelled","timestamp_unix_seconds":now,"metadata":{"reason":"upstream_task_failed"}});
+                    let serialized =
+                        serde_json::to_string(&cancelled).map_err(|_| "invalid_request")?;
+                    tx.execute(
+                        "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,'task_cancelled',?3,?4)",
+                        params![run_id, sequence, serialized, now],
+                    ).map_err(|error| database_error("parallel_event_write_failed", error))?;
+                }
+                sequence += 1;
+                let terminal = json!({"schema_version":1,"run_id":run_id,"sequence":sequence,"event_type":"run_terminal","timestamp_unix_seconds":now,"metadata":{"status":"failed","failed_task_id":task_id}});
+                let serialized = serde_json::to_string(&terminal).map_err(|_| "invalid_request")?;
+                tx.execute(
+                    "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,'run_terminal',?3,?4)",
+                    params![run_id, sequence, serialized, now],
+                ).map_err(|error| database_error("parallel_event_write_failed", error))?;
+                run_status_after = "failed";
+            } else if envelope.get("kind").and_then(Value::as_str) == Some("finalize_export") {
+                let dependencies = envelope
+                    .get("depends_on_task_ids")
+                    .and_then(Value::as_array)
+                    .ok_or("parallel_task_storage_invalid")?;
+                let mut reviewed_result = None;
+                for dependency in dependencies {
+                    let dependency_id =
+                        dependency.as_str().ok_or("parallel_task_storage_invalid")?;
+                    let (dependency_status, dependency_kind, dependency_result) = tx
+                        .query_row(
+                            "SELECT status,kind,result FROM parallel_video_tasks WHERE run_id=?1 AND task_id=?2",
+                            params![run_id, dependency_id],
+                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+                        )
+                        .optional()
+                        .map_err(|_| "parallel_task_read_failed")?
+                        .ok_or("parallel_task_dependency_not_ready")?;
+                    if dependency_status != "succeeded" {
+                        return Err("parallel_task_dependency_not_ready".to_owned());
+                    }
+                    if dependency_kind == "review_full_clip" {
+                        let review = dependency_result
+                            .as_deref()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                            .filter(|result| result["review"]["approved"].as_bool().is_some());
+                        if review.is_none() {
+                            return Err("parallel_result_review_invalid".to_owned());
+                        }
+                        reviewed_result = review;
+                    }
+                }
+                let reviewed = reviewed_result.ok_or("parallel_result_review_invalid")?;
+                let review = &reviewed["review"];
+                let project_id = required_string(result, "project_id", 128)?;
+                let export = result.get("export").ok_or("parallel_export_invalid")?;
+                let manifest_json: String = tx
+                    .query_row(
+                        "SELECT manifest FROM video_projects WHERE id=?1",
+                        [&project_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|_| "parallel_export_project_missing")?;
+                let mut manifest: Value =
+                    serde_json::from_str(&manifest_json).map_err(|_| "parallel_export_invalid")?;
+                let path = result["export_path"]
+                    .as_str()
+                    .ok_or("parallel_export_invalid")?;
+                let snapshot = &result["generation_snapshot"];
+                let fps = snapshot["frame_rate"]
+                    .as_f64()
+                    .filter(|n| *n > 0.0)
+                    .ok_or("parallel_export_invalid")?;
+                let timestamps = |key: &str| -> Vec<Value> {
+                    reviewed["repair"][key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| {
+                            Some(json!({"start_seconds":r["start"].as_u64()? as f64 / fps,
+                                    "end_seconds":r["end"].as_u64()? as f64 / fps}))
+                        })
+                        .collect()
+                };
+                let adjusted_timestamps = timestamps("adjusted_ranges");
+                let unapproved_timestamps = timestamps("unresolved_ranges");
+                let audio_ok = export["audio_requested"] != true
+                    || (export["audio_source"] == "rendered"
+                        && export["audio_status"] == "reviewed"
+                        && export["audio_score"].as_u64().is_some_and(|n| n >= 95));
+                let subtitles_ok = snapshot["manifest"]["subtitles_requested"] != true
+                    || export["subtitle_source"] == "embedded";
+                let quality_status = if review["approved"] == true && audio_ok && subtitles_ok {
+                    "passed"
+                } else {
+                    "attention"
+                };
+                let subtitle_path = if export["subtitle_source"] == "embedded" {
+                    let sidecar = Path::new(path).with_extension("srt");
+                    let track = export["subtitle_track"].as_str().unwrap_or("");
+                    let written = (|| -> std::io::Result<()> {
+                        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&sidecar)?;
+                        file.write_all(track.as_bytes())?;
+                        file.sync_all()
+                    })();
+                    match written {
+                        Ok(()) => sidecar.to_string_lossy().into_owned(),
+                        Err(error) => {
+                            database_error("subtitle_sidecar_write_failed", error);
+                            String::new()
+                        }
+                    }
+                } else { String::new() };
+                let entry = json!({
+                    "path":path,"created_at":now,"created_by":"tara",
+                    "execution_mode":"parallel","run_id":run_id,"generation_snapshot":snapshot,"quality_review":{
+                        "status":quality_status,"approved":review["approved"],"review_available":review["review_available"],"score":review["score"],"prompt_match_score":review["prompt_match_score"],
+                        "prompt_match_threshold":review["prompt_match_threshold"],"approval_percent":review["approval_percent"],
+                        "transitions_checked":review["transitions_checked"],"repair":reviewed["repair"],"continuity":reviewed["continuity"],
+                        "frame_rate":fps,"adjusted_timestamps":adjusted_timestamps,"unapproved_timestamps":unapproved_timestamps,"audio_score":export["audio_score"],
+                        "subtitle_score":export["subtitle_score"],"audio_review":{"status":export["audio_status"],"track_source":export["audio_source"]},
+                        "embedded_tracks":if export["subtitle_source"] == "embedded" { json!(["video","audio","subtitle"]) } else { json!(["video","audio"]) },
+                        "single_file_export":path
+                    },"subtitle_track":export["subtitle_track"],"subtitle_path":subtitle_path
+                });
+                let object = manifest.as_object_mut().ok_or("parallel_export_invalid")?;
+                let exports = object
+                    .entry("exports")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or("parallel_export_invalid")?;
+                exports.push(entry);
+                let manifest_json =
+                    serde_json::to_string(&manifest).map_err(|_| "parallel_export_invalid")?;
+                let changed = tx.execute("UPDATE video_projects SET manifest=?1,status='generated',updated_at=?2 WHERE id=?3",
+                    params![manifest_json,now,project_id]).map_err(|_| "parallel_export_register_failed")?;
+                if changed != 1 {
+                    return Err("parallel_export_project_missing".to_owned());
+                }
+                sequence += 1;
+                let registered = json!({"schema_version":1,"run_id":run_id,"task_id":task_id,"sequence":sequence,
+                    "event_type":"export_registered","timestamp_unix_seconds":now,"metadata":{"project_id":project_id}});
+                tx.execute("INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,'export_registered',?3,?4)",
+                    params![run_id,sequence,serde_json::to_string(&registered).map_err(|_| "invalid_request")?,now])
+                    .map_err(|error| database_error("parallel_event_write_failed", error))?;
+                tx.execute(
+                    "UPDATE parallel_video_runs SET status='complete',updated_at=?1 WHERE run_id=?2 AND status='running'",
+                    params![now, run_id],
+                )
+                .map_err(|_| "parallel_run_write_failed")?;
+                sequence += 1;
+                let terminal = json!({"schema_version":1,"run_id":run_id,"sequence":sequence,"event_type":"run_terminal","timestamp_unix_seconds":now,"metadata":{"status":"complete","final_task_id":task_id}});
+                let serialized = serde_json::to_string(&terminal).map_err(|_| "invalid_request")?;
+                tx.execute(
+                    "INSERT INTO parallel_video_events (run_id,sequence,event_type,event,created_at) VALUES (?1,?2,'run_terminal',?3,?4)",
+                    params![run_id, sequence, serialized, now],
+                )
+                .map_err(|error| database_error("parallel_event_write_failed", error))?;
+                run_status_after = "complete";
+            } else {
+                tx.execute(
+                    "UPDATE parallel_video_runs SET updated_at=?1 WHERE run_id=?2",
+                    params![now, run_id],
+                )
+                .map_err(|_| "parallel_run_write_failed")?;
+            }
+            tx.commit().map_err(|_| "parallel_task_write_failed")?;
+            Ok(
+                json!({"ok":true,"status":status,"run_status":run_status_after,"event_sequence":sequence}),
+            )
+        }
         _ => Err("unsupported_storage_operation".to_owned()),
     }
 }
 
+fn required_skill_for_tool(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "web_search" | "web_fetch" | "web_request" | "install_web_skill" => Some("internet_read"),
+        "create_image" => Some("image_generate"),
+        "create_audio_file" => Some("audio_create"),
+        "create_lipsync_video" => Some("video_lipsync"),
+        _ => None,
+    }
+}
+
 pub(crate) fn memory_operation(operation: &str, payload: &Value) -> Result<Value, String> {
+    let mode_guard = STORAGE_MODE_LOCK.get_or_init(|| RwLock::new(()));
+    if operation == "initialize" {
+        let _mode_guard = mode_guard
+            .write()
+            .map_err(|_| "storage_transition_unavailable".to_owned())?;
+        memory_operation_with_mode_lock(operation, payload)
+    } else {
+        let _mode_guard = mode_guard
+            .read()
+            .map_err(|_| "storage_transition_unavailable".to_owned())?;
+        memory_operation_with_mode_lock(operation, payload)
+    }
+}
+
+fn memory_operation_with_mode_lock(operation: &str, payload: &Value) -> Result<Value, String> {
+    let protection = configured_protection()?.ok_or("storage_mode_choice_required")?;
     let data_root = data_root()?;
     let plaintext = data_root.join("memory.sqlite");
     let encrypted = data_root.join("secure/memory.sqlite");
     let recovery = data_root.join("backups/step7/memory.sqlite");
-    if operation == "initialize" && has_sqlite_artifacts(&plaintext) {
+    if operation == "initialize"
+        && protection == StorageProtection::Encrypted
+        && has_sqlite_artifacts(&plaintext)
+    {
         migrate_plaintext_database(&plaintext, &encrypted, &recovery, Database::Memory)?;
     }
-    if operation == "initialize" {
+    if operation == "initialize" && protection == StorageProtection::Encrypted {
         migrate_memory_backups(&data_root)?;
     }
     let db = open_encrypted(&encrypted, Database::Memory)?;
     ensure_memory_schema(&db, payload)?;
+    if operation == "initialize" || operation == "web_permissions" {
+        migrate_legacy_web_approvals(&db)?;
+    }
     match operation {
         "initialize" => Ok(json!({"ok":true})),
+        "web_search_credentials" => {
+            let provider = required_string(payload, "provider", 16)?;
+            let account = match provider {
+                "google" => "web-search-google-custom-search",
+                "brave" => "web-search-brave",
+                _ => return Err("unsupported_search_provider".to_owned()),
+            };
+            let clear = payload
+                .get("clear")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if clear {
+                delete_secure_credential(account)?;
+                return Ok(json!({"ok":true,"configured":false}));
+            }
+            if let Some(key) = payload.get("key").and_then(Value::as_str) {
+                if key.trim().is_empty() || key.len() > 512 || key.chars().any(char::is_control) {
+                    return Err("invalid_search_credential".to_owned());
+                }
+                write_secure_credential(account, key.trim())?;
+                return Ok(json!({"ok":true,"configured":true}));
+            }
+            let value = read_secure_credential(account)?;
+            Ok(json!({"ok":true,"configured":value.is_some(),"key":value}))
+        }
+        "web_permissions" => {
+            let mut permissions = serde_json::Map::new();
+            for (key, _label) in WEB_ACCESS_PERMISSIONS {
+                let enabled: i64 = db
+                    .query_row(
+                        "SELECT enabled FROM approvals WHERE approval_key=?1",
+                        [key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| "memory_read_failed")?
+                    .unwrap_or(0);
+                permissions.insert(key.to_string(), json!(enabled != 0));
+            }
+            Ok(json!({"ok":true,"permissions":permissions}))
+        }
+        "set_web_permission" => {
+            let key = required_string(payload, "permission", 128)?;
+            let Some((_, label)) = WEB_ACCESS_PERMISSIONS
+                .iter()
+                .find(|(known, _)| *known == key)
+            else {
+                return Err("unsupported_web_permission".to_owned());
+            };
+            let enabled = payload
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .ok_or("invalid_request")?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            db.execute(
+                "INSERT INTO approvals(approval_key,label,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?4) ON CONFLICT(approval_key) DO UPDATE SET label=excluded.label,enabled=excluded.enabled,updated_at=excluded.updated_at",
+                params![key, label, enabled as i64, now],
+            ).map_err(|_| "memory_write_failed")?;
+            Ok(json!({"ok":true,"permission":key,"enabled":enabled,"label":label}))
+        }
+        "authorize_web_request" => authorize_web_request(&db, payload),
         "remember" => {
             let text = required_string(payload, "text", 100_000)?;
             let user = required_string(payload, "user_id", 128)?;
@@ -530,6 +3184,12 @@ pub(crate) fn memory_operation(operation: &str, payload: &Value) -> Result<Value
         }
         "set_approval" => {
             let key = required_string(payload, "approval_key", 256)?;
+            if key.starts_with("internet.search:")
+                || key.starts_with("internet.fetch:")
+                || key.starts_with("skill.download:")
+            {
+                return Err("per_url_approval_disabled".to_owned());
+            }
             let label = required_string(payload, "label", 512)?;
             let enabled = payload
                 .get("enabled")
@@ -589,6 +3249,10 @@ pub(crate) fn memory_operation(operation: &str, payload: &Value) -> Result<Value
                 }
                 Ok(json!({"ok":true}))
             }
+        }
+        "tool_required_skill" => {
+            let tool_name = required_string(payload, "tool_name", 128)?;
+            Ok(json!({"ok":true,"required_skill":required_skill_for_tool(&tool_name)}))
         }
         "skills" => {
             let enabled_only = payload
@@ -796,6 +3460,38 @@ pub(crate) fn memory_operation(operation: &str, payload: &Value) -> Result<Value
                 json!({"ok":true,"valid":row.is_some_and(|row|verify_password(password,&row.0,&row.1,row.2))}),
             )
         }
+        "change_admin_password" => {
+            let current = payload
+                .get("current_password")
+                .and_then(Value::as_str)
+                .ok_or("invalid_request")?;
+            let next = payload
+                .get("new_password")
+                .and_then(Value::as_str)
+                .ok_or("invalid_request")?;
+            if next.len() < 8 || next.len() > 256 {
+                return Err("admin_password_invalid_length".to_owned());
+            }
+            let row: Option<(String, String, i64)> = db
+                .query_row(
+                    "SELECT password_salt,password_hash,iterations FROM tara_admin WHERE id=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|_| "memory_read_failed")?;
+            let (salt, hash, iterations) = row.ok_or("admin_not_configured")?;
+            if !verify_password(current, &salt, &hash, iterations) {
+                return Err("admin_password_incorrect".to_owned());
+            }
+            let (new_salt, new_hash, new_iterations) = password_record(next)?;
+            db.execute(
+                "UPDATE tara_admin SET password_salt=?1,password_hash=?2,iterations=?3 WHERE id=1",
+                params![new_salt, new_hash, new_iterations],
+            )
+            .map_err(|_| "memory_write_failed")?;
+            Ok(json!({"ok":true}))
+        }
         "begin_speaker_enrollment" => begin_speaker_enrollment(&db, payload),
         "complete_speaker_enrollment" => complete_speaker_enrollment(&db, payload),
         "rename_speaker_profile" => {
@@ -952,7 +3648,31 @@ pub(crate) fn memory_operation(operation: &str, payload: &Value) -> Result<Value
                 .and_then(Value::as_f64)
                 .ok_or("invalid_request")?;
             db.execute("INSERT OR IGNORE INTO conversations(id,title,created_at,updated_at,user_id,title_key,kind) VALUES(?1,?2,?3,?3,?4,?5,?6)",params![id,title,now,user,title_key,if kind == "video" { "video" } else { "chat" }]).map_err(|_|"conversation_write_failed")?;
-            Ok(json!({"ok":true}))
+            let stored: Option<(String, String, f64, String, String)> = db
+                .query_row(
+                    "SELECT id,title,updated_at,kind,user_id FROM conversations WHERE id=?1",
+                    [id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|_| "conversation_read_failed")?;
+            let Some((stored_id, stored_title, updated_at, stored_kind, owner)) = stored else {
+                return Err("conversation_write_not_visible".to_owned());
+            };
+            if owner != user {
+                return Err("conversation_owner_mismatch".to_owned());
+            }
+            Ok(
+                json!({"ok":true,"conversation":{"id":stored_id,"title":stored_title,"updated_at":updated_at,"message_count":0,"kind":stored_kind}}),
+            )
         }
         "available_title" => {
             let user = required_string(payload, "user_id", 128)?;
@@ -999,6 +3719,19 @@ pub(crate) fn memory_operation(operation: &str, payload: &Value) -> Result<Value
             let id = payload
                 .get("episode_id")
                 .and_then(Value::as_i64)
+                .or_else(|| {
+                    payload
+                        .get("episode_id")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| i64::try_from(value).ok())
+                })
+                .or_else(|| {
+                    payload
+                        .get("episode_id")
+                        .and_then(Value::as_str)
+                        .and_then(|value| value.parse::<i64>().ok())
+                })
+                .filter(|value| *value > 0)
                 .ok_or("invalid_request")?;
             let conversation = required_string(payload, "conversation_id", 80)?;
             let user = required_string(payload, "user_id", 128)?;
@@ -1398,6 +4131,128 @@ pub(crate) fn memory_operation(operation: &str, payload: &Value) -> Result<Value
     }
 }
 
+const WEB_ACCESS_PERMISSIONS: [(&str, &str); 3] = [
+    (
+        "web_access.public_get",
+        "Public HTTP and HTTPS websites · GET only",
+    ),
+    (
+        "web_access.public_all_methods",
+        "Public HTTP and HTTPS websites · All standard methods",
+    ),
+    (
+        "web_access.private_all_methods",
+        "Public and local/private apps · All standard methods",
+    ),
+];
+
+fn migrate_legacy_web_approvals(db: &Connection) -> Result<(), String> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS tara_storage_migrations(migration_id TEXT PRIMARY KEY,applied_at REAL NOT NULL);")
+        .map_err(|_| "memory_database_schema_failed")?;
+    let applied_v1: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tara_storage_migrations WHERE migration_id='web-protocol-permissions-v1')",
+        [], |row| row.get(0),
+    ).map_err(|_| "memory_read_failed")?;
+    let applied_v2: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tara_storage_migrations WHERE migration_id='web-protocol-permissions-v2')",
+        [], |row| row.get(0),
+    ).map_err(|_| "memory_read_failed")?;
+    if applied_v1 && applied_v2 {
+        return Ok(());
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    db.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|_| "memory_write_failed")?;
+    let result = (|| {
+        if !applied_v1 {
+            // Discard URL/query approvals and replace them with protocol grants.
+            db.execute("DELETE FROM approvals WHERE approval_key LIKE 'internet.search:%' OR approval_key LIKE 'internet.fetch:%' OR approval_key LIKE 'skill.download:%'", []).map_err(|_| "memory_write_failed")?;
+            for (key, label) in WEB_ACCESS_PERMISSIONS {
+                db.execute("INSERT OR IGNORE INTO approvals(approval_key,label,enabled,created_at,updated_at) VALUES(?1,?2,0,?3,?3)", params![key,label,now]).map_err(|_| "memory_write_failed")?;
+            }
+            db.execute("INSERT INTO tara_storage_migrations(migration_id,applied_at) VALUES('web-protocol-permissions-v1',?1)", [now]).map_err(|_| "memory_write_failed")?;
+        }
+        if !applied_v2 {
+            let previous_enabled: i64 = db.query_row("SELECT COALESCE(MAX(enabled),0) FROM approvals WHERE approval_key IN ('web_access.public_http_get','web_access.public_https_get','web_access.public_get')", [], |row| row.get(0)).map_err(|_| "memory_read_failed")?;
+            db.execute("INSERT INTO approvals(approval_key,label,enabled,created_at,updated_at) VALUES(?1,?2,?3,?4,?4) ON CONFLICT(approval_key) DO UPDATE SET label=excluded.label,enabled=MAX(approvals.enabled,excluded.enabled),updated_at=excluded.updated_at", params!["web_access.public_get", "Public HTTP and HTTPS websites · GET only", previous_enabled, now]).map_err(|_| "memory_write_failed")?;
+            db.execute("DELETE FROM approvals WHERE approval_key IN ('web_access.public_http_get','web_access.public_https_get')", []).map_err(|_| "memory_write_failed")?;
+            for (key, label) in WEB_ACCESS_PERMISSIONS {
+                db.execute(
+                    "UPDATE approvals SET label=?1 WHERE approval_key=?2",
+                    params![label, key],
+                )
+                .map_err(|_| "memory_write_failed")?;
+            }
+            db.execute("INSERT INTO tara_storage_migrations(migration_id,applied_at) VALUES('web-protocol-permissions-v2',?1)", [now]).map_err(|_| "memory_write_failed")?;
+        }
+        Ok::<(), String>(())
+    })();
+    match result {
+        Ok(()) => db
+            .execute_batch("COMMIT")
+            .map_err(|_| "memory_write_failed".to_owned()),
+        Err(error) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+fn authorize_web_request(db: &Connection, payload: &Value) -> Result<Value, String> {
+    let permission = required_string(payload, "permission", 128)?;
+    let scheme = required_string(payload, "scheme", 8)?.to_ascii_lowercase();
+    let method = required_string(payload, "method", 16)?.to_ascii_uppercase();
+    let private_host = payload
+        .get("private_host")
+        .and_then(Value::as_bool)
+        .ok_or("invalid_request")?;
+    let supported_method = matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE"
+    );
+    let expected = if private_host {
+        "web_access.private_all_methods"
+    } else if method == "GET" {
+        "web_access.public_get"
+    } else {
+        "web_access.public_all_methods"
+    };
+    if !matches!(scheme.as_str(), "http" | "https") || !supported_method || permission != expected {
+        return Err("invalid_request".to_owned());
+    }
+    let grants = if private_host {
+        vec!["web_access.private_all_methods"]
+    } else if method == "GET" {
+        vec![
+            expected,
+            "web_access.public_all_methods",
+            "web_access.private_all_methods",
+        ]
+    } else {
+        vec![expected, "web_access.private_all_methods"]
+    };
+    let mut enabled = false;
+    for grant in grants {
+        enabled |= db
+            .query_row(
+                "SELECT enabled FROM approvals WHERE approval_key=?1",
+                [grant],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|_| "memory_read_failed")?
+            .unwrap_or(0)
+            != 0;
+    }
+    if !enabled {
+        return Err("web_permission_disabled".to_owned());
+    }
+    Ok(json!({"ok":true,"permission":permission,"method":method}))
+}
+
 fn migrate_memory_backups(data_root: &Path) -> Result<(), String> {
     let backup_root = data_root.join("backups");
     if !backup_root.is_dir() {
@@ -1481,7 +4336,9 @@ fn ensure_memory_schema(db: &Connection, payload: &Value) -> Result<(), String> 
         ensure_column(db, table, column, definition)?;
     }
     db.execute("INSERT OR IGNORE INTO conversations(id,title,created_at,updated_at,user_id,title_key,kind) SELECT 'default','Earlier conversation',min(created_at),max(created_at),'default','','chat' FROM episodes HAVING count(*)>0",[]).map_err(|_|"memory_database_schema_failed")?;
-    db.execute("DELETE FROM conversations WHERE NOT EXISTS (SELECT 1 FROM episodes e WHERE e.conversation_id=conversations.id)",[]).map_err(|_|"memory_database_schema_failed")?;
+    // Empty video conversations are valid drafts and must survive subsequent
+    // conversation-list reads; only discard empty chat shells.
+    db.execute("DELETE FROM conversations WHERE kind<>'video' AND NOT EXISTS (SELECT 1 FROM episodes e WHERE e.conversation_id=conversations.id)",[]).map_err(|_|"memory_database_schema_failed")?;
     db.execute(
         "UPDATE conversations SET title_key=lower(trim(title)) WHERE title_key=''",
         [],
@@ -2231,10 +5088,11 @@ fn add_memory_episode(db: &Connection, payload: &Value) -> Result<Value, String>
             db.execute_batch("ROLLBACK").ok();
             return Err("episode_to_replace_not_found".to_owned());
         };
+        let was_pending = prior.2 == PENDING_EPISODE_OUTCOME;
         let mut versions: Vec<Value> =
             serde_json::from_str(&prior.5).map_err(|_| "memory_row_corrupt")?;
         let previous = json!({"user":prior.0,"actions":serde_json::from_str::<Value>(&prior.1).map_err(|_|"memory_row_corrupt")?,"assistant":prior.2,"created_at":prior.3,"duration_seconds":prior.4});
-        if versions.last() != Some(&previous) {
+        if !was_pending && versions.last() != Some(&previous) {
             versions.push(previous);
         }
         let versions = serde_json::to_string(&versions).map_err(|_| "memory_write_failed")?;
@@ -2370,7 +5228,7 @@ fn video_values(
     let id = video_id(payload)?;
     let title = required_string(payload, "title", 120)?.to_owned();
     let mode = required_string(payload, "mode", 16)?.to_owned();
-    let prompt = required_string(payload, "prompt", 20_000)?.to_owned();
+    let prompt = required_multiline_text(payload, "prompt", 20_000)?.to_owned();
     let target_duration = payload
         .get("target_duration")
         .and_then(Value::as_f64)
@@ -2463,6 +5321,26 @@ fn required_string<'a>(payload: &'a Value, key: &str, max_len: usize) -> Result<
     Ok(value)
 }
 
+fn required_multiline_text<'a>(
+    payload: &'a Value,
+    key: &str,
+    max_len: usize,
+) -> Result<&'a str, String> {
+    let value = payload
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or("invalid_request")?;
+    if value.is_empty()
+        || value.len() > max_len
+        || value
+            .chars()
+            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
+        return Err("invalid_request".to_owned());
+    }
+    Ok(value)
+}
+
 fn valid_media_token(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -2475,9 +5353,32 @@ fn safe_media_filename(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+fn hash_media_file(data_root: &Path, file_name: &str) -> Result<String, String> {
+    if !safe_media_filename(file_name) {
+        return Err("media_not_found".to_owned());
+    }
+    let media_root = data_root.join("media-library/files");
+    let root = fs::canonicalize(&media_root).map_err(|_| "media_not_found")?;
+    let path = fs::canonicalize(media_root.join(file_name)).map_err(|_| "media_not_found")?;
+    if !path.starts_with(&root) {
+        return Err("media_not_found".to_owned());
+    }
+    let mut file = fs::File::open(path).map_err(|_| "media_not_found")?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| "media_read_failed")?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("sha256:{:x}", hasher.finalize()))
+}
+
 fn media_row(db: &Connection, id: &str) -> Result<Option<Value>, String> {
     db.query_row(
-        "SELECT id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at FROM media WHERE id=?1",
+        "SELECT id,kind,source,filename,mime_type,file_name,thumbnail_name,width,height,aspect_ratio,created_at,deleted_at,content_hash FROM media WHERE id=?1",
         [id],
         media_row_value,
     )
@@ -2493,11 +5394,18 @@ fn media_row_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let mime_type = row.get::<_, String>(4)?;
     let file_name = row.get::<_, String>(5)?;
     let thumbnail_name = row.get::<_, String>(6)?;
+    let content_hash = row.get::<_, String>(12)?;
     if !valid_media_token(&id)
         || !matches!(kind.as_str(), "image" | "video")
         || !matches!(source.as_str(), "uploaded" | "generated")
         || !safe_media_filename(&filename)
         || !safe_media_filename(&file_name)
+        || (!content_hash.is_empty()
+            && (!content_hash.starts_with("sha256:")
+                || content_hash.len() != 71
+                || !content_hash[7..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())))
         || Path::new(&file_name)
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -2524,7 +5432,8 @@ fn media_row_value(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "height": row.get::<_, Option<i64>>(8)?,
         "aspect_ratio": row.get::<_, String>(9)?,
         "created_at": row.get::<_, f64>(10)?,
-        "deleted_at": row.get::<_, Option<f64>>(11)?
+        "deleted_at": row.get::<_, Option<f64>>(11)?,
+        "content_hash": content_hash
     }))
 }
 
@@ -2617,17 +5526,42 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 /// Open an SQLCipher database with a 256-bit key kept only in the OS store.
 /// This does not migrate an existing plaintext file or silently replace it.
-pub(crate) fn open_encrypted(path: &Path, database: Database) -> Result<Connection, String> {
-    if let Some(parent) = path.parent() {
+pub(crate) fn open_encrypted(_path: &Path, database: Database) -> Result<Connection, String> {
+    #[cfg(test)]
+    let (actual_path, protection) = if matches!(database, Database::MigrationTest) {
+        (_path.to_path_buf(), StorageProtection::Encrypted)
+    } else {
+        active_database_path(database)?
+    };
+    #[cfg(not(test))]
+    let (actual_path, protection) = active_database_path(database)?;
+
+    #[cfg(not(test))]
+    if protection == StorageProtection::Encrypted {
+        let root = data_root()?;
+        let (plain_path, _, recovery) = database_paths(&root, database)?;
+        if has_sqlite_artifacts(&plain_path) {
+            migrate_plaintext_database(&plain_path, &actual_path, &recovery, database)?;
+        }
+    }
+
+    if let Some(parent) = actual_path.parent() {
         fs::create_dir_all(parent).map_err(|_| "database_directory_unavailable".to_owned())?;
         set_private_directory(parent)?;
     }
 
-    let key = database_key(database, !path.exists())?;
-    let connection = Connection::open(path).map_err(|_| "database_open_failed".to_owned())?;
-    connection
-        .execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
-        .map_err(|_| "database_key_rejected".to_owned())?;
+    let key = if protection == StorageProtection::Encrypted {
+        Some(database_key(database, !actual_path.exists())?)
+    } else {
+        None
+    };
+    let connection =
+        Connection::open(&actual_path).map_err(|_| "database_open_failed".to_owned())?;
+    if let Some(key) = key {
+        connection
+            .execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
+            .map_err(|_| "database_key_rejected".to_owned())?;
+    }
     connection
         .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
             row.get::<_, i64>(0)
@@ -2645,7 +5579,7 @@ pub(crate) fn open_encrypted(path: &Path, database: Database) -> Result<Connecti
              PRAGMA journal_mode = WAL;",
         )
         .map_err(|_| "database_configuration_failed".to_owned())?;
-    set_private_file(path)?;
+    set_private_file(&actual_path)?;
     Ok(connection)
 }
 
@@ -3236,6 +6170,97 @@ fn set_private_file(_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod storage_tests {
     use super::*;
+
+    #[test]
+    fn web_permission_migration_and_rust_authorization_enforce_scope_and_method() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE approvals(approval_key TEXT PRIMARY KEY,label TEXT NOT NULL,enabled INTEGER NOT NULL,created_at REAL NOT NULL,updated_at REAL NOT NULL);").unwrap();
+        db.execute("INSERT INTO approvals VALUES('internet.fetch:abc','Read public URL: secret.example',1,1,1)", []).unwrap();
+        db.execute(
+            "INSERT INTO approvals VALUES('web_access.public_http_get','Old HTTP GET',0,1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO approvals VALUES('web_access.public_https_get','Old HTTPS GET',1,1,1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO approvals VALUES('other.permission','Preserved action',1,1,1)",
+            [],
+        )
+        .unwrap();
+        migrate_legacy_web_approvals(&db).unwrap();
+        let old_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM approvals WHERE approval_key LIKE 'internet.%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_count, 0);
+        let kept: i64 = db
+            .query_row(
+                "SELECT count(*) FROM approvals WHERE approval_key='other.permission'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 1);
+
+        let http_get = json!({"permission":"web_access.public_get","scheme":"http","method":"GET","private_host":false});
+        assert!(authorize_web_request(&db, &http_get).is_ok());
+        let https_get = json!({"permission":"web_access.public_get","scheme":"https","method":"GET","private_host":false});
+        assert!(authorize_web_request(&db, &https_get).is_ok());
+        let post_as_get = json!({"permission":"web_access.public_get","scheme":"https","method":"POST","private_host":false});
+        assert_eq!(
+            authorize_web_request(&db, &post_as_get).unwrap_err(),
+            "invalid_request"
+        );
+        let post = json!({"permission":"web_access.public_all_methods","scheme":"https","method":"POST","private_host":false});
+        assert_eq!(
+            authorize_web_request(&db, &post).unwrap_err(),
+            "web_permission_disabled"
+        );
+        let retired: i64 = db.query_row("SELECT count(*) FROM approvals WHERE approval_key IN ('web_access.public_http_get','web_access.public_https_get')", [], |row| row.get(0)).unwrap();
+        assert_eq!(retired, 0);
+        db.execute(
+            "UPDATE approvals SET enabled=1 WHERE approval_key='web_access.private_all_methods'",
+            [],
+        )
+        .unwrap();
+        assert!(authorize_web_request(&db, &post).is_ok());
+        let local = json!({"permission":"web_access.private_all_methods","scheme":"http","method":"DELETE","private_host":true});
+        assert!(authorize_web_request(&db, &local).is_ok());
+    }
+
+    #[test]
+    fn tool_skill_requirements_are_declared_by_the_rust_policy() {
+        assert_eq!(required_skill_for_tool("web_search"), Some("internet_read"));
+        assert_eq!(required_skill_for_tool("web_fetch"), Some("internet_read"));
+        assert_eq!(
+            required_skill_for_tool("web_request"),
+            Some("internet_read")
+        );
+        assert_eq!(
+            required_skill_for_tool("install_web_skill"),
+            Some("internet_read")
+        );
+        assert_eq!(
+            required_skill_for_tool("create_image"),
+            Some("image_generate")
+        );
+        assert_eq!(
+            required_skill_for_tool("create_audio_file"),
+            Some("audio_create")
+        );
+        assert_eq!(
+            required_skill_for_tool("create_lipsync_video"),
+            Some("video_lipsync")
+        );
+        assert_eq!(required_skill_for_tool("read_file"), None);
+    }
 
     #[test]
     fn database_key_cache_loads_each_key_once_per_process() {

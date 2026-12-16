@@ -1,8 +1,10 @@
 import base64
 import json
+import threading
 import os
 import tempfile
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +15,7 @@ from tara.tools import (
     Toolbox, _ReadableText, _SearchResults, _clip, _decode_bing_link,
     _extract_readable_js_strings, _validate_public_url, _approval_id,
 )
+from tara.web_access import permission_for_request, permission_covers
 
 
 class ToolboxExtendedTests(unittest.TestCase):
@@ -32,6 +35,23 @@ class ToolboxExtendedTests(unittest.TestCase):
             self.assertEqual(self.box.dispatch("broken",{}),"Action failed: boom")
         self.assertIn("read-write",self.box.list_access({}))
         self.assertIn("Missing path",self.box.list_directory({}))
+
+    def test_web_search_reports_secure_permission_store_failure_as_search_failure(self):
+        with mock.patch.object(self.box, "_authorize_web_request", side_effect=ValueError(
+            "The local encrypted storage request could not be completed. (storage error: invalid_request)"
+        )), mock.patch("tara.tools._read_public_url") as read:
+            result = self.box.dispatch("web_search", {"query": "find today's public results"})
+        self.assertIn("Search failed:", result)
+        self.assertIn("storage error: invalid_request", result)
+        read.assert_not_called()
+
+    def test_dispatch_uses_memory_policy_for_required_skill(self):
+        self.memory.set_skill_enabled("internet_read", False)
+        with mock.patch.object(self.memory, "required_skill_for_tool", return_value="internet_read") as policy:
+            self.box.confirm = lambda *_args: False
+            result = self.box.dispatch("web_search", {"query": "local test"})
+        policy.assert_called_once_with("web_search")
+        self.assertIn("remains disabled", result)
 
     def test_enable_connected_tools_changes_skill_only_after_confirmation(self):
         self.memory.set_skill_enabled("mcp_tools", False)
@@ -98,17 +118,90 @@ class ToolboxExtendedTests(unittest.TestCase):
             image_handler.assert_not_called()
             authorize.assert_not_called()
 
-    def test_tauri_worker_blocks_unbrokered_network_dispatch_before_skill_prompt(self):
+    def test_tauri_worker_routes_network_tools_through_authorized_handler(self):
         self.memory.set_skill_enabled("internet_read", False)
         handler = mock.Mock(return_value="network result")
         with mock.patch.dict(os.environ, {"TARA_TAURI_WORKER": "1"}), \
              mock.patch.dict("tara.tools.HANDLERS", {"web_search": handler}):
             self.box.confirm = mock.Mock(return_value=True)
             result = self.box.dispatch("web_search", {"query": "should not run"})
-        self.assertIn("unavailable until its Rust permission broker", result)
-        self.box.confirm.assert_not_called()
-        handler.assert_not_called()
-        self.assertFalse(self.memory.skill_enabled("internet_read"))
+        self.assertEqual(result, "network result")
+        self.box.confirm.assert_called_once()
+        handler.assert_called_once()
+        self.assertTrue(self.memory.skill_enabled("internet_read"))
+
+    def test_protocol_permission_matrix_separates_public_private_and_methods(self):
+        self.assertEqual(permission_for_request("http://example.test/", "GET"), "web_access.public_get")
+        self.assertEqual(permission_for_request("https://example.test/", "GET"), "web_access.public_get")
+        self.assertEqual(permission_for_request("https://example.test/", "POST"), "web_access.public_all_methods")
+        self.assertEqual(permission_for_request("http://127.0.0.1:8080/", "GET", private_host=True), "web_access.private_all_methods")
+        self.assertTrue(permission_covers("web_access.public_all_methods", "http", "DELETE"))
+        self.assertTrue(permission_covers("web_access.private_all_methods", "https", "POST", private_host=True))
+        self.assertTrue(permission_covers("web_access.public_get", "http", "GET"))
+        self.assertTrue(permission_covers("web_access.public_get", "https", "GET"))
+        self.assertFalse(permission_covers("web_access.public_get", "http", "POST"))
+
+    def test_web_request_enforces_local_app_permission_before_http_get_and_post(self):
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                received.append(("GET", self.path, ""))
+                self.send_response(200); self.end_headers(); self.wfile.write(b"local app is ready")
+
+            def do_POST(self):
+                data = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+                received.append(("POST", self.path, data))
+                self.send_response(201); self.end_headers(); self.wfile.write(b"created")
+
+            def log_message(self, *_args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        url = f"http://127.0.0.1:{server.server_port}/api/items"
+        denied = self.box.web_request({"url": url, "method": "GET"})
+        self.assertIn("does not have an enabled permission", denied)
+        self.assertEqual(received, [])
+        self.memory.set_web_permission("web_access.private_all_methods", True)
+        got = json.loads(self.box.web_request({"url": url, "method": "GET"}))
+        created = json.loads(self.box.web_request({"url": url, "method": "POST", "body": "item=one"}))
+        self.assertEqual((got["status"], got["body"]), (200, "local app is ready"))
+        self.assertEqual((created["status"], created["body"]), (201, "created"))
+        self.assertEqual(received, [("GET", "/api/items", ""), ("POST", "/api/items", "item=one")])
+
+    def test_web_permission_migration_removes_url_records_and_keeps_other_approvals(self):
+        self.memory.set_approval("file.replace:hash", "Replace file", True)
+        import sqlite3
+        self.memory._db.execute("INSERT INTO approvals VALUES(?,?,?,?,?)", ("internet.fetch:example", "Read public URL: secret.example/path", 1, 1, 1))
+        self.memory._db.execute("INSERT INTO approvals VALUES(?,?,?,?,?)", ("internet.search:query", "HTTPS search query: private term", 1, 1, 1))
+        self.memory._db.commit()
+        self.memory.close()
+        legacy = sqlite3.connect(self.root / "memory.sqlite")
+        legacy.execute("delete from tara_storage_migrations where migration_id='web-protocol-permissions-v1'")
+        legacy.execute("delete from tara_storage_migrations where migration_id='web-protocol-permissions-v2'")
+        legacy.execute("INSERT INTO approvals VALUES(?,?,?,?,?)", ("web_access.public_http_get", "Old HTTP GET", 0, 1, 1))
+        legacy.execute("INSERT INTO approvals VALUES(?,?,?,?,?)", ("web_access.public_https_get", "Old HTTPS GET", 1, 1, 1))
+        legacy.commit()
+        legacy.close()
+        self.memory = Memory(self.root / "memory.sqlite")
+        self.addCleanup(self.memory.close)
+        items = self.memory.approvals()
+        labels = [item["label"] for item in items]
+        self.assertNotIn("Read public URL: secret.example/path", labels)
+        self.assertNotIn("HTTPS search query: private term", labels)
+        self.assertIn("Replace file", labels)
+        permissions = self.memory.web_permissions()
+        self.assertEqual(set(permissions), {
+            "web_access.public_get", "web_access.public_all_methods", "web_access.private_all_methods",
+        })
+        self.assertTrue(permissions["web_access.public_get"])
+        self.assertFalse(permissions["web_access.public_all_methods"])
+        self.assertFalse(permissions["web_access.private_all_methods"])
 
     def test_list_read_write_search_and_directory_operations(self):
         source=self.folder/"notes.txt";source.write_text("First line\nFox family\n")

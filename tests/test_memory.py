@@ -1,11 +1,31 @@
 import tempfile
 import unittest
+import os
 from pathlib import Path
+from unittest import mock
 
 from tara.memory import Memory
 
 
 class MemoryTests(unittest.TestCase):
+    def test_secure_storage_error_retains_safe_diagnostic_code(self):
+        with mock.patch("tara.broker_client.request_storage_operation", return_value={
+            "ok": False,
+            "code": "invalid_request",
+            "message": "The local encrypted storage request could not be completed.",
+        }):
+            with self.assertRaisesRegex(ValueError, r"storage error: invalid_request"):
+                Memory._rust("approval_enabled", {"approval_key": "web_access.public_get"})
+
+    def test_packaged_memory_delegates_tool_skill_policy_to_rust(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"TARA_TAURI_WORKER": "1"}), \
+             mock.patch("tara.broker_client.request_storage_operation", return_value={"ok": True, "required_skill": "internet_read"}) as request:
+            memory = Memory(Path(tmp) / "memory.sqlite")
+            self.assertEqual(memory.required_skill_for_tool("web_search"), "internet_read")
+            request.assert_called_with("memory", "tool_required_skill", {"tool_name": "web_search"})
+            memory.close()
+
     def test_remember_and_recall_a_similar_episode(self):
         with tempfile.TemporaryDirectory() as tmp:
             memory = Memory(Path(tmp) / "memory.sqlite")

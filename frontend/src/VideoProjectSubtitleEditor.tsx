@@ -7,12 +7,23 @@ type SubtitleResult = {
   error?: string
 }
 
+function asSrt(value: string): string {
+  const body = value.replace(/\r\n?/g, '\n').replace(/^WEBVTT[^\n]*\n+/, '').trim()
+  if (!body) return ''
+  return body.split(/\n\s*\n/).map((block, index) => {
+    const lines = block.split('\n')
+    const timing = lines.findIndex(line => line.includes('-->'))
+    if (timing < 0) return block
+    return [String(index + 1), lines[timing].replace(/(\d{2}:\d{2}:\d{2})\.(\d{3})/g, '$1,$2'), ...lines.slice(timing + 1)].join('\n')
+  }).join('\n\n') + '\n'
+}
+
 export default function VideoProjectSubtitleEditor({ mount }: { mount: HTMLElement }) {
-  const [track, setTrack] = useState(mount.dataset.subtitleTrack || 'WEBVTT\n\n')
+  const [track, setTrack] = useState(asSrt(mount.dataset.subtitleTrack || ''))
   const [score, setScore] = useState(mount.dataset.subtitleScore || '')
   const [status, setStatus] = useState(mount.dataset.subtitlePath
     ? `Selectable subtitle track embedded in MP4: ${mount.dataset.subtitlePath}`
-    : 'Edit WebVTT cues here. Saving embeds the selectable track in the MP4.')
+    : 'Edit SRT cues here. Saving embeds a switchable track in the MP4.')
   const [saving, setSaving] = useState(false)
   const version = mount.dataset.version || '1'
 
@@ -45,7 +56,7 @@ export default function VideoProjectSubtitleEditor({ mount }: { mount: HTMLEleme
       rows={8}
       maxLength={20000}
       spellCheck
-      aria-label={`Version ${version} WebVTT subtitle track`}
+      aria-label={`Version ${version} SRT subtitle track`}
       value={track}
       onChange={(event) => setTrack(event.target.value)}
     />

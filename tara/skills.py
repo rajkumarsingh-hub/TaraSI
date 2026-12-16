@@ -18,8 +18,8 @@ BUILTIN_SKILLS = [
     {
         "id": "internet_read",
         "name": "Internet reading (HTTP/HTTPS)",
-        "description": "Search and read public pages using Tara's approved, read-only HTTP/HTTPS tools.",
-        "instructions": "Use approved web_search and web_fetch tools for public information. Use GET only. For sparse client-rendered pages, web_fetch reads up to three same-origin JavaScript bundles to recover page text. HTTPS certificates are verified, redirects are checked for public hosts, and HTTPS-to-HTTP downgrades are blocked.",
+        "description": "Access public HTTP/HTTPS websites and web applications under the grants selected in Settings.",
+        "instructions": "Use web_search and web_fetch for public read-only GET requests. Use web_request for an explicitly requested app operation. Each request requires a matching enabled Settings grant. HTTP/HTTPS GET-only grants apply to public hosts; public all-method access covers GET, HEAD, OPTIONS, POST, PUT, PATCH, and DELETE on public hosts; the broadest grant also allows local/private hosts. HTTPS certificates are verified. Web app requests do not follow redirects. Never transmit private information or credentials unless the user explicitly asks to send that exact data.",
         "enabled": True,
     },
     {

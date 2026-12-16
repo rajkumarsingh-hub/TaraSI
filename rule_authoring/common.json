@@ -1,0 +1,14 @@
+[
+  ["story", "Preserve the brief's events, characters, setting, cause and effect, and ending. Do not add or omit major events."],
+  ["identity", "Keep characters, clothing, accessories, proportions, colors, voices and referenced designs consistent."],
+  ["objects", "Keep objects identifiable and present across frames. No unexplained appearance, disappearance, duplication or teleportation. Establish each prop before a character touches or holds it. Show its continuous path from its visible location into the hand through a pickup, reach or handoff. If it begins in the hand, show it there from the first frame. Allow occlusion only when the object's path remains plausible."],
+  ["space", "Maintain depth, scale and contact. Avoid unintended intersections, clipping, floating and sinking; allow natural occlusion."],
+  ["motion", "Describe continuous, plausible movement, contact, gravity, momentum and reactions appropriate to the requested style."],
+  ["scene", "Keep backgrounds, lighting, shadows, weather, palette and screen direction coherent until a planned change."],
+  ["camera", "Specify framing, perspective and camera movement for each shot. Keep important action readable and avoid unintended cropping or camera jumps."],
+  ["timing", "Cover the requested duration with contiguous shots. Time actions and speech in order, allowing each to finish without unintended repetition."],
+  ["quality", "Maintain the requested visual style and stable geometry and textures. Avoid flicker, morphing, distorted anatomy and unintended artifacts."],
+  ["audio_text", "Use only requested audio, align speech and effects to their sources, and keep speakers distinct. Avoid unrequested text and watermarks. Requested subtitles should be separate selectable tracks."],
+  ["settings", "Respect the selected aspect ratio, resolution, frame rate, duration, audio options and visual references."],
+  ["clarity", "Use specific, concise shot instructions. Avoid contradictory or repeated directions."]
+]

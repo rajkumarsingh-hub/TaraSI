@@ -1,7 +1,9 @@
 import base64
 import io
+import shutil
 import unittest
 import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 from tara import attachments
@@ -62,6 +64,15 @@ class AttachmentPreparationTests(unittest.TestCase):
         self.assertEqual(base64.b64decode(results[0]["image_base64"]), png)
         self.assertEqual(base64.b64decode(results[1]["image_base64"]), jpeg)
         self.assertEqual([result["text"] for result in results], ["", ""])
+
+    @unittest.skipUnless(shutil.which("sips"), "macOS sips is required for the image normalization integration check")
+    def test_uncommon_image_normalization_uses_native_sips(self):
+        logo = Path(__file__).resolve().parents[1] / "tara" / "web" / "tara-logo.png"
+        normalized = attachments._normalize_image(logo.read_bytes())
+        self.assertIsNotNone(normalized)
+        image, mime_type = normalized
+        self.assertEqual(mime_type, "image/png")
+        self.assertTrue(image.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_unsupported_image_is_described_instead_of_sent_as_text(self):
         with patch.object(attachments, "_normalize_image", return_value=None):

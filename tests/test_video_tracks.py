@@ -27,7 +27,7 @@ class EmbeddedVideoTrackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             video = Path(temporary) / "clip.mp4"
             self.make_video(video)
-            result = ensure_selectable_tracks(video, "WEBVTT\n\n")
+            result = ensure_selectable_tracks(video, "1\n00:00:00,000 --> 00:00:00,800\nHello.\n")
             self.assertEqual(result["audio_source"], "silent_fallback")
             self.assertEqual({row["codec_type"] for row in probe_tracks(video)}, {"video", "audio", "subtitle"})
             self.assertFalse(video.with_suffix(".vtt").exists())
@@ -48,7 +48,7 @@ class EmbeddedVideoTrackTests(unittest.TestCase):
             video = Path(temporary) / "clip.mp4"
             self.make_video(video)
             original = video.read_bytes()
-            with self.assertRaisesRegex(VideoTrackError, "WebVTT"):
+            with self.assertRaisesRegex(VideoTrackError, "SRT"):
                 ensure_selectable_tracks(video, "not a subtitle file")
             self.assertEqual(video.read_bytes(), original)
 

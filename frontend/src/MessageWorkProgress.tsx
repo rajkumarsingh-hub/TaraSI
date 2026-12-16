@@ -44,7 +44,10 @@ function MessageWorkProgress({ mount, initialState }: Props) {
   })
   const [duration, setDuration] = useState(Number(mount.dataset.workDurationSeconds || 0))
   const [open, setOpen] = useState(mount.dataset.workOpen !== 'false')
-  const [run, setRun] = useState<RunState>({ active: false })
+  const [run, setRun] = useState<RunState>(() => {
+    try { return JSON.parse(mount.dataset.workRun || '{"active":false}') as RunState }
+    catch { return { active: false } }
+  })
 
   useEffect(() => {
     const update = (event: Event) => {
@@ -124,13 +127,16 @@ function MessageWorkProgress({ mount, initialState }: Props) {
     mount.dataset.workOpen = String(value)
   }
 
-  return <details className="work" open={open} onToggle={toggle}>
-    <summary>{duration > 0 ? `Tara’s progress & summary - Worked for ${elapsedLabel(duration)}` : 'Tara’s progress & summary'}</summary>
-    <ul className="work-list">
-      {state.items.map((item, index) => <li key={`${index}:${item}`}>{item}</li>)}
-      <li className="work-status" role="status" aria-live="polite">{state.status}</li>
-    </ul>
-  </details>
+  return <>
+    {run.active && <div className="assistant-thinking-bubble" role="status" aria-live="polite">{run.activity || 'Tara is thinking'}</div>}
+    <details className="work" open={open} onToggle={toggle}>
+      <summary>{duration > 0 ? `Tara’s progress & summary - Worked for ${elapsedLabel(duration)}` : 'Tara’s progress & summary'}</summary>
+      <ul className="work-list">
+        {state.items.map((item, index) => <li key={`${index}:${item}`}>{item}</li>)}
+        <li className="work-status" role="status" aria-live="polite">{state.status}</li>
+      </ul>
+    </details>
+  </>
 }
 
 export default MessageWorkProgress

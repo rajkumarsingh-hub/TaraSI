@@ -27,8 +27,8 @@ export default function ReviewThresholdSettings({ mount, initialState }: Props) 
       feedback('Enter an approval percentage from 0 to 100.')
       return
     }
-    if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 10) {
-      feedback('Enter between 1 and 10 retake iterations.')
+    if (!Number.isInteger(maxIterations) || maxIterations < 1 || maxIterations > 3) {
+      feedback('Enter between 1 and 3 total versions.')
       return
     }
     setSaving(true)
@@ -42,7 +42,7 @@ export default function ReviewThresholdSettings({ mount, initialState }: Props) 
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Could not save video review settings.')
       setState({ approvalPercent: String(result.review_approval_percent ?? approvalPercent), maxIterations: String(result.review_max_iterations ?? maxIterations) })
-      feedback(`Review threshold saved at ${approvalPercent}% with up to ${maxIterations} retake iterations.`)
+      feedback(`Review threshold saved at ${approvalPercent}% with up to ${maxIterations} total versions.`)
     } catch (error) {
       feedback(`Review settings were not saved. ${error instanceof Error ? error.message : 'Try again.'}`)
     } finally {
@@ -63,12 +63,12 @@ export default function ReviewThresholdSettings({ mount, initialState }: Props) 
         onChange={(event) => setState((current) => ({ ...current, approvalPercent: event.currentTarget.value }))}
       />
     </label>
-    <label htmlFor="videoReviewMaxIterations">Maximum retake iterations (1–10)
+    <label htmlFor="videoReviewMaxIterations">Maximum versions (1–3)
       <input
         type="number"
         id="videoReviewMaxIterations"
         min="1"
-        max="10"
+        max="3"
         step="1"
         value={state.maxIterations}
         aria-describedby="modelCapabilityFeedback"
@@ -76,6 +76,6 @@ export default function ReviewThresholdSettings({ mount, initialState }: Props) 
       />
     </label>
     <button className="memory-close" id="saveVideoReviewApproval" type="button" disabled={saving} onClick={requestSave}>Save review settings</button>
-    <small>Transitions at or below this continuity threshold, or below 98% estimated prompt match, are retaken until both requirements pass or the iteration limit is reached. Prompt match is a model estimate, not a calibrated accuracy guarantee.</small>
+    <small>Each version is scored once. A version passes when continuity and estimated prompt match both meet the frame approval percentage. Failed sections use the best available version after the limit. Prompt match is a model estimate, not a calibrated accuracy guarantee.</small>
   </>
 }

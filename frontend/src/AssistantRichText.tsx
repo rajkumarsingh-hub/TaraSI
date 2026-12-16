@@ -5,7 +5,33 @@ const safeTags: Record<string, 'strong' | 'em' | 'u' | 's' | 'sub' | 'sup' | 'ma
 }
 
 export default function AssistantRichText({ text }: { text: string }) {
-  return <>{formatText(String(text || ''), 0)}</>
+  return <>{formatText(normalizeAssistantFormatting(String(text || '')), 0)}</>
+}
+
+function normalizeAssistantFormatting(source: string): string {
+  // Some model responses escape Markdown delimiters even when they intend
+  // them as formatting (for example, `\\*\\*bold\\*\\*`). Unescape those
+  // delimiters before parsing so they render as markup instead of literal
+  // asterisks and underscores.
+  let text = source.replace(/\\(?=(?:\*\*|__|~~|\*|_))/g, '')
+
+  // Separate compact headings and bullet lists into readable lines.
+  text = text.replace(/([^\n])\s+(?=\*\*[^*\n]{1,80}:\*\*)/g, '$1\n')
+  const bullets = [...text.matchAll(/(?:^|\s)[-+*]\s+\S/g)]
+  if (bullets.length > 1) text = text.replace(/(\S)\s+(?=[-+*]\s+\S)/g, '$1\n')
+
+  // Keep compact numbered lists readable when the model puts every item on
+  // one line. Only split when the text clearly contains a sequential list.
+  const markers = [...text.matchAll(/(?:^|\s)(\d+)[.)]\s+\S/g)].map(match => Number(match[1]))
+  if (markers.length > 1 && markers[0] === 1 && markers.every((value, index) => value === index + 1)) {
+    let expected = 2
+    text = text.replace(/(\S)\s+(?=(\d+)[.)]\s+\S)/g, (match, previous: string, number: string) => {
+      if (Number(number) !== expected) return match
+      expected += 1
+      return `${previous}\n`
+    })
+  }
+  return text
 }
 
 function formatText(source: string, depth: number): ReactNode[] {

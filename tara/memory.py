@@ -14,8 +14,10 @@ from pathlib import Path
 
 from tara.skills import BUILTIN_SKILLS
 from tara.storage_lock import acquire_legacy_database_lock, release_legacy_database_lock
+from tara.web_access import PERMISSION_LABELS, permission_for_request, permission_covers
 
 TOKEN = re.compile(r"[a-z0-9]+")
+PENDING_EPISODE_OUTCOME = "Tara was interrupted before finishing this reply."
 
 
 class ConversationTitleConflict(ValueError):
@@ -227,7 +229,27 @@ class Memory:
                     description=excluded.description, instructions=excluded.instructions""",
                 (skill["id"], skill["name"], skill["description"], skill["instructions"], int(skill["enabled"]), now),
             )
+        self._migrate_web_access_permissions()
         self._db.commit()
+
+    def _migrate_web_access_permissions(self) -> None:
+        self._db.execute("CREATE TABLE IF NOT EXISTS tara_storage_migrations(migration_id TEXT PRIMARY KEY, applied_at REAL NOT NULL)")
+        now = time.time()
+        applied_v1 = self._db.execute("SELECT 1 FROM tara_storage_migrations WHERE migration_id='web-protocol-permissions-v1'").fetchone()
+        if not applied_v1:
+            self._db.execute("DELETE FROM approvals WHERE approval_key LIKE 'internet.search:%' OR approval_key LIKE 'internet.fetch:%' OR approval_key LIKE 'skill.download:%'")
+            for key, label in PERMISSION_LABELS.items():
+                self._db.execute("INSERT OR IGNORE INTO approvals(approval_key,label,enabled,created_at,updated_at) VALUES(?,?,0,?,?)", (key, label, now, now))
+            self._db.execute("INSERT INTO tara_storage_migrations(migration_id,applied_at) VALUES('web-protocol-permissions-v1',?)", (now,))
+        applied_v2 = self._db.execute("SELECT 1 FROM tara_storage_migrations WHERE migration_id='web-protocol-permissions-v2'").fetchone()
+        if not applied_v2:
+            legacy = self._db.execute("SELECT approval_key,enabled FROM approvals WHERE approval_key IN ('web_access.public_http_get','web_access.public_https_get','web_access.public_get')").fetchall()
+            enabled = int(any(bool(value) for _key, value in legacy))
+            self._db.execute("INSERT INTO approvals(approval_key,label,enabled,created_at,updated_at) VALUES(?,?,?, ?,?) ON CONFLICT(approval_key) DO UPDATE SET label=excluded.label,enabled=max(approvals.enabled,excluded.enabled),updated_at=excluded.updated_at", ("web_access.public_get", PERMISSION_LABELS["web_access.public_get"], enabled, now, now))
+            self._db.execute("DELETE FROM approvals WHERE approval_key IN ('web_access.public_http_get','web_access.public_https_get')")
+            for key, label in PERMISSION_LABELS.items():
+                self._db.execute("UPDATE approvals SET label=? WHERE approval_key=?", (label, key))
+            self._db.execute("INSERT INTO tara_storage_migrations(migration_id,applied_at) VALUES('web-protocol-permissions-v2',?)", (now,))
 
     @staticmethod
     def _rust_raw(operation: str, payload: dict) -> dict:
@@ -239,7 +261,9 @@ class Memory:
         result = Memory._rust_raw(operation, payload)
         if not isinstance(result, dict) or result.get("ok") is not True:
             message = result.get("message") if isinstance(result, dict) else None
-            raise ValueError(message or "The secure memory store is unavailable.")
+            code = result.get("code") if isinstance(result, dict) else None
+            diagnostic = f" (storage error: {code})" if isinstance(code, str) and re.fullmatch(r"[a-z0-9_]{1,64}", code) else ""
+            raise ValueError((message or "The secure memory store is unavailable.") + diagnostic)
         return result
 
     def close(self) -> None:
@@ -398,6 +422,44 @@ class Memory:
             for key, label, enabled, created, updated in rows
         ]
 
+    def web_permissions(self) -> dict[str, bool]:
+        if self._rust_storage:
+            return self._rust("web_permissions", {}).get("permissions", {})
+        rows = self._db.execute("select approval_key,enabled from approvals where approval_key like 'web_access.%'").fetchall()
+        values = {key: bool(enabled) for key, enabled in rows}
+        return {key: values.get(key, False) for key in PERMISSION_LABELS}
+
+    def set_web_permission(self, key: str, enabled: bool) -> None:
+        if key not in PERMISSION_LABELS:
+            raise ValueError("Choose one of Tara's defined web access permissions.")
+        if self._rust_storage:
+            self._rust("set_web_permission", {"permission": key, "enabled": bool(enabled)})
+            return
+        self._db.execute("update approvals set enabled=?,updated_at=? where approval_key=?", (int(bool(enabled)), time.time(), key))
+        self._db.commit()
+
+    def web_search_credentials(self, provider: str, *, key: str | None = None, clear: bool = False) -> dict:
+        if provider not in {"google", "brave"}:
+            raise ValueError("Choose Google or Brave Search.")
+        if not self._rust_storage:
+            raise RuntimeError("Secure web search credentials require the Tara desktop app.")
+        payload = {"provider": provider, "clear": clear}
+        if key is not None:
+            payload["key"] = key
+        return self._rust("web_search_credentials", payload)
+
+    def authorize_web_request(self, url: str, method: str, *, private_host: bool) -> str:
+        key = permission_for_request(url, method, private_host=private_host)
+        if key is None:
+            raise ValueError("Only HTTP or HTTPS with a supported standard method is allowed.")
+        if self._rust_storage:
+            result = self._rust("authorize_web_request", {"permission": key, "scheme": url.split(":", 1)[0].lower(), "method": method.upper(), "private_host": bool(private_host)})
+            return str(result.get("permission") or key)
+        enabled = self.web_permissions()
+        if not any(value and permission_covers(grant, url.split(":", 1)[0], method, private_host=private_host) for grant, value in enabled.items()):
+            raise ValueError("Tara does not have an enabled permission for this website or app request.")
+        return key
+
     def approval_enabled(self, approval_key: str) -> bool:
         if self._rust_storage:
             return bool(self._rust("approval_enabled", {"approval_key": approval_key}).get("value"))
@@ -414,6 +476,8 @@ class Memory:
         ).fetchone() is not None
 
     def set_approval(self, approval_key: str, label: str, enabled: bool) -> None:
+        if approval_key.startswith(("internet.search:", "internet.fetch:", "skill.download:")):
+            raise ValueError("Web access is managed by protocol permissions; per-URL approvals are disabled.")
         now = time.time()
         if self._rust_storage:
             self._rust("set_approval", {"approval_key": approval_key, "label": label, "enabled": enabled, "updated_at": now})
@@ -449,6 +513,21 @@ class Memory:
             return bool(self._rust("skill_enabled", {"skill_id": skill_id}).get("value"))
         row = self._db.execute("select enabled from skills where id=?", (skill_id,)).fetchone()
         return bool(row and row[0])
+
+    def required_skill_for_tool(self, tool_name: str) -> str | None:
+        if self._rust_storage:
+            result = self._rust("tool_required_skill", {"tool_name": tool_name})
+            return result.get("required_skill")
+        # Legacy Python mode remains supported during the staged migration.
+        return {
+            "web_search": "internet_read",
+            "web_fetch": "internet_read",
+            "web_request": "internet_read",
+            "install_web_skill": "internet_read",
+            "create_image": "image_generate",
+            "create_audio_file": "audio_create",
+            "create_lipsync_video": "video_lipsync",
+        }.get(tool_name)
 
     def set_skill_enabled(self, skill_id: str, enabled: bool) -> None:
         if self._rust_storage:
@@ -535,6 +614,23 @@ class Memory:
             "sha256", password.encode("utf-8"), bytes.fromhex(row[1]), int(row[3])
         ).hex()
         return hmac.compare_digest(digest, row[2])
+
+    def change_admin_password(self, current_password: str, new_password: str) -> None:
+        if self._rust_storage:
+            self._rust("change_admin_password", {"current_password": current_password, "new_password": new_password})
+            return
+        if len(new_password) < 8 or len(new_password) > 256:
+            raise ValueError("Admin password must be between 8 and 256 characters.")
+        row = self._admin_row()
+        if not row:
+            raise ValueError("Admin password is not configured.")
+        if not self.verify_admin_password(current_password):
+            raise ValueError("The current admin password is incorrect.")
+        salt = secrets.token_bytes(16)
+        iterations = 390_000
+        digest = hashlib.pbkdf2_hmac("sha256", new_password.encode("utf-8"), salt, iterations).hex()
+        self._db.execute("update tara_admin set password_salt=?,password_hash=?,iterations=? where id=1", (salt.hex(), digest, iterations))
+        self._db.commit()
 
     @staticmethod
     def _with_language_names(profile: dict | None) -> dict | None:
@@ -1033,18 +1129,19 @@ class Memory:
         ).fetchall()
         return [row[0] for row in reversed(rows)]
 
-    def create_conversation(self, conversation_id: str, title: str = "New Chat", user_id: str | None = None, kind: str = "chat") -> None:
+    def create_conversation(self, conversation_id: str, title: str = "New Chat", user_id: str | None = None, kind: str = "chat") -> dict:
         now = time.time()
         owner = user_id or self.user_id
         unique_title = self._available_title(title, owner)
         if self._rust_storage:
-            self._rust("create_conversation", {"conversation_id": conversation_id, "title": unique_title, "title_key": self._title_key(unique_title), "user_id": owner, "kind": kind, "created_at": now})
-            return
+            result = self._rust("create_conversation", {"conversation_id": conversation_id, "title": unique_title, "title_key": self._title_key(unique_title), "user_id": owner, "kind": kind, "created_at": now})
+            return result["conversation"]
         self._db.execute(
             "insert or ignore into conversations(id,title,created_at,updated_at,user_id,title_key,kind) values(?,?,?,?,?,?,?)",
             (conversation_id, unique_title, now, now, owner, self._title_key(unique_title), kind if kind == "video" else "chat"),
         )
         self._db.commit()
+        return {"id": conversation_id, "title": unique_title, "updated_at": now, "message_count": 0, "kind": kind if kind == "video" else "chat"}
 
     def conversations(self, user_id: str | None = None) -> list[dict]:
         if self._rust_storage:
@@ -1235,13 +1332,13 @@ class Memory:
             for row in reversed(rows)
         ]
 
-    def add_episode(self, user_text: str, actions: list[dict], outcome: str, conversation_id: str = "default", conversation_title: str | None = None, duration_seconds: int = 0, replace_episode_id: int | None = None) -> None:
+    def add_episode(self, user_text: str, actions: list[dict], outcome: str, conversation_id: str = "default", conversation_title: str | None = None, duration_seconds: int = 0, replace_episode_id: int | None = None) -> int:
         now = time.time()
         if self._rust_storage:
             candidate = " ".join((conversation_title or user_text).split())[:80] or "New Chat"
             title = self._available_title(candidate, self.user_id, exclude_id=conversation_id)
-            self._rust("add_episode", {"user_text": user_text, "actions": actions, "outcome": outcome, "conversation_id": conversation_id, "conversation_title": title, "title_key": self._title_key(title), "user_id": self.user_id, "created_at": now, "duration_seconds": max(0, int(duration_seconds)), "replace_episode_id": replace_episode_id})
-            return
+            result = self._rust("add_episode", {"user_text": user_text, "actions": actions, "outcome": outcome, "conversation_id": conversation_id, "conversation_title": title, "title_key": self._title_key(title), "user_id": self.user_id, "created_at": now, "duration_seconds": max(0, int(duration_seconds)), "replace_episode_id": replace_episode_id})
+            return int(result["id"])
         self._db.execute("begin immediate")
         try:
             existing = self._db.execute("select user_id,title from conversations where id=?", (conversation_id,)).fetchone()
@@ -1271,7 +1368,7 @@ class Memory:
                     raise ValueError("That message pair no longer exists and cannot be edited.")
                 versions = json.loads(row[5] or "[]")
                 previous = {"user": row[0], "actions": json.loads(row[1]), "assistant": row[2], "created_at": row[3], "duration_seconds": row[4]}
-                if not versions or versions[-1] != previous:
+                if row[2] != PENDING_EPISODE_OUTCOME and (not versions or versions[-1] != previous):
                     versions.append(previous)
                 self._db.execute(
                     "update episodes set user_text=?,actions=?,outcome=?,created_at=?,duration_seconds=?,versions=? where id=? and conversation_id=? and user_id=?",
@@ -1292,6 +1389,7 @@ class Memory:
                     (str(cur_id), f"{user_text} {json.dumps(actions)} {outcome}"),
                 )
             self._db.commit()
+            return int(cur_id)
         except Exception:
             self._db.rollback()
             raise

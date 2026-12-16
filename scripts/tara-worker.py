@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from tara.diagnostics import log_event, log_exception
+
 import io
 import json
 import os
@@ -16,8 +18,9 @@ from typing import Any
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 1_048_576
 MAX_HTTP_BODY_BYTES = 540_000_000
+MAX_ACTIVE_LOCAL_REQUESTS = 16
 WORKER_VERSION = "0.1.0"
-OPERATIONS = ["worker.ping", "legacy.api_request", "runtime.start", "model.discovery.store", "model.gguf.plan", "model.gguf.register", "model.gguf.remove_plan", "model.gguf.unregister"]
+OPERATIONS = ["worker.ping", "conversation.list", "conversation.history", "legacy.api_request", "runtime.start", "model.discovery.store", "model.gguf.plan", "model.gguf.register", "model.gguf.remove_plan", "model.gguf.unregister", "parallel.prepare", "parallel.render", "parallel.review", "parallel.export", "parallel.qualify", "parallel.profile"]
 _service: Any = None
 _handler_type: Any = None
 _settings: Any = None
@@ -27,8 +30,10 @@ _handler_lock = threading.Lock()
 _send_lock = threading.Lock()
 _active_lock = threading.Lock()
 _active_requests: dict[str, threading.Event] = {}
+_parallel_threads: dict[str, threading.Thread] = {}
 _broker_condition = threading.Condition()
 _broker_responses: dict[str, dict] = {}
+_broker_pending: set[str] = set()
 
 
 class _KeepBytesIO(io.BytesIO):
@@ -69,6 +74,7 @@ def _get_settings():
                 try:
                     config_path.chmod(0o600)
                 except OSError:
+                    log_exception("tara-worker", "_get_settings:except:74")
                     pass
         _settings = load()
     return _settings
@@ -82,9 +88,30 @@ def _get_handler():
             from tara.media_library import MediaLibrary
             from tara.webapp import ChatService, make_handler
 
-            _service = ChatService(_get_settings())
+            if _service is None:
+                _service = ChatService(_get_settings())
             _handler_type = make_handler(_service, MediaLibrary(DATA_DIR / "media-library"))
     return _handler_type
+
+
+def _get_service():
+    global _service
+    with _handler_lock:
+        if _service is None:
+            from tara.webapp import ChatService
+
+            _service = ChatService(_get_settings())
+        return _service
+
+
+def _list_conversations() -> dict[str, Any]:
+    # This typed IPC slice avoids initializing or routing through the
+    # compatibility HTTP handler while preserving profile-aware user selection.
+    return {"conversations": _get_service().conversations()}
+
+
+def _conversation_history(conversation_id: str) -> dict[str, Any]:
+    return {"messages": _get_service().history(conversation_id)}
 
 
 class _RuntimeStatus:
@@ -104,6 +131,7 @@ def _start_runtime() -> dict:
         try:
             _runtime.start(_RuntimeStatus())
         except Exception as exc:
+            log_exception("tara-worker", "_start_runtime.start:except:130")
             print(f"Tara runtime startup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
             return
 
@@ -134,12 +162,14 @@ def _restart_runtime_for_selected_model() -> dict:
                 try:
                     runtime.start(_RuntimeStatus())
                 except Exception as exc:
+                    log_exception("tara-worker", "_restart_runtime_for_selected_model.restart.start:except:160")
                     print(f"Tara runtime startup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
 
             thread = threading.Thread(target=start, name="tara-runtime-restart", daemon=True)
             _runtime_thread = thread
             thread.start()
         except Exception as exc:
+            log_exception("tara-worker", "_restart_runtime_for_selected_model.restart:except:166")
             print(f"Tara runtime restart failed: {type(exc).__name__}", file=sys.stderr, flush=True)
 
     threading.Thread(target=restart, name="tara-runtime-handoff", daemon=True).start()
@@ -147,15 +177,24 @@ def _restart_runtime_for_selected_model() -> dict:
 
 
 def _shutdown() -> None:
+    with _active_lock:
+        for cancelled in _active_requests.values():
+            cancelled.set()
+        parallel_threads = list(_parallel_threads.values())
+    deadline = time.monotonic() + 6
+    for thread in parallel_threads:
+        thread.join(max(0, deadline - time.monotonic()))
     if _service is not None:
         try:
             _service.stop()
         except Exception:
+            log_exception("tara-worker", "_shutdown:except:184")
             pass
     if _runtime is not None:
         try:
             _runtime.stop()
         except Exception:
+            log_exception("tara-worker", "_shutdown:except:189")
             pass
 
 
@@ -221,6 +260,7 @@ def _dispatch_api(payload: dict) -> dict:
             response_text = ""
             body_handle = _stage_response(body_bytes)
     except UnicodeDecodeError:
+        log_exception("tara-worker", "_dispatch_api:except:254")
         response_text = ""
         body_handle = _stage_response(body_bytes)
     return {"status": status, "headers": response_headers, "body": response_text, "body_handle": body_handle}
@@ -234,6 +274,7 @@ def _stage_response(body: bytes) -> str:
     try:
         root.chmod(0o700)
     except OSError:
+        log_exception("tara-worker", "_stage_response:except:267")
         pass
     handle = uuid.uuid4().hex
     path = root / f"{handle}.response"
@@ -257,6 +298,7 @@ def _cleanup_old_staging() -> None:
             if path.stat().st_mtime < cutoff:
                 path.unlink()
         except OSError:
+            log_exception("tara-worker", "_cleanup_old_staging:except:290")
             pass
 
 
@@ -271,21 +313,23 @@ def send(frame: dict) -> None:
 
 def _request_rust_broker(operation: str, payload: dict) -> dict:
     request_id = uuid.uuid4().hex
-    send({
-        "version": PROTOCOL_VERSION,
-        "request_id": request_id,
-        "type": "broker_request",
-        "operation": operation,
-        "payload": payload,
-    })
-    deadline = time.monotonic() + 305
     with _broker_condition:
-        while request_id not in _broker_responses:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return {"ok": False, "message": "Permission request expired. No action was taken."}
-            _broker_condition.wait(remaining)
-        result = _broker_responses.pop(request_id)
+        _broker_pending.add(request_id)
+    try:
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "broker_request",
+              "operation": operation, "payload": payload})
+        deadline = time.monotonic() + (8 if operation in {"storage.parallel.heartbeat", "storage.parallel.progress"} else 305)
+        with _broker_condition:
+            while request_id not in _broker_responses:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"ok": False, "message": "The broker request expired."}
+                _broker_condition.wait(remaining)
+            result = _broker_responses.pop(request_id)
+    finally:
+        with _broker_condition:
+            _broker_pending.discard(request_id)
+            _broker_responses.pop(request_id, None)
     return result
 
 
@@ -301,6 +345,7 @@ def _run_api_request(request_id: str, payload: dict, cancelled: threading.Event)
     method = method if method in {"GET", "POST", "DELETE"} else "UNKNOWN"
     candidate_route = str(payload.get("path", "unknown")).split("?", 1)[0]
     route = candidate_route if candidate_route in {"/api/health", "/api/conversations"} else "/api/<other>"
+    log_event("tara-worker", "api_request", "started", request_id=request_id, method=method, route=route)
     try:
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "progress", "sequence": 1, "stage": "dispatch", "message": "Handling a local request"})
         if cancelled.is_set():
@@ -315,24 +360,144 @@ def _run_api_request(request_id: str, payload: dict, cancelled: threading.Event)
                     conversations = json.loads(result.get("body", "{}")).get("conversations", [])
                     detail = f" rows={len(conversations)}"
                 except (AttributeError, TypeError, json.JSONDecodeError):
+                    log_exception("tara-worker", "_run_api_request:except:350")
                     detail = " rows=invalid-response"
             status = result.get("status", 0)
             print(f"Tara worker API: method=GET route={route} status={status} elapsed_ms={elapsed_ms}{detail}", file=sys.stderr, flush=True)
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": result})
     except OverflowError as exc:
+        log_exception("tara-worker", "_run_api_request:except:355")
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": str(exc), "retryable": False})
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
+        log_exception("tara-worker", "_run_api_request:except:357")
         print(f"Tara worker API rejected: method={method} route={route} error={type(exc).__name__}", file=sys.stderr, flush=True)
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "invalid_request", "message": "The worker request is invalid.", "retryable": False})
     except Exception as exc:
+        log_exception("tara-worker", "_run_api_request:except:360")
         print(f"Tara worker API failed: method={method} route={route} error={type(exc).__name__}", file=sys.stderr, flush=True)
         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "internal", "message": "Tara could not complete that local request.", "retryable": False})
+    finally:
+        log_event("tara-worker", "api_request", "finished", request_id=request_id,
+                  method=method, route=route, elapsed_ms=int((time.monotonic() - started) * 1000))
+        with _active_lock:
+            _active_requests.pop(request_id, None)
+
+
+def _run_parallel_task(request_id: str, operation: str, payload: dict, cancelled: threading.Event) -> None:
+    log_event("tara-worker", operation, "started", request_id=request_id)
+    try:
+        from tara.parallel_video import execute_export, execute_render, execute_review, prepare_parallel
+        settings = _get_settings()
+        if operation == "parallel.profile":
+            from tara.scene_profiles import scene_profile
+            result = scene_profile(settings, payload.get("project"), bool(payload.get("force_hardware_refresh")))
+        elif operation == "parallel.prepare":
+            project = payload.get("project")
+            if not isinstance(project, dict):
+                raise ValueError("A saved project is required.")
+            result = prepare_parallel(project, settings, cancelled=cancelled.is_set)
+        elif operation == "parallel.render":
+            result = execute_render(payload, settings.data, cancelled)
+        elif operation == "parallel.review":
+            result = execute_review(payload, settings, cancelled)
+        elif operation == "parallel.qualify":
+            from tara.scene_qualification import qualify_scene_generation
+            sequence = [0]
+            def qualification_progress(update):
+                sequence[0] += 1
+                send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "progress",
+                      "sequence": sequence[0], "stage": "scene_qualification", **update})
+            result = qualify_scene_generation(payload["project"], settings, cancelled, qualification_progress, payload.get("benchmark"))
+        else:
+            result = execute_export(payload, cancelled)
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": result})
+    except Exception as exc:
+        log_exception("tara-worker", operation, exc, request_id=request_id)
+        print(f"Tara {operation} failed: error={type(exc).__name__}", file=sys.stderr, flush=True)
+        message = str(exc)[:500] if operation in {"parallel.prepare", "parallel.qualify"} and isinstance(exc, ValueError) else "The parallel task could not complete."
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error",
+              "code": "parallel_task_failed", "message": message, "retryable": False})
+    finally:
+        log_event("tara-worker", operation, "finished", request_id=request_id)
+        with _active_lock:
+            _active_requests.pop(request_id, None)
+            _parallel_threads.pop(request_id, None)
+
+
+def _run_conversation_list(request_id: str, cancelled: threading.Event) -> None:
+    try:
+        if cancelled.is_set():
+            send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "cancelled", "message": "The request was cancelled before it started.", "retryable": False})
+            return
+        result = _list_conversations()
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": result})
+    except Exception as exc:
+        log_exception("tara-worker", "_run_conversation_list:except:413")
+        print(f"Tara conversation list worker failed: error={type(exc).__name__}", file=sys.stderr, flush=True)
+        detail = " ".join(str(exc).split())[:180] or type(exc).__name__
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "operation": "conversation.list", "code": "internal", "message": f"Tara could not load saved conversations: {detail}", "retryable": True})
     finally:
         with _active_lock:
             _active_requests.pop(request_id, None)
 
 
+def _start_conversation_list(request_id: str) -> threading.Thread | None:
+    with _active_lock:
+        if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
+            send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
+            return None
+        cancelled = threading.Event()
+        _active_requests[request_id] = cancelled
+    thread = threading.Thread(target=_run_conversation_list, args=(request_id, cancelled), daemon=True)
+    thread.start()
+    return thread
+
+
+def _run_conversation_history(request_id: str, conversation_id: str, cancelled: threading.Event) -> None:
+    try:
+        if cancelled.is_set():
+            send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "cancelled", "message": "The request was cancelled before it started.", "retryable": False})
+            return
+        result = _conversation_history(conversation_id)
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": result})
+    except Exception as exc:
+        log_exception("tara-worker", "_run_conversation_history:except:441")
+        print(f"Tara conversation history worker failed: error={type(exc).__name__}", file=sys.stderr, flush=True)
+        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "internal", "message": "Tara could not load this conversation.", "retryable": True})
+    finally:
+        with _active_lock:
+            _active_requests.pop(request_id, None)
+
+
+def _start_conversation_history(request_id: str, conversation_id: str) -> threading.Thread | None:
+    with _active_lock:
+        if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
+            send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
+            return None
+        cancelled = threading.Event()
+        _active_requests[request_id] = cancelled
+    thread = threading.Thread(target=_run_conversation_history, args=(request_id, conversation_id, cancelled), daemon=True)
+    thread.start()
+    return thread
+
+
 def main() -> int:
+    def thread_exception(args):
+        log_exception("tara-worker", "uncaught_thread", args.exc_value,
+                      thread_name=args.thread.name if args.thread else "unknown")
+        threading.__excepthook__(args)
+    threading.excepthook = thread_exception
+    sys.excepthook = lambda kind, exc, tb: log_exception("tara-worker", "uncaught_main", exc.with_traceback(tb))
+    log_event("tara-worker", "worker", "started")
+    if sys.platform == "darwin":
+        # Finder and the Tauri host may start the worker with a minimal PATH,
+        # which hides Homebrew-installed FFmpeg and FFprobe from readiness
+        # checks and media operations.
+        path_parts = os.environ.get("PATH", "").split(os.pathsep)
+        for directory in reversed(("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin")):
+            if Path(directory).is_dir() and directory not in path_parts:
+                path_parts.insert(0, directory)
+        os.environ["PATH"] = os.pathsep.join(filter(None, path_parts))
     _cleanup_old_staging()
     send({"version": PROTOCOL_VERSION, "type": "hello", "worker": "tara-python", "worker_version": WORKER_VERSION, "operations": OPERATIONS})
     while True:
@@ -355,8 +520,9 @@ def main() -> int:
                 payload = request.get("payload")
                 if isinstance(payload, dict):
                     with _broker_condition:
-                        _broker_responses[request_id] = payload
-                        _broker_condition.notify_all()
+                        if request_id in _broker_pending:
+                            _broker_responses[request_id] = payload
+                            _broker_condition.notify_all()
                 continue
             operation = request.get("operation")
             if operation == "worker.shutdown":
@@ -374,6 +540,32 @@ def main() -> int:
                 continue
             if operation == "worker.ping":
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": {"status": "ready", "worker_version": WORKER_VERSION}})
+            elif operation in {"parallel.prepare", "parallel.render", "parallel.review", "parallel.export", "parallel.qualify", "parallel.profile"}:
+                payload = request.get("payload")
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid parallel render request.")
+                with _active_lock:
+                    if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
+                        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error",
+                              "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
+                        continue
+                    cancelled = threading.Event()
+                    _active_requests[request_id] = cancelled
+                    thread = threading.Thread(target=_run_parallel_task, args=(request_id, operation, payload, cancelled), daemon=True)
+                    _parallel_threads[request_id] = thread
+                thread.start()
+            elif operation == "conversation.list":
+                # ChatService reads use the Rust storage broker. Run this away
+                # from the protocol reader so it can receive broker_result.
+                _start_conversation_list(request_id)
+            elif operation == "conversation.history":
+                payload = request.get("payload")
+                conversation_id = payload.get("conversation_id") if isinstance(payload, dict) else None
+                if not isinstance(conversation_id, str) or len(conversation_id) > 128:
+                    send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "invalid_request", "message": "Invalid conversation history request.", "retryable": False})
+                    continue
+                # History reads also access encrypted storage through Rust.
+                _start_conversation_history(request_id, conversation_id)
             elif operation == "runtime.start":
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": _start_runtime()})
             elif operation == "model.discovery.store":
@@ -406,7 +598,7 @@ def main() -> int:
                 if not isinstance(payload, dict):
                     raise ValueError("Invalid local API request.")
                 with _active_lock:
-                    if request_id in _active_requests or len(_active_requests) >= 8:
+                    if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
                         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
                         continue
                     cancelled = threading.Event()
@@ -416,10 +608,13 @@ def main() -> int:
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "unsupported", "message": "The worker operation is not supported.", "retryable": False})
                 continue
         except OverflowError as exc:
+            log_exception("tara-worker", "main:except:580")
             send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": str(exc), "retryable": False})
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+            log_exception("tara-worker", "main:except:582")
             send({"version": PROTOCOL_VERSION, "request_id": request_id or str(uuid.uuid4()), "type": "error", "code": "invalid_request", "message": "The worker request is invalid.", "retryable": False})
         except Exception:
+            log_exception("tara-worker", "main:except:584")
             send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "internal", "message": "Tara could not complete that local request.", "retryable": False})
 
 

@@ -57,9 +57,9 @@ class FrameReviewHelpersTests(unittest.TestCase):
             self.assertIn("trim=start_frame=8:end_frame=16",graph)
             self.assertIn("trim=start_frame=16:end_frame=32",graph)
             self.assertIn("concat=n=3:v=1:a=0",graph)
-            self.assertEqual(command[command.index("-map", command.index("-map") + 1) + 1], "0:a?")
+            self.assertEqual(command[command.index("-map", command.index("-map") + 1) + 1], "3:a?")
             self.assertNotIn("-an", command)
-            self.assertEqual(command[command.index("-c:a") + 1], "aac")
+            self.assertEqual(command[command.index("-c:a") + 1], "copy")
             self.assertEqual(command[-1],str(output))
 
 
@@ -120,6 +120,22 @@ class PairwiseReviewerTests(unittest.TestCase):
                 result=_request_pairwise_review("http://localhost","vision","fox",[4,5,6],paths)
             self.assertEqual([(item["frame"],item["score"]) for item in result],[(4,96),(5,94)])
 
+    def test_local_indexes_overlapping_global_indexes_are_not_reviewed_twice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = [Path(temporary) / f"{i}.jpg" for i in range(4)]
+            for path in paths:
+                path.write_bytes(b"frame")
+            transitions = [{"pair": i, "character_score": 96, "background_score": 96,
+                            "prompt_match_score": 100, "burned_subtitles": False,
+                            "text_overlay_evidence": "none"} for i in (0, 1, 2, 2)]
+            response = mock.MagicMock()
+            response.__enter__.return_value.read.return_value = json.dumps(
+                {"message": {"content": json.dumps({"transitions": transitions})}}).encode()
+            with mock.patch("tara.model_providers.urllib.request.urlopen", return_value=response) as request:
+                result = _request_pairwise_review("http://localhost", "vision", "scene", [2, 3, 4, 5], paths)
+            self.assertEqual([r["frame"] for r in result], [2, 3, 4])
+            self.assertEqual(request.call_count, 1)
+
     def test_truncated_multi_pair_response_retries_each_pair_individually(self):
         with tempfile.TemporaryDirectory() as temporary:
             paths=[Path(temporary)/f"{index}.jpg" for index in range(3)]
@@ -179,11 +195,11 @@ class ReviewVideoFileTests(unittest.TestCase):
     def test_video_without_readable_stream_or_frames_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             video=Path(temporary)/"video.mp4"; video.write_bytes(b"data")
-            probe=lambda streams: mock.Mock(stdout=json.dumps({"format":{},"streams":streams}))
+            probe=lambda streams: mock.Mock(stdout=json.dumps({"format":{},"streams":streams}), returncode=0, stderr="")
             with mock.patch("tara.video_review.subprocess.run",return_value=probe([])):
                 with self.assertRaisesRegex(VideoReviewError,"no readable video stream"):
                     review_video_file(video,"fox","model","http://localhost")
-            with mock.patch("tara.video_review.subprocess.run",side_effect=[probe([{"width":576,"height":320}]),mock.Mock()]):
+            with mock.patch("tara.video_review.subprocess.run",side_effect=[probe([{"width":576,"height":320}]),mock.Mock(returncode=0,stderr="")]):
                 with self.assertRaisesRegex(VideoReviewError,"enough frames"):
                     review_video_file(video,"fox","model","http://localhost")
 
@@ -201,14 +217,14 @@ class ReviewVideoFileTests(unittest.TestCase):
                 pattern = Path(args[-1])
                 for index in range(1, 5):
                     pattern.parent.joinpath(f"frame-{index:06d}.jpg").write_bytes(b"jpg")
-                return mock.Mock()
+                return mock.Mock(returncode=0, stderr="")
 
             progress = []
             with mock.patch("tara.video_review.subprocess.run", side_effect=fake_run), mock.patch(
                 "tara.video_review._request_pairwise_review",
                 return_value=[
                     {"frame": 0, "score": 99, "kind": "normal_motion", "evidence": "Coherent.", "character_score":99,"background_score":99,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
-                    {"frame": 1, "score": 95, "kind": "limb_loss", "evidence": "A front leg disappears.", "character_score":90,"background_score":100,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
+                    {"frame": 1, "score": 94, "kind": "limb_loss", "evidence": "A front leg disappears.", "character_score":90,"background_score":100,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
                     {"frame": 2, "score": 97, "kind": "normal_motion", "evidence": "Coherent.", "character_score":97,"background_score":97,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
                     {"frame": 2, "score": 100, "kind": "normal_motion", "evidence": "Duplicate, higher score must not weaken the conservative result.", "character_score":100,"background_score":100,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible"},
                 ],
@@ -218,14 +234,14 @@ class ReviewVideoFileTests(unittest.TestCase):
         self.assertEqual(result["status"], "attention")
         self.assertEqual(result["frames_checked"], 4)
         self.assertEqual(result["transitions_checked"], 3)
-        self.assertEqual(result["score"], 95)
+        self.assertEqual(result["score"], 94)
         self.assertEqual(result["approval_percent"], 95)
         self.assertEqual(result["anomalies"][0]["frame"], 1)
-        self.assertEqual([item["score"] for item in result["transitions"]], [99, 95, 97])
-        self.assertEqual(result["repair_windows"][0]["start_frame"], 0)
+        self.assertEqual([item["score"] for item in result["transitions"]], [99, 94, 97])
+        self.assertEqual(result["repair_windows"][0]["start_frame"], 1)
         self.assertEqual(len(reviewer.call_args.args[3]), 4)
-        self.assertTrue(progress[-1].startswith("Reviewing adjacent frames 4/4"))
-        self.assertIn("current score 95/100 · approval 95%",progress[-1])
+        self.assertTrue(progress[-1].startswith("Reviewing video frames 4/4"))
+        self.assertIn("current score 94/100 · approval 95%",progress[-1])
 
     def test_score_above_threshold_passes_and_invalid_threshold_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -236,7 +252,7 @@ class ReviewVideoFileTests(unittest.TestCase):
                 if args[0]=="ffprobe":return mock.Mock(stdout=json.dumps({"format":{"duration":"1"},"streams":[{"width":320,"height":320,"r_frame_rate":"24/1"}]}))
                 Path(args[-1]).parent.joinpath("frame-000001.jpg").write_bytes(b"1")
                 Path(args[-1]).parent.joinpath("frame-000002.jpg").write_bytes(b"2")
-                return mock.Mock()
+                return mock.Mock(returncode=0, stderr="")
             with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[{"frame":0,"score":96,"character_score":96,"background_score":96,"prompt_match_score":100,"burned_subtitles":False,"text_overlay_evidence":"none visible","evidence":"Coherent"}]):
                 result=review_video_file(video,"fox","model","http://localhost",approval_percent=95)
             self.assertEqual(result["status"],"passed")
@@ -249,7 +265,7 @@ class ReviewVideoFileTests(unittest.TestCase):
                 if args[0]=="ffprobe":return mock.Mock(stdout=json.dumps({"format":{"duration":"1"},"streams":[{"width":320,"height":320,"r_frame_rate":"24/1"}]}))
                 Path(args[-1]).parent.joinpath("frame-000001.jpg").write_bytes(b"1")
                 Path(args[-1]).parent.joinpath("frame-000002.jpg").write_bytes(b"2")
-                return mock.Mock()
+                return mock.Mock(returncode=0, stderr="")
             detected={"frame":0,"score":0,"character_score":99,"background_score":99,"prompt_match_score":100,"burned_subtitles":True,"text_overlay_evidence":"Dialogue caption at bottom","evidence":"Burned-in subtitle at bottom."}
             with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[detected]):
                 result=review_video_file(video,"fox","model","http://localhost",approval_percent=95)
@@ -265,8 +281,8 @@ class ReviewVideoFileTests(unittest.TestCase):
                     return mock.Mock(stdout=json.dumps({"format":{"duration":None},"streams":[{"width":320,"height":576,"r_frame_rate":"bad"}]}))
                 Path(args[-1]).parent.joinpath("frame-000001.jpg").write_bytes(b"1")
                 Path(args[-1]).parent.joinpath("frame-000002.jpg").write_bytes(b"2")
-                return mock.Mock()
-            with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[]):
+                return mock.Mock(returncode=0, stderr="")
+            with mock.patch("tara.video_review.subprocess.run",side_effect=fake_run),mock.patch("tara.video_review._request_pairwise_review",return_value=[{"frame":0,"score":99,"prompt_match_score":100,"burned_subtitles":False}]):
                 result=review_video_file(video,"bird","vision-model","http://localhost")
             self.assertEqual(result["status"],"passed")
             self.assertEqual(result["transitions_checked"],1)

@@ -60,7 +60,7 @@ export default function VoiceInputMode({ mount, initialState }: Props) {
   }
 
   return <>
-    <h3>Voice input mode</h3>
+    <h4>Voice input mode</h4>
     <label>Speaker matching<select
       id="voiceInputModeSelect"
       aria-label="Voice input mode"

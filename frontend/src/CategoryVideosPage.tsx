@@ -1,0 +1,1101 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import { dispatchBridgeEvent } from './bridgeEvent'
+import VideoGenerationPipeline, { type VideoFrameProgress, type VideoOperationEvent, type VideoPipelineStep, type VideoProcessingState, type VideoResourceSnapshot, type VideoReviewSummary, type VideoRunMetrics } from './VideoGenerationPipeline'
+import VideoProjectSectionUpdate from './VideoProjectSectionUpdate'
+import VideoFlowComparison from './VideoFlowComparison'
+import VideoBriefReferences from './VideoBriefReferences'
+import ParallelRecovery from './ParallelRecovery'
+
+type Category = 'cinematic' | 'narration'
+type Character = {
+  id: string
+  name: string
+  description: string
+  dialogue_style?: string
+  video_specs?: { aspect_ratio?: string; frame_rate?: string | number; resolution?: string; style?: string }
+}
+type Dialogue = { time_seconds: number; speaker: string; text: string; delivery?: string }
+type Shot = {
+  id: string
+  start_seconds: number
+  end_seconds: number
+  scene_title: string
+  characters: string[]
+  action: string
+  staging: string
+  camera: string
+  lighting: string
+  dialogue: Dialogue[]
+}
+type StoryPlan = {
+  duration_seconds: number
+  characters: Array<{ name: string; visual_identity: string; dialogue_style?: string }>
+  scenes: Array<{ id: string; title: string; start_seconds: number; end_seconds: number; shot_ids: string[] }>
+  shots: Shot[]
+  dialogues: Dialogue[]
+}
+type Props = { mount: HTMLElement }
+type Phase = 'brief' | 'review' | 'complete'
+type GenerationStatus = 'idle' | 'running' | 'complete' | 'failed' | 'cancelled' | 'interrupted'
+type ExecutionMode = 'current' | 'parallel' | 'fast'
+type SceneQualification = {
+  status: string
+  serial_seconds: number | null
+  parallel_seconds: number | null
+  speed_gain_percent?: number
+  serial_review_score: number | null
+  parallel_review_score: number | null
+  shared_reference: boolean
+  audio_requested: boolean
+  visual_pass: boolean
+  audio_metrics_pass: boolean | null
+  audio_strategy?: string
+  narration_verified?: boolean
+  lip_sync_diagnostic?: { status: string; face_coverage?: number; correlation?: number; offset_ms?: number }
+  audio_score?: number | null
+  assembled_audio_score?: number | null
+  assembled_frame_count?: number
+  benchmark_reused?: boolean
+}
+type MachineProfile = {
+  profile: { hardware_fingerprint: string | null; benchmark_key: string | null }
+  benchmark: { serial_seconds: number; parallel_seconds: number } | null
+  hardware_changed: boolean
+}
+type QualificationStatus = { qualification: SceneQualification | null; machine_profile: MachineProfile }
+type QualificationProgress = {
+  request_id: string
+  stage: string
+  message: string
+  percent: number | null
+  remaining_seconds: number | null
+  elapsed_seconds: number | null
+}
+function qualificationTime(seconds: number) {
+  const minutes = Math.floor(seconds / 60)
+  return minutes ? `${minutes}m ${Math.floor(seconds % 60)}s` : `${Math.floor(seconds)}s`
+}
+function readProcessing(value: Record<string, unknown> | null | undefined): VideoProcessingState | null {
+  const mode = value?.processing_mode
+  return mode === 'serial' || mode === 'parallel' || mode === 'idle'
+    ? { mode, measuring: value?.processing_measuring === true } : null
+}
+const videoLanguageNames = new Intl.DisplayNames(['en'], { type: 'language' })
+const videoLanguageLabel = (code: string) => videoLanguageNames.of(code) || code
+const videoDurations = Array.from({ length: 600 }, (_, index) => index + 1)
+
+async function readResponse<T = Record<string, any>>(response: Response): Promise<T> {
+  const raw = await response.text()
+  let result: Record<string, unknown> = {}
+  try {
+    const parsed: unknown = raw ? JSON.parse(raw) : {}
+    if (parsed && typeof parsed === 'object') result = parsed as Record<string, unknown>
+    else if (typeof parsed === 'string') result = { message: parsed }
+  } catch {
+    if (raw) result = { message: raw.slice(0, 500) }
+  }
+  if (!response.ok) {
+    const detail = result.error || result.message || result.detail
+    throw new Error(typeof detail === 'string' && detail.trim() ? detail : `Tara’s local service returned HTTP ${response.status} (${response.statusText || 'request failed'}).`)
+  }
+  return result as T
+}
+
+function Illustration({ category }: { category: Category }) {
+  if (category === 'cinematic') return <svg viewBox="0 0 64 64" aria-hidden="true">
+    <defs><linearGradient id="catCinemaSky" x1=".1" y1="0" x2=".9" y2="1"><stop stopColor="#17243d"/><stop offset=".56" stopColor="#725778"/><stop offset="1" stopColor="#e59967"/></linearGradient></defs>
+    <rect width="64" height="64" rx="13" fill="url(#catCinemaSky)"/><circle cx="48" cy="15" r="7" fill="#ffe6a9"/>
+    <path d="m0 49 16-17 12 13 10-17 26 25v11H0z" fill="#34445a"/><path d="M0 55q16-7 32 0t32 0v9H0z" fill="#1d2b3e"/>
+    <circle cx="30" cy="36" r="5.5" fill="#e9b891"/><path d="M21 54q1-12 9-12t10 12" fill="#f2c56f"/>
+    <path d="M7 9h8M7 9v8m42-8h8m0 0v8M7 55h8m-8 0v-8m42 8h8m0 0v-8" fill="none" stroke="#fff" strokeWidth="2" opacity=".86"/>
+  </svg>
+  return <svg viewBox="0 0 64 64" aria-hidden="true">
+    <defs><linearGradient id="catNarrationSky" x1="0" y1="0" x2="1" y2="1"><stop stopColor="#dff1e8"/><stop offset="1" stopColor="#c7e0df"/></linearGradient></defs>
+    <rect width="64" height="64" rx="13" fill="url(#catNarrationSky)"/><circle cx="48" cy="15" r="7" fill="#f0bd62"/>
+    <path d="M0 43q16-12 32 0t32 0v21H0z" fill="#81ac8d"/><path d="M0 53q16-9 32 0t32 0v11H0z" fill="#4c786b"/>
+    <path d="M22 20a8 8 0 0 0-8 8v5a8 8 0 0 0 16 0v-5a8 8 0 0 0-8-8Z" fill="#fff" stroke="#517d72" strokeWidth="2"/>
+    <path d="M22 41v8m-6 0h12" stroke="#517d72" strokeWidth="2" strokeLinecap="round"/>
+    <path d="M35 31q7 2 7 8m-7-14q12 2 12 14m-12-20q16 2 17 20" fill="none" stroke="#648b9b" strokeWidth="2" strokeLinecap="round"/>
+    <path d="M7 9h8M7 9v8m42-8h8m0 0v8" fill="none" stroke="#fff" strokeWidth="2" opacity=".9"/>
+  </svg>
+}
+
+export default function CategoryVideosPage({ mount }: Props) {
+  const [category, setCategory] = useState<Category>('cinematic')
+  const [characters, setCharacters] = useState<Character[]>([])
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [charactersLoading, setCharactersLoading] = useState(true)
+  const [charactersError, setCharactersError] = useState('')
+  const [title, setTitle] = useState('')
+  const [brief, setBrief] = useState('')
+  const [referenceVideoIds, setReferenceVideoIds] = useState<string[]>([])
+  const [referenceImageIds, setReferenceImageIds] = useState<string[]>([])
+  const episodeSourceId = referenceVideoIds[0] || ''
+  const [episodeUploading, setEpisodeUploading] = useState(false)
+  const [duration, setDuration] = useState('15')
+  const [fitLengthToScript, setFitLengthToScript] = useState(false)
+  const [aspect, setAspect] = useState('16:9')
+  const [fps, setFps] = useState('24')
+  const [resolution, setResolution] = useState('576p')
+  const [lipSyncEnabled, setLipSyncEnabled] = useState(true)
+  const [narrationEnabled, setNarrationEnabled] = useState(false)
+  const [ambientSoundEnabled, setAmbientSoundEnabled] = useState(true)
+  const [subtitlesEnabled, setSubtitlesEnabled] = useState(true)
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('current')
+  const [comparisonMode, setComparisonMode] = useState<ExecutionMode>('parallel')
+  const [comparisonRunning, setComparisonRunning] = useState(false)
+  const [phase, setPhase] = useState<Phase>('brief')
+  const [generationStatus, setGenerationStatus] = useState<GenerationStatus>('idle')
+  const [plan, setPlan] = useState<StoryPlan | null>(null)
+  const [generatedPrompt, setGeneratedPrompt] = useState('')
+  const [editablePrompt, setEditablePrompt] = useState('')
+  const [busy, setBusy] = useState(false)
+  const promptRequest = useRef<AbortController | null>(null)
+  const conversationRequestId = useRef(crypto.randomUUID().replaceAll('-', ''))
+  const targetLibraryId = useRef('recent')
+  const conversationLoadGeneration = useRef(0)
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+  const [projectId, setProjectId] = useState('')
+  const [conversationId, setConversationId] = useState('')
+  const [draftSaved, setDraftSaved] = useState(false)
+  const [jobId, setJobId] = useState('')
+  const [progress, setProgress] = useState('')
+  const [progressPercent, setProgressPercent] = useState(0)
+  const [pipelineSteps, setPipelineSteps] = useState<VideoPipelineStep[]>([])
+  const [operationLog, setOperationLog] = useState<VideoOperationEvent[]>([])
+  const [currentOperation, setCurrentOperation] = useState('')
+  const [resourceSnapshot, setResourceSnapshot] = useState<VideoResourceSnapshot | null>(null)
+  const [processing, setProcessing] = useState<VideoProcessingState | null>(null)
+  const [sceneQualification, setSceneQualification] = useState<SceneQualification | null>(null)
+  const [machineProfile, setMachineProfile] = useState<MachineProfile | null>(null)
+  const [qualifying, setQualifying] = useState(false)
+  const [qualificationMessage, setQualificationMessage] = useState('')
+  const [qualificationProgress, setQualificationProgress] = useState<QualificationProgress | null>(null)
+  const qualificationRequest = useRef<string | null>(null)
+  const qualificationCancelling = useRef(false)
+  const [reviewSummary, setReviewSummary] = useState<VideoReviewSummary | null>(null)
+  const [runMetrics, setRunMetrics] = useState<VideoRunMetrics | null>(null)
+  const [frameProgress, setFrameProgress] = useState<VideoFrameProgress | undefined>()
+  const [elapsedSeconds, setElapsedSeconds] = useState<number | undefined>()
+  const [estimatedRemainingSeconds, setEstimatedRemainingSeconds] = useState<number | null>(null)
+  const [videoPath, setVideoPath] = useState('')
+  const [videoUrl, setVideoUrl] = useState('')
+  const [sectionMount, setSectionMount] = useState<HTMLDivElement | null>(null)
+  const [savedExports, setSavedExports] = useState<Array<{ created_by?: string; path?: string; quality_review?: { unapproved_timestamps?: Array<{ start_seconds: number; end_seconds: number }>; adjusted_timestamps?: Array<{ start_seconds: number; end_seconds: number }> } }>>([])
+  const [supportedVideoLanguages, setSupportedVideoLanguages] = useState<string[]>([])
+  const [selectedVideoLanguages, setSelectedVideoLanguages] = useState<string[]>([])
+  const [defaultVideoLanguage, setDefaultVideoLanguage] = useState('')
+  const [languageToAdd, setLanguageToAdd] = useState('')
+  const [videoLanguagesLoading, setVideoLanguagesLoading] = useState(true)
+
+  useEffect(() => () => promptRequest.current?.abort(), [])
+  const reloadExports = async () => {
+    if (!projectId) return
+    try {
+      const result = await readResponse(await fetch('/api/video/projects', { cache: 'no-store' }))
+      const project = Array.isArray(result.projects) ? result.projects.find((item: any) => item.id === projectId) : null
+      const exports = Array.isArray(project?.manifest?.exports) ? project.manifest.exports : []
+      setSavedExports(exports)
+      const path = String(exports.at(-1)?.path || '')
+      if (path) { setVideoPath(path); setVideoUrl(await findGeneratedVideoUrl(path)) }
+    } catch { /* The saved project can be reopened to retry. */ }
+  }
+  useEffect(() => {
+    setSavedExports([])
+    if (generationStatus === 'complete' && projectId) void reloadExports()
+  }, [projectId, generationStatus])
+  useEffect(() => {
+    let live = true
+    setSceneQualification(null)
+    setMachineProfile(null)
+    if (!qualificationRequest.current) setQualificationMessage('')
+    if (projectId && draftSaved) {
+      void invoke<QualificationStatus>('scene_qualification_status', { projectId })
+        .then(result => {
+          if (live) { setSceneQualification(result.qualification); setMachineProfile(result.machine_profile) }
+        }).catch(() => undefined)
+    }
+    return () => { live = false }
+  }, [projectId, draftSaved])
+  useEffect(() => {
+    setQualifying(false)
+    setQualificationProgress(null)
+    qualificationCancelling.current = false
+    return () => {
+      const requestId = qualificationRequest.current
+      qualificationRequest.current = null
+      if (requestId) void invoke('cancel_worker_request', { requestId }).catch(() => undefined)
+    }
+  }, [projectId])
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void listen<QualificationProgress>('worker-progress', ({ payload }) => {
+      if (payload.stage === 'scene_qualification' && payload.request_id === qualificationRequest.current) {
+        setQualificationProgress(payload)
+      }
+    }).then(remove => { if (disposed) remove(); else unlisten = remove }).catch(() => undefined)
+    return () => { disposed = true; unlisten?.() }
+  }, [])
+
+  const qualifyScenes = async (forceBenchmark = false) => {
+    if (!projectId || !draftSaved || qualificationRequest.current) return
+    const requestId = crypto.randomUUID()
+    qualificationRequest.current = requestId
+    qualificationCancelling.current = false
+    setQualificationProgress(null)
+    setSceneQualification(null)
+    setQualifying(true)
+    setQualificationMessage('Running isolated scene probes. This can take several minutes or longer.')
+    try {
+      const report = await invoke<SceneQualification>('qualify_scene_generation', { projectId, requestId, forceBenchmark })
+      if (qualificationRequest.current !== requestId) return
+      setSceneQualification(report)
+      setQualificationMessage('Qualification finished. Comparison files were removed.')
+      try {
+        const result = await invoke<QualificationStatus>('scene_qualification_status', { projectId })
+        if (qualificationRequest.current === requestId) setMachineProfile(result.machine_profile)
+      } catch { /* The completed qualification remains available. */ }
+    } catch (reason) {
+      if (qualificationRequest.current === requestId) setQualificationMessage(qualificationCancelling.current
+        ? 'Qualification cancelled. Temporary files were cleaned up.'
+        : typeof reason === 'string' ? reason : 'Scene qualification could not complete.')
+    } finally {
+      if (qualificationRequest.current === requestId) {
+        qualificationRequest.current = null
+        setQualifying(false)
+      }
+    }
+  }
+
+  const cancelQualification = () => {
+    const requestId = qualificationRequest.current
+    if (!requestId) return
+    qualificationCancelling.current = true
+    setQualificationMessage('Stopping qualification and cleaning up temporary files…')
+    void invoke('cancel_worker_request', { requestId }).catch(() => undefined)
+  }
+
+  const publishProjectHeader = (name: string) => {
+    const label = name.trim() || 'Category Videos'
+    dispatchBridgeEvent(mount.ownerDocument.getElementById('workspaceTitle') || mount, 'tara:workspace-title', { text: 'Video Studio - ' + label })
+  }
+
+  const projectTitle = (name = title) => {
+    if (name.trim()) return name.trim().slice(0, 120)
+    const firstLine = brief.trim().split(/[.!?\n]/)[0].trim()
+      .replace(/^(?:create|make|generate)\s+(?:a\s+)?(?:video|film|clip)\s+(?:about|of|showing)\s+/i, '')
+      .replace(/[.!?]+$/, '')
+    return firstLine.slice(0, 120) || 'Video Project'
+  }
+
+  const findGeneratedVideoUrl = async (path: string) => {
+    const filename = path.split(/[\\/]/).pop() || ''
+    if (!filename) return ''
+    try {
+      const media = await readResponse(await fetch('/api/media?kind=video', { cache: 'no-store' }))
+      const match = (Array.isArray(media.generated) ? media.generated : []).find((item: Record<string, unknown>) => item.filename === filename)
+      return typeof match?.url === 'string' ? match.url : ''
+    } catch { return '' }
+  }
+
+  const activateSavedConversation = async (id: string) => {
+    const data = await new Promise<Record<string, any>>((resolve, reject) => dispatchBridgeEvent(mount.ownerDocument, 'tara:conversation-list-load-request', { resolve, reject: (reason: Error) => reject(reason) }))
+    const conversation = (Array.isArray(data.conversations) ? data.conversations : []).find((item: Record<string, unknown>) => item.id === id)
+    if (conversation) dispatchBridgeEvent(mount.ownerDocument, 'tara:conversation-row-open', { id, conversation })
+  }
+
+  const resetToNewProject = (libraryId = 'recent') => {
+    setExecutionMode('current')
+    conversationLoadGeneration.current += 1
+    promptRequest.current?.abort()
+    promptRequest.current = null
+    targetLibraryId.current = libraryId
+    conversationRequestId.current = crypto.randomUUID().replaceAll('-', '')
+    setBusy(false)
+    setCategory('cinematic')
+    setSelectedIds([])
+    setTitle('')
+    setBrief('')
+    setReferenceVideoIds([])
+    setReferenceImageIds([])
+    setDuration('15')
+    setFitLengthToScript(false)
+    setAspect('16:9')
+    setFps('24')
+    setResolution('576p')
+    setLipSyncEnabled(true)
+    setNarrationEnabled(false)
+    setAmbientSoundEnabled(true)
+    setSubtitlesEnabled(true)
+    setPhase('brief')
+    setGenerationStatus('idle')
+    setPlan(null)
+    setGeneratedPrompt('')
+    setEditablePrompt('')
+    setProjectId('')
+    setConversationId('')
+    setDraftSaved(false)
+    setJobId('')
+    setVideoPath('')
+    setVideoUrl('')
+    setProgress('')
+    setProgressPercent(0)
+    setPipelineSteps([])
+    setOperationLog([])
+    setCurrentOperation('')
+    setResourceSnapshot(null)
+    setProcessing(null)
+    setReviewSummary(null)
+    setRunMetrics(null)
+    setFrameProgress(undefined)
+    setElapsedSeconds(undefined)
+    setEstimatedRemainingSeconds(null)
+    setError('')
+    setNotice('')
+    publishProjectHeader('')
+  }
+
+  const loadConversationProject = async (id: string, conversationTitle = '') => {
+    const generation = ++conversationLoadGeneration.current
+    promptRequest.current?.abort()
+    promptRequest.current = null
+    setBusy(false)
+    setConversationId(id)
+    setProjectId('')
+    setDraftSaved(false)
+    setTitle(conversationTitle)
+    setBrief('')
+    setReferenceVideoIds([])
+    setReferenceImageIds([])
+    setCategory('cinematic')
+    setExecutionMode('current')
+    setSelectedIds([])
+    setDuration('15')
+    setFitLengthToScript(false)
+    setAspect('16:9')
+    setFps('24')
+    setResolution('576p')
+    setLipSyncEnabled(true)
+    setNarrationEnabled(false)
+    setAmbientSoundEnabled(true)
+    setSubtitlesEnabled(true)
+    setPlan(null)
+    setGenerationStatus('idle')
+    setGeneratedPrompt('')
+    setEditablePrompt('')
+    setJobId('')
+    setVideoPath('')
+    setVideoUrl('')
+    setProgress('')
+    setProgressPercent(0)
+    setPipelineSteps([])
+    setOperationLog([])
+    setCurrentOperation('')
+    setResourceSnapshot(null)
+    setReviewSummary(null)
+    setRunMetrics(null)
+    setFrameProgress(undefined)
+    setElapsedSeconds(undefined)
+    setEstimatedRemainingSeconds(null)
+    setError('')
+    setNotice('')
+    setPhase('brief')
+    try {
+      const result = await readResponse(await fetch('/api/video/projects', { cache: 'no-store' }))
+      if (generation !== conversationLoadGeneration.current) return
+      const projects = Array.isArray(result.projects) ? result.projects as Array<Record<string, any>> : []
+      const project = projects.find(item => item.manifest?.conversation_id === id)
+      if (!project) return
+      const manifest = project.manifest && typeof project.manifest === 'object' ? project.manifest : {}
+      const storyPlan = manifest.story_plan && typeof manifest.story_plan === 'object' ? manifest.story_plan as StoryPlan : null
+      const projectTitle = String(conversationTitle || project.title || '')
+      const sourceBrief = String(manifest.source_brief || (storyPlan ? '' : project.prompt || ''))
+      setTitle(projectTitle)
+      publishProjectHeader(projectTitle)
+      setBrief(sourceBrief)
+      setReferenceVideoIds(Array.isArray(manifest.brief_reference_video_ids)
+        ? manifest.brief_reference_video_ids.filter((id: unknown): id is string => typeof id === 'string').slice(0, 5)
+        : manifest.episode_source_id ? [String(manifest.episode_source_id)] : [])
+      setReferenceImageIds(Array.isArray(manifest.brief_reference_image_ids)
+        ? manifest.brief_reference_image_ids.filter((id: unknown): id is string => typeof id === 'string').slice(0, 5) : [])
+      setCategory(manifest.category === 'narration' ? 'narration' : 'cinematic')
+      setSelectedIds(Array.isArray(manifest.character_ids) ? manifest.character_ids.filter((value: unknown): value is string => typeof value === 'string') : [])
+      setDuration(String(project.target_duration || 15))
+      setFitLengthToScript(Boolean(manifest.fit_length_to_script))
+      setAspect(String(project.aspect_ratio || '16:9'))
+      setFps(String(project.frame_rate || 24))
+      setResolution(String(manifest.resolution || '576p'))
+      setLipSyncEnabled(Boolean(manifest.lip_synced_requested))
+      setNarrationEnabled(Boolean(manifest.narration_requested))
+      setAmbientSoundEnabled(Boolean(manifest.ambience_requested))
+      setSubtitlesEnabled(Boolean(manifest.subtitles_requested))
+      setExecutionMode(manifest.generation_flow === 'fast' || manifest.generation_flow === 'parallel' ? manifest.generation_flow : 'current')
+      const originalPrompt = String(manifest.story_plan_prompt_original || (storyPlan ? project.prompt || '' : ''))
+      setPlan(storyPlan)
+      setGeneratedPrompt(originalPrompt)
+      setEditablePrompt(String(project.prompt || ''))
+      setProjectId(String(project.id || ''))
+      setDraftSaved(project.status === 'draft' || project.status === 'generated')
+      setSelectedVideoLanguages(Array.isArray(manifest.video_languages) ? manifest.video_languages.map((item: unknown) => typeof item === 'string' ? item : item && typeof item === 'object' ? String((item as { code?: unknown }).code || '') : '').filter(Boolean) : [])
+      const activeJobId = String(project.active_job_id || '')
+      const savedGeneration = manifest.generation_state && typeof manifest.generation_state === 'object' ? manifest.generation_state as Record<string, any> : null
+      const exports = Array.isArray(manifest.exports) ? manifest.exports : []
+      const latestExport = exports.at(-1)
+      if (!activeJobId && latestExport?.execution_mode === 'parallel' && typeof latestExport.run_id === 'string') {
+        void fetch(`/api/video/jobs/${encodeURIComponent(latestExport.run_id)}`, { cache: 'no-store' })
+          .then(response => readResponse(response)).then(job => {
+            if (generation !== conversationLoadGeneration.current) return
+            setRunMetrics(job.run_metrics || null)
+            setReviewSummary(job.review_summary || null)
+            setElapsedSeconds(typeof job.elapsed_seconds === 'number' ? job.elapsed_seconds : undefined)
+          }).catch(() => undefined)
+      }
+      setJobId(activeJobId)
+      setProgress(String(savedGeneration?.progress || ''))
+      setProgressPercent(Number(savedGeneration?.progress_percent || 0))
+      setPipelineSteps(Array.isArray(savedGeneration?.pipeline_steps) ? savedGeneration.pipeline_steps : [])
+      setOperationLog(Array.isArray(savedGeneration?.operation_log) ? savedGeneration.operation_log : [])
+      setCurrentOperation(String(savedGeneration?.current_operation || savedGeneration?.progress || ''))
+      setResourceSnapshot(savedGeneration?.resource_snapshot && typeof savedGeneration.resource_snapshot === 'object' ? savedGeneration.resource_snapshot : null)
+      setProcessing(readProcessing(savedGeneration))
+      setFrameProgress(savedGeneration?.frame_progress && typeof savedGeneration.frame_progress === 'object' ? savedGeneration.frame_progress : undefined)
+      setElapsedSeconds(typeof savedGeneration?.elapsed_seconds === 'number' ? savedGeneration.elapsed_seconds : undefined)
+      setEstimatedRemainingSeconds(typeof savedGeneration?.estimated_remaining_seconds === 'number' ? savedGeneration.estimated_remaining_seconds : null)
+      setVideoPath(String(latestExport?.path || ''))
+      setVideoUrl(await findGeneratedVideoUrl(String(latestExport?.path || '')))
+      if (activeJobId) {
+        setProgress('Reopening the active video generation…')
+        setProgressPercent(2)
+        setGenerationStatus('running')
+        setPhase('complete')
+      } else if (project.status === 'generated') {
+        setGenerationStatus('complete')
+        setPhase('complete')
+      } else if (['cancelled', 'failed', 'interrupted'].includes(String(savedGeneration?.status || ''))) {
+        setGenerationStatus(String(savedGeneration?.status) as GenerationStatus)
+        setPhase('complete')
+      } else if (storyPlan) {
+        setGenerationStatus('idle')
+        setPhase('review')
+      }
+    } catch (reason) {
+      if (generation === conversationLoadGeneration.current) setError(reason instanceof Error ? reason.message : 'The saved video conversation could not be opened.')
+    }
+  }
+
+  const selectedCharacters = useMemo(() => characters.filter(character => selectedIds.includes(character.id)), [characters, selectedIds])
+  const formatDuration = (value: number) => `${value.toFixed(2).replace(/\.00$/, '')}s`
+
+  useEffect(() => {
+    let active = true
+    const loadCharacters = async () => {
+      setCharactersLoading(true)
+      setCharactersError('')
+      try {
+        const result = await readResponse(await fetch('/api/video/characters', { cache: 'no-store' }))
+        if (active) {
+          const nextCharacters = Array.isArray(result.characters) ? result.characters as Character[] : []
+          setCharacters(nextCharacters)
+          setSelectedIds(current => current.filter(id => nextCharacters.some(character => character.id === id)))
+        }
+      } catch (reason) {
+        if (active) setCharactersError(reason instanceof Error ? reason.message : 'Saved characters could not be loaded.')
+      } finally { if (active) setCharactersLoading(false) }
+    }
+    const refresh = () => void loadCharacters()
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ view?: string; conversationId?: string; conversationTitle?: string; newProject?: boolean; libraryId?: string }>).detail
+      if (detail?.view === 'category-videos') {
+        void loadCharacters()
+        if (detail.newProject) resetToNewProject(detail.libraryId || 'recent')
+        else if (detail.conversationId) void loadConversationProject(detail.conversationId, detail.conversationTitle || '')
+      }
+    }
+    mount.ownerDocument.addEventListener('tara:open-video-studio', onOpen)
+    mount.ownerDocument.addEventListener('tara:video-character-list-refresh-request', refresh)
+    return () => {
+      active = false
+      mount.ownerDocument.removeEventListener('tara:open-video-studio', onOpen)
+      mount.ownerDocument.removeEventListener('tara:video-character-list-refresh-request', refresh)
+    }
+  }, [mount])
+
+  useEffect(() => {
+    let active = true
+    const loadVideoLanguages = async () => {
+      try {
+        const result = await readResponse(await fetch('/api/video/languages', { cache: 'no-store' }))
+        if (active) {
+          const languages = Array.isArray(result.supported_languages) ? result.supported_languages as string[] : []
+          setSupportedVideoLanguages(languages)
+          const defaultLanguage = typeof result.default_language === 'string' ? result.default_language : ''
+          setDefaultVideoLanguage(defaultLanguage)
+          setSelectedVideoLanguages(current => {
+            const valid = current.filter(code => languages.includes(code))
+            return valid.length ? valid : defaultLanguage && languages.includes(defaultLanguage) ? [defaultLanguage] : []
+          })
+        }
+      } catch { if (active) setSupportedVideoLanguages([]) }
+      finally { if (active) setVideoLanguagesLoading(false) }
+    }
+    const onLanguagesChanged = (event: Event) => {
+      const codes = (event as CustomEvent<{ supported_languages?: unknown }>).detail?.supported_languages
+      if (!Array.isArray(codes)) return
+      const languages = codes.filter((code): code is string => typeof code === 'string')
+      setSupportedVideoLanguages(languages)
+      const defaultLanguage = (event as CustomEvent<{ default_language?: unknown }>).detail?.default_language
+      const nextDefault = typeof defaultLanguage === 'string' ? defaultLanguage : ''
+      setDefaultVideoLanguage(nextDefault)
+      setSelectedVideoLanguages(current => {
+        const valid = current.filter(code => languages.includes(code))
+        return valid.length ? valid : nextDefault && languages.includes(nextDefault) ? [nextDefault] : []
+      })
+    }
+    void loadVideoLanguages()
+    mount.ownerDocument.addEventListener('tara:video-languages-changed', onLanguagesChanged)
+    return () => {
+      active = false
+      mount.ownerDocument.removeEventListener('tara:video-languages-changed', onLanguagesChanged)
+    }
+  }, [mount])
+
+  useEffect(() => {
+    if (!jobId) return
+    let active = true
+    let timer = 0
+    const poll = async () => {
+      try {
+        const job = await readResponse(await fetch(`/api/video/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' }))
+        if (!active) return
+        setProgress(job.progress || (job.status === 'complete' ? 'Your video is ready.' : 'Generating your video locally…'))
+        setProgressPercent(Number(job.progress_percent || (job.status === 'complete' ? 100 : 0)))
+        setPipelineSteps(Array.isArray(job.pipeline_steps) ? job.pipeline_steps : [])
+        setOperationLog(Array.isArray(job.operation_log) ? job.operation_log : [])
+        setCurrentOperation(String(job.current_operation || job.progress || ''))
+        setReviewSummary(job.review_summary && typeof job.review_summary === 'object' ? job.review_summary as VideoReviewSummary : null)
+        setRunMetrics(job.run_metrics && typeof job.run_metrics === 'object' ? job.run_metrics as VideoRunMetrics : null)
+        setResourceSnapshot(job.resource_snapshot && typeof job.resource_snapshot === 'object' ? job.resource_snapshot as VideoResourceSnapshot : null)
+        setProcessing(readProcessing(job))
+        setFrameProgress(job.frame_progress && typeof job.frame_progress === 'object' ? job.frame_progress as VideoFrameProgress : undefined)
+        setElapsedSeconds(typeof job.elapsed_seconds === 'number' ? job.elapsed_seconds : undefined)
+        setEstimatedRemainingSeconds(typeof job.estimated_remaining_seconds === 'number' ? job.estimated_remaining_seconds : null)
+        if (job.status === 'complete') {
+          setVideoPath(job.output_path || '')
+          void findGeneratedVideoUrl(job.output_path || '').then(setVideoUrl)
+          setPhase('complete')
+          setGenerationStatus('complete')
+          setJobId('')
+          setNotice('Video generated and added to your saved projects.')
+          dispatchBridgeEvent(mount.ownerDocument, 'tara:video-project-list-load-request', {})
+          return
+        }
+        if (job.status === 'failed' || job.status === 'cancelled') {
+          setJobId('')
+          setPhase('complete')
+          setGenerationStatus(job.status)
+          setProgress(job.progress || (job.status === 'failed' ? 'Video generation failed. Your saved prompt is ready to retry.' : 'Generation was cancelled. Your saved prompt is ready to retry.'))
+          return
+        }
+      } catch (reason) {
+        if (!active) return
+        setProgress(reason instanceof Error ? `${reason.message} Retrying status check…` : 'Retrying status check…')
+      }
+      if (active) timer = window.setTimeout(() => void poll(), 750)
+    }
+    void poll()
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [jobId])
+
+  const resetGenerated = () => {
+    if (promptRequest.current) {
+      promptRequest.current.abort()
+      promptRequest.current = null
+      setBusy(false)
+    }
+    setPlan(null)
+    setGenerationStatus('idle')
+    setGeneratedPrompt('')
+    setEditablePrompt('')
+    setDraftSaved(false)
+    setJobId('')
+    setVideoPath('')
+    setVideoUrl('')
+    setProgress('')
+    setProgressPercent(0)
+    setPipelineSteps([])
+    setOperationLog([])
+    setCurrentOperation('')
+    setResourceSnapshot(null)
+    setReviewSummary(null)
+    setRunMetrics(null)
+    setError('')
+    setNotice('')
+    setPhase('brief')
+  }
+
+  const chooseCategory = (next: Category) => {
+    // Type resources are loaded lazily when definitions become available.
+    void fetch(`/api/video/rules?type=${encodeURIComponent(next)}`, { cache: 'no-store' }).catch(() => {})
+    if (next === category) return
+    setCategory(next)
+    setLipSyncEnabled(true)
+    setNarrationEnabled(next === 'narration')
+    setAmbientSoundEnabled(true)
+    setSubtitlesEnabled(true)
+    if (next === 'narration') setSelectedIds([])
+    resetGenerated()
+  }
+
+  const toggleCharacter = (character: Character) => {
+    const selecting = !selectedIds.includes(character.id)
+    const next = selecting ? [...selectedIds, character.id] : selectedIds.filter(id => id !== character.id)
+    if (next.length > 8) { setError('Choose up to 8 saved characters for one story.'); return }
+    setError('')
+    setSelectedIds(next)
+    if (selecting && next.length === 1 && character.video_specs) {
+      setAspect(character.video_specs.aspect_ratio || '16:9')
+      setFps(String(character.video_specs.frame_rate || '24'))
+      setResolution(character.video_specs.resolution || '320p')
+    }
+    resetGenerated()
+  }
+
+  const buildRequest = () => ({
+    prompt: brief.trim(), category, target_duration: Number(duration), fit_length_to_script: fitLengthToScript, aspect_ratio: aspect,
+    episode_source_id: episodeSourceId,
+    brief_reference_video_ids: referenceVideoIds,
+    brief_reference_image_ids: referenceImageIds,
+    frame_rate: Number(fps), resolution,
+    narration: narrationEnabled, ambience: ambientSoundEnabled, subtitles: executionMode !== 'fast' && subtitlesEnabled,
+    lip_synced: lipSyncEnabled, character_ids: category === 'cinematic' ? selectedIds : [],
+    video_languages: selectedVideoLanguages.map(code => ({ code, name: videoLanguageLabel(code) })),
+  })
+
+  const generatePrompt = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    if (busy || episodeUploading) return
+    if (!brief.trim()) { setError('Describe the story you want to make first.'); return }
+    const controller = new AbortController()
+    promptRequest.current = controller
+    setBusy(true); setError(''); setNotice(''); setPhase('brief')
+    try {
+      const result = await readResponse(await fetch('/api/video/story-plan', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(buildRequest()), signal: controller.signal,
+      }))
+      if (controller.signal.aborted) return
+      setPlan(result.story_plan)
+      const finalDuration = Number(result.story_plan?.duration_seconds || duration)
+      setDuration(String(finalDuration))
+      setGeneratedPrompt(result.prompt || '')
+      setEditablePrompt(result.prompt || '')
+      const linkedConversationId = await ensureVideoConversation()
+      const payload = { ...makeProjectPayload(linkedConversationId, result.story_plan, result.prompt, result.prompt), target_duration: finalDuration }
+      const saved = await readResponse(await fetch(projectId ? '/api/video/projects/update' : '/api/video/projects', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(projectId ? { ...payload, project_id: projectId, refresh_story_plan: true } : payload),
+      }))
+      setProjectId(String(saved.project.id))
+      setDraftSaved(true)
+      setPhase('review')
+      setNotice('Prompt generated and saved. Review every section, then generate the video.')
+      publishProjectHeader(String(saved.project.title || projectTitle()))
+      dispatchBridgeEvent(mount.ownerDocument, 'tara:video-project-list-load-request', {})
+      await activateSavedConversation(linkedConversationId)
+    } catch (reason) {
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Tara could not generate the prompt.')
+    } finally {
+      if (promptRequest.current === controller) {
+        promptRequest.current = null
+        setBusy(false)
+      }
+    }
+  }
+
+  const cancelPromptGeneration = () => {
+    promptRequest.current?.abort()
+    promptRequest.current = null
+    setBusy(false)
+    setNotice('Prompt generation cancelled.')
+  }
+
+  const ensureVideoConversation = async () => {
+    const requestedTitle = projectTitle()
+    if (conversationId) {
+      const conversations = await readResponse(await fetch('/api/conversations', { cache: 'no-store' }))
+      const currentTitle = String(conversations.conversations?.find((item: Record<string, unknown>) => item.id === conversationId)?.title || '')
+      if (currentTitle !== requestedTitle) {
+        await readResponse(await fetch('/api/conversations/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: conversationId, title: requestedTitle }) }))
+        await new Promise<void>((resolve, reject) => dispatchBridgeEvent(mount.ownerDocument, 'tara:conversation-list-load-request', { resolve: () => resolve(), reject: (reason: Error) => reject(reason) }))
+      }
+      publishProjectHeader(requestedTitle)
+      return conversationId
+    }
+    let result: Record<string, any> | null = null
+    let lastError: unknown
+    for (const delay of [0, 350, 900]) {
+      if (delay) await new Promise(resolve => window.setTimeout(resolve, delay))
+      try {
+        result = await readResponse(await fetch('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'video', title: requestedTitle, conversation_id: conversationRequestId.current }) }))
+        break
+      } catch (error) { lastError = error }
+    }
+    if (!result) throw lastError instanceof Error ? lastError : new Error('Tara could not create the video conversation.')
+    const id = String(result.conversation?.id || '')
+    if (!id) throw new Error('Tara could not create the video conversation.')
+    setConversationId(id)
+    if (targetLibraryId.current !== 'recent') {
+      dispatchBridgeEvent(mount.ownerDocument, 'tara:video-conversation-library-request', { conversationId: id, libraryId: targetLibraryId.current })
+    }
+    await new Promise<void>((resolve, reject) => dispatchBridgeEvent(mount.ownerDocument, 'tara:conversation-list-load-request', { resolve: () => resolve(), reject: (reason: Error) => reject(reason) }))
+    publishProjectHeader(requestedTitle)
+    return id
+  }
+
+  const makeProjectPayload = (linkedConversationId = conversationId, storyPlan = plan, originalPrompt = generatedPrompt, promptText = editablePrompt) => {
+    const derivedTitle = projectTitle()
+    return {
+      mode: 'prompt', category, title: derivedTitle, prompt: (storyPlan ? promptText.trim() : brief.trim()), source_brief: brief.trim(),
+      episode_source_id: episodeSourceId,
+      brief_reference_video_ids: referenceVideoIds,
+      brief_reference_image_ids: referenceImageIds,
+      story_plan: storyPlan, story_plan_prompt_original: originalPrompt,
+      story_plan_text_edited: promptText !== originalPrompt,
+      conversation_id: linkedConversationId,
+      target_duration: Number(duration), aspect_ratio: aspect, frame_rate: Number(fps), resolution,
+      narration: narrationEnabled, ambience: ambientSoundEnabled, subtitles: executionMode !== 'fast' && subtitlesEnabled, lip_synced: lipSyncEnabled,
+      generation_flow: executionMode,
+      fit_length_to_script: fitLengthToScript,
+      character_ids: category === 'cinematic' ? selectedIds : [],
+      video_languages: selectedVideoLanguages.map(code => ({ code, name: videoLanguageLabel(code) })),
+    }
+  }
+
+  const saveDraft = async () => {
+    if (busy || !brief.trim()) return
+    setBusy(true); setError(''); setNotice(plan ? 'Saving your prompt as a project draft…' : 'Saving your initial prompt as a draft…')
+    try {
+      const linkedConversationId = await ensureVideoConversation()
+      const payload = makeProjectPayload(linkedConversationId)
+      const result = await readResponse(await fetch(projectId ? '/api/video/projects/update' : '/api/video/projects', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(projectId ? { ...payload, project_id: projectId } : payload),
+      }))
+      setProjectId(result.project.id)
+      setDraftSaved(true)
+      setNotice('Draft saved: ' + result.project.title)
+      publishProjectHeader(String(result.project.title || projectTitle()))
+      dispatchBridgeEvent(mount.ownerDocument, 'tara:video-project-list-load-request', {})
+      await activateSavedConversation(linkedConversationId)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The project draft could not be saved.')
+    } finally { setBusy(false) }
+  }
+
+  const saveProjectName = async () => {
+    publishProjectHeader(projectTitle())
+    if (!conversationId) return
+    try {
+      await ensureVideoConversation()
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The project name could not be saved.')
+    }
+  }
+
+  const generateVideo = async () => {
+    if (qualificationRequest.current) return
+    if (busy || !plan) return
+    setBusy(true); setError(''); setNotice('')
+    setElapsedSeconds(0)
+    setEstimatedRemainingSeconds(null)
+    setFrameProgress(undefined)
+    setProgressPercent(2)
+    setPipelineSteps([])
+    setOperationLog([])
+    setCurrentOperation('Preparing project')
+    try {
+      const linkedConversationId = await ensureVideoConversation()
+      let id = projectId
+      if (!id) {
+        setProgress('Saving your prompt and character references…')
+        const saved = await readResponse(await fetch('/api/video/projects', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(makeProjectPayload(linkedConversationId)),
+        }))
+        id = saved.project.id
+        setProjectId(id)
+        setDraftSaved(true)
+      } else if (!draftSaved) {
+        setProgress('Updating your saved prompt and character references…')
+        await readResponse(await fetch('/api/video/projects/update', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...makeProjectPayload(linkedConversationId), project_id: id }),
+        }))
+        setDraftSaved(true)
+      }
+      setProgress('Starting local video generation…')
+      setGenerationStatus('running')
+      setPhase('complete')
+      const generated = await readResponse(await fetch('/api/video/generate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_id: id, execution_mode: executionMode }),
+      }))
+      setJobId(generated.job_id)
+      setNotice('Your video is generating. You can leave this page; the saved project will remain available.')
+    } catch (reason) {
+      setPhase('complete')
+      setGenerationStatus('failed')
+      setProgress(reason instanceof Error ? reason.message : 'Video generation could not start. Any saved draft is preserved.')
+    } finally { setBusy(false) }
+  }
+
+  const cancelGeneration = async () => {
+    if (!jobId) return
+    try {
+      await readResponse(await fetch(`/api/video/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }))
+      setProgress('Cancellation requested…')
+    } catch (reason) { setProgress(reason instanceof Error ? reason.message : 'Could not cancel generation.') }
+  }
+
+  const prepareShortSample = () => {
+    const sampleTitle = `${title || projectTitle()} · 5s comparison`.slice(0, 120)
+    const sampleBrief = `Create a five second excerpt with one clear visual action from this story: ${brief || title || projectTitle()}`
+    const settings = { category, selectedIds, aspect, fps, resolution, narrationEnabled, ambientSoundEnabled,
+      subtitlesEnabled, lipSyncEnabled, selectedVideoLanguages }
+    resetToNewProject()
+    setTitle(sampleTitle); setBrief(sampleBrief); setDuration('5')
+    setCategory(settings.category); setSelectedIds(settings.selectedIds); setAspect(settings.aspect)
+    setFps(settings.fps); setResolution(settings.resolution); setNarrationEnabled(settings.narrationEnabled)
+    setAmbientSoundEnabled(settings.ambientSoundEnabled); setSubtitlesEnabled(settings.subtitlesEnabled)
+    setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages)
+    publishProjectHeader(sampleTitle)
+    setNotice('Review this 5 second brief, then generate its prompt. Use the same saved sample for both flows.')
+  }
+
+  const generateComparison = async () => {
+    if (!projectId || Number(duration) > 6 || busy || comparisonRunning) return
+    setBusy(true); setError('')
+    try {
+      const result = await readResponse(await fetch('/api/video/generate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ project_id: projectId, execution_mode: comparisonMode, comparison: true }),
+      }))
+      setGenerationStatus('running'); setPhase('complete'); setJobId(result.job_id)
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'The comparison run could not start.')
+    } finally { setBusy(false) }
+  }
+
+  const openCharacters = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'library', section: 'characters' })
+  const openSavedProjects = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'projects' })
+
+  return <div className="category-video-page-content">
+    <ParallelRecovery projectId={projectId || ''} onStarted={id => {
+      setJobId(id); setGenerationStatus('running'); setPhase('complete')
+      setProgress('Resuming the interrupted parallel run…'); setProgressPercent(2)
+    }} />
+    <header className="cat-video-header">
+      <div><p className="cat-video-eyebrow">VIDEO STUDIO <span>/</span> CATEGORY VIDEOS</p><h1>Build a story-driven video</h1><p>Choose a format, describe the story, review Tara’s complete visual plan, then generate the video.</p></div>
+      <div className="cat-video-header-badge"><span className="cat-video-badge-icon">✦</span><span><strong>3D cinematic</strong><small>Polished visual direction</small></span></div>
+    </header>
+
+    <div className="cat-video-stepbar" aria-label="Creation steps">
+      <button type="button" className={phase === 'brief' ? 'active' : plan ? 'complete' : ''} aria-current={phase === 'brief' ? 'step' : undefined} onClick={() => setPhase('brief')} disabled={busy && !plan}><i>1</i> Brief & cast</button><b aria-hidden="true">—</b>
+      <button type="button" className={phase === 'review' ? 'active' : phase === 'complete' ? 'complete' : ''} aria-current={phase === 'review' ? 'step' : undefined} onClick={() => setPhase('review')} disabled={!plan}><i>2</i> Prompt review</button><b aria-hidden="true">—</b>
+      <button type="button" className={phase === 'complete' ? 'active' : ''} aria-current={phase === 'complete' ? 'step' : undefined} onClick={() => setPhase('complete')} disabled={!plan}><i>3</i> Video</button>
+    </div>
+
+    {phase === 'brief' && <form className="cat-video-workbench" onSubmit={generatePrompt}>
+      <main className="cat-video-main-column">
+        <section className="cat-video-card cat-video-category-section">
+          <div className="cat-video-section-head"><span className="cat-video-step-number">01</span><div><h2>Choose a video category</h2><p>Each category sets the cast and spoken-audio approach.</p></div></div>
+          <div className="cat-video-category-row" role="group" aria-label="Video category">
+            <div className="cat-video-category-choice"><button type="button" className="cat-video-category-icon" aria-pressed={category === 'cinematic'} aria-label="Select Cinematic" onClick={() => chooseCategory('cinematic')}><Illustration category="cinematic" /></button><strong>Cinematic</strong><small>Saved characters with visible dialogue and lip-sync.</small></div>
+            <div className="cat-video-category-choice"><button type="button" className="cat-video-category-icon" aria-pressed={category === 'narration'} aria-label="Select Narration" onClick={() => chooseCategory('narration')}><Illustration category="narration" /></button><strong>Narration</strong><small>Story-specific cast, voice-over, and occasional lip-synced dialogue.</small></div>
+          </div>
+        </section>
+
+        <section className="cat-video-card">
+          <div className="cat-video-section-head"><span className="cat-video-step-number">02</span><div><h2>Describe the story</h2><p>Give Tara the central idea, audience, and any must-keep moments.</p></div></div>
+          <label className="cat-video-field">Project name (Optional)<input value={title} maxLength={120} placeholder="A short name for this video" onChange={event => { setTitle(event.target.value); publishProjectHeader(projectTitle(event.target.value)); if (projectId) setDraftSaved(false) }} onBlur={() => void saveProjectName()} /></label>
+          <div className="cat-video-field">
+            <label htmlFor="cat-video-topic">Topic or brief</label>
+            <div className="cat-brief-input">
+              <textarea id="cat-video-topic" required minLength={1} maxLength={20000} rows={6} value={brief} placeholder="What happens in the video? Describe the setting, key moments, mood, and ending…" onChange={event => { setBrief(event.target.value); resetGenerated() }} />
+              <VideoBriefReferences imageIds={referenceImageIds} videoIds={referenceVideoIds} disabled={busy}
+                onBusy={setEpisodeUploading}
+                onImages={ids => { setReferenceImageIds(ids); resetGenerated() }}
+                onVideos={(ids, ratio) => { setReferenceVideoIds(ids); if (ids.length === 1 && (ratio === '16:9' || ratio === '9:16')) setAspect(ratio); resetGenerated() }} />
+            </div>
+          </div>
+          {episodeSourceId && <button type="button" className="cat-video-secondary" disabled={busy} onClick={() => {
+            setBrief('Create the next episode of the uploaded video. Keep the same characters, outfits, visual style, setting, camera movement and pacing. Continue from the ending with a new event: [describe what happens next]. Keep the dialogue and mood consistent.'); resetGenerated()
+          }}>Use example episode prompt</button>}
+        </section>
+
+        <div className="cat-video-prompt-actions" data-generating={busy && Boolean(promptRequest.current)}>
+          <button className="cat-video-primary" type="submit" disabled={busy || episodeUploading || !brief.trim()}>{busy && promptRequest.current ? <><span className="cat-video-spinner"/> Writing the plan…</> : 'Generate prompt'}<span aria-hidden="true">→</span></button>
+          {busy && promptRequest.current && <button className="cat-video-secondary" type="button" onClick={cancelPromptGeneration}>Cancel generation</button>}
+          <button className="cat-video-secondary" type="button" onClick={() => void saveDraft()} disabled={busy || episodeUploading || !brief.trim() || draftSaved}>{draftSaved ? 'Draft saved' : 'Save draft'}</button>
+        </div>
+      </main>
+
+      <aside className="cat-video-side-column">
+        <section className="cat-video-card cat-video-output-card">
+          <div className="cat-video-section-head"><span className="cat-video-step-number">03</span><div><h2>Video settings</h2><p>Choose the format, timing, and sound before Tara plans shots.</p></div></div>
+          <div className="cat-video-output-fields">
+            <span>Frame layout</span><span>Resolution</span><span>Frame rate</span><span>Length (sec)</span>
+            <select aria-label="Frame layout" value={aspect} onChange={event => { setAspect(event.target.value); resetGenerated() }}><option value="16:9">16:9 · Landscape</option><option value="9:16">9:16 · Portrait</option></select>
+            <select aria-label="Resolution" value={resolution} onChange={event => { setResolution(event.target.value); resetGenerated() }}><option value="320p">320p · Draft</option><option value="448p">448p · Standard</option><option value="576p">576p · High</option></select>
+            <select aria-label="Frame rate" value={fps} onChange={event => { setFps(event.target.value); resetGenerated() }}><option value="12">12 fps</option><option value="15">15 fps</option><option value="24">24 fps · Cinematic</option><option value="25">25 fps</option><option value="30">30 fps · Smooth</option><option value="50">50 fps</option><option value="60">60 fps</option></select>
+            <select aria-label="Length (sec)" disabled={fitLengthToScript} value={duration} onChange={event => { setDuration(event.target.value); resetGenerated() }}>{videoDurations.map(seconds => <option key={seconds} value={seconds}>{seconds}</option>)}</select>
+          </div>
+          <label className="cat-video-fit-length"><input type="checkbox" checked={fitLengthToScript} onChange={event => { setFitLengthToScript(event.target.checked); resetGenerated() }} /> Let Tara fit length to script</label>
+          <div className="cat-video-audio-options" role="group" aria-label="Audio and subtitle options">
+            <label><input type="checkbox" checked={lipSyncEnabled} onChange={event => { setLipSyncEnabled(event.target.checked); resetGenerated() }} />Lip-sync</label>
+            <label><input type="checkbox" checked={narrationEnabled} onChange={event => { setNarrationEnabled(event.target.checked); resetGenerated() }} />Narration</label>
+            <label><input type="checkbox" checked={ambientSoundEnabled} onChange={event => { setAmbientSoundEnabled(event.target.checked); resetGenerated() }} />Ambient sound</label>
+            <label><input type="checkbox" checked={executionMode !== 'fast' && subtitlesEnabled} disabled={executionMode === 'fast'} onChange={event => { setSubtitlesEnabled(event.target.checked); resetGenerated() }} />Subtitle</label>
+          </div>
+          <label className="cat-video-field">Generation flow
+            <select value={executionMode} onChange={event => { setExecutionMode(event.target.value as ExecutionMode); setDraftSaved(false) }}>
+              <option value="current">Current flow</option>
+              <option value="parallel">Parallel generation</option>
+              <option value="fast">Fast mode</option>
+            </select>
+            <small>Fast mode renders the prompt once, with selected audio and no review, retakes or subtitles. Parallel flow can overlap reviews and retakes.</small>
+          </label>
+          <fieldset className="cat-video-language-settings">
+            <legend>Languages</legend>
+            {videoLanguagesLoading ? <small>Loading supported languages…</small> : supportedVideoLanguages.length ? <>
+              <select aria-label="Add a video language" value={languageToAdd} onChange={event => {
+                const code = event.target.value
+                setLanguageToAdd('')
+                if (code) { setSelectedVideoLanguages(current => [...new Set([...current, code])]); resetGenerated() }
+              }}>
+                <option value="">Select a language…</option>
+                {supportedVideoLanguages.filter(code => !selectedVideoLanguages.includes(code)).map(code => <option key={code} value={code}>{videoLanguageLabel(code)}</option>)}
+              </select>
+              <div className="cat-video-language-options" aria-live="polite">{selectedVideoLanguages.map(code => <span className="cat-video-language-chip" key={code}>{videoLanguageLabel(code)}{code === defaultVideoLanguage ? ' · Default' : ''}<button type="button" aria-label={`Remove ${videoLanguageLabel(code)}`} onClick={() => { setSelectedVideoLanguages(current => { const remaining = current.filter(item => item !== code); return remaining.length ? remaining : defaultVideoLanguage && supportedVideoLanguages.includes(defaultVideoLanguage) ? [defaultVideoLanguage] : [] }); resetGenerated() }}>×</button></span>)}</div>
+            </> : <small>Add supported video languages in Settings → Video Languages.</small>}
+          </fieldset>
+          {plan && <button className="cat-video-text-button cat-video-return-prompt" type="button" onClick={() => setPhase('review')}>Return to generated prompt</button>}
+          <p className="cat-video-privacy-note">Tara prepares a reviewable storyboard first. Video generation starts only after you choose Generate video.</p>
+        </section>
+        {category === 'cinematic' ? <section className="cat-video-card">
+          <div className="cat-video-section-head"><span className="cat-video-step-number">04</span><div><h2>Choose the cast</h2><p>Select up to 8 saved characters. Tara will preserve their descriptions and dialogue styles.</p></div></div>
+          {charactersLoading ? <div className="cat-video-inline-state">Loading saved characters…</div> : charactersError ? <div className="cat-video-inline-error">{charactersError}<button type="button" className="cat-video-text-button" onClick={() => dispatchBridgeEvent(mount.ownerDocument, 'tara:video-character-list-refresh-request')}>Try again</button></div> : characters.length ? <div className="cat-video-character-grid">{characters.map(character => <button type="button" className="cat-video-character-card" aria-pressed={selectedIds.includes(character.id)} key={character.id} onClick={() => toggleCharacter(character)}><span className="cat-video-character-avatar">{character.name.trim().slice(0, 1).toLocaleUpperCase()}</span><span className="cat-video-character-copy"><strong>{character.name}</strong><small>{character.description}</small>{character.dialogue_style && <em>{character.dialogue_style}</em>}</span><span className="cat-video-checkmark" aria-hidden="true">{selectedIds.includes(character.id) ? '✓' : '+'}</span></button>)}</div> : <div className="cat-video-empty-cast"><span className="cat-video-cast-icon">♙</span><span><strong>No saved characters yet</strong><small>Add characters in Studio → Characters, or continue and let Tara create a consistent cast for this video.</small></span><button type="button" className="cat-video-secondary" onClick={openCharacters}>Open Characters</button></div>}
+          <p className="cat-video-footnote">Selected characters: {selectedCharacters.length ? selectedCharacters.map(character => character.name).join(', ') : 'Tara will create a small, consistent cast for this story.'}</p>
+        </section> : <section className="cat-video-card cat-video-narration-cast">
+          <div className="cat-video-section-head"><span className="cat-video-step-number">04</span><div><h2>Story-specific cast</h2><p>Characters are created for this video and kept visually consistent across its shots.</p></div></div>
+          <div className="cat-video-narration-note"><span aria-hidden="true">✧</span><p><strong>Saved character profiles are not used in Narration.</strong><br />Tara will create a small cast from your brief, write visual descriptions for continuity, and plan background narration with occasional character dialogue.</p></div>
+        </section>}
+      </aside>
+    </form>}
+
+    {phase === 'review' && plan && <div className="cat-video-review">
+      <header className="cat-video-review-head"><div><p className="cat-video-eyebrow">{category === 'cinematic' ? 'CINEMATIC' : 'NARRATION'} / PROMPT REVIEW</p><h2>Your video plan</h2><p>Review the generated sections and edit the final prompt before saving or generating.</p></div><button className="cat-video-secondary" type="button" onClick={() => { setPhase('brief'); setError(''); setNotice('') }}>← Edit brief</button></header>
+      {notice && <div className="cat-video-notice" role="status">{notice}</div>}
+      {error && <div className="cat-video-error" role="alert">{error}</div>}
+      <div className="cat-video-review-grid">
+        <main className="cat-video-plan-sections">
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>01</span><div><h3>Format & visual style</h3><small>{aspect === '9:16' ? 'Portrait' : 'Landscape'} · {resolution} · {duration}s · {fps} fps</small></div></div><p>High-quality, polished, cinematic stylized 3D animation with coherent materials, expressive faces, smooth natural movement, readable staging, and purposeful camera motion.</p></section>
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>02</span><div><h3>Character continuity</h3><small>{category === 'cinematic' ? 'Saved character designs locked' : 'Story-specific cast bible'}</small></div></div><ul className="cat-video-bible">{plan.characters.map((character, index) => <li key={`${character.name}-${index}`}><strong>{character.name}</strong><p>{character.visual_identity}</p>{character.dialogue_style && <small>Voice / dialogue: {character.dialogue_style}</small>}</li>)}</ul></section>
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>03</span><div><h3>Scene sequence</h3><small>{plan.scenes.length} scene{plan.scenes.length === 1 ? '' : 's'} · {plan.shots.length} timed shots</small></div></div><div className="cat-video-scene-list">{plan.scenes.map((scene, index) => <article className="cat-video-scene" key={`${scene.id}-${index}`}><div className="cat-video-scene-time">{formatDuration(scene.start_seconds)}<span>—</span>{formatDuration(scene.end_seconds)}</div><div><strong>{scene.title}</strong><small>{scene.shot_ids.length} shot{scene.shot_ids.length === 1 ? '' : 's'}</small></div></article>)}</div></section>
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>04</span><div><h3>Shot direction</h3><small>Action · staging · camera · lighting</small></div></div><div className="cat-video-shot-list">{plan.shots.map((shot, index) => <article className="cat-video-shot" key={`${shot.id}-${index}`}><div className="cat-video-shot-head"><span>SHOT {String(index + 1).padStart(2, '0')}</span><strong>{formatDuration(shot.start_seconds)}–{formatDuration(shot.end_seconds)}</strong><b>{shot.scene_title}</b></div><p>{shot.action}</p><dl><div><dt>Staging</dt><dd>{shot.staging}</dd></div><div><dt>Camera</dt><dd>{shot.camera}</dd></div><div><dt>Lighting</dt><dd>{shot.lighting}</dd></div></dl></article>)}</div></section>
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>05</span><div><h3>{category === 'cinematic' ? 'Dialogue & lip-sync' : 'Voice-over & dialogue'}</h3><small>{category === 'narration' ? 'Timed narration is included in the final prompt' : 'Visible speaking and listener reactions'}</small></div></div>{plan.dialogues.length ? <ol className="cat-video-dialogue-list">{plan.dialogues.map((line, index) => <li key={`${line.speaker}-${line.time_seconds}-${index}`}><time>{formatDuration(line.time_seconds)}</time><span><strong>{line.speaker}</strong><q>{line.text}</q>{line.delivery && <small>{line.delivery}</small>}</span></li>)}</ol> : <p className="cat-video-muted">No character dialogue in this plan. {category === 'narration' ? 'Narration wording and delivery are shown in the final generation prompt.' : 'Tara will keep the scene focused on visual storytelling.'}</p>}{category === 'narration' && <div className="cat-video-narration-callout"><strong>Background narration</strong><p>Voice-over cues and timing are part of the editable generation prompt below. Character speech remains separate and lip-synced.</p></div>}</section>
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>06</span><div><h3>Sound & music direction</h3><small>Production guidance for the selected category</small></div></div><p>{category === 'cinematic' ? 'Keep each line intelligible, synchronized to the visible speaker, and natural to the character. Use only sound effects or music requested in the story brief.' : 'Use a clear, warm background narrator. Keep voice-over distinct from character dialogue; synchronize visible character speech. Use ambience and music only when the story calls for them.'}</p></section>
+          <section className="cat-video-review-section cat-video-prompt-editor"><div className="cat-video-review-section-heading"><span>07</span><div><h3>Complete generation prompt</h3><small>Editable · saved with the video project</small></div></div><textarea value={editablePrompt} rows={18} maxLength={20000} aria-label="Complete generation prompt" disabled={qualifying} onChange={event => { setEditablePrompt(event.target.value); setDraftSaved(false) }} /><div className="cat-video-prompt-meta"><span>{editablePrompt.length.toLocaleString()} characters</span><span>{editablePrompt === generatedPrompt ? 'Tara generated this prompt' : 'Prompt edited'}</span></div></section>
+        </main>
+        <aside className="cat-video-review-actions">
+          <label className="cat-video-field">Generation flow
+            <select value={executionMode} onChange={event => { setExecutionMode(event.target.value as ExecutionMode); setDraftSaved(false) }}>
+              <option value="current">Current flow</option>
+              <option value="parallel">Parallel generation</option>
+              <option value="fast">Fast mode</option>
+            </select>
+            {executionMode === 'fast' && <small>One render. Visual review, retakes and subtitles are skipped. Selected audio is included.</small>}
+          </label>
+          {executionMode === 'parallel' && <div className="cat-video-card">
+            <h3>Scene qualification</h3>
+            <p>{machineProfile?.benchmark
+              ? 'A compatible machine benchmark is saved. Tara will reuse its serial timing and check this video’s parallel scene join.'
+              : 'The first qualification compares serial and parallel scene rendering when memory allows.'} Narration checks require timed narrator lines and may request macOS Speech Recognition permission. Lip sync uses the full-clip flow. Temporary clips are removed afterward.</p>
+            {machineProfile && <small>{!machineProfile.profile.benchmark_key ? 'Machine or model identity unavailable; benchmarks cannot be reused.'
+              : machineProfile.benchmark ? 'Machine benchmark ready' : 'No compatible machine benchmark yet'}</small>}
+            {!draftSaved && <small>Save the prompt first.</small>}
+            {qualifying
+              ? <button type="button" className="cat-video-secondary" onClick={cancelQualification}>Cancel qualification</button>
+              : <button type="button" className="cat-video-secondary" disabled={!projectId || !draftSaved || busy}
+                  onClick={() => void qualifyScenes()}>Qualify scene generation</button>}
+            {!qualifying && machineProfile?.benchmark && <button type="button" className="cat-video-text-button"
+              disabled={!projectId || !draftSaved || busy} onClick={() => void qualifyScenes(true)}>Rebenchmark machine</button>}
+            {qualificationMessage && <small role="status">{qualificationMessage}</small>}
+            {qualifying && <div className="cat-video-qualification-progress" style={{ display: 'grid', gap: 6 }} aria-live="polite">
+              <strong>{qualificationProgress?.message || 'Preparing scene qualification'}</strong>
+              <progress aria-label="Scene qualification progress" max={100} style={{ width: '100%' }}
+                value={qualificationProgress?.percent ?? undefined} />
+              <span>{qualificationProgress?.percent != null ? `${qualificationProgress.percent}%` : 'Starting…'}</span>
+              <small>Estimated remaining: {qualificationTime(qualificationProgress?.remaining_seconds ?? Math.max(5,
+                qualificationProgress?.elapsed_seconds && qualificationProgress?.percent
+                  ? qualificationProgress.elapsed_seconds * (100 - qualificationProgress.percent) / qualificationProgress.percent : 60))}</small>
+              {qualificationProgress?.elapsed_seconds != null && <small>Elapsed: {qualificationTime(qualificationProgress.elapsed_seconds)}</small>}
+            </div>}
+            {sceneQualification && <div className="cat-video-generation-detail">
+              <span>Result</span><strong>{sceneQualification.status.replaceAll('_', ' ')}</strong>
+              {sceneQualification.serial_seconds != null && <><span>Serial render</span><strong>{sceneQualification.serial_seconds}s</strong></>}
+              {sceneQualification.parallel_seconds != null && <><span>Parallel render</span><strong>{sceneQualification.parallel_seconds}s</strong></>}
+              {sceneQualification.speed_gain_percent != null && <><span>Render time saved</span><strong>{sceneQualification.speed_gain_percent}%</strong></>}
+              {sceneQualification.benchmark_reused && <><span>Benchmark</span><strong>Reused</strong></>}
+              {sceneQualification.parallel_review_score != null && <><span>Serial / parallel continuity</span><strong>{sceneQualification.serial_review_score ?? 'Cached run'} / {sceneQualification.parallel_review_score}</strong></>}
+              {sceneQualification.assembled_frame_count != null && <><span>Assembled frames</span><strong>{sceneQualification.assembled_frame_count}</strong></>}
+              {sceneQualification.audio_requested && <><span>Audio checks</span><strong>{sceneQualification.audio_metrics_pass === true ? `Passed · ${sceneQualification.assembled_audio_score ?? sceneQualification.audio_score}/100` : sceneQualification.audio_metrics_pass === false ? 'Failed' : 'Not completed'}</strong></>}
+              {sceneQualification.audio_strategy === 'continuous_narration' && <><span>Narration transcript</span><strong>{sceneQualification.narration_verified ? 'Matched sample' : 'Not verified'}</strong></>}
+              {sceneQualification.lip_sync_diagnostic && <><span>Lip sync diagnostic</span><strong>{sceneQualification.lip_sync_diagnostic.status.replaceAll('_', ' ')}</strong>
+                {sceneQualification.lip_sync_diagnostic.correlation != null && <><span>Motion/audio correlation</span><strong>{sceneQualification.lip_sync_diagnostic.correlation}</strong></>}
+                {sceneQualification.lip_sync_diagnostic.offset_ms != null && <><span>Estimated offset</span><strong>{sceneQualification.lip_sync_diagnostic.offset_ms} ms</strong></>}</>}
+              <small>{sceneQualification.shared_reference ? 'Shared image used.' : 'No shared image reference.'} {sceneQualification.audio_requested
+                ? sceneQualification.audio_strategy === 'unsupported_lip_sync' ? 'Lip sync uses full-clip rendering until audiovisual verification is available.'
+                  : sceneQualification.audio_strategy === 'unsupported_narration' ? 'Timed narrator lines in one language are required for scene rendering.'
+                  : sceneQualification.audio_strategy === 'unsupported_dialogue' ? 'Character dialogue uses full-clip rendering.'
+                  : 'Continuous audio is checked again during generation.'
+                : sceneQualification.status === 'assembly_probe_passed' && sceneQualification.shared_reference
+                  ? 'Tara will recheck eligibility before rendering scenes.'
+                  : 'Full-clip rendering remains active.'}</small>
+            </div>}
+          </div>}
+          <div className="cat-video-card cat-video-sticky-actions"><div className="cat-video-sticky-kicker">READY WHEN YOU ARE</div><h3>Take the next step</h3><p>Your storyboard is ready. Save it for later or send the reviewed prompt to local video generation.</p><button type="button" className="cat-video-primary" onClick={() => void generateVideo()} disabled={busy || qualifying || !editablePrompt.trim()}>{busy ? 'Preparing…' : 'Generate video'}<span aria-hidden="true">→</span></button><button type="button" className="cat-video-secondary cat-video-save-button" onClick={() => void saveDraft()} disabled={busy || draftSaved}>{draftSaved ? 'Draft saved' : projectId ? 'Update saved prompt' : 'Save prompt as draft'}</button>{projectId && <><small className="cat-video-saved-project">Saved project · {title || brief.split(/[.!?\n]/)[0].slice(0, 54) || 'Category video'}</small><button className="cat-video-text-button cat-video-open-saved" type="button" onClick={openSavedProjects}>View saved projects</button></>}<div className="cat-video-action-divider"/><div className="cat-video-generation-detail"><span>Category</span><strong>{category === 'cinematic' ? 'Cinematic' : 'Narration'}</strong><span>Cast</span><strong>{plan.characters.map(character => character.name).join(', ') || 'No visible cast'}</strong><span>Length</span><strong>{duration} seconds</strong></div></div>
+        </aside>
+      </div>
+    </div>}
+
+    {phase === 'complete' && generationStatus !== 'complete' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'idle' ? 'Ready to generate' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={generationStatus === 'running' ? pipelineSteps.find(step => step.status === 'active')?.id || '' : ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : generationStatus !== 'idle' && <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={busy || qualifying || !editablePrompt.trim()}>Retry generation</button>}{generationStatus === 'idle' && <button className="cat-video-primary" type="button" onClick={() => setPhase('review')}>Review prompt</button>}<button className="cat-video-text-button" type="button" onClick={openSavedProjects}>Open saved projects</button></div></section>}
+
+    {phase === 'complete' && generationStatus === 'complete' && <section className="cat-video-video-result">
+      <header><div><p className="cat-video-eyebrow">VIDEO</p><h2>{title || projectTitle()}</h2><p>Your generated video and project settings are saved in Recent.</p></div><button className="cat-video-secondary" type="button" onClick={() => setPhase('review')}>← Prompt review</button></header>
+      <VideoGenerationPipeline progress={progress || 'Video generation and export completed.'} progressPercent={100} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={0} complete currentOperation={currentOperation || 'Generation complete'} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} />
+      {videoUrl ? <video className="cat-video-result-player" src={videoUrl} controls playsInline preload="metadata" aria-label={title || 'Generated video'} /> : <div className="cat-video-result-unavailable">{videoPath ? 'Video generated: ' + videoPath : progress}</div>}
+      <div ref={setSectionMount} data-project-id={projectId} />
+      {sectionMount && savedExports.length > 0 && <VideoProjectSectionUpdate mount={sectionMount} exportsData={savedExports} onUpdated={() => void reloadExports()} />}
+      {Number(duration) <= 6 ? <>
+        <section className="cat-video-card">
+          <h3>Run a flow comparison</h3>
+          <p>Generate another version of this saved sample. Use LTX-2.5 for both flows.</p>
+          <select aria-label="Comparison flow" disabled={comparisonRunning} value={comparisonMode} onChange={event => setComparisonMode(event.target.value as ExecutionMode)}>
+            <option value="current">Current flow</option><option value="parallel">Parallel generation</option>
+          </select>
+          <button className="cat-video-secondary" type="button" disabled={busy || comparisonRunning} onClick={() => void generateComparison()}>Generate comparison version</button>
+          {error && <p role="alert">{error}</p>}
+        </section>
+        <VideoFlowComparison key={projectId} projectId={projectId} revision={savedExports.length}
+          onRunningChange={setComparisonRunning} onVersionSaved={() => void reloadExports()} />
+      </> : <section className="cat-video-card">
+        <h3>Compare flows with a short sample</h3>
+        <p>Prepare a 5 second Category Videos brief for comparison.</p>
+        <button className="cat-video-secondary" type="button" onClick={prepareShortSample}>Prepare 5 second sample</button>
+      </section>}
+      <div className="cat-video-result-details"><div><span>Category</span><strong>{category === 'cinematic' ? 'Cinematic' : 'Narration'}</strong></div><div><span>Format</span><strong>{aspect} · {resolution}</strong></div><div><span>Length</span><strong>{duration} seconds</strong></div><div><span>Frame rate</span><strong>{fps} fps</strong></div><div><span>Cast</span><strong>{plan?.characters.map(character => character.name).join(', ') || 'Story-specific cast'}</strong></div><div><span>Project</span><strong>{title || projectTitle()}</strong></div></div>
+      <div className="cat-video-complete-actions"><button className="cat-video-primary" type="button" onClick={openSavedProjects}>View saved project<span aria-hidden="true">→</span></button><button className="cat-video-secondary" type="button" onClick={() => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'category-videos', newProject: true })}>Start another video</button></div>
+    </section>}
+    {phase === 'brief' && error && <div className="cat-video-error cat-video-brief-error" role="alert">{error}</div>}
+  </div>
+}

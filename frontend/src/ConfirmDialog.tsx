@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 
 type DialogRequest = {
   id: number
-  kind: 'confirm' | 'unsaved-project' | 'conversation-conflict'
+  kind: 'confirm' | 'conversation-conflict'
   message?: string
   detail?: string
   existingTitle?: string
@@ -37,8 +37,7 @@ export default function ConfirmDialog({ mount }: { mount: HTMLElement }) {
     const dialog = dialogRef.current
     if (!request || !dialog) return
     if (!dialog.open) dialog.showModal()
-    if (request.kind === 'unsaved-project') cancelRef.current?.focus()
-    else primaryActionRef.current?.focus()
+    primaryActionRef.current?.focus()
   }, [request])
 
   const finish = (value: boolean | string) => {
@@ -49,9 +48,7 @@ export default function ConfirmDialog({ mount }: { mount: HTMLElement }) {
     setRequest(null)
   }
 
-  const message = request?.kind === 'unsaved-project'
-    ? 'Unsaved project work in progress.'
-    : request?.kind === 'conversation-conflict'
+  const message = request?.kind === 'conversation-conflict'
       ? `A conversation named “${request.existingTitle || ''}” already exists. Would you like to merge them or choose a different title?`
       : request?.message || ''
 
@@ -64,16 +61,14 @@ export default function ConfirmDialog({ mount }: { mount: HTMLElement }) {
         {confirmLogo(request.kind === 'conversation-conflict')}
         <div className="tara-confirm-question">
           {message}
-          {request.kind === 'unsaved-project' && <span className="tara-confirm-detail">Your changes have not been saved as a project. Still want to create another video project?</span>}
           {request.kind === 'confirm' && request.detail && <span className="tara-confirm-detail">{request.detail}</span>}
         </div>
       </div>
       <div className="tara-confirm-actions">
         <button ref={cancelRef} type="button" onClick={() => finish(request.kind === 'confirm' ? false : 'cancel')}>Cancel</button>
-        {request.kind === 'unsaved-project' && <button type="button" className="confirm-discard" onClick={() => finish('discard')}>Discard Project</button>}
         {request.kind === 'conversation-conflict' && <button type="button" onClick={() => finish('rename')}>Choose another title</button>}
-        <button ref={primaryActionRef} type="button" className="confirm-yes" onClick={() => finish(request.kind === 'confirm' ? true : request.kind === 'unsaved-project' ? 'continue' : 'merge')}>
-          {request.kind === 'conversation-conflict' ? 'Merge conversations' : 'Continue'}
+        <button ref={primaryActionRef} type="button" className="confirm-yes" onClick={() => finish(request.kind === 'confirm' ? true : 'merge')}>
+          {request.kind === 'conversation-conflict' ? 'Merge conversations' : request.kind === 'confirm' ? 'Confirm' : 'Continue'}
         </button>
       </div>
     </>}

@@ -9,6 +9,23 @@ from tara.voice import Voice, audio_device_index, ffmpeg_executable, for_speech,
 
 
 class VoiceTests(unittest.TestCase):
+    def test_voice_facade_delegates_to_injected_speech_providers(self):
+        class Recognizer:
+            def __init__(self): self.calls = []
+            def transcribe(self, wav, locale="en-US"):
+                self.calls.append((wav, locale)); return "recognized"
+        class Synthesizer:
+            def __init__(self): self.calls = []
+            def speak(self, text, cancel_event=None): self.calls.append((text, cancel_event))
+        recognizer, synthesizer = Recognizer(), Synthesizer()
+        voice = Voice("test", 170, recognizer=recognizer, synthesizer=synthesizer)
+        cancel = threading.Event()
+        wav = Path("sample.wav")
+        self.assertEqual(voice.transcribe(wav, "fr-FR"), "recognized")
+        voice.speak("hello", cancel)
+        self.assertEqual(recognizer.calls, [(wav, "fr-FR")])
+        self.assertEqual(synthesizer.calls, [("hello", cancel)])
+
     def test_for_speech_removes_markdown_and_hidden_commands(self):
         self.assertEqual(for_speech(" **Hello**  there [[tool: secret]]\n next"),"Hello there\n next")
         self.assertEqual(for_speech("   "),"")

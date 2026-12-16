@@ -34,29 +34,32 @@ export default function SpeakerProfileList({ mount, initialState }: Props) {
     try {
       if (action === 'preview') {
         const languageName = state.languageNames[language || ''] || language || ''
-        const password = await requestAdminPassword(mount.ownerDocument, `Preview ${languageName} enrollment`)
-        if (password === null) return
-        await new Promise<void>((resolve, reject) => dispatchBridgeEvent(mount.ownerDocument, 'tara:voice-preview-availability-request', { resolve, reject }))
         const doc = mount.ownerDocument
+        const availability = { blocked: false }
+        dispatchBridgeEvent(doc, 'tara:voice-preview-availability-request', { availability })
+        if (availability.blocked) throw new Error('Stop the current recording before previewing an enrollment.')
+        // Dispatch getUserMedia synchronously from the Preview click. WebKit can
+        // reject the request if an admin-password dialog or other await comes first.
         const stream = await new Promise<MediaStream>((resolve, reject) => dispatchBridgeEvent(doc, 'tara:microphone-request', {
           constraints: { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }, resolve, reject,
         }))
         try {
           const MediaRecorderInFrame = doc.defaultView?.MediaRecorder
           if (!MediaRecorderInFrame) throw new Error('Audio recording is unavailable in this browser.')
-          const mime = MediaRecorderInFrame.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : ''
+          const mime = ['audio/webm;codecs=opus', 'audio/mp4'].find(type => MediaRecorderInFrame.isTypeSupported(type)) || ''
           const recorder = new MediaRecorderInFrame(stream, mime ? { mimeType: mime } : undefined)
+          const recordingType = recorder.mimeType || mime || 'application/octet-stream'
           const chunks: BlobPart[] = []
           const blob = await new Promise<Blob>((resolve, reject) => {
             recorder.ondataavailable = event => { if (event.data.size) chunks.push(event.data) }
             recorder.onerror = () => reject(new Error('The preview recording failed.'))
-            recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }))
+            recorder.onstop = () => resolve(new Blob(chunks, { type: recordingType }))
             recorder.start()
             notify(`Speak naturally in ${languageName} for four seconds to test this enrollment.`)
             doc.defaultView?.setTimeout(() => { if (recorder.state === 'recording') recorder.stop() }, 4000)
           })
           const query = `profile_id=${encodeURIComponent(profile.id)}&language=${encodeURIComponent(language || '')}`
-          const response = await fetch(`/api/voice/profiles/preview?${query}`, { method: 'POST', headers: { 'Content-Type': blob.type, 'X-Tara-Admin-Password': password }, body: blob })
+          const response = await fetch(`/api/voice/profiles/preview?${query}`, { method: 'POST', headers: { 'Content-Type': blob.type || 'application/octet-stream' }, body: blob })
           const result = await response.json()
           if (!response.ok) throw new Error(result.error || `Could not preview the ${languageName} enrollment.`)
           notify(result.matched ? `Tara recognized ${profile.name} in ${languageName}.` : `Tara matched ${result.profile_name} in ${languageName}, not ${profile.name}.`)
@@ -100,7 +103,11 @@ export default function SpeakerProfileList({ mount, initialState }: Props) {
       }
       dispatchBridgeEvent(mount.ownerDocument, 'tara:settings-refresh-request')
     } catch (error) {
-      notify(error instanceof Error ? error.message : 'Could not update the voice profile.')
+      if (error instanceof Error && error.name === 'NotAllowedError') {
+        notify('Tara cannot access the microphone. Allow Tara in System Settings → Privacy & Security → Microphone, then quit and reopen Tara before trying Preview again.')
+      } else {
+        notify(error instanceof Error ? error.message : 'Could not update the voice profile.')
+      }
     } finally {
       setPending('')
     }
@@ -116,18 +123,19 @@ export default function SpeakerProfileList({ mount, initialState }: Props) {
             <div className="settings-item-title">{person.name}</div>
             <div className="settings-item-desc">{flags || 'Voice profile'} · {person.languages.length} language enrollment(s)</div>
           </div>
-          {state.adminConfigured && <div className="profile-actions"><button type="button" disabled={Boolean(pending)} onClick={() => void request('rename', person)}>Rename profile</button></div>}
+          {state.adminConfigured && <div className="profile-actions"><button type="button" className="icon-action-button" title="Rename profile" aria-label={`Rename profile ${person.name}`} disabled={Boolean(pending)} onClick={() => void request('rename', person)}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg></button></div>}
         </div>
         <div className="profile-enrollments">
           {person.languages.map((code) => {
             const languageName = state.languageNames[code] || code
             return <div className="enrollment-row" key={code}>
-              <div className="enrollment-label">{languageName} enrollment · {person.sample_counts?.[code] || 3} samples</div>
-              {state.adminConfigured && <div className="profile-actions">
-                <button type="button" title={`Speak for four seconds to check the ${languageName} enrollment. Recording is discarded after the check.`} disabled={Boolean(pending)} onClick={() => void request('preview', person, code)}>Preview</button>
+              <button type="button" className="enrollment-label enrollment-preview-trigger" title={`Preview ${languageName} enrollment`} aria-label={`Preview ${languageName} enrollment for ${person.name}`} disabled={Boolean(pending)} onClick={() => void request('preview', person, code)}>{languageName} enrollment · {person.sample_counts?.[code] || 3} samples</button>
+              <div className="profile-actions">
+                {state.adminConfigured && <>
                 <button type="button" disabled={Boolean(pending)} onClick={() => void request('export', person, code)}>{pending === `export:${person.id}:${code}` ? 'Exporting…' : 'Export'}</button>
                 <button type="button" className="delete-profile" disabled={Boolean(pending)} onClick={() => void request('delete', person, code)}>{pending === `delete:${person.id}:${code}` ? 'Deleting…' : 'Delete'}</button>
-              </div>}
+                </>}
+              </div>
             </div>
           })}
           {(person.pending_languages || []).map((code) => <div className="enrollment-row" key={`pending-${code}`}>

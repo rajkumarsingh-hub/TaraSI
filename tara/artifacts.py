@@ -131,13 +131,8 @@ def output_type(path: Path, kind: str) -> str:
 
 
 def downloads_directory() -> Path:
-    try:
-        from PySide6.QtCore import QStandardPaths
-        location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
-        if location:
-            return Path(location)
-    except Exception:
-        pass
+    # Tauri owns native save dialogs. The worker's fallback destination is
+    # the user's standard Downloads folder, without importing the old Qt shell.
     return Path.home() / "Downloads"
 
 
