@@ -162,7 +162,7 @@ def qualify_scene_generation(project, settings, cancelled, on_progress=None, ben
     else:
         model, host = reviewer, str(settings.data.get("llama_cpp_host") or "http://127.0.0.1:11435")
     threshold = int(catalog["review_approval_percent"])
-    audio_requested = any(manifest.get(key) for key in ("narration_requested", "lip_synced_requested", "ambience_requested")) or any(
+    audio_requested = any(manifest.get(key) for key in ("narration_requested", "lip_synced_requested")) or any(
         isinstance(line, dict) and str(line.get("text") or "").strip() for line in story.get("dialogues", []))
     if audio_requested:
         layout[:] = [4, 6]
@@ -401,6 +401,7 @@ def qualify_scene_generation(project, settings, cancelled, on_progress=None, ben
                     update(fraction[0])
             try:
                 result = review_video_file(output, brief, model, host, review_progress, threshold, cast,
+                                           visual_style=manifest.get("visual_style"),
                                            video_type=rule_type_for_manifest(manifest))
             finally:
                 stop.set()

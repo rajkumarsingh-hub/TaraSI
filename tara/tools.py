@@ -18,6 +18,7 @@ import sys
 import ssl
 import certifi
 import tempfile
+import time
 import uuid
 import urllib.error
 import urllib.request
@@ -831,15 +832,19 @@ class Toolbox:
         finally:
             working.unlink(missing_ok=True)
 
-    def create_image(self, arguments: dict) -> str:
+    def create_image(self, arguments: dict, *, studio_library=None, cancel_event=None) -> str:
         prompt = _need(arguments, "prompt")
         if prompt.startswith("Missing "):
             return prompt
-        if len(prompt) > 4000:
+        if len(prompt) > (4200 if studio_library else 4000):
             return "Image prompts are limited to 4,000 characters."
         reference_images = arguments.get("reference_images") or []
         if not isinstance(reference_images, list) or any(not isinstance(item, str) for item in reference_images):
             return "The reference image input is invalid."
+        width = int(arguments.get("width", 768)) if studio_library else 768
+        height = int(arguments.get("height", 768)) if studio_library else 768
+        if width not in {512, 576, 768, 1024} or height not in {512, 576, 768, 1024}:
+            return "Unsupported image dimensions."
         model = selected_video_model(self.settings.data)
         explicit_style = bool(re.search(r"\b(cartoon|animated|anime|manga|illustrat(?:ion|ed)|painting|painted|drawing|sketch|watercolor|oil painting|pixel art|3d render|claymation|comic|vector)\b", prompt, re.I))
         scene = prompt.strip()
@@ -887,9 +892,23 @@ class Toolbox:
                 if model.get("id") == "ltx23_mlx_q4":
                     gemma = Path(str(self.settings.data.get("ltx_text_encoder_path") or DEFAULT_GEMMA_MODEL)).expanduser()
                     command.extend(["--gemma", str(gemma)])
-                command.extend(["--distilled", "--low-ram", "--no-audio", "--height", "512", "--width", "512",
+                command.extend(["--distilled", "--low-ram", "--no-audio", "--height", str(height if studio_library else 512), "--width", str(width if studio_library else 512),
                                 "--frames", "17", "--frame-rate", "24", "--output", str(source_video)])
-                rendered = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+                if cancel_event is None:
+                    rendered = subprocess.run(command, capture_output=True, text=True, timeout=1800)
+                else:
+                    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
+                        deadline = time.monotonic() + 1800
+                        while True:
+                            try:
+                                stdout, stderr = process.communicate(timeout=0.5)
+                                break
+                            except subprocess.TimeoutExpired:
+                                if cancel_event.is_set() or time.monotonic() >= deadline:
+                                    process.kill()
+                                    process.communicate()
+                                    return "Image generation cancelled." if cancel_event.is_set() else "Image generation timed out."
+                        rendered = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
                 if rendered.returncode or not source_video.is_file() or source_video.stat().st_size == 0:
                     detail = rendered.stderr.strip().splitlines()
                     return detail[-1][:400] if detail else "LTX-2.5 did not create the image clip."
@@ -906,7 +925,7 @@ class Toolbox:
                 if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.scheme not in {"http", "https"}:
                     return "Set a local image-generation backend in Tara Settings. Remote endpoints are not supported."
                 negative = "text, watermark, border" if explicit_style else "cartoon, illustration, drawing, vector art, text, watermark, border"
-                payload = {"prompt": scene, "negative_prompt": negative, "steps": 28, "width": 768, "height": 768, "cfg_scale": 7, "batch_size": 1}
+                payload = {"prompt": scene, "negative_prompt": negative, "steps": 28, "width": width, "height": height, "cfg_scale": 7, "batch_size": 1}
                 image_endpoint = "/sdapi/v1/txt2img"
                 if reference_images:
                     payload.update({"init_images": reference_images[:1], "denoising_strength": 0.55})
@@ -924,6 +943,11 @@ class Toolbox:
                 preview_image.write_bytes(image_bytes)
             output_path = str(arguments.get("path") or "").strip()
             filename = Path(output_path).name if output_path else f"image-{datetime.now():%Y%m%d-%H%M%S}.png"
+            if cancel_event is not None and cancel_event.is_set():
+                return "Image generation cancelled."
+            if studio_library is not None:
+                record = studio_library.add_path(preview_image, filename, "image", "generated")
+                return "TARA_STUDIO_IMAGE:" + json.dumps(record) if record else "Could not save the generated image."
             token = stage_artifact(preview_image, filename, "image", output_path)
             return f"TARA_ARTIFACT:{token}"
         except urllib.error.HTTPError as exc:

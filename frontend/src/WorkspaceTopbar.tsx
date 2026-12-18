@@ -38,7 +38,9 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
       const mode = (event as CustomEvent<{ mode?: string }>).detail?.mode
       shell.ownerDocument.getElementById('chatSidebarContent')?.classList.toggle('hidden', mode !== 'chat')
       shell.ownerDocument.getElementById('videoSidebarContent')?.classList.toggle('hidden', mode !== 'video')
+      shell.ownerDocument.getElementById('imageSidebarContent')?.classList.toggle('hidden', mode !== 'image')
     }
+    const imageDialog = shell.ownerDocument.getElementById('imageDialog')
     const setMainNavigation = (event: Event) => {
       const active = (event as CustomEvent<{ active?: string }>).detail?.active || ''
       for (const button of shell.ownerDocument.querySelectorAll<HTMLButtonElement>('.utility-destination[data-main-nav="true"]')) {
@@ -49,17 +51,18 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
     const showChat = () => {
       utilityPanel.current = ''
       if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement && memoryDialog.open) memoryDialog.close()
-      videoDialog.classList.add('hidden'); settingsDialog.classList.add('hidden'); body.classList.remove('workspace-open')
+      videoDialog.classList.add('hidden'); imageDialog?.classList.add('hidden'); settingsDialog.classList.add('hidden'); body.classList.remove('workspace-open')
       restoreSidebar()
       setSidebarMode(new CustomEvent('tara:workspace-sidebar-mode', { detail: { mode: 'chat' } }))
     }
     const showSettings = () => {
       utilityPanel.current = 'settings'
       if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement && memoryDialog.open) memoryDialog.close()
-      videoDialog.classList.add('hidden'); settingsDialog.classList.remove('hidden'); body.classList.add('workspace-open')
+      videoDialog.classList.add('hidden'); imageDialog?.classList.add('hidden'); settingsDialog.classList.remove('hidden'); body.classList.add('workspace-open')
       setSidebarCollapsed(true)
     }
     const openVideo = (event: Event) => {
+      imageDialog?.classList.add('hidden')
       const detail = (event as CustomEvent<{ view?: string; section?: string }>).detail
       utilityPanel.current = detail?.view === 'library' && detail.section === 'bin' ? 'bin' : ''
       if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement && memoryDialog.open) memoryDialog.close()
@@ -68,14 +71,21 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
       videoDialog.classList.toggle('studio-settings-only', view === 'settings')
       videoDialog.classList.toggle('studio-library-only', view === 'library')
       videoDialog.classList.toggle('new-project-mode', view === 'project')
-      videoDialog.classList.toggle('category-videos-mode', view === 'category-videos')
+      videoDialog.classList.toggle('new-video-mode', view === 'new-video')
       if (utilityPanel.current) setSidebarCollapsed(true)
       else restoreSidebar()
       setSidebarMode(new CustomEvent('tara:workspace-sidebar-mode', { detail: { mode: 'video' } }))
     }
+    const openImage = () => {
+      utilityPanel.current = ''
+      if (memoryDialog instanceof shell.ownerDocument.defaultView!.HTMLDialogElement && memoryDialog.open) memoryDialog.close()
+      videoDialog.classList.add('hidden'); settingsDialog.classList.add('hidden'); imageDialog?.classList.remove('hidden')
+      body.classList.add('workspace-open'); restoreSidebar()
+      setSidebarMode(new CustomEvent('tara:workspace-sidebar-mode', { detail: { mode: 'image' } }))
+    }
     const showMemory = () => {
       utilityPanel.current = 'memory'
-      videoDialog.classList.add('hidden'); settingsDialog.classList.add('hidden')
+      videoDialog.classList.add('hidden'); imageDialog?.classList.add('hidden'); settingsDialog.classList.add('hidden')
       body.classList.add('workspace-open')
       setSidebarCollapsed(true)
       const title = shell.ownerDocument.getElementById('workspaceTitle')
@@ -104,6 +114,7 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
     doc.addEventListener('tara:workspace-show-chat', showChatListener)
     doc.addEventListener('tara:workspace-show-settings', showSettingsListener)
     doc.addEventListener('tara:open-video-studio', openVideo)
+    doc.addEventListener('tara:open-image-studio', openImage)
     doc.addEventListener('tara:workspace-show-memory', showMemory)
     memoryDialog?.addEventListener('close', memoryClosed)
     return () => {
@@ -113,6 +124,7 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
       doc.removeEventListener('tara:workspace-show-chat', showChatListener)
       doc.removeEventListener('tara:workspace-show-settings', showSettingsListener)
       doc.removeEventListener('tara:open-video-studio', openVideo)
+      doc.removeEventListener('tara:open-image-studio', openImage)
       doc.removeEventListener('tara:workspace-show-memory', showMemory)
       memoryDialog?.removeEventListener('close', memoryClosed)
     }

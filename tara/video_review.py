@@ -564,10 +564,16 @@ def review_video_file(
     check_cancel: Callable[[], None] | None = None, seam_frames: list[int] | None = None,
     original_video: Path | None = None, on_detail: Callable[[dict], None] | None = None,
     video_type: str | None = None, story_plan: dict | None = None, review_mode: str = "full",
+    visual_style: str | None = None,
 ) -> dict:
     """Review key moments or every adjacent frame using the local vision model."""
     video_path = Path(video_path)
     prompt = strip_managed_rules(prompt)
+    if visual_style:
+        from tara.video_styles import style_direction
+        prompt = ("Check the selected visual style in characters, scenery, props, materials, lighting and shadows. "
+                  "Reduce prompt match scores for clear departures from this style. "
+                  + style_direction(visual_style) + "\n\n" + prompt)
     category_rules = type_visual_review_rules(video_type)
     if category_rules:
         prompt = (
@@ -700,11 +706,10 @@ def review_video_file(
         for assessments in _scheduled_reviews(batches, request, parallel=parallel_review,
                                                on_schedule=on_schedule, check_cancel=check_cancel):
             for item in assessments:
-                # The real Ollama path validates these reviewer fields; defaults keep
-                # injected/test reviewers compatible while retaining a complete schema.
-                item.setdefault("prompt_match_score", 100)
-                item.setdefault("burned_subtitles", False)
-                item.setdefault("text_overlay_evidence", "none reported")
+                # Missing text evidence is not a clean frame assessment.
+                item.setdefault("prompt_match_score", 0)
+                item.setdefault("burned_subtitles", True)
+                item.setdefault("text_overlay_evidence", "Text inspection unavailable")
                 if seam_frames and int(item["frame"]) + 1 in seam_frames:
                     scores = item.get("continuity_scores")
                     if not scores:

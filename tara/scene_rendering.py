@@ -59,15 +59,20 @@ def render_qualified_scenes(project, settings, policy, output, check_cancel, sto
             if duration > 30 or video_frame_count(duration, fps) < needed:
                 raise ValueError("A scene exceeds the local renderer's supported duration.")
             scene = scenes[index]
-            selected = [shots[str(i)] for i in scene["shot_ids"]]
+            selected = [dict(shots[str(i)]) for i in scene["shot_ids"]]
+            scene_start = float(scene["start_seconds"])
+            for shot in selected:
+                shot["start_seconds"] = float(shot["start_seconds"]) - scene_start
+                shot["end_seconds"] = float(shot["end_seconds"]) - scene_start
             description = "\n".join(" · ".join(str(shot.get(key) or "") for key in
                 ("action", "staging", "camera", "lighting")) for shot in selected)
             if not description.strip(" ·\n"):
                 raise ValueError("A scene has no visual instructions.")
             local_scene = {**scene, "start_seconds": 0, "end_seconds": duration}
-            local_manifest = {**manifest, "source_brief": "", "reference_image_paths": references[:1],
+            local_manifest = {**manifest, "source_brief": "", "reference_image_paths": references,
                 "story_plan": {**story, "scenes": [local_scene], "shots": selected}}
-            prompt = ("Preserve the shared reference identity, clothing, props, environment, lighting and palette. "
+            prompt = ("Preserve character identity and clothing from the references. Use the setting, mood, "
+                      "lighting, framing and actions specified for this scene. References do not define the opening pose. "
                       "Continue the story consistently. Depict only this scene's actions. No on-screen text.\n"
                       f"Scene: {scene.get('title') or index + 1}\n{description}")
             clip = {**project, "target_duration": duration, "prompt": prompt, "manifest": local_manifest}

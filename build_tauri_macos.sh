@@ -15,6 +15,7 @@ if [ -z "${APPLE_SIGNING_IDENTITY:-}" ] && \
 fi
 
 mkdir -p src-tauri/binaries
+swiftc -O scripts/tara-text-check.swift -o src-tauri/binaries/tara-text-check
 node scripts/update-csp.mjs
 PYTHON=${TARA_PYTHON:-.venv/bin/python}
 "$PYTHON" scripts/fetch_llama_runtime.py
@@ -24,6 +25,7 @@ PYTHON=${TARA_PYTHON:-.venv/bin/python}
   --add-data "../scripts:scripts" \
   --add-data "../tara/model_adapters:tara/model_adapters" \
   --add-data "../tara/video_rules_data:tara/video_rules_data" \
+  --add-binary "../src-tauri/binaries/tara-text-check:tara_tools" \
   --collect-data certifi \
   --collect-data faster_whisper \
   --collect-binaries ctranslate2 \

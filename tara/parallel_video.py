@@ -34,14 +34,18 @@ def request_storage_operation(domain, operation, payload):
 
 
 def _progress_reporter(scope: dict):
-    last = [-1, 0.0]
-    def report(percent: float):
-        bucket = min(100, max(0, int(percent) // 5 * 5))
+    last = [-1, 0.0, None]
+    def report(percent: float, detail=None):
+        bucket = min(100, max(0, int(percent)))
         now = time.monotonic()
-        if bucket <= last[0] or (bucket < 100 and now - last[1] < 2):
+        signature = (detail.get("completed"), detail.get("total")) if detail else None
+        if (bucket <= last[0] and signature == last[2]) or (bucket < 100 and now - last[1] < 2):
             return
-        last[:] = [bucket, now]
-        request_storage_operation("parallel", "progress", {**scope, "percent": bucket})
+        last[:] = [max(bucket, last[0]), now, signature]
+        payload = {**scope, "percent": bucket}
+        if detail:
+            payload["review_measurement"] = {"frame_detail": detail}
+        request_storage_operation("parallel", "progress", payload)
     return report
 
 
@@ -257,6 +261,7 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, start_new_session=True)
             progress = [0.0]
+            render_detail = [None]
             def read_output():
                 from tara.render_profile import render_phase_sample
                 pending = b""
@@ -269,7 +274,15 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
                             sample = render_phase_sample(line.decode("utf-8", errors="replace"))
                             if sample:
                                 profile(*sample)
-                            match = re.search(rb"(\d{1,3}(?:\.\d+)?)%\|", line)
+                            clean = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", line)
+                            match = re.search(rb"Denoising[^\r\n]*?(\d{1,3}(?:\.\d+)?)%\|", clean, re.I)
+                            steps = re.search(rb"Denoising[^\r\n]*?\|\s*(\d+)/(\d+)", clean, re.I)
+                            if steps and 0 <= int(steps.group(1)) <= int(steps.group(2)) and int(steps.group(2)) > 0:
+                                render_detail[0] = {"kind": "render_estimate", "unit": "steps",
+                                    "completed": int(steps.group(1)), "total": int(steps.group(2)),
+                                    "start_frame": 0, "end_frame": expected_frames, "version": 1,
+                                    "target_start_frame": 0, "target_end_frame": expected_frames}
+                                progress[0] = max(progress[0], min(100.0, 100 * int(steps.group(1)) / int(steps.group(2))))
                             if match:
                                 progress[0] = max(progress[0], min(95.0, float(match.group(1))))
                             elif line.strip():
@@ -282,7 +295,7 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
             reader = threading.Thread(target=read_output, daemon=True, name="tara-render-output")
             reader.start()
             while process.poll() is None:
-                report(progress[0])
+                report(progress[0], render_detail[0])
                 gpu_report(telemetry.sample([gpu_path]))
                 check_cancel()
                 cancelled.wait(0.25)
@@ -453,6 +466,7 @@ def execute_review(payload: dict, settings, cancelled: threading.Event) -> dict:
                 raise ValueError("No local reviewer is configured.")
             review = review_video_file(source, project["prompt"], model, host,
                                        review_progress, threshold, video_cast_context(project),
+                                       visual_style=(project.get("manifest") or {}).get("visual_style"),
                                        parallel_review=True, on_schedule=review_schedule, check_cancel=check_cancel,
                                        video_type=rule_type_for_manifest(project.get("manifest") or {}),
                                        seam_frames=seam_frames,
@@ -619,6 +633,7 @@ def _repair_reviewed_clip(source, review, project, settings, model, host, thresh
               "target_start_frame": start, "target_end_frame": end}})
         return review_video_file(path, project["prompt"], model, host, progress, threshold, cast,
                                  [(start, end)], baseline, seam_frames=seam_frames, original_video=source,
+                                 visual_style=(project.get("manifest") or {}).get("visual_style"),
                                  story_plan=(project.get("manifest") or {}).get("story_plan"),
                                  video_type=rule_type_for_manifest(project.get("manifest") or {}),
                                  on_detail=detail)
@@ -685,11 +700,8 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
             raise ValueError("The frozen export project is missing.")
         candidate = _broker("dependency_candidate", scope)
         manifest = project.get("manifest") or {}
-        story = manifest.get("story_plan") or {}
-        dialogues = story.get("dialogues") or []
-        subtitles = (not manifest.get("character_video") and bool(manifest.get(
-            "subtitles_requested", manifest.get("narration_requested") or any(
-                isinstance(item, dict) and str(item.get("text") or "").strip() for item in dialogues))))
+        from tara.service import _project_subtitles_enabled
+        subtitles = _project_subtitles_enabled(project)
         track = build_subtitle_track(project) if subtitles else ""
         if "-->" not in track:
             track = ""
@@ -705,6 +717,14 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
         speech_review = repair_duplicate_speech(output, manifest, float(project["target_duration"]), speech_review)
         if track and speech_review["status"] != "not_requested":
             track = aligned_subtitles(manifest, speech_review, float(project["target_duration"]))
+        from tara.soundscape import mix_soundscape
+        try:
+            soundscape = mix_soundscape(output, manifest, float(project["target_duration"]), check_cancel=check_cancel)
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            log_exception("soundscape", "parallel_export_mix")
+            soundscape = {"status": "unavailable", "reason": "Scene sound mixing failed."}
         report(40)
         try:
             tracks = ensure_selectable_tracks(output, track or None, audio_requested)
@@ -715,11 +735,16 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
             check_cancel()
             tracks = ensure_selectable_tracks(output, None, audio_requested)
             track = ""
+        from tara.video_tracks import verify_video_export
+        text_check = verify_video_export(output, subtitles, check_cancel)
         check_cancel()
         report(75)
         audio_score, audio_review = score_video_audio(output, audio_requested or tracks["audio_source"] == "rendered")
         if speech_review["status"] in {"unavailable", "mismatch", "timing_mismatch", "duplicate", "extraneous"}:
             audio_review["status"] = "unavailable"
+        if soundscape["status"] in {"unverified", "unavailable"}:
+            audio_review["status"] = "unavailable"
+            audio_score = None
         check_cancel()
         committed = _broker("artifact_commit", scope)
         reference = committed["asset_ref"]
@@ -728,7 +753,9 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
                   "plan_ref": task["plan_ref"], "status": "succeeded", "started_at_unix_seconds": started,
                   "finished_at_unix_seconds": int(time.time()), "output_refs": [reference],
                   "export": {"subtitle_track": track, "subtitle_source": tracks["subtitle_source"],
+                             "pixel_text_check": text_check,
                              "audio_source": tracks["audio_source"], "audio_score": audio_score,
+                             "soundscape": soundscape,
                              "audio_status": audio_review["status"],
                              "speech_status": speech_review["status"],
                              "subtitle_score": subtitle_track_score(project, track) if track and speech_review["status"] in {"verified", "timing_mismatch"} else None}}

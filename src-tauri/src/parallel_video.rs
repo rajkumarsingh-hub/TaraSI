@@ -1139,7 +1139,7 @@ fn sample_run_resources(run_id: &str, worker_pid: Option<u32>) -> Value {
     snapshot
 }
 
-fn sample_resources(worker_pid: Option<u32>) -> Value {
+pub(crate) fn sample_resources(worker_pid: Option<u32>) -> Value {
     let mut total_memory_bytes = None;
     let mut available_memory_estimate_bytes = None;
     let mut availability_method = "unavailable";
@@ -1583,6 +1583,12 @@ pub(crate) fn accept_task_result(result: Value) -> Result<Value, String> {
                         .ok_or("parallel_export_invalid")?,
                 )?;
                 let manifest = &brief["content"]["project"]["manifest"];
+                if subtitle_source == "embedded"
+                    && (manifest["subtitles_requested"].as_bool() != Some(true)
+                        || manifest["character_video"].as_bool() == Some(true))
+                {
+                    return Err("parallel_export_unrequested_subtitles".to_owned());
+                }
                 let audio_requested = [
                     "narration_requested",
                     "ambience_requested",
@@ -1596,6 +1602,7 @@ pub(crate) fn accept_task_result(result: Value) -> Result<Value, String> {
                 normalized["output_refs"] = json!(outputs);
                 normalized["export"] = json!({"subtitle_track":track,"subtitle_source":subtitle_source,
                     "audio_source":audio_source,"audio_status":audio_status,"audio_score":audio_score,"audio_requested":audio_requested,
+                    "soundscape":export["soundscape"],"pixel_text_check":export["pixel_text_check"],
                     "subtitle_score":subtitle_score,"speech_status":speech_status});
                 let snapshot = &brief["content"]["project"];
                 let review_ref = &plan["review_policy_ref"];

@@ -82,7 +82,7 @@ export async function downloadMediaFile(doc: Document, source: string, filename?
 }
 
 /** Resolve API media through the desktop fetch bridge before assigning it to a native media element. */
-export function useMediaObjectUrl(source?: string, enabled = true): string | undefined {
+export function useMediaObjectUrl(source?: string, enabled = true, onError?: (message: string) => void): string | undefined {
   const isDesktop = isTauriRuntime()
   const [resolved, setResolved] = useState<string | undefined>(() => isDesktop ? undefined : source)
 
@@ -107,6 +107,7 @@ export function useMediaObjectUrl(source?: string, enabled = true): string | und
       setResolved(objectUrl)
     }).catch(error => {
       if (controller.signal.aborted || (error instanceof Error && error.name === 'AbortError')) return
+      onError?.(error instanceof Error ? error.message : 'Could not load media.')
       const doc = typeof document === 'undefined' ? null : document
       if (doc) dispatchBridgeEvent(doc.getElementById('toast') || doc, 'tara:toast-show', {
         message: error instanceof Error ? error.message : 'Could not load media.',
@@ -116,7 +117,7 @@ export function useMediaObjectUrl(source?: string, enabled = true): string | und
       controller.abort()
       if (objectUrl) releaseMediaObjectUrl(objectUrl)
     }
-  }, [source, isDesktop, enabled])
+  }, [source, isDesktop, enabled, onError])
 
   return resolved
 }

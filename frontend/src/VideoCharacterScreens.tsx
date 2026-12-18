@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import VideoGenerationPipeline, { type VideoFrameProgress, type VideoPipelineStep } from './VideoGenerationPipeline'
+import MediaVideoPlayer from './MediaVideoPlayer'
+import MediaThumbnail from './MediaThumbnail'
 
 type Character = {
   id: string; name: string; description: string; dialogue_style?: string; voice_name?: string
@@ -10,7 +12,7 @@ type Character = {
 }
 type Voice = { name: string; engine_voice?: string; installed?: boolean; locale?: string }
 
-const mediaUrl = (id: string, thumbnail = false) => `/api/media/${encodeURIComponent(id)}/content${thumbnail ? '?thumbnail=1' : ''}`
+const mediaUrl = (id: string) => `/api/media/${encodeURIComponent(id)}/content`
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message
   if (typeof error === 'string' && error) return error
@@ -106,9 +108,9 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
     <button type="button" className="studio-character-back" onClick={() => setCharacterScreen(mount.ownerDocument, 'gallery')}>← Characters</button>
     <h2 className="video-section-title">{character.name}</h2>
     {(images.length > 0 || character.reference_video || character.generated_media_id) && <div className="studio-character-media-preview">
-      {images.map((id, index) => <img key={id} src={mediaUrl(id, true)} alt={`${character.name} reference ${index + 1}`} />)}
-      {character.reference_video && <video controls preload="metadata" src={mediaUrl(character.reference_video)} aria-label={`${character.name} reference video`} />}
-      {character.generated_media_id && <video controls preload="metadata" src={mediaUrl(character.generated_media_id)} aria-label={`${character.name} generated video`} />}
+      {images.map((id, index) => <MediaThumbnail key={id} id={id} kind="image" alt={`${character.name} reference ${index + 1}`} />)}
+      {character.reference_video && <MediaVideoPlayer source={mediaUrl(character.reference_video)} label={`${character.name} reference video`} />}
+      {character.generated_media_id && <MediaVideoPlayer source={mediaUrl(character.generated_media_id)} label={`${character.name} generated video`} />}
     </div>}
     <dl className="studio-character-details">{fields.filter(([label, value]) => value || !optional.has(label)).flatMap(([label, value]) => [
       <dt key={`term-${label}`}>{label}</dt>, <dd key={`value-${label}`}>{value || ''}</dd>,
@@ -284,7 +286,7 @@ export function VideoCharacterEditor({ mount }: { mount: HTMLElement }) {
             const id = images[index]
             return <div className="studio-character-upload-wrap" key={`image-${index}`}>
               <button type="button" className={`studio-character-upload-frame ${id ? 'has-media' : ''}`} onClick={() => imageInputs.current[index]?.click()} aria-label={id ? `Replace character image ${index + 1}` : `Add character image ${index + 1}`} disabled={uploading}>
-                {id ? <img src={mediaUrl(id, true)} alt={`Character reference ${index + 1}`} /> : <><span>+</span><small>Image {index + 1}</small></>}
+                {id ? <MediaThumbnail id={id} kind="image" alt={`Character reference ${index + 1}`} /> : <><span>+</span><small>Image {index + 1}</small></>}
               </button>
               {id && <button type="button" className="studio-character-remove-media" aria-label={`Remove character image ${index + 1}`} onClick={() => removeImage(id)}>×</button>}
               <input ref={element => { imageInputs.current[index] = element }} type="file" accept="image/*" hidden onChange={handleImage(index)} />
@@ -296,7 +298,7 @@ export function VideoCharacterEditor({ mount }: { mount: HTMLElement }) {
         <strong>Character video</strong><div className="studio-character-upload-grid studio-character-video-grid">
           <div className="studio-character-upload-wrap">
             <button type="button" className={`studio-character-upload-frame studio-character-video-frame ${video ? 'has-media' : ''}`} onClick={() => videoInput.current?.click()} aria-label={video ? 'Replace character video' : 'Add character video'} disabled={uploading}>
-              {video ? <img src={mediaUrl(video, true)} alt="Character video thumbnail" /> : <><span>+</span><small>Video</small></>}
+              {video ? <MediaThumbnail id={video} kind="video" alt="Character video thumbnail" /> : <><span>+</span><small>Video</small></>}
             </button>
             {video && <button type="button" className="studio-character-remove-media" aria-label="Remove character video" onClick={clearVideo}>×</button>}
             <input ref={videoInput} type="file" accept="video/*" hidden onChange={videoChange} />

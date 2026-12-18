@@ -18,4 +18,5 @@ config.json
 /machdep.cpu.brand_string
 /src-tauri/target/
 /src-tauri/binaries/tara-worker-*
+/src-tauri/binaries/tara-text-check
 /src-tauri/resources/llama/

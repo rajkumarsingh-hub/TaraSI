@@ -97,7 +97,9 @@ def _get_handler():
 
             if _service is None:
                 _service = ChatService(_get_settings())
-            _handler_type = make_handler(_service, MediaLibrary(DATA_DIR / "media-library"), private_transport=True)
+            media = MediaLibrary(DATA_DIR / "media-library")
+            _handler_type = make_handler(_service, media, private_transport=True)
+            _service.import_recovered_video_exports(media)
     return _handler_type
 
 

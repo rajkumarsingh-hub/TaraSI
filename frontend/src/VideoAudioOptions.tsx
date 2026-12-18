@@ -13,6 +13,6 @@ export default function VideoAudioOptions() {
       }
     }} /> Narration</label>
     <label><input id="videoAmbience" type="checkbox" /> Ambient Sound</label>
-    <label title="Every video includes a selectable subtitle track inside its MP4."><input id="videoSubtitles" type="checkbox" defaultChecked disabled /> Selectable subtitles (always included)</label>
+    <label title="Add a separate selectable subtitle track to the MP4."><input id="videoSubtitles" type="checkbox" /> Subtitles</label>
   </>
 }

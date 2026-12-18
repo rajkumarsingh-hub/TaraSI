@@ -45,7 +45,7 @@ export default function VideoBriefReferences({ imageIds, videoIds, disabled, onI
     finally { setLoading(false) }
   }
   const open = () => {
-    setKind('image')
+    setKind('video')
     dialog.current?.showModal()
     void load()
   }
@@ -93,6 +93,7 @@ export default function VideoBriefReferences({ imageIds, videoIds, disabled, onI
         </div>
       </div>
       {error && <p role="alert">{error}</p>}
+      {kind === 'video' && <p>Select videos in story order. Tara uses the last selected video as the latest episode.</p>}
       <footer>
         <input ref={input} type="file" hidden accept={kind === 'image' ? 'image/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff' : 'video/*,.mp4,.mov,.webm,.m4v,.avi'} onChange={event => { const file = event.target.files?.[0]; if (file) void upload(file) }} />
         <small>{imageIds.length}/5 images · {videoIds.length}/5 videos selected</small>

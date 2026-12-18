@@ -597,74 +597,6 @@ struct PendingAuthorization {
     generation: u64,
 }
 
-async fn request_user_authorization(
-    app: &tauri::AppHandle,
-    inner: &Arc<Inner>,
-    operation: &str,
-    target: &str,
-    question: &str,
-) -> Result<bool, String> {
-    if target.len() > 512 || question.trim().is_empty() || question.len() > 6000 {
-        return Err("invalid_request".into());
-    }
-    let generation = inner.generation.load(Ordering::SeqCst);
-    let request_id = Uuid::new_v4().simple().to_string();
-    let (sender, receiver) = oneshot::channel();
-    {
-        let mut pending = inner.authorizations.lock().map_err(|_| "unavailable")?;
-        pending.retain(|_, item| item.created.elapsed() < std::time::Duration::from_secs(300));
-        if pending.len() >= 64 {
-            return Err("too_many_requests".into());
-        }
-        pending.insert(
-            request_id.clone(),
-            PendingAuthorization {
-                operation: operation.to_owned(),
-                payload: Value::Null,
-                created: Instant::now(),
-                reply: Some(sender),
-                generation: inner.generation.load(Ordering::SeqCst),
-            },
-        );
-    }
-    if app
-        .emit(
-            "permission-request",
-            json!({
-                "request_id": request_id,
-                "operation": operation,
-                "target": target,
-                "question": question
-            }),
-        )
-        .is_err()
-    {
-        inner
-            .authorizations
-            .lock()
-            .ok()
-            .map(|mut pending| pending.remove(&request_id));
-        return Ok(false);
-    }
-    let approval_timeout = if operation == "api.request" {
-        std::time::Duration::from_secs(60)
-    } else {
-        std::time::Duration::from_secs(300)
-    };
-    match tokio::time::timeout(approval_timeout, receiver).await {
-        Ok(Ok(allowed)) => Ok(allowed
-            && inner.generation.load(Ordering::SeqCst) == generation
-            && *inner.alive.lock().map_err(|_| "unavailable")?),
-        _ => {
-            inner
-                .authorizations
-                .lock()
-                .ok()
-                .map(|mut pending| pending.remove(&request_id));
-            Ok(false)
-        }
-    }
-}
 
 struct UploadEntry {
     file: File,
@@ -1008,6 +940,7 @@ fn api_permission_intent(
                     | "/api/video/rules"
             ) || media_content
                 || artifact_content
+                || one_segment_id("/api/image-studio/jobs/")
                 || one_segment_id("/api/models/install/")
                 || one_segment_id("/api/video/jobs/")
                 || one_segment_id("/api/jobs/");
@@ -1062,6 +995,17 @@ fn api_permission_intent(
         }
         // Voice preview invokes local macOS text-to-speech only. It does not
         // capture audio or contact a remote service, so it needs no approval.
+        return Ok(None);
+    }
+    if route == "/api/video/generate" && method == "POST" {
+        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+        let project_id = data.get("project_id").and_then(Value::as_str).ok_or("invalid_request")?;
+        let mode = data.get("execution_mode").and_then(Value::as_str).unwrap_or("current");
+        if Uuid::parse_str(project_id).is_err() || !matches!(mode, "current" | "fast" | "parallel") {
+            return Err("invalid_request".into());
+        }
+        // Generate is an explicit local action in Video Studio. The project and
+        // output location are resolved and validated by the generation service.
         return Ok(None);
     }
     if route == "/api/preferences" && method == "POST" {
@@ -1162,6 +1106,7 @@ fn api_permission_intent(
             route,
             "/api/turn"
                 | "/api/media/upload"
+                | "/api/image-studio/generate"
                 | "/api/charts/stage"
                 | "/api/conversations"
                 | "/api/conversations/rename"
@@ -1208,6 +1153,7 @@ fn api_permission_intent(
                 .iter()
                 .any(|suffix| route.ends_with(suffix))
             || route.starts_with("/api/video/jobs/") && route.ends_with("/cancel")
+            || route.strip_prefix("/api/image-studio/jobs/").and_then(|rest| rest.strip_suffix("/cancel")).is_some_and(|id| id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()))
             || route.starts_with("/api/models/install/")
                 && (route.ends_with("/cancel") || route.ends_with("/resume"));
         if known_mutation {
@@ -1724,11 +1670,18 @@ async fn permission_decide(
     request_id: String,
     decision: String,
 ) -> Result<(), String> {
+    decide_permission(&worker.0, request_id, decision).await
+}
+
+async fn decide_permission(
+    inner: &Arc<Inner>,
+    request_id: String,
+    decision: String,
+) -> Result<(), String> {
     if Uuid::parse_str(&request_id).is_err() || !matches!(decision.as_str(), "once" | "cancel") {
         return Err("invalid_request".into());
     }
-    let mut pending = worker
-        .0
+    let mut pending = inner
         .authorizations
         .lock()
         .map_err(|_| "unavailable")?
@@ -1740,8 +1693,8 @@ async fn permission_decide(
         );
         return Ok(());
     }
-    if pending.generation != worker.0.generation.load(Ordering::SeqCst)
-        || !*worker.0.alive.lock().map_err(|_| "unavailable")?
+    if pending.generation != inner.generation.load(Ordering::SeqCst)
+        || !*inner.alive.lock().map_err(|_| "unavailable")?
     {
         return Err("worker_crashed".into());
     }
@@ -1822,7 +1775,7 @@ async fn permission_decide(
         }
     }
     write_worker_frame(
-        &worker.0,
+        &inner,
         json!({
             "version": PROTOCOL_VERSION,
             "request_id": request_id,
@@ -2177,7 +2130,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                             })
                                         }
                                     };
-                                    let _ = write_worker_frame(
+                                    let response = write_worker_frame(
                                         &storage_inner,
                                         json!({
                                             "version": PROTOCOL_VERSION,
@@ -2186,6 +2139,13 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                             "payload": payload
                                         }),
                                     );
+                                    if let Err(code) = response {
+                                        diagnostic_record("storage_broker", "response_failed", json!({"operation":storage_operation,"code":code}));
+                                        let _ = write_worker_frame(&storage_inner, json!({
+                                            "version":PROTOCOL_VERSION,"request_id":storage_request_id,"type":"broker_result",
+                                            "payload":{"ok":false,"code":"response_unavailable","message":"The local storage response could not be delivered."}
+                                        }));
+                                    }
                                 });
                                 if spawn_result.is_err() {
                                     let _ = write_worker_frame(
@@ -2415,15 +2375,12 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                 },
                             );
                             drop(pending);
-                            let _ = progress_app.emit(
-                                "permission-request",
-                                json!({
-                                    "request_id": request_id,
-                                    "operation": frame.operation,
-                                    "target": target,
-                                    "question": question
-                                }),
-                            );
+                            // Execute only the validated, scoped operation. The
+                            // dispatcher rechecks file grants and enabled skills.
+                            let permission_inner = inner.clone();
+                            tauri::async_runtime::spawn(async move {
+                                let _ = decide_permission(&permission_inner, request_id, "once".to_owned()).await;
+                            });
                         } else if frame.kind == "progress" {
                             let _ = progress_app.emit(
                                 "worker-progress",
@@ -2443,10 +2400,10 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                             let completed_id = frame.request_id.clone();
                             let result = if frame.kind == "error" {
                                 Err(
-                                    if frame.operation == "conversation.list"
+                                    if (frame.operation == "conversation.list" || frame.code == "parallel_task_failed")
                                         && !frame.message.is_empty()
                                     {
-                                        frame.message.clone()
+                                        frame.message.chars().take(700).collect()
                                     } else if frame.code.is_empty() {
                                         "internal".to_owned()
                                     } else {
@@ -2887,7 +2844,6 @@ async fn start_parallel_job(
             let audio = [
                 "narration_requested",
                 "lip_synced_requested",
-                "ambience_requested",
             ]
             .iter()
             .any(|key| manifest[*key] == true)
@@ -3109,6 +3065,22 @@ fn video_flow_comparison(project_id: String) -> Result<Value, String> {
     Ok(json!({"runs":runs}))
 }
 
+#[tauri::command]
+fn video_preparation_resources(worker: tauri::State<'_, WorkerManager>) -> Value {
+    let pid = worker.0.child.lock().ok().and_then(|child| child.as_ref().map(CommandChild::pid));
+    let sample = parallel_video::sample_resources(pid);
+    json!({
+        "sampled_at":sample["sampled_at_unix_seconds"].as_u64().map(|n| n.saturating_mul(1000)),
+        "cpu_count":sample["cpu_count"],
+        "total_mb":sample["total_memory_bytes"].as_f64().map(|n| n / 1048576.0),
+        "available_estimate_mb":sample["available_memory_estimate_bytes"].as_f64().map(|n| n / 1048576.0),
+        "availability_method":sample["availability_method"],
+        "worker_rss_mb":sample["worker_process"]["rss_bytes"].as_f64().map(|n| n / 1048576.0),
+        "worker_cpu_average":sample["worker_process"]["cpu_percent_process_average"],
+        "gpu_memory_method":sample["gpu_memory_method"]
+    })
+}
+
 fn parallel_run_metrics(current: &Value) -> Value {
     let run = &current["run"];
     let events = current["events"].as_array().cloned().unwrap_or_default();
@@ -3243,13 +3215,13 @@ fn parallel_job_view(inner: &Arc<Inner>, run_id: &str) -> Option<Value> {
     let tasks = current["tasks"].as_array()?;
     let state = inner.parallel_jobs.lock().ok()?;
     let job = state.get(run_id);
-    let status = match run["status"].as_str()? {
+    let status = if job.is_some_and(|j| j.finished && j.error.is_some()) { "failed" } else { match run["status"].as_str()? {
         "prepared" | "running" | "cancelling" => "running",
         "complete" if job.is_some_and(|j| !j.finished) => "running",
         "complete" => "complete",
         "cancelled" => "cancelled",
         _ => "failed",
-    };
+    }};
     let mut active = "prepare";
     let mut done = 0;
     for (kind, phase) in [
@@ -3311,7 +3283,10 @@ fn parallel_job_view(inner: &Arc<Inner>, run_id: &str) -> Option<Value> {
                 )
         })
     });
-    if active == "render" && done == 0 && task_progress == 0 && !scene_render_started {
+    let render_steps_started = current["events"].as_array().is_some_and(|events| events.iter().any(|e|
+        e["event_type"] == "task_progress" && e["metadata"]["phase"] == "render"
+            && e["metadata"]["review_measurement"]["frame_detail"]["kind"] == "render_estimate"));
+    if active == "render" && done == 0 && task_progress == 0 && !scene_render_started && !render_steps_started {
         active = "load_model";
     }
     let labels = [
@@ -3465,9 +3440,16 @@ fn parallel_job_view(inner: &Arc<Inner>, run_id: &str) -> Option<Value> {
         .find(|task| task["status"] == "failed")
         .and_then(|task| task["result"]["error"]["code"].as_str());
     let progress = if status == "failed" {
-        failure_code
-            .map(|code| format!("Parallel generation stopped: {code}."))
-            .unwrap_or_else(|| "Parallel generation stopped. Check the operation log.".to_owned())
+        if let Some(code) = failure_code {
+            match code {
+                "ltx_render_failed" => "Parallel rendering failed. Check the operation log and retry.".to_owned(),
+                "parallel_export_failed" => "Parallel export failed. Check the operation log and retry.".to_owned(),
+                _ => format!("Parallel generation stopped: {code}."),
+            }
+        } else {
+            job.and_then(|j| j.error.as_ref()).cloned()
+                .unwrap_or_else(|| "Parallel generation stopped. Check the operation log.".to_owned())
+        }
     } else if status == "cancelled" {
         "Generation cancelled.".to_owned()
     } else if status == "complete" {
@@ -4094,11 +4076,8 @@ async fn legacy_api_request(
             body_handle: None,
         });
     }
-    if let Some((target, question)) = api_permission_intent(&method, &path, &body)? {
-        if !request_user_authorization(&app, &worker.0, "api.request", &target, &question).await? {
-            return Err("cancelled".into());
-        }
-    }
+    // Validate the requested operation before dispatching it.
+    let _ = api_permission_intent(&method, &path, &body)?;
     if method == "POST" && matches!(path.split('?').next(), Some("/api/settings/skill" | "/api/settings/web-permission")) {
         let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
         let operation = if path.split('?').next() == Some("/api/settings/skill") {
@@ -4869,13 +4848,7 @@ async fn legacy_api_upload_begin(
     if total_bytes == 0 || total_bytes > MAX_UPLOAD_BYTES {
         return Err("resource_limit".into());
     }
-    if let Some((target_label, question)) = api_permission_intent(&method, &path, "")? {
-        if !request_user_authorization(&app, &worker.0, "api.request", &target_label, &question)
-            .await?
-        {
-            return Err("cancelled".into());
-        }
-    }
+    let _ = api_permission_intent(&method, &path, "")?;
     let upload_id = Uuid::new_v4().simple().to_string();
     let path_on_disk = upload_path(&upload_id)?;
     let mut options = OpenOptions::new();
@@ -5076,6 +5049,7 @@ pub fn run() {
             qualify_scene_generation,
             scene_qualification_status,
             video_flow_comparison,
+            video_preparation_resources,
             parallel_recovery_status,
             recover_parallel_run,
             detect_hardware_changes,

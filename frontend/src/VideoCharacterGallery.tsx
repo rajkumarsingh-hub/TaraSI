@@ -1,6 +1,7 @@
 import { useEffect, useState, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { useDismissibleStudioMenus } from './useDismissibleStudioMenus'
+import MediaThumbnail from './MediaThumbnail'
 
 type Character = { id: string; name: string; description: string; [key: string]: unknown }
 
@@ -81,10 +82,11 @@ export default function VideoCharacterGallery({ mount }: { mount: HTMLElement })
       const specs = character.video_specs && typeof character.video_specs === 'object' ? character.video_specs as Record<string, unknown> : {}
       const landscape = specs.aspect_ratio === '16:9'
       const referenceImages = Array.isArray(character.reference_images) ? character.reference_images as string[] : []
-      const previewId = String(character.generated_media_id || referenceImages[0] || '')
+      const previewId = String(referenceImages[0] || character.generated_media_id || '')
       return <div className={`studio-character-card-wrap ${landscape ? 'studio-character-landscape' : 'studio-character-portrait'}`} key={character.id}>
       <button type="button" className={`studio-character-card ${previewId ? 'has-preview' : ''}`} aria-label={`View ${character.name} character details`} onClick={() => request('view', character)}>
-        {previewId && <img className="studio-character-thumbnail" src={`/api/media/${encodeURIComponent(previewId)}/content?thumbnail=1`} alt="" />}
+        {previewId && <MediaThumbnail className="studio-character-thumbnail" id={previewId}
+          kind={referenceImages[0] ? 'image' : 'video'} alt={`${character.name} preview`} />}
         <span className="studio-character-card-caption"><strong>{character.name}</strong><small>{character.description}</small></span>
       </button>
       <details className="studio-card-menu" onClick={stop}>

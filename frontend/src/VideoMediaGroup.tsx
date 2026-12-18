@@ -1,11 +1,11 @@
-import { useEffect, useState, type CSSProperties, type MouseEvent } from 'react'
+import { useEffect, useState, type CSSProperties, type DragEventHandler, type MouseEvent, type ReactNode } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestTextInput } from './adminRequests'
 import { downloadMediaFile, mediaDownloadHref, useMediaObjectUrl } from './useMediaObjectUrl'
 import { isTauriRuntime } from './isTauriRuntime'
 import { useDismissibleStudioMenus } from './useDismissibleStudioMenus'
 
-type MediaItem = {
+export type MediaItem = {
   id: string
   kind: 'image' | 'video'
   filename: string
@@ -28,6 +28,29 @@ export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
   const kind = mount.dataset.kind === 'video' ? 'video' : 'image'
   const source = mount.dataset.source === 'generated' ? 'generated' : 'uploaded'
   const [items, setItems] = useState(() => parseItems(mount))
+  const [requestedFilename, setRequestedFilename] = useState('')
+
+  useEffect(() => {
+    if (kind !== 'video' || source !== 'generated') return
+    const doc = mount.ownerDocument
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ view?: string; section?: string; filename?: string }>).detail
+      if (detail?.view === 'library' && detail.section === 'videos' && detail.filename) setRequestedFilename(detail.filename)
+    }
+    doc.addEventListener('tara:open-video-studio', onOpen)
+    return () => doc.removeEventListener('tara:open-video-studio', onOpen)
+  }, [mount, kind, source])
+
+  useEffect(() => {
+    if (!requestedFilename || !items.some(item => item.filename === requestedFilename)) return
+    const button = Array.from(mount.querySelectorAll<HTMLButtonElement>('.studio-media-tile'))
+      .find(tile => tile.dataset.filename === requestedFilename)
+    if (button) {
+      setRequestedFilename('')
+      button.scrollIntoView({ block: 'nearest' })
+      button.click()
+    }
+  }, [items, requestedFilename, mount])
 
   useEffect(() => {
     const update = (event: Event) => {
@@ -153,7 +176,10 @@ export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
   </>
 }
 
-function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (mediaUrl?: string) => void; onAction: (action: string) => void }) {
+export function MediaCard({ item, onOpen, onAction, videoShape = false, extraMenu, onDragStart }: {
+  item: MediaItem; onOpen: (mediaUrl?: string) => void; onAction: (action: string) => void
+  videoShape?: boolean; extraMenu?: ReactNode; onDragStart?: DragEventHandler<HTMLDivElement>
+}) {
   const [loadOriginal, setLoadOriginal] = useState(false)
   const [openPending, setOpenPending] = useState(false)
   const previewSource = item.thumbnail_url || (item.kind === 'image' ? item.url : undefined)
@@ -161,7 +187,7 @@ function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (media
   const originalUrl = useMediaObjectUrl(item.url, loadOriginal) || (!item.thumbnail_url && item.kind === 'image' ? thumbnailUrl : undefined)
   const [dimensions, setDimensions] = useState({ width: item.width || 0, height: item.height || 0 })
   const portrait = item.kind === 'image' ? dimensions.height > dimensions.width : item.aspect_ratio === '9:16'
-  const style = { '--media-ratio': item.kind === 'image' && dimensions.width && dimensions.height ? `${dimensions.width} / ${dimensions.height}` : portrait ? '9 / 16' : '16 / 9' } as CSSProperties
+  const style = { '--media-ratio': !videoShape && item.kind === 'image' && dimensions.width && dimensions.height ? `${dimensions.width} / ${dimensions.height}` : portrait ? '9 / 16' : '16 / 9' } as CSSProperties
   const className = `studio-media-card ${portrait ? 'studio-media-portrait' : 'studio-media-landscape'}`
   const action = (event: MouseEvent, name: string) => {
     event.stopPropagation()
@@ -187,8 +213,8 @@ function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (media
     })
   }
 
-  return <div className={className}>
-    <button type="button" className={`studio-media-tile ${item.kind === 'image' ? 'studio-image-tile' : 'studio-video-tile'}`} style={style} title={`Open ${item.filename}`} aria-label={`Open ${item.kind} ${item.filename}`} onClick={open}>
+  return <div className={className} draggable={Boolean(onDragStart)} onDragStart={onDragStart}>
+    <button type="button" data-filename={item.filename} className={`studio-media-tile ${item.kind === 'image' ? 'studio-image-tile' : 'studio-video-tile'} ${videoShape ? 'studio-video-tile' : ''}`} style={style} title={`Open ${item.filename}`} aria-label={`Open ${item.kind} ${item.filename}`} onClick={open}>
       {item.kind === 'image' || item.thumbnail_url
         ? thumbnailUrl ? <img src={thumbnailUrl} alt={item.kind === 'image' ? item.filename : ''} loading="lazy" onLoad={(event) => setDimensions({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} /> : <span className="studio-video-placeholder" aria-label="Loading media">…</span>
         : <span className="studio-video-placeholder">▶</span>}
@@ -197,6 +223,7 @@ function MediaCard({ item, onOpen, onAction }: { item: MediaItem; onOpen: (media
     <details className="studio-card-menu">
       <summary title="More actions" aria-label={`More actions for ${item.filename}`}>⋮</summary>
       <div className="studio-media-actions" onClick={(event) => event.stopPropagation()}>
+        {extraMenu}
         <button type="button" onClick={(event) => action(event, 'rename')}>Rename</button>
         <a href={mediaDownloadHref(originalUrl, item.url)} download={item.filename} onClick={(event) => { event.currentTarget.closest('details')?.removeAttribute('open'); download(event) }}>Download</a>
         <button type="button" onClick={(event) => action(event, 'trash')}>Move to Bin</button>

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { invoke } from '@tauri-apps/api/core'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { isTauriRuntime } from './isTauriRuntime'
+import { isStudioWorking, useStudioActivityUpdates } from './studioActivity'
 
 type Conversation = { id: string; title?: string; kind?: string; message_count?: number; _workingPlaceholder?: boolean }
 type ListState = { conversations: Conversation[]; activeId: string; workingIds: string[] }
@@ -74,6 +75,7 @@ function loadTauriConversationList(): Promise<ConversationListData> {
 }
 
 export default function ConversationList({ mount, initialState, scope = 'chat', libraryId = 'recent', libraries = [], memberships = {}, binnedIds = [], onMoveToLibrary, onMoveToBin }: { mount: HTMLElement; initialState?: ListState; scope?: 'chat' | 'video'; libraryId?: string; libraries?: ConversationLibrary[]; memberships?: Record<string, string>; binnedIds?: string[]; onMoveToLibrary?: (conversationId: string, libraryId: string) => void; onMoveToBin?: (conversation: Conversation) => void }) {
+  useStudioActivityUpdates()
   const [state, setState] = useState<ListState>(() => {
     if (initialState) return initialState
     try { return normalizeListState(JSON.parse(mount.dataset.conversationState || '')) }
@@ -321,7 +323,7 @@ export default function ConversationList({ mount, initialState, scope = 'chat', 
   return <>{visibleConversations.map(conversation => {
     const title = conversation.title || 'New Chat'
     const active = conversation.id === state.activeId
-    const working = state.workingIds.includes(conversation.id)
+    const working = state.workingIds.includes(conversation.id) || isStudioWorking(conversation.id)
     if (renamingId === conversation.id) return <ConversationRename key={conversation.id} id={conversation.id} title={title} onSave={saveConversationName} onCancel={() => setRenamingId(null)} />
     return <div key={conversation.id} role="listitem" draggable={conversation.kind === 'video'} onDragStart={event => { if (conversation.kind === 'video') { event.dataTransfer.setData('text/tara-video-conversation', conversation.id); event.dataTransfer.effectAllowed = 'move' } }} className={`conversation-row${working ? ' is-working' : ''}`} data-conversation-id={conversation.id} data-kind={conversation.kind || 'chat'}>
       <button type="button" className="conversation-link" title={title} aria-current={active || undefined} onClick={() => {
@@ -332,7 +334,7 @@ export default function ConversationList({ mount, initialState, scope = 'chat', 
         setState(current => ({ ...current, activeId: conversation.id }))
         request('tara:conversation-row-open', conversation.id, { conversation })
       }}>{title}</button>
-      <span className="conversation-spinner" aria-hidden="true" />
+      <span className="conversation-spinner" role={working ? 'status' : undefined} aria-label={working ? 'Generation in progress' : undefined} aria-hidden={!working} />
       <div className="conversation-menu-wrap" ref={menuConversationId === conversation.id ? menuRef : undefined}>
         <button type="button" className="conversation-action conversation-menu-trigger" title="Conversation options" aria-label={`Options for ${title}`} aria-haspopup="menu" aria-expanded={menuConversationId === conversation.id} onClick={event => {
           const opening = menuConversationId !== conversation.id

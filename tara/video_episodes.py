@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 import subprocess
 import tempfile
 import uuid
@@ -13,6 +14,90 @@ from pathlib import Path
 from tara.config import DATA_DIR
 from tara.media_library import MediaLibrary
 from tara.model_providers import LlamaCppProvider, OllamaProvider
+
+_VISUAL_FIELDS = ("visual_style", "cast", "setting", "camera_and_pacing", "story_so_far")
+
+
+def _response_text(result):
+    message = result.get("message") if isinstance(result, dict) else None
+    content = message.get("content") if isinstance(message, dict) else ""
+    if not isinstance(content, str):
+        return ""
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.S | re.I).strip()
+    return re.sub(r"^\x60\x60\x60(?:json|text)?\s*|\s*\x60\x60\x60$", "", content, flags=re.I).strip()
+
+
+def _visual_fields(text):
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: data[key].strip()[:3000] for key in _VISUAL_FIELDS
+            if isinstance(data.get(key), str) and data[key].strip()}
+
+
+def _describe_episode(provider, model, frames, times, directory):
+    """Use a single contact sheet first; fall back to individual frames.
+
+    Some local vision servers only handle one image per request reliably, and
+    some return partial JSON even when given a JSON schema.
+    """
+    sheet = Path(directory) / "contact.jpg"
+    inputs = [part for frame in frames for part in ("-i", str(frame))]
+    if len(frames) == 4:
+        layout = "0_0|w0_0|0_h0|w0_h0"
+        try:
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", *inputs, "-filter_complex",
+                            f"xstack=inputs=4:layout={layout}", "-frames:v", "1", "-q:v", "3", "-y", str(sheet)],
+                           capture_output=True, timeout=30, check=True)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    schema = {"type": "object", "properties": {key: {"type": "string"} for key in _VISUAL_FIELDS},
+              "required": list(_VISUAL_FIELDS), "additionalProperties": False}
+    base = {"model": model, "stream": False, "think": False, "keep_alive": "10m",
+            "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 900}}
+
+    def ask(image, prompt, fmt=None):
+        payload = {**base, "messages": [{"role": "user", "content": prompt,
+                    "images": [base64.b64encode(image.read_bytes()).decode("ascii")]}]}
+        if fmt is not None:
+            payload["format"] = fmt
+        return _response_text(provider.chat(payload, timeout=180))
+
+    direction = ("These are chronological samples of one video, ordered left to right, top to bottom. "
+                 "Describe only visible evidence for a new episode: visual_style (palette and lighting), "
+                 "cast (appearance and clothing), setting (locations and props), camera_and_pacing "
+                 "(framing and changes visible in samples), story_so_far (actions in order and final state). "
+                 "Do not invent dialogue, identities, motion between samples, or sounds. ")
+    if sheet.is_file():
+        try:
+            fields = _visual_fields(ask(sheet, direction + "Return the requested JSON fields.", schema))
+            if fields.get("story_so_far"):
+                return fields
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    observations = []
+    for frame, at in zip(frames, times):
+        prompt = ("Describe this video frame in plain text: visible characters and clothing, setting, "
+                  "objects, lighting, camera framing and action. Use only visible evidence. No JSON.")
+        try:
+            description = ask(frame, prompt)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if description and not description.startswith(("{", "[")):
+            observations.append((at, description[:900]))
+    if len(observations) < 2 or not any(at == times[-1] for at, _ in observations):
+        raise ValueError("The local vision model could not describe the sampled frames, including the ending. "
+                         "Check that the video quality review model supports images and is running.")
+    timeline = "\n".join(f"{at:.2f}s: {description}" for at, description in observations)
+    return {"visual_style": "See the chronological observations in story_so_far.",
+            "cast": "Use the visible character descriptions in story_so_far.",
+            "setting": "Use the visible settings and props in story_so_far.",
+            "camera_and_pacing": "Sampled frames only; motion and exact pacing are unverified.",
+            "story_so_far": timeline[:3000]}
 
 
 def brief_video_ids(data: dict) -> list[str]:
@@ -29,7 +114,7 @@ def brief_video_ids(data: dict) -> list[str]:
 
 
 def analyze_brief_images(settings, ids: list[str], media_library=None) -> list[dict]:
-    """Describe selected images together so the planner can relate their visual details."""
+    """Describe each selected image and associate its response with its library ID."""
     if not ids:
         return []
     from tara.video import available_ollama_model_info, capability_model_catalog
@@ -58,24 +143,26 @@ def analyze_brief_images(settings, ids: list[str], media_library=None) -> list[d
     model = selected.removeprefix("ollama:") if selected.startswith("ollama:") else selected
     host = (settings.data.get("llama_cpp_host") or "http://127.0.0.1:11435") if selected.startswith("llama.cpp:") else settings.ollama_host
     provider = LlamaCppProvider(host, model) if selected.startswith("llama.cpp:") else OllamaProvider(host)
-    result = provider.chat({"model": model, "stream": False, "think": False, "format": "json", "keep_alive": "10m",
-        "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 1800},
-        "messages": [{"role": "user", "content": (
-            f"Analyze these {len(images)} reference images in supplied order for a new video episode. "
-            "Return JSON {images:[{description:string}]} with one concise observable description per image. "
-            "Describe visible identities, clothing, setting, props, composition, palette and lighting. "
-            "Avoid invented identities or events."
-        ), "images": images}]}, timeout=180)
-    try:
-        rows = json.loads(result["message"]["content"])["images"]
-        if not isinstance(rows, list) or len(rows) != len(ids) or any(
-            not isinstance(row, dict) or not isinstance(row.get("description"), str) or not row["description"].strip()
-            for row in rows
-        ):
-            raise ValueError("Incomplete image descriptions")
-        return [{"image_id": item_id, "description": row["description"][:3000]} for item_id, row in zip(ids, rows)]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"The vision model could not describe the selected images: {exc}") from exc
+    schema = {"type": "object", "properties": {"description": {"type": "string"}},
+              "required": ["description"], "additionalProperties": False}
+    descriptions = []
+    for item_id, image in zip(ids, images):
+        result = provider.chat({"model": model, "stream": False, "think": False, "format": schema, "keep_alive": "10m",
+            "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 700},
+            "messages": [{"role": "user", "content": (
+                "Describe this reference image for a video planner. Return a JSON object with a description string. "
+                "Describe visible characters, clothing, setting, props, composition, palette and lighting. "
+                "Use only observable details; do not invent identities or events."
+            ), "images": [image]}]}, timeout=180)
+        try:
+            description = json.loads(result["message"]["content"])["description"]
+            if not isinstance(description, str) or not description.strip():
+                raise ValueError("Empty description")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("The vision model could not describe a reference image. "
+                             "Try again or remove the reference image.") from exc
+        descriptions.append({"image_id": item_id, "description": description.strip()[:3000]})
+    return descriptions
 
 
 def analyze_episode_source(settings, source_id: str, media_library=None) -> dict:
@@ -113,21 +200,35 @@ def analyze_episode_source(settings, source_id: str, media_library=None) -> dict
     host = (settings.data.get("llama_cpp_host") or "http://127.0.0.1:11435") if selected.startswith("llama.cpp:") else settings.ollama_host
     provider = LlamaCppProvider(host, model) if selected.startswith("llama.cpp:") else OllamaProvider(host)
     try:
-        probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(source)],
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                "-show_entries", "stream=duration,avg_frame_rate:format=duration", "-of", "json", str(source)],
                                capture_output=True, text=True, timeout=15, check=True)
-        duration = float(json.loads(probe.stdout)["format"]["duration"])
+        metadata = json.loads(probe.stdout)
+        streams = metadata.get("streams") or []
+        if not streams:
+            raise ValueError("The selected file has no video stream.")
+        duration = float(streams[0].get("duration") or metadata["format"]["duration"])
         if not math.isfinite(duration) or duration <= 0:
             raise ValueError("Invalid duration")
+        from fractions import Fraction
+        try:
+            fps = float(Fraction(streams[0].get("avg_frame_rate") or "24"))
+            if not math.isfinite(fps) or fps <= 0:
+                fps = 24
+        except (ValueError, ZeroDivisionError):
+            fps = 24
         with tempfile.TemporaryDirectory(prefix="tara-episode-") as directory:
-            frames = []
-            for index in range(6):
-                timestamp = duration * (index + 0.5) / 6
+            frames, times = [], []
+            last = max(0.0, duration - max(0.15, 2 / fps))
+            for index, fraction in enumerate((0.0, 0.33, 0.67, 1.0)):
+                timestamp = last * fraction
                 frame = Path(directory) / f"{index}.jpg"
                 subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(timestamp), "-i", str(source),
-                                "-frames:v", "1", "-vf", "scale=768:768:force_original_aspect_ratio=decrease", "-q:v", "3", "-y", str(frame)],
+                                "-frames:v", "1", "-vf", "scale=512:512:force_original_aspect_ratio=decrease:force_divisible_by=2", "-q:v", "3", "-y", str(frame)],
                                capture_output=True, timeout=30, check=True)
                 if frame.is_file():
                     frames.append(frame)
+                    times.append(timestamp)
             if not frames:
                 raise ValueError("No frames could be decoded")
             # Read selectable subtitles when present; never infer dialogue from images.
@@ -139,23 +240,15 @@ def analyze_episode_source(settings, source_id: str, media_library=None) -> dict
                     subtitles = sub.stdout[:8000]
             except (OSError, subprocess.SubprocessError):
                 pass
-            result = provider.chat({"model": model, "stream": False, "think": False, "format": "json", "keep_alive": "10m",
-                "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 1200},
-                "messages": [{"role": "user", "content": (
-                    "Analyze these chronological samples from a video as reference for a new episode. "
-                    "Return JSON with concise string fields: visual_style (palette, lighting, textures), "
-                    "cast (distinct visible identities, clothing), setting (locations and props), "
-                    "camera_and_pacing (framing and apparent shot rhythm), story_so_far (visible events and ending), "
-                    "audio_notes (only from supplied subtitles, otherwise state unknown). "
-                    "Describe observable evidence; do not invent dialogue or identities. "
-                    f"Source duration: {duration:.2f}s. Available subtitles: {subtitles or 'none'}."
-                ), "images": [base64.b64encode(frame.read_bytes()).decode("ascii") for frame in frames]}]}, timeout=180)
-            profile = json.loads(result["message"]["content"])
-            fields = ("visual_style", "cast", "setting", "camera_and_pacing", "story_so_far", "audio_notes")
-            if not isinstance(profile, dict) or any(not isinstance(profile.get(key), str) or not profile[key].strip() for key in fields):
-                raise ValueError("The vision model returned an incomplete description.")
+            profile = _describe_episode(provider, model, frames, times, directory)
+            story = profile.get("story_so_far", "")
+            profile = {key: profile.get(key) or "Unknown from the sampled frames." for key in _VISUAL_FIELDS}
+            profile["story_so_far"] = story
+            profile["audio_notes"] = ("Subtitle track (not verified speech): " + subtitles[:2500]
+                                      if subtitles else "Unknown; audio was not analyzed.")
             context = {"source_id": source_id, "duration_seconds": duration,
-                       "aspect_ratio": item["aspect_ratio"], "profile": {key: profile[key][:3000] for key in fields}}
+                       "aspect_ratio": item.get("aspect_ratio") or "", "profile": profile,
+                       "analysis_version": 2}
             # Register the guide as an image so the parallel renderer can resolve its asset hash.
             library = media_library or MediaLibrary(DATA_DIR / "media-library")
             try:
@@ -170,8 +263,9 @@ def analyze_episode_source(settings, source_id: str, media_library=None) -> dict
             temporary_record.write_text(json.dumps(context, ensure_ascii=False), encoding="utf-8")
             temporary_record.replace(record)
             return context
-    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"Tara could not analyze this video locally: {exc}") from exc
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError) as exc:
+        name = item.get("filename") or source_id
+        raise ValueError(f"Tara could not analyze “{name}” locally: {exc}") from exc
 
 
 def episode_guide_path(image_id: str, media_library=None) -> Path | None:

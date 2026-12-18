@@ -39,6 +39,7 @@ from tara.voice import Voice, ffmpeg_executable, installed_macos_voices
 from tara.speaker import embedding_from_wav, model_status
 from tara.languages import LANGUAGES, detect_language_switch, language as get_language
 from tara.media_library import MAX_MEDIA_BYTES, MediaLibrary, safe_filename
+from tara.image_studio import ImageStudioJobs
 
 if getattr(sys, "frozen", False):
     WEB_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__))).parent / "Resources" / "web"
@@ -298,6 +299,7 @@ def _enroll_upload(body: bytes, content_type: str, service: ChatService, profile
 def make_handler(service: ChatService, media_library: MediaLibrary | None = None, *, private_transport: bool = False):
     media_library = media_library or MediaLibrary(DATA_DIR / "media-library")
     service.media_library = media_library
+    image_jobs = ImageStudioJobs(service.settings, media_library)
     session_token = secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         server_version = "TaraLocal/1.0"
@@ -457,6 +459,12 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     self._json(200, result)
                 except ValueError as exc:
                     self._json(400, {"error": str(exc)})
+                return
+            if re.fullmatch(r"/api/image-studio/jobs/[a-f0-9]{32}", parsed.path):
+                try:
+                    self._json(200, image_jobs.get(parsed.path.rsplit("/", 1)[-1]))
+                except ValueError as exc:
+                    self._json(404, {"error": str(exc)})
                 return
             if parsed.path == "/api/video/characters/bin":
                 self._json(200, service.video_character_bin())
@@ -621,6 +629,13 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 return
             parsed = urlparse(self.path)
             try:
+                if parsed.path == "/api/image-studio/generate":
+                    data = json.loads(self._body(10_000))
+                    self._json(202, image_jobs.start(data))
+                    return
+                if re.fullmatch(r"/api/image-studio/jobs/[a-f0-9]{32}/cancel", parsed.path):
+                    self._json(200, image_jobs.cancel(parsed.path.split("/")[-2]))
+                    return
                 if parsed.path == "/api/turn":
                     data = json.loads(self._body(20 * 1024 * 1024))
                     conversation_id = service.prepare_conversation_id(str(data.get("conversation_id", "default")))

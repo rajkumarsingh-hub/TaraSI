@@ -5,7 +5,7 @@ export type VideoFrameProgress = {
   kind: 'render_estimate' | 'review' | 'rendered' | 'retake'
   completed: number
   total: number
-  unit?: 'frames' | 'pairs'
+  unit?: 'frames' | 'pairs' | 'steps'
   version?: number
   start_frame?: number
   end_frame?: number
@@ -104,12 +104,13 @@ export default function VideoGenerationPipeline({
   characterVideo?: boolean
 }) {
   const percent = Math.max(0, Math.min(100, Number(progressPercent) || 0))
+  const active = running && !complete
   const [clock, setClock] = useState({ elapsed: elapsedSeconds || 0, remaining: remainingEstimate(elapsedSeconds || 0, percent, estimatedRemainingSeconds) })
   useEffect(() => {
     setClock({ elapsed: elapsedSeconds || 0, remaining: remainingEstimate(elapsedSeconds || 0, percent, estimatedRemainingSeconds) })
   }, [elapsedSeconds, estimatedRemainingSeconds, percent])
   useEffect(() => {
-    if (!running) return
+    if (!active) return
     const startedAt = Date.now()
     const baseElapsed = elapsedSeconds || 0
     const baseRemaining = remainingEstimate(baseElapsed, percent, estimatedRemainingSeconds)
@@ -119,8 +120,7 @@ export default function VideoGenerationPipeline({
       setClock({ elapsed: baseElapsed + seconds, remaining })
     }, 250)
     return () => window.clearInterval(timer)
-  }, [elapsedSeconds, estimatedRemainingSeconds, percent, running])
-  const active = running && !complete
+  }, [elapsedSeconds, estimatedRemainingSeconds, percent, active])
   const retaking = active && (frameProgress?.kind === 'retake' || currentOperation.toLowerCase().includes('retaking'))
   const generationActive = active && (['load_model', 'render'].includes(phase) || retaking)
   const reviewActive = active && phase === 'review' && (!retaking || processing?.mode === 'parallel')
@@ -151,7 +151,7 @@ export default function VideoGenerationPipeline({
       <span>{processingMode === 'idle' ? 'Idle' : `${processingScope}${processing?.measuring ? ' · Measuring' : ''}`}</span>
     </div></>}
     <div className="video-generation-progress-heading">
-      <span>{progress || 'Preparing video generation…'}</span>
+      <span><b>Overall progress{active ? ' (estimated)' : ''}</b> · {progress || 'Preparing video generation…'}</span>
       <strong>{percent.toFixed(1)}%</strong>
     </div>
     <div className="video-generation-progress-track" role="progressbar" aria-label="Video generation progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(percent.toFixed(1))}>
@@ -189,8 +189,8 @@ export default function VideoGenerationPipeline({
         <li key={key}>{operationNames[key] || key}: {formatTime(seconds)}</li>)}</ul></details>}
       <small>{runMetrics.basis}</small>
     </div>}
-    {(elapsedSeconds !== undefined || running) && <div className="video-generation-timing">
-      <span>{complete ? 'Completed in' : 'Elapsed'} <strong>{formatTime(clock.elapsed)}</strong></span>
+    {(elapsedSeconds !== undefined || active || (complete && runMetrics?.final)) && <div className="video-generation-timing">
+      <span>{complete ? 'Completed in' : 'Elapsed'} <strong>{formatTime(complete ? (runMetrics?.final ? runMetrics.total_seconds : elapsedSeconds ?? 0) : clock.elapsed)}</strong></span>
       {!complete && <span>Estimated remaining <strong>~{formatTime(clock.remaining)}</strong></span>}
     </div>}
     {frameProgress && (frameProgress.total > 0 || frameProgress.version) && <div className="video-generation-frame-progress">
@@ -199,8 +199,8 @@ export default function VideoGenerationPipeline({
         <>Target frames {frameProgress.target_start_frame + 1}–{frameProgress.target_end_frame} · </>}
       {frameProgress.start_frame != null && frameProgress.end_frame != null &&
         <>Current frames {frameProgress.start_frame + 1}–{frameProgress.end_frame} · </>}
-      {frameProgress.kind === 'render_estimate' ? 'Estimated render work' : frameProgress.kind === 'review' ? 'Reviewed' : frameProgress.kind === 'retake' ? 'Generating' : 'Rendered output'}
-      {frameProgress.total > 0 && <> · {frameProgress.kind === 'render_estimate' ? '~' : ''}{Math.min(frameProgress.total, Math.max(0, frameProgress.completed)).toLocaleString()} / {frameProgress.total.toLocaleString()} {frameProgress.unit || 'frames'}</>}
+      {frameProgress.kind === 'render_estimate' ? (frameProgress.unit === 'steps' ? 'Denoising steps' : 'Estimated render work') : frameProgress.kind === 'review' ? 'Reviewed' : frameProgress.kind === 'retake' ? 'Generating' : 'Rendered output'}
+      {frameProgress.total > 0 && <> · {frameProgress.kind === 'render_estimate' && frameProgress.unit !== 'steps' ? '~' : ''}{Math.min(frameProgress.total, Math.max(0, frameProgress.completed)).toLocaleString()} / {frameProgress.total.toLocaleString()} {frameProgress.unit || 'frames'}</>}
     </div>}
     {resourceSnapshot && <div className="video-generation-resource-snapshot" aria-label="Latest system resource sample">
       <strong>Resource sample</strong>

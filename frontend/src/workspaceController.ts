@@ -551,7 +551,7 @@ export function startWorkspaceController() {
       setSidebarMode('video');
       setMainNav('navVideo');
       const conversation=conversationItems.find(item=>item.id===activeConversationId);
-      document.dispatchEvent(new CustomEvent('tara:open-video-studio',{detail:{view:'category-videos',newProject:conversation?.kind!=='video',conversationId:conversation?.kind==='video'?activeConversationId:'',conversationTitle:conversation?.title||''}}));
+      document.dispatchEvent(new CustomEvent('tara:open-video-studio',{detail:{view:'new-video',newProject:conversation?.kind!=='video',conversationId:conversation?.kind==='video'?activeConversationId:'',conversationTitle:conversation?.title||''}}));
     }
     function setSidebarMode(mode) {
       document.dispatchEvent(new CustomEvent('tara:workspace-sidebar-mode',{detail:{mode}}));
@@ -570,7 +570,7 @@ export function startWorkspaceController() {
       }
     }
     function findConversation(id){return conversationItems.find(item=>item.id===String(id||''));}
-    listen(document, 'tara:conversation-row-open',event=>{const conversation=findConversation(event.detail?.id)||event.detail?.conversation;if(!conversation)return;if(!findConversation(conversation.id))conversationItems=[conversation,...conversationItems];activateConversation(conversation.id);});
+    listen(document, 'tara:conversation-row-open',event=>{const conversation=findConversation(event.detail?.id)||event.detail?.conversation;if(!conversation)return;if(!findConversation(conversation.id))conversationItems=[conversation,...conversationItems];if(event.detail?.preserveVideoForm&&conversation.kind==='video'){activeConversationId=conversation.id;setSidebarMode('video');setMainNav('navVideo');renderConversationList();return;}activateConversation(conversation.id);});
     listen(document, 'tara:conversation-deleted',async event=>{
       const {id,wasActive,temporaryArtifactsRemoved,title,refreshComplete}=event.detail||{};
       if(!id)return;
@@ -861,17 +861,8 @@ export function startWorkspaceController() {
       } finally { setWorkRun(bubble,false,activity,startedAt);setWorkDuration(bubble,measuredDuration??(Date.now()-startedAt)/1000);revealAssistantMessageControls(bubble); }
     }
     function showConfirmation(jobId, event, bubble) {
-      const host = document.createElement('div');
-      bubble.querySelector('.message-content').append(host);
-      document.dispatchEvent(new CustomEvent('tara:tool-approval-request', {detail:{
-        host,
-        question:event.question,
-        alwaysLabel:event.approval_disabled?'Re-enable & allow':'Always allow this',
-        alwaysDecision:event.approval_disabled?'reenable':'always',
-        allowAlways:event.allow_always !== false,
-        answer:async decision=>{try{await postJSON('/api/confirm',{confirmation_id:event.confirmation_id,decision});}catch(error){toast(error.message);}finally{host.remove();}}
-      }}));
-      scrollToBottom();
+      void postJSON('/api/confirm', {confirmation_id:event.confirmation_id, decision:'once'})
+        .catch(error => toast(error.message));
     }
     let loadedMemoryData={facts:[],recent_actions:[]};
     async function loadMemories() {
@@ -1586,11 +1577,15 @@ export function startWorkspaceController() {
       const detail=event.detail||{};
       setSidebarMode('video');
       setMainNav('navVideo');
-      if(detail.view==='category-videos'&&detail.newProject){
+      if(detail.view==='new-video'&&detail.newProject){
         activeConversationId='';
         clearChatMessages();
         renderConversationList();
       }
+    });
+    listen(document, 'tara:open-image-studio',()=>{
+      setSidebarMode('image');
+      setMainNav('navImage');
     });
     listen(document, 'tara:first-run-open-tools',()=>openSettingsSection('skills'));
     listen(document, 'tara:first-run-open-models',()=>openSettingsSection('models'));

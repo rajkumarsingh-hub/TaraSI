@@ -12,6 +12,7 @@ from pathlib import Path
 
 from tara.languages import LANGUAGES
 from tara.video_tracks import score_video_audio
+from tara.vocal_performance import performance_direction
 
 
 def scene_audio_plan(project):
@@ -22,12 +23,16 @@ def scene_audio_plan(project):
     if story.get("dialogues"):
         return {"mode": "unsupported_dialogue"}
     narration = bool(manifest.get("narration_requested"))
-    ambience = bool(manifest.get("ambience_requested"))
-    if not narration and not ambience:
+    # Environmental sounds are rendered and mixed during export.
+    if not narration:
         return {"mode": "none"}
     cues = story.get("narration") or []
     languages = [str(row.get("code") or "").lower() for row in manifest.get("video_languages", []) if isinstance(row, dict)]
     if narration:
+        style, _ = performance_direction(manifest)
+        if style in {"poetry", "rhyme", "chant", "song", "rap"}:
+            # Speech transcription cannot verify musical performance.
+            return {"mode": "unsupported_narration"}
         if len(set(languages)) > 1 or not cues:
             return {"mode": "unsupported_narration"}
         previous = -1.0
@@ -45,8 +50,7 @@ def scene_audio_plan(project):
         language = LANGUAGES.get(code)
         if not language:
             return {"mode": "unsupported_narration"}
-        return {"mode": "continuous_narration", "locale": language["locale"], "ambience": ambience}
-    return {"mode": "continuous_ambience"}
+        return {"mode": "continuous_narration", "locale": language["locale"], "ambience": False}
 
 
 def _words(text):

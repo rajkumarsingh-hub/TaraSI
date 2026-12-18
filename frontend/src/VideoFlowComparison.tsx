@@ -21,8 +21,8 @@ async function videoRequest(path: string, init?: RequestInit): Promise<Record<st
   return body
 }
 
-export default function VideoFlowComparison({ projectId, revision, onRunningChange, onVersionSaved }: {
-  projectId: string; revision: number; onRunningChange?: (running: boolean) => void; onVersionSaved?: () => void
+export default function VideoFlowComparison({ projectId, revision, onRunningChange, onVersionSaved, onJobStarted }: {
+  projectId: string; revision: number; onRunningChange?: (running: boolean) => void; onVersionSaved?: () => void; onJobStarted?: (id: string) => void
 }) {
   const [runs, setRuns] = useState<Run[]>([])
   const [error, setError] = useState('')
@@ -31,8 +31,8 @@ export default function VideoFlowComparison({ projectId, revision, onRunningChan
   const live = useRef(true)
   const stop = useRef(false)
   const activeJob = useRef('')
-  const callbacks = useRef({ onRunningChange, onVersionSaved })
-  callbacks.current = { onRunningChange, onVersionSaved }
+  const callbacks = useRef({ onRunningChange, onVersionSaved, onJobStarted })
+  callbacks.current = { onRunningChange, onVersionSaved, onJobStarted }
   useEffect(() => {
     live.current = true
     return () => { live.current = false; stop.current = true; callbacks.current.onRunningChange?.(false) }
@@ -63,6 +63,7 @@ export default function VideoFlowComparison({ projectId, revision, onRunningChan
         })
         if (typeof started.job_id !== 'string') throw new Error('Tara did not return a video job.')
         activeJob.current = started.job_id
+        callbacks.current.onJobStarted?.(started.job_id)
         if (stop.current) {
           try { await videoRequest(`/api/video/jobs/${encodeURIComponent(activeJob.current)}/cancel`, { method: 'POST' }) }
           catch { setError('Cancellation could not be confirmed. The active job may continue.') }

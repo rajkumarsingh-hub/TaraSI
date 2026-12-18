@@ -6,14 +6,14 @@ export default function VideoSidebarNav({ mount }: { mount: HTMLElement }) {
     const doc = mount.ownerDocument
     const onOpen = (event: Event) => {
       const detail = (event as CustomEvent<{ view?: string; section?: string; newProject?: boolean; conversationTitle?: string }>).detail
-      if (detail?.view === 'category-videos') {
-        for (const id of ['videoSidebarCategoryVideos', 'videoSidebarStudio']) {
+      if (detail?.view === 'new-video') {
+        for (const id of ['videoSidebarNewVideo', 'videoSidebarStudio']) {
           const button = doc.getElementById(id)
-          if (button) button.setAttribute('aria-current', id === 'videoSidebarCategoryVideos' ? 'page' : 'false')
+          if (button) button.setAttribute('aria-current', id === 'videoSidebarNewVideo' ? 'page' : 'false')
         }
         const heading = doc.getElementById('workspaceTitle')
         const subtitle = doc.getElementById('workspaceSubtitle')
-        if (heading) dispatchBridgeEvent(heading, 'tara:workspace-title', { text: 'Video Studio - ' + (detail.conversationTitle || 'Category Videos') })
+        if (heading) dispatchBridgeEvent(heading, 'tara:workspace-title', { text: 'Video Studio - ' + (detail.conversationTitle || 'New Video') })
         if (subtitle) dispatchBridgeEvent(subtitle, 'tara:workspace-subtitle', { text: 'Build a story prompt, review its production details, and generate the video.' })
         return
       }
@@ -48,8 +48,11 @@ export default function VideoSidebarNav({ mount }: { mount: HTMLElement }) {
 
   const openStudio = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'settings' })
   const openLibrary = (section: string) => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'library', section })
-  const openCategoryVideos = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'category-videos', newProject: true })
+  const openNewVideo = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'new-video', newProject: true })
   return <>
+    <button type="button" id="videoSidebarNewVideo" aria-current="false" onClick={openNewVideo} aria-label="New Video">
+      <span className="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 8 6 4-6 4z"/><path d="M6 2v2m12-2v2"/></svg></span><span>New Video</span>
+    </button>
     <button type="button" id="videoSidebarStudio" aria-expanded="true" aria-current="page" aria-controls="studioSidebarSubmenu" onClick={openStudio}>
       <span className="nav-icon" aria-hidden="true"><svg viewBox="0 0 160 120" fill="none" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round">
         <path d="M29 91V18a9 9 0 0 1 9-9h67a9 9 0 0 1 9 9v13M114 59v24a8 8 0 0 1-8 8H65" />
@@ -59,12 +62,9 @@ export default function VideoSidebarNav({ mount }: { mount: HTMLElement }) {
       </svg></span><span>Studio Settings</span>
     </button>
     <div className="studio-sidebar-submenu" id="studioSidebarSubmenu" aria-label="Studio Settings">
-      <button type="button" id="studioSidebarImages" data-studio-section="images" aria-current="false" onClick={() => openLibrary('images')}><span className="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><path d="m5 17 5-5 3 3 2-2 4 4"/></svg></span><span>Images</span></button>
       <button type="button" id="studioSidebarVideos" data-studio-section="videos" aria-current="false" onClick={() => openLibrary('videos')}><span className="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="5" width="13" height="14" rx="2"/><path d="m16 10 5-3v10l-5-3z"/></svg></span><span>Videos</span></button>
       <button type="button" id="studioSidebarCharacters" data-studio-section="characters" aria-current="false" onClick={() => openLibrary('characters')}><span className="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg></span><span>Characters</span></button>
     </div>
-    <button type="button" id="videoSidebarCategoryVideos" aria-current="false" onClick={openCategoryVideos} aria-label="Category Videos">
-      <span className="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m10 8 6 4-6 4z"/><path d="M6 2v2m12-2v2"/></svg></span><span>Category Videos</span>
-    </button>
+
   </>
 }

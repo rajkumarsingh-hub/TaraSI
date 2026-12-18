@@ -147,7 +147,7 @@ export default function VideoSidebarContent({ mount }: Props) {
     <button type="button" className="video-library-add-conversation" aria-label={`Add video conversation to ${library.name}`} title={`Add video conversation to ${library.name}`} onClick={() => {
       setExpandedLibraries(current => ({ ...current, [library.id]: true }))
       setLibraryError('')
-      dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'category-videos', newProject: true, libraryId: library.id })
+      dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'new-video', newProject: true, libraryId: library.id })
     }}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.8h6l3 3v8.9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1Z"/><path d="M9 1.9v3h3M4.3 7.2h5M4.3 9.2h3"/><path d="m8.3 12.2 3.3-3.3 1.3 1.3-3.3 3.3-1.8.5z"/></svg></button>
     {library.id !== 'recent' && <button type="button" className="video-library-delete" aria-label={`Delete ${library.name} library and its conversations`} title="Delete library and its conversations" onClick={() => void deleteLibrary(library)}>×</button>}
     </div>

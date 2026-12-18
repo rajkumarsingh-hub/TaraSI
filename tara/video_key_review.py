@@ -283,7 +283,9 @@ def context_review(video, prompt, model, host, fps, stream, metadata, threshold,
                         row["initial_prompt_match_score"] = row["prompt_match_score"]
                         row["score"] = verdict["score"]
                         row["prompt_match_score"] = verdict["prompt_match_score"]
-                        row.update(burned_subtitles=False, cast_violation=False, object_source_violation=False)
+                        # A contextual dismissal must not erase a visible text
+                        # warning from the original frame assessment.
+                        row.update(cast_violation=False, object_source_violation=False)
                         if i in seam_pairs:
                             row["continuity_scores"] = verdict["continuity_scores"]
                 reviewed[i] = row

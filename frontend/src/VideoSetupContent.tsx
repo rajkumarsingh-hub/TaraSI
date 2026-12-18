@@ -4,7 +4,7 @@ import { VideoModelStatusList } from './VideoProjectStatus'
 
 export default function VideoSetupContent({ mount }: { mount: HTMLElement }) {
   return <section className="studio-subpanel" id="studioSettingsContent">
-    <h2 className="video-section-title">Local Setup</h2>
+    <h2 className="video-section-title">Studio Settings</h2>
     <p className="video-section-subtitle">Tara's isolated MLX runtime uses the selected local LTX model. This 24 GB Mac runs LTX‑2.5 in low-memory mode below its 32 GB recommendation; LTX‑2.5 can render synchronized audio with video.</p>
     <h3>Local video setup</h3>
     <VideoLocalSettings mount={mount} />

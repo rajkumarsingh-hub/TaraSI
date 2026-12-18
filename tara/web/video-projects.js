@@ -70,7 +70,7 @@
 
   function setPane(name) {
     // Warm the worker's rule cache only when Video Studio is opened.
-    if (['category-videos', 'library', 'create', 'prompt', 'projects', 'setup'].includes(name)) {
+    if (['new-video', 'library', 'create', 'prompt', 'projects', 'setup'].includes(name)) {
       void fetch('/api/video/rules', { cache: 'no-store' }).catch(() => {});
     }
     const nav = document.querySelector('.video-tabs');
@@ -78,14 +78,14 @@
     const workspaceSubtitle = optionalNode('workspaceSubtitle');
     const paneTitles = { create: 'Create', prompt: 'Story plan', projects: 'Saved projects', setup: 'Local Setup' };
     const paneSubtitles = { create: 'Plan scenes and create a video', prompt: 'Review and refine the generated story plan', projects: 'Continue or update a saved video project', setup: 'Configure local video generation' };
-    const categoryPage = optionalNode('categoryVideosPage');
-    if (categoryPage) categoryPage.hidden = name !== 'category-videos';
-    const categoryButton = optionalNode('videoSidebarCategoryVideos');
-    if (categoryButton) categoryButton.setAttribute('aria-current', name === 'category-videos' ? 'page' : 'false');
-    if (name === 'category-videos') {
+    const categoryPage = optionalNode('newVideoPage');
+    if (categoryPage) categoryPage.hidden = name !== 'new-video';
+    const categoryButton = optionalNode('videoSidebarNewVideo');
+    if (categoryButton) categoryButton.setAttribute('aria-current', name === 'new-video' ? 'page' : 'false');
+    if (name === 'new-video') {
       activePane = name;
       if (nav) nav.dataset.activePane = name;
-      workspaceTitle?.dispatchEvent(new CustomEvent('tara:workspace-title', { detail: { text: 'Video Studio - Category Videos' } }));
+      workspaceTitle?.dispatchEvent(new CustomEvent('tara:workspace-title', { detail: { text: 'Video Studio - New Video' } }));
       workspaceSubtitle?.dispatchEvent(new CustomEvent('tara:workspace-subtitle', { detail: { text: 'Build a story prompt, review its production details, and generate the video.' } }));
       nav?.dispatchEvent(new CustomEvent('tara:video-pane-state', { detail: { pane: name } }));
       return;
@@ -161,7 +161,7 @@
     document.getElementById('videoResolution').value = '320p';
     document.getElementById('videoNarration').checked = false;
     document.getElementById('videoAmbience').checked = false;
-    document.getElementById('videoSubtitles').checked = true;
+    document.getElementById('videoSubtitles').checked = false;
     document.getElementById('videoLipSynced').checked = false;
     setButtonLabel(document.getElementById('videoCreateButton'), videoMode === 'script' ? 'Save video draft' : 'Generate story plan with Tara');
     document.getElementById('videoUpdatedPromptTab').disabled = true;
@@ -195,7 +195,7 @@
       resolution: fieldValue('videoResolution', '320p'),
       narration: fieldChecked('videoNarration'),
       ambience: fieldChecked('videoAmbience'),
-      subtitles: true,
+      subtitles: fieldChecked('videoSubtitles'),
       lip_synced: fieldChecked('videoLipSynced'),
       character_ids: selectedCharacterIds(),
     };
@@ -220,7 +220,7 @@
     document.getElementById('videoResolution').value = project.manifest?.resolution || '320p';
     document.getElementById('videoNarration').checked = Boolean(project.manifest?.narration_requested);
     document.getElementById('videoAmbience').checked = Boolean(project.manifest?.ambience_requested);
-    document.getElementById('videoSubtitles').checked = true;
+    document.getElementById('videoSubtitles').checked = Boolean(project.manifest?.subtitles_requested);
     document.getElementById('videoLipSynced').checked = Boolean(project.manifest?.lip_synced_requested);
     const selectedIds = new Set(project.manifest?.character_ids || []);
     const characterSelect = optionalNode('videoCharacterChoices');
@@ -570,8 +570,8 @@
     });
     document.addEventListener('tara:open-video-studio', async event => {
       const requestedView = event.detail?.view;
-      const view = ['settings', 'library', 'projects', 'category-videos'].includes(requestedView) ? requestedView : 'projects';
-      setPane(view === 'settings' ? 'setup' : view === 'library' ? 'library' : view === 'projects' ? 'projects' : view === 'category-videos' ? 'category-videos' : 'projects');
+      const view = ['settings', 'library', 'projects', 'new-video'].includes(requestedView) ? requestedView : 'projects';
+      setPane(view === 'settings' ? 'setup' : view === 'library' ? 'library' : view === 'projects' ? 'projects' : view === 'new-video' ? 'new-video' : 'projects');
       document.getElementById('videoContent').scrollTop = 0;
       setVideoFeedback('videoSaveFeedback', 'Loading saved projects…', 'saving');
       setVideoFeedback('videoSettingsFeedback', '', '');

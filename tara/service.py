@@ -340,13 +340,7 @@ def _video_pipeline_state(phase: str, percent: int, skip_review: bool = False) -
 
 def _project_subtitles_enabled(project: dict) -> bool:
     manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
-    if manifest.get("character_video"):
-        return False
-    if "subtitles_requested" in manifest:
-        return bool(manifest.get("subtitles_requested"))
-    story_plan = manifest.get("story_plan") if isinstance(manifest.get("story_plan"), dict) else {}
-    dialogues = story_plan.get("dialogues") if isinstance(story_plan.get("dialogues"), list) else []
-    return bool(manifest.get("narration_requested") or any(isinstance(item, dict) and str(item.get("text") or "").strip() for item in dialogues))
+    return not manifest.get("character_video") and manifest.get("subtitles_requested") is True
 
 
 def _subtitle_track_has_cues(subtitle_track: str) -> bool:

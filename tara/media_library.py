@@ -277,7 +277,7 @@ class MediaLibrary:
             width, height = (int(value) for value in result.stdout.strip().split("x", 1))
             if width > 0 and height > 0:
                 ratio = "9:16" if height > width else "16:9"
-                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", "0.2", "-i", str(path), "-frames:v", "1", "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-q:v", "4", "-y", str(thumbnail_path)], capture_output=True, timeout=12, check=False)
+                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-frames:v", "1", "-vf", "scale=480:480:force_original_aspect_ratio=decrease", "-q:v", "4", "-y", str(thumbnail_path)], capture_output=True, timeout=12, check=False)
                 if thumbnail_path.is_file():
                     thumbnail = thumbnail_path.read_bytes()
         except (OSError, ValueError, subprocess.TimeoutExpired):

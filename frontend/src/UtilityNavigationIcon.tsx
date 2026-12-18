@@ -11,8 +11,13 @@ export default function UtilityNavigationIcon({ mount }: Props) {
       mount.addEventListener('click', newChat)
       return () => mount.removeEventListener('click', newChat)
     }
+    if (id === 'navImage') {
+      const openImage = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-image-studio', { view: 'new' })
+      mount.addEventListener('click', openImage)
+      return () => mount.removeEventListener('click', openImage)
+    }
     if (id === 'navVideo') {
-      const openVideo = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'category-videos', newProject: true })
+      const openVideo = () => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'new-video', newProject: true })
       mount.addEventListener('click', openVideo)
       return () => mount.removeEventListener('click', openVideo)
     }
@@ -26,6 +31,7 @@ export default function UtilityNavigationIcon({ mount }: Props) {
     mount.addEventListener('click', openBin)
     return () => mount.removeEventListener('click', openBin)
   }, [id, mount])
+  if (id === 'navImage') return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m4 17 5-5 4 4 3-3 4 4"/></svg>
   if (id === 'navHome') return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
     <path d="m3 10 9-7 9 7" /><path d="M5 9v11h14V9M9 20v-6h6v6" />
   </svg>

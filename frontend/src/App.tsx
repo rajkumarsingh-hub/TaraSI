@@ -73,13 +73,14 @@ import SpeakerEnrollmentSelectors, { type EnrollmentSelectorState } from './Spea
 import ProfileNameAfter, { type ProfileNameAfterState } from './ProfileNameAfter'
 import SpeakerRecordingLabel from './SpeakerRecordingLabel'
 import VideoModeSelector from './VideoModeSelector'
-import CategoryVideosPage from './CategoryVideosPage'
+import NewVideoPage from './NewVideoPage'
 import VideoModeCopy from './VideoModeCopy'
 import VideoDestination from './VideoDestination'
 import VideoOutputControls from './VideoOutputControls'
 import VideoAudioOptions from './VideoAudioOptions'
 import BrandHeading from './BrandHeading'
 import VideoSidebarContent from './VideoSidebarContent'
+import ImageStudio from './ImageStudio'
 import UtilityNavigationIcon from './UtilityNavigationIcon'
 import SettingsRailIcon from './SettingsRailIcon'
 import JumpLatestIcon from './JumpLatestIcon'
@@ -104,7 +105,6 @@ import { VideoStoryPlanContent } from './VideoStoryPlanList'
 import { VideoProjectsEmptyState } from './VideoProjectStatus'
 import './App.css'
 import MediaLightbox from './MediaLightbox'
-import ToolApprovalPrompt from './ToolApprovalPrompt'
 import MessageAttachments from './MessageAttachments'
 import VideoFeedback from './VideoFeedback'
 import AssistantReply from './AssistantReply'
@@ -128,10 +128,10 @@ function App() {
     let adminPasswordDialogRoot: Root | undefined
     let textPromptDialogRoot: Root | undefined
     let mediaLightboxRoot: Root | undefined
-    let toolApprovalPromptRoot: Root | undefined
     let videoFeedbackRoot: Root | undefined
     let brandHeadingRoot: Root | undefined
     let videoSidebarContentRoot: Root | undefined
+    let imageStudioRoot: Root | undefined
     let chatModelPickerRoot: Root | undefined
     let attachmentMenuRoot: Root | undefined
     let attachmentTrayRoot: Root | undefined
@@ -200,7 +200,7 @@ function App() {
     let videoProjectSubmitBridgeRoot: Root | undefined
     let videoSetupContentRoot: Root | undefined
     let videoModeSelectorRoot: Root | undefined
-    let categoryVideosPageRoot: Root | undefined
+    let newVideoPageRoot: Root | undefined
     let videoModeLabelRoot: Root | undefined
     let videoModeHintRoot: Root | undefined
     let videoDestinationRoot: Root | undefined
@@ -298,12 +298,6 @@ function App() {
         mediaLightboxRoot?.unmount()
         mediaLightboxRoot = createRoot(mediaLightbox)
         mediaLightboxRoot.render(<MediaLightbox mount={mediaLightbox} />)
-      }
-      const toolApprovalPrompt = workspaceDocument.getElementById('toolApprovalPromptMount')
-      if (toolApprovalPrompt) {
-        toolApprovalPromptRoot?.unmount()
-        toolApprovalPromptRoot = createRoot(toolApprovalPrompt)
-        toolApprovalPromptRoot.render(<ToolApprovalPrompt mount={toolApprovalPrompt} />)
       }
       const videoFeedback = workspaceDocument.getElementById('videoSaveFeedback')
       if (videoFeedback) {
@@ -439,11 +433,11 @@ function App() {
       }
 
       const videoModeControl = workspaceDocument.getElementById('videoModeControl')
-      const categoryVideosPageMount = workspaceDocument.getElementById('categoryVideosPageMount')
-      if (categoryVideosPageMount) {
-        categoryVideosPageRoot?.unmount()
-        categoryVideosPageRoot = createRoot(categoryVideosPageMount)
-        categoryVideosPageRoot.render(<CategoryVideosPage mount={categoryVideosPageMount} />)
+      const newVideoPageMount = workspaceDocument.getElementById('newVideoPageMount')
+      if (newVideoPageMount) {
+        newVideoPageRoot?.unmount()
+        newVideoPageRoot = createRoot(newVideoPageMount)
+        newVideoPageRoot.render(<NewVideoPage mount={newVideoPageMount} />)
       }
       if (videoModeControl) {
         videoModeSelectorRoot?.unmount()
@@ -1037,7 +1031,14 @@ function App() {
         videoSidebarContentRoot = createRoot(videoSidebarContent)
         videoSidebarContentRoot.render(<VideoSidebarContent mount={videoSidebarContent} />)
       }
-      for (const id of ['navHome', 'navVideo', 'settingsRailButton', 'studioSidebarBin', 'memoryButton']) {
+      const imageStudioMount = workspaceDocument.getElementById('imageStudioPageMount')
+      const imageSidebarMount = workspaceDocument.getElementById('imageSidebarContent')
+      if (imageStudioMount && imageSidebarMount) {
+        imageStudioRoot?.unmount()
+        imageStudioRoot = createRoot(imageStudioMount)
+        imageStudioRoot.render(<ImageStudio mount={imageStudioMount} sidebar={imageSidebarMount} />)
+      }
+      for (const id of ['navHome', 'navImage', 'navVideo', 'settingsRailButton', 'studioSidebarBin', 'memoryButton']) {
         const mount = workspaceDocument.getElementById(id)
         if (!mount) continue
         const root = createRoot(mount)
@@ -1323,7 +1324,6 @@ function App() {
       adminPasswordDialogRoot?.unmount()
       textPromptDialogRoot?.unmount()
       mediaLightboxRoot?.unmount()
-      toolApprovalPromptRoot?.unmount()
       videoFeedbackRoot?.unmount()
       modelSetupMachineStatusRoot?.unmount()
       modelCapabilityFeedbackRoot?.unmount()
@@ -1332,6 +1332,7 @@ function App() {
       welcomeRoot?.unmount()
       brandHeadingRoot?.unmount()
       videoSidebarContentRoot?.unmount()
+      imageStudioRoot?.unmount()
       utilityNavigationIconRoots.forEach((root) => root.unmount())
       utilityNavigationIconRoots.clear()
       micButtonRoot?.unmount()
@@ -1387,7 +1388,7 @@ function App() {
       videoProjectSubmitBridgeRoot?.unmount()
       videoSetupContentRoot?.unmount()
       videoModeSelectorRoot?.unmount()
-      categoryVideosPageRoot?.unmount()
+      newVideoPageRoot?.unmount()
       videoModeLabelRoot?.unmount()
       videoModeHintRoot?.unmount()
       videoDestinationRoot?.unmount()

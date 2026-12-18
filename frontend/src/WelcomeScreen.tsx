@@ -46,7 +46,7 @@ export default function WelcomeScreen({ mount }: Props) {
   const openModels = () => mount.ownerDocument.dispatchEvent(new (mount.ownerDocument.defaultView?.CustomEvent || CustomEvent)('tara:first-run-open-models'))
   const openAction = (id: string) => {
     const eventName = id === 'welcomeVideo' ? 'tara:open-video-studio' : id === 'welcomeModels' ? 'tara:first-run-open-models' : 'tara:first-run-open-tools'
-    mount.ownerDocument.dispatchEvent(new (mount.ownerDocument.defaultView?.CustomEvent || CustomEvent)(eventName, { detail: id === 'welcomeVideo' ? { view: 'category-videos', newProject: true } : undefined }))
+    mount.ownerDocument.dispatchEvent(new (mount.ownerDocument.defaultView?.CustomEvent || CustomEvent)(eventName, { detail: id === 'welcomeVideo' ? { view: 'new-video', newProject: true } : undefined }))
   }
 
   return <>

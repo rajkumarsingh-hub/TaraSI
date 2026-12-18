@@ -1421,7 +1421,8 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
         }
         "update" => {
             let values = video_values(payload)?;
-            let changed = db.execute("UPDATE video_projects SET title=?1,mode=?2,prompt=?3,target_duration=?4,aspect_ratio=?5,frame_rate=?6,output_path=?7,manifest=?8,updated_at=?9 WHERE id=?10 AND status='draft'", params![values.1,values.2,values.3,values.4,values.5,values.6,values.7,values.8,values.10,values.0])
+            let revision = payload.get("create_revision").and_then(Value::as_bool) == Some(true);
+            let changed = db.execute("UPDATE video_projects SET title=?1,mode=?2,prompt=?3,target_duration=?4,aspect_ratio=?5,frame_rate=?6,output_path=?7,manifest=?8,updated_at=?9,status='draft' WHERE id=?10 AND (status='draft' OR (status='generated' AND ?11))", params![values.1,values.2,values.3,values.4,values.5,values.6,values.7,values.8,values.10,values.0,revision])
                 .map_err(|_| "video_project_write_failed".to_owned())?;
             if changed != 1 {
                 return Err("video_project_not_editable".to_owned());
@@ -1455,12 +1456,22 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| "video_database_read_failed")?;
             let mut projects = Vec::with_capacity(ids.len());
-            for id in ids {
+            let offset = payload.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let paged = payload.get("offset").is_some();
+            let total = ids.len();
+            let mut size = 0usize;
+            for id in ids.into_iter().skip(offset) {
                 if let Some(project) = video_row(&db, &id)? {
+                    let project_size = serde_json::to_vec(&project).map_err(|_| "video_database_read_failed")?.len();
+                    if paged && !projects.is_empty() && size + project_size > 400_000 {
+                        break;
+                    }
+                    size += project_size;
                     projects.push(project);
                 }
             }
-            Ok(json!({"ok":true,"projects":projects}))
+            let next = offset + projects.len();
+            Ok(json!({"ok":true,"projects":projects,"next_offset":if paged && next < total { Some(next) } else { None }}))
         }
         "set_status" => {
             let id = video_id(payload)?;
@@ -2594,8 +2605,8 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
                     {
                         if completed > total || start >= end || target_start >= target_end
                             || !(1..=3).contains(&version)
-                            || !matches!(kind, Some("review" | "retake"))
-                            || !matches!(unit, Some("pairs" | "frames"))
+                            || !matches!(kind, Some("review" | "retake" | "render_estimate"))
+                            || !matches!(unit, Some("pairs" | "frames" | "steps"))
                         {
                             return Err("parallel_progress_invalid".to_owned());
                         }
@@ -2963,8 +2974,9 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
                         "prompt_match_threshold":review["prompt_match_threshold"],"approval_percent":review["approval_percent"],
                         "transitions_checked":review["transitions_checked"],"repair":reviewed["repair"],"continuity":reviewed["continuity"],
                         "object_provenance_status":review["object_provenance_status"],
+                        "pixel_text_check":export["pixel_text_check"],
                         "frame_rate":fps,"adjusted_timestamps":adjusted_timestamps,"unapproved_timestamps":unapproved_timestamps,"audio_score":export["audio_score"],
-                        "subtitle_score":export["subtitle_score"],"audio_review":{"status":export["audio_status"],"track_source":export["audio_source"],"speech_status":export["speech_status"]},
+                        "subtitle_score":export["subtitle_score"],"audio_review":{"status":export["audio_status"],"track_source":export["audio_source"],"speech_status":export["speech_status"],"soundscape":export["soundscape"]},
                         "embedded_tracks":if export["subtitle_source"] == "embedded" { json!(["video","audio","subtitle"]) } else { json!(["video","audio"]) },
                         "single_file_export":path
                     },"subtitle_track":export["subtitle_track"],"subtitle_path":subtitle_path

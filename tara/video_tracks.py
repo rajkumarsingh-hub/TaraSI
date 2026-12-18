@@ -143,6 +143,29 @@ def probe_tracks(path: Path) -> list[dict]:
     return payload.get("streams", []) if isinstance(payload, dict) else []
 
 
+def verify_export_streams(path: Path, subtitles_requested: bool) -> None:
+    """Reject unexpected streams in the actual finished MP4."""
+    tracks = probe_tracks(path)
+    kinds = [row.get("codec_type") for row in tracks]
+    if (kinds.count("video") != 1 or kinds.count("audio") > 1
+            or kinds.count("subtitle") > int(subtitles_requested)
+            or any(kind not in {"video", "audio", "subtitle"} for kind in kinds)):
+        raise VideoTrackError("The finished MP4 has unexpected tracks. The video was not exported.")
+
+
+def verify_video_export(path: Path, subtitles_requested: bool, check_cancel=lambda: None) -> dict:
+    """Collect advisory checks without rejecting a rendered video."""
+    from tara.video_text_check import inspect_video_text
+    try:
+        verify_export_streams(path, subtitles_requested)
+        streams = {"status": "clear"}
+    except (VideoTrackError, OSError, ValueError) as exc:
+        streams = {"status": "attention", "reason": str(exc)[:300]}
+    result = inspect_video_text(path, check_cancel)
+    result["stream_check"] = streams
+    return result
+
+
 def finalize_fast_video(video_path: Path, audio_requested: bool = True) -> dict:
     """Keep requested streams, removing unwanted audio and subtitles without reencoding."""
     video_path = Path(video_path)
