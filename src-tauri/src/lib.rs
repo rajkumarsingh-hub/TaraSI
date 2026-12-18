@@ -814,11 +814,19 @@ fn search_directory_payload(payload: &Value) -> Result<Value, String> {
     let mut output = Vec::new();
     let mut visited_files = 0usize;
     let mut visited_bytes = 0u64;
+    let started = std::time::Instant::now();
+    let mut visited_entries = 0usize;
+    let mut interrupted = false;
     while let Some(directory) = directories.pop() {
         let Ok(entries) = fs::read_dir(directory) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
+            visited_entries += 1;
+            if visited_entries > 10_000 || started.elapsed() > std::time::Duration::from_secs(60) {
+                interrupted = true;
+                break;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || name == "node_modules" {
                 continue;
@@ -880,11 +888,14 @@ fn search_directory_payload(payload: &Value) -> Result<Value, String> {
                 break;
             }
         }
-        if visited_files > 500 || output.len() >= 40 {
+        if interrupted || visited_files > 500 || output.len() >= 40 {
             break;
         }
     }
     let mut text = output.join("\n");
+    if interrupted {
+        text.push_str("\nSearch stopped at the time or entry limit. Try a narrower folder.");
+    }
     if text.is_empty() {
         text = "No matches.".into();
     }

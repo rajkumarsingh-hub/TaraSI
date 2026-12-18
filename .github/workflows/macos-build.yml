@@ -3,7 +3,12 @@ name: macOS build checks
 on:
   workflow_dispatch:
   push:
+    branches: [main]
   pull_request:
+
+concurrency:
+  group: macos-build-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:

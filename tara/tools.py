@@ -373,11 +373,15 @@ class Toolbox:
             return str(result.get("text") or "Search could not be completed under Tara's folder grants.")
         if not _rg_available():
             return _search_python(path, query)
-        result = subprocess.run(
-            ["rg", "-n", "--max-count", "40", "-g", "!.git", "-g", "!node_modules", "-e", query, "--", str(path)],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            result = subprocess.run(
+                ["rg", "--no-config", "-n", "--max-count", "40", "-g", "!.git", "-g", "!node_modules", "-e", query, "--", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired:
+            return "The search took longer than 60 seconds and was stopped. Try a narrower folder or a more specific query."
         if result.returncode == 1:
             return "No matches."
         if result.returncode not in {0, 1}:
@@ -777,10 +781,14 @@ class Toolbox:
         script = _need(arguments, "script")
         if script.startswith("Missing "):
             return script
-        if re_delete(script) and self.settings.confirm_destructive:
-            scope = _approval_id("applescript.destructive", script)
-            if not self._confirm("This AppleScript looks destructive. Run it?", scope, "Run destructive AppleScript"):
-                return "Cancelled."
+        if _APPLESCRIPT_ESCAPES.search(script):
+            return ("AppleScript that runs shell commands, other scripts or privileged actions is blocked. "
+                    "Use Tara's file tools for local work.")
+        # Model-written automation always needs an explicit yes; scripts that look destructive say so.
+        kind = "destructive AppleScript" if re_delete(script) else "AppleScript"
+        scope = _approval_id("applescript.run", script)
+        if not self._confirm(f"Run this {kind}?\n\n{script[:1500]}", scope, f"Run {kind}"):
+            return "Cancelled."
         return _osascript(script, "AppleScript finished.")
 
     def install_web_skill(self, arguments: dict) -> str:
@@ -1108,25 +1116,41 @@ def _rg_available() -> bool:
 def _search_python(path: Path, query: str) -> str:
     query_lower = query.lower()
     hits = []
-    for file in path.rglob("*"):
-        if not file.is_file():
-            continue
-        if ".git" in file.parts or "node_modules" in file.parts:
-            continue
-        try:
-            text = file.read_text(errors="ignore")
-        except OSError:
-            continue
-        for number, line in enumerate(text.splitlines(), start=1):
-            if query_lower in line.lower():
-                hits.append(f"{file}:{number}:{line.strip()}")
-                if len(hits) >= 40:
-                    return "\n".join(hits)
+    deadline = time.monotonic() + 60
+    entries = 0
+    for directory, folders, files in os.walk(path, followlinks=False):
+        folders[:] = [name for name in folders if name not in {".git", "node_modules"}]
+        entries += len(folders)
+        for name in files:
+            entries += 1
+            if entries > 10_000 or time.monotonic() > deadline:
+                return "\n".join(hits + ["Search stopped at the time or entry limit. Try a narrower folder."])
+            file = Path(directory) / name
+            try:
+                if file.is_symlink() or not file.is_file() or file.stat().st_size > 2_000_000:
+                    continue
+                with file.open("r", errors="ignore") as stream:
+                    text = stream.read(2_000_000)
+            except OSError:
+                continue
+            for number, line in enumerate(text.splitlines(), start=1):
+                if query_lower in line.lower():
+                    hits.append(f"{file}:{number}:{line.strip()}")
+                    if len(hits) >= 40:
+                        return _clip("\n".join(hits))
+        if entries > 10_000 or time.monotonic() > deadline:
+            return "\n".join(hits + ["Search stopped at the time or entry limit. Try a narrower folder."])
     return "\n".join(hits) if hits else "No matches."
 
 
 def _applescript_string(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+_APPLESCRIPT_ESCAPES = re.compile(
+    r"\b(?:do\s+shell\s+script|run\s+script|load\s+script|run\s+workflow|system\s+attribute|with\s+administrator\s+privileges)\b",
+    re.IGNORECASE,
+)
 
 
 def re_delete(script: str) -> bool:

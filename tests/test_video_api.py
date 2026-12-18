@@ -1,5 +1,8 @@
 import http.client
-from http_client import session_cookie
+try:
+    from http_client import session_cookie
+except ModuleNotFoundError:  # run as `python -m unittest tests.<module>`
+    from tests.http_client import session_cookie
 import json
 import tempfile
 import threading

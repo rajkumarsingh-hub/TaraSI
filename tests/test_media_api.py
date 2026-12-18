@@ -10,7 +10,10 @@ from unittest import mock
 
 from tara.media_library import MediaLibrary
 from tara.webapp import make_handler
-from http_client import session_cookie
+try:
+    from http_client import session_cookie
+except ModuleNotFoundError:  # run as `python -m unittest tests.<module>`
+    from tests.http_client import session_cookie
 
 PNG = (Path(__file__).resolve().parents[1] / "tara" / "web" / "tara-logo.png").read_bytes()
 
