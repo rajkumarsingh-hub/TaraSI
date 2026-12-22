@@ -7,7 +7,7 @@ import { readVideoConversationBin, writeVideoConversationBin, VIDEO_CONVERSATION
 
 type BinItem = {
   id: string
-  _type: 'Image' | 'Video' | 'Character' | 'Video conversation'
+  _type: 'Image' | 'Video' | 'Character' | 'Video conversation' | 'Storyboard asset'
   kind?: 'image' | 'video'
   filename?: string
   name?: string
@@ -39,16 +39,19 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
   useEffect(() => {
     const load = async () => {
       try {
-        const [mediaResponse, characterResponse] = await Promise.all([
+        const [mediaResponse, characterResponse, storyboardResponse] = await Promise.all([
           fetch('/api/media?kind=bin', { cache: 'no-store' }),
           fetch('/api/video/characters/bin', { cache: 'no-store' }),
+          fetch('/api/storyboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'asset_bin' }) }),
         ])
-        const [media, characters] = await Promise.all([mediaResponse.json(), characterResponse.json()])
+        const [media, characters, storyboard] = await Promise.all([mediaResponse.json(), characterResponse.json(), storyboardResponse.json()])
         if (!mediaResponse.ok) throw new Error(media.error || 'Could not load Temporary Bin.')
         if (!characterResponse.ok) throw new Error(characters.error || 'Could not load deleted characters.')
+        if (!storyboardResponse.ok) throw new Error(storyboard.error || 'Could not load deleted storyboard assets.')
         const next: BinItem[] = [
           ...(media.items || []).map((item: Omit<BinItem, '_type'>) => ({ ...item, _type: item.kind === 'image' ? 'Image' as const : 'Video' as const })),
           ...(characters.characters || []).map((item: Omit<BinItem, '_type'>) => ({ ...item, _type: 'Character' as const })),
+          ...(storyboard.assets || []).map((item: Omit<BinItem, '_type'>) => ({ ...item, _type: 'Storyboard asset' as const })),
         ]
         mount.dataset.items = JSON.stringify(next)
         setItems([...next, ...readVideoConversationBin(mount.ownerDocument.defaultView?.localStorage).map(item => ({ ...item, _type: 'Video conversation' as const, name: item.title }))])
@@ -106,15 +109,16 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
       return
     }
     if (pending) return
-    if (name === 'delete' && !await requestConfirmation(mount.ownerDocument, `Permanently delete ${item._type === 'Character' ? item.name : item.filename}?`, 'This cannot be undone.')) return
+    if (name === 'delete' && !await requestConfirmation(mount.ownerDocument, `Permanently delete ${item.name || item.filename}?`, 'This cannot be undone.')) return
     setPending(`${item._type}-${item.id}`)
     try {
-      const url = item._type === 'Character'
+      const url = item._type === 'Storyboard asset' ? '/api/storyboard' : item._type === 'Character'
         ? name === 'restore' ? '/api/video/characters/restore' : `/api/video/characters/bin/${encodeURIComponent(item.id)}`
         : name === 'restore' ? `/api/media/${encodeURIComponent(item.id)}/restore` : `/api/media/${encodeURIComponent(item.id)}`
       const response = await fetch(url, {
-        method: name === 'restore' ? 'POST' : 'DELETE',
-        ...(item._type === 'Character' && name === 'restore' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.id }) } : {}),
+        method: item._type === 'Storyboard asset' || name === 'restore' ? 'POST' : 'DELETE',
+        ...(item._type === 'Storyboard asset' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: name === 'restore' ? 'asset_restore' : 'asset_delete', key: item.id }) }
+          : item._type === 'Character' && name === 'restore' ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: item.id }) } : {}),
       })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || 'Could not update Temporary Bin.')
@@ -144,7 +148,7 @@ function BinEntry({ item, pending, onAction }: { item: BinItem; pending: boolean
   return <div className="studio-bin-item">
     <div>{label}<small>{item._type} · moved {new Date((item.deleted_at || 0) * 1000).toLocaleString()}</small></div>
     <div className="studio-bin-actions">
-      {item._type === 'Video conversation'
+      {item._type === 'Video conversation' || item._type === 'Storyboard asset'
         ? null
         : item._type === 'Character'
         ? <button type="button" onClick={() => onAction('download')}>Download JSON</button>

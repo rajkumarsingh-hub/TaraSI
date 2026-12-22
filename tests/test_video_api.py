@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from http.server import ThreadingHTTPServer
 from unittest import mock
 
@@ -18,6 +19,7 @@ from tara.webapp import make_handler
 
 class VideoApiStub:
     def __init__(self):
+        self.settings = SimpleNamespace(data={})
         self.created = []
         self.updated = []
         self.license_ack = None

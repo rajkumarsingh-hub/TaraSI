@@ -1,6 +1,19 @@
 {
   "schema_version": 1,
   "catalog_version": "2026-11-30",
+  "audio_models": [
+    {
+      "id":"stable_audio_3_small_sfx",
+      "name":"Stable Audio 3 Small SFX",
+      "repo":"stabilityai/stable-audio-3-small-sfx",
+      "revision":"05ca3857881c94a2b84026b1111c537d78f5f9f0",
+      "size_gb":10,
+      "memory_gb":8,
+      "license":"Stability AI Community License",
+      "license_url":"https://stability.ai/license",
+      "source_url":"https://huggingface.co/stabilityai/stable-audio-3-small-sfx"
+    }
+  ],
   "adapters": [
     {
       "id": "ollama-local-text",
@@ -61,6 +74,7 @@
     },
     {
       "id": "qwen4-35b-a3b-ud-iq4-xs",
+      "gguf": {"repo":"unsloth/Qwen4-35B-A3B-GGUF","quant":"UD-IQ4_XS","revision":"3260a77d6f04ad2a5b227b1915b6a1d148140fad","files":[{"filename":"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf","size_bytes":20516282464,"sha256":"9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"},{"filename":"Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf","size_bytes":11520258240,"sha256":"419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"}]},
       "name": "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS",
       "display_name": "Qwen4 35B-A3B · 4-bit low-memory GGUF",
       "adapter_id": "ollama-local-text",
@@ -76,6 +90,7 @@
     },
     {
       "id": "qwen4-35b-a3b-ud-iq3-xxs",
+      "gguf": {"repo":"unsloth/Qwen4-35B-A3B-GGUF","quant":"UD-IQ3_XXS","revision":"3260a77d6f04ad2a5b227b1915b6a1d148140fad","files":[{"filename":"Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf","size_bytes":17214963808,"sha256":"baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"},{"filename":"Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf","size_bytes":11520258240,"sha256":"419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"}]},
       "name": "hf.co/unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS",
       "display_name": "Qwen4 35B-A3B · 3-bit low-memory GGUF",
       "adapter_id": "ollama-local-text",

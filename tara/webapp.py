@@ -300,6 +300,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
     media_library = media_library or MediaLibrary(DATA_DIR / "media-library")
     service.media_library = media_library
     image_jobs = ImageStudioJobs(service.settings, media_library)
+    from tara.storyboard import StoryboardService
+    storyboards = StoryboardService(service, media_library)
     session_token = secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         server_version = "TaraLocal/1.0"
@@ -443,6 +445,25 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             if parsed.path == "/api/health":
                 self._json(200, service.health())
                 return
+            storyboard_image = re.fullmatch(r"/api/storyboard/assets/([a-f0-9]{64})/content", parsed.path)
+            if storyboard_image:
+                try:
+                    data, content_type = storyboards.asset_image(
+                        storyboard_image.group(1), parse_qs(parsed.query).get("thumbnail", [""])[0] == "1")
+                except (ValueError, OSError) as exc:
+                    self._json(404, {"error": str(exc)})
+                    return
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "private, max-age=3600")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (OSError, BrokenPipeError):
+                    pass
+                return
             if parsed.path == "/api/media":
                 kind = str(parse_qs(parsed.query).get("kind", [""])[0])
                 try:
@@ -459,6 +480,12 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     self._json(200, result)
                 except ValueError as exc:
                     self._json(400, {"error": str(exc)})
+                return
+            if parsed.path == "/api/image-studio/model":
+                from tara.image_model import image_model_status
+                model = image_model_status()
+                self._json(200, {"ready": model["ready"], "name": "FLUX.2 Klein 4B · 8 bit",
+                                 "downloaded_bytes": model["downloaded_bytes"], "total_bytes": model["total_bytes"]})
                 return
             if re.fullmatch(r"/api/image-studio/jobs/[a-f0-9]{32}", parsed.path):
                 try:
@@ -602,7 +629,12 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     self._json(500, {"error": str(exc)})
                 return
             if parsed.path == "/api/video/characters":
-                self._json(200, service.video_character_list())
+                from tara.character_assets import character_image_id
+                result = service.video_character_list()
+                self._json(200, {"characters": [
+                    {**profile, "character_image_id": character_image_id(profile, media_library)}
+                    for profile in result.get("characters", [])
+                ]})
                 return
             if parsed.path == "/api/video/languages":
                 self._json(200, service.video_language_settings())
@@ -629,6 +661,9 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 return
             parsed = urlparse(self.path)
             try:
+                if parsed.path == "/api/storyboard":
+                    self._json(200, storyboards.handle(json.loads(self._body(110000))))
+                    return
                 if parsed.path == "/api/image-studio/generate":
                     data = json.loads(self._body(10_000))
                     self._json(202, image_jobs.start(data))
@@ -750,17 +785,36 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     return
                 if parsed.path == "/api/video/characters":
                     data = json.loads(self._body(20_000))
+                    portrait = str(data.get("character_image_id") or "")
+                    if portrait and ((item := media_library.get(portrait)) is None or
+                                     item.get("kind") != "image" or item.get("source") != "generated"):
+                        raise ValueError("Choose a valid generated character portrait.")
                     reference_images = data.get("reference_images", [])
                     if not isinstance(reference_images, list) or any((media_item := media_library.get(str(item))) is None or media_item.get("kind") != "image" for item in reference_images):
                         raise ValueError("Choose valid uploaded character images.")
                     reference_video = str(data.get("reference_video") or "")
                     if reference_video and ((item := media_library.get(reference_video)) is None or item.get("kind") != "video"):
                         raise ValueError("Choose a valid uploaded character video.")
-                    self._json(201, {"character": service.save_video_character(data)})
+                    from tara.video import CharacterNameConflict
+                    try:
+                        saved = service.save_video_character(data)
+                    except CharacterNameConflict as exc:
+                        self._json(409, {"error": str(exc), "existing_character_id": exc.profile["id"]})
+                        return
+                    self._json(201, {"character": saved})
                     return
                 if parsed.path == "/api/video/characters/generate":
                     data = json.loads(self._body(10_000))
                     self._json(202, service.start_character_video_generation(str(data.get("id") or "")))
+                    return
+                if parsed.path == "/api/video/characters/voice-preview":
+                    from tara.character_video import character_voice_preview
+                    data = json.loads(self._body(10_000))
+                    character = next((item for item in service.video_character_list()["characters"]
+                                      if item["id"] == str(data.get("id") or "")), None)
+                    if not character:
+                        raise ValueError("That saved character was not found.")
+                    self._json(200, character_voice_preview(character))
                     return
                 if parsed.path == "/api/video/characters/delete":
                     data = json.loads(self._body(10_000))

@@ -12,6 +12,8 @@ type Props = { mount: HTMLElement }
 const LIBRARIES_KEY = 'tara.video.conversation-libraries.v1'
 const MEMBERSHIPS_KEY = 'tara.video.conversation-library-memberships.v1'
 const RECENT: Library = { id: 'recent', name: 'Recent' }
+const STORYBOARDS: Library = { id: 'storyboards', name: 'Storyboards' }
+type StoryboardSummary = { id: string; title: string; status: string }
 
 function readJSON<T>(value: string | undefined, fallback: T): T {
   try { return value ? JSON.parse(value) as T : fallback } catch { return fallback }
@@ -34,6 +36,43 @@ export default function VideoSidebarContent({ mount }: Props) {
   const [addingLibrary, setAddingLibrary] = useState(false)
   const [newLibraryName, setNewLibraryName] = useState('')
   const [libraryError, setLibraryError] = useState('')
+  const [storyboards, setStoryboards] = useState<StoryboardSummary[]>([])
+  const [activeStoryboard, setActiveStoryboard] = useState('')
+
+  useEffect(() => {
+    const doc = mount.ownerDocument
+    let active = true
+    const load = () => {
+      void fetch('/api/storyboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'summaries' }) })
+        .then(r => r.json()).then(data => { if (active && Array.isArray(data.projects)) setStoryboards(data.projects) }).catch(() => {})
+    }
+    const onOpen = (event: Event) => {
+      const detail = (event as CustomEvent<{ view?: string; storyboardId?: string }>).detail
+      if (detail?.view === 'new-video') setActiveStoryboard(detail.storyboardId || '')
+    }
+    const onRefresh = (event: Event) => {
+      const id = (event as CustomEvent<{ id?: string }>).detail?.id
+      if (id) {
+        setActiveStoryboard(id)
+        setExpandedLibraries(current => ({ ...current, storyboards: true }))
+      }
+      load()
+    }
+    load()
+    doc.addEventListener('tara:storyboard-library-refresh', onRefresh)
+    doc.addEventListener('tara:open-video-studio', onOpen)
+    return () => { active = false; doc.removeEventListener('tara:storyboard-library-refresh', onRefresh); doc.removeEventListener('tara:open-video-studio', onOpen) }
+  }, [mount])
+
+  const openStoryboard = (id = '') => {
+    const doc = mount.ownerDocument
+    setExpandedLibraries(current => ({ ...current, storyboards: true }))
+    setActiveStoryboard(id)
+    const conversation = initial.conversations.conversations.find(item => item.id === id)
+    if (conversation) dispatchBridgeEvent(doc, 'tara:conversation-row-open', { id, conversation, preserveVideoForm: true })
+    dispatchBridgeEvent(doc, 'tara:open-video-studio', { view: 'new-video', storyboard: true, storyboardId: id,
+      conversationTitle: storyboards.find(item => item.id === id)?.title })
+  }
 
   useEffect(() => {
     const doc = mount.ownerDocument
@@ -151,14 +190,28 @@ export default function VideoSidebarContent({ mount }: Props) {
     }}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1.8h6l3 3v8.9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1Z"/><path d="M9 1.9v3h3M4.3 7.2h5M4.3 9.2h3"/><path d="m8.3 12.2 3.3-3.3 1.3 1.3-3.3 3.3-1.8.5z"/></svg></button>
     {library.id !== 'recent' && <button type="button" className="video-library-delete" aria-label={`Delete ${library.name} library and its conversations`} title="Delete library and its conversations" onClick={() => void deleteLibrary(library)}>×</button>}
     </div>
-    {expandedLibraries[library.id] && <ConversationListMount id={`videoConversationList-${library.id}`} ariaLabel={`${library.name} video conversations`} initialState={initial.conversations} scope="video" libraryId={library.id} libraries={libraries} memberships={memberships} binnedIds={binnedConversations.map(item => item.id)} onMoveToLibrary={moveConversation} onMoveToBin={moveConversationToBin} />}
+    {expandedLibraries[library.id] && <ConversationListMount id={`videoConversationList-${library.id}`} ariaLabel={`${library.name} video conversations`} initialState={initial.conversations} scope="video" libraryId={library.id} libraries={libraries} memberships={memberships} binnedIds={[...binnedConversations.map(item => item.id), ...storyboards.map(item => item.id)]} onMoveToLibrary={moveConversation} onMoveToBin={moveConversationToBin} />}
   </div>)
 
   return <>
     <nav className="primary-nav video-sidebar-actions" aria-label="Video studio navigation"><VideoSidebarNav mount={mount} /></nav>
     <section className="video-library-panel" aria-label="Video library">
       <div className="video-library-heading"><span className="side-label"><VideoConversationLabel /></span><button type="button" className="video-library-add-trigger" aria-label="Add Library" title="Add Library" onClick={() => { setAddingLibrary(true); setLibraryError('') }}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></div>
-      <div className="video-library-options">{libraryButtons}</div>
+      <div className="video-library-options">
+        {libraryButtons[0]}
+        <div className="video-library-group">
+          <div className="video-library-option">
+            <button type="button" className="video-library-select" aria-expanded={Boolean(expandedLibraries[STORYBOARDS.id])} onClick={() => setExpandedLibraries(current => ({ ...current, storyboards: !current.storyboards }))}>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.5a1 1 0 0 1 1-1h3l1.3 1.4h6.7a1 1 0 0 1 1 1v6.6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z"/><path d="M4 8h8M4 10.5h5"/></svg><span>{STORYBOARDS.name}</span>
+            </button>
+            <button type="button" className="video-library-add-conversation" aria-label="Add storyboard" title="Add storyboard" onClick={() => openStoryboard()}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg></button>
+          </div>
+          {expandedLibraries.storyboards && <div className="conversation-list" role="list" aria-label="Storyboard conversations">
+            {storyboards.map(item => <div className="conversation-row" role="listitem" key={item.id}><button type="button" className="conversation-link" title={item.title} aria-current={activeStoryboard === item.id || undefined} onClick={() => openStoryboard(item.id)}>{item.title}</button></div>)}
+          </div>}
+        </div>
+        {libraryButtons.slice(1)}
+      </div>
       {addingLibrary && <form className="video-library-add-form" onSubmit={addLibrary}><input autoFocus value={newLibraryName} maxLength={48} aria-label="New library name" placeholder="Library name" onChange={event => setNewLibraryName(event.target.value)} /><button type="submit" aria-label="Create library">✓</button><button type="button" aria-label="Cancel adding library" onClick={() => { setAddingLibrary(false); setNewLibraryName('') }}>×</button></form>}
       {libraryError && <p className="video-library-error" role="alert">{libraryError}</p>}
     </section>

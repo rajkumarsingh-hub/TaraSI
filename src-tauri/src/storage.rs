@@ -5273,15 +5273,22 @@ fn video_values(
     String,
 > {
     let id = video_id(payload)?;
-    let title = required_string(payload, "title", 120)?.to_owned();
+    let title = required_string(payload, "title", 480)?.to_owned();
+    if title.chars().count() > 120 {
+        return Err("invalid_request".into());
+    }
     let mode = required_string(payload, "mode", 16)?.to_owned();
-    let prompt = required_multiline_text(payload, "prompt", 20_000)?.to_owned();
+    let prompt = required_multiline_text(payload, "prompt", 80_000)?.to_owned();
+    if prompt.chars().count() > 20_000 {
+        return Err("invalid_request".into());
+    }
+    let aspect_ratio = required_string(payload, "aspect_ratio", 8)?.to_owned();
+    let max_duration = if aspect_ratio == "9:16" { 60.0 } else { 600.0 };
     let target_duration = payload
         .get("target_duration")
         .and_then(Value::as_f64)
-        .filter(|value| (1.0..=30.0).contains(value))
+        .filter(|value| (1.0..=max_duration).contains(value))
         .ok_or("invalid_request")?;
-    let aspect_ratio = required_string(payload, "aspect_ratio", 8)?.to_owned();
     let frame_rate = payload
         .get("frame_rate")
         .and_then(Value::as_i64)

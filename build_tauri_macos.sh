@@ -16,6 +16,10 @@ fi
 
 mkdir -p src-tauri/binaries
 swiftc -O scripts/tara-text-check.swift -o src-tauri/binaries/tara-text-check
+swiftc -O scripts/tara-cutout.swift -o src-tauri/binaries/tara-cutout
+swiftc -O scripts/tara-image-focus.swift -o src-tauri/binaries/tara-image-focus
+swiftc -O scripts/tara-skin-tone.swift -o src-tauri/binaries/tara-skin-tone
+swiftc -O scripts/tara-face-guide.swift -o src-tauri/binaries/tara-face-guide
 node scripts/update-csp.mjs
 PYTHON=${TARA_PYTHON:-.venv/bin/python}
 "$PYTHON" scripts/fetch_llama_runtime.py
@@ -26,6 +30,10 @@ PYTHON=${TARA_PYTHON:-.venv/bin/python}
   --add-data "../tara/model_adapters:tara/model_adapters" \
   --add-data "../tara/video_rules_data:tara/video_rules_data" \
   --add-binary "../src-tauri/binaries/tara-text-check:tara_tools" \
+  --add-binary "../src-tauri/binaries/tara-cutout:tara_tools" \
+  --add-binary "../src-tauri/binaries/tara-image-focus:tara_tools" \
+  --add-binary "../src-tauri/binaries/tara-skin-tone:tara_tools" \
+  --add-binary "../src-tauri/binaries/tara-face-guide:tara_tools" \
   --collect-data certifi \
   --collect-data faster_whisper \
   --collect-binaries ctranslate2 \
@@ -61,3 +69,6 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     --sign "$APPLE_SIGNING_IDENTITY" "$app_bundle"
   codesign --verify --deep --strict --verbose=2 "$app_bundle"
 fi
+
+cd ..
+./deploy_tauri_macos.sh

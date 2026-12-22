@@ -44,6 +44,7 @@ import McpServerList from './McpServerList'
 import ModelCatalogFilters from './ModelCatalogFilters'
 import ModelDiscoveryControls from './ModelDiscoveryControls'
 import ModelInventory from './ModelInventory'
+import ModelActivity from './ModelActivity'
 import ModelCapabilitySettings from './ModelCapabilitySettings'
 import InstalledModelList from './InstalledModelList'
 import ModelSetupProgress from './ModelSetupProgress'
@@ -174,6 +175,7 @@ function App() {
     let mcpServerListRoot: Root | undefined
     let modelCatalogFiltersRoot: Root | undefined
     let modelDiscoveryControlsRoot: Root | undefined
+    let modelActivityRoot: Root | undefined
     let modelInventoryRoot: Root | undefined
     let modelCapabilityRoot: Root | undefined
     let modelCapabilityActionsRoot: Root | undefined
@@ -850,6 +852,14 @@ function App() {
         modelDiscoveryControlsRoot.render(<ModelDiscoveryControls mount={modelDiscoveryControls} initialState={initialState} />)
       }
 
+      const modelActivity = workspaceDocument.getElementById('modelActivity')
+      const modelPanel = workspaceDocument.getElementById('tab-models')
+      if (modelActivity && modelPanel) {
+        modelActivityRoot?.unmount()
+        modelActivityRoot = createRoot(modelActivity)
+        modelActivityRoot.render(<ModelActivity panel={modelPanel} />)
+      }
+
       const modelInventory = workspaceDocument.getElementById('aiModelInventory')
       if (modelInventory instanceof workspaceDocument.defaultView!.HTMLUListElement) {
         modelInventory.dataset.reactModelInventory = 'true'
@@ -1370,6 +1380,7 @@ function App() {
       mcpServerListRoot?.unmount()
       modelCatalogFiltersRoot?.unmount()
       modelDiscoveryControlsRoot?.unmount()
+      modelActivityRoot?.unmount()
       modelInventoryRoot?.unmount()
       conversationBookmarksRoot?.unmount()
       memoryHeaderRoot?.unmount()

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 type ModelStatus = { name: string; status: string; message: string }
 type ProjectStatus = { models: ModelStatus[]; hasProjects: boolean }
@@ -35,15 +35,22 @@ export function VideoModelStatusList({ mount }: { mount: HTMLElement }) {
 
 export function VideoProjectsEmptyState({ mount }: { mount: HTMLElement }) {
   const { hasProjects } = useProjectStatus(mount)
+  const pending = useRef<Promise<unknown> | null>(null)
   useEffect(() => {
     mount.hidden = hasProjects
     const load = async (event: Event) => {
       event.stopImmediatePropagation()
       const detail = (event as CustomEvent<{ resolve?: (data: unknown) => void; reject?: (error: Error) => void }>).detail
       try {
-        const response = await fetch('/api/video/projects', { cache: 'no-store' })
-        const data = await response.json()
-        if (!response.ok) throw new Error(data.error || 'Could not load video projects.')
+        if (!pending.current) {
+          pending.current = (async () => {
+            const response = await fetch('/api/video/projects', { cache: 'no-store' })
+            const data = await response.json()
+            if (!response.ok) throw new Error(data.error || 'Could not load video projects.')
+            return data
+          })().finally(() => { pending.current = null })
+        }
+        const data = await pending.current
         detail?.resolve?.(data)
       } catch (error) { detail?.reject?.(error instanceof Error ? error : new Error(String(error))) }
     }

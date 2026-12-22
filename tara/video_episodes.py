@@ -113,7 +113,7 @@ def brief_video_ids(data: dict) -> list[str]:
     return raw
 
 
-def analyze_brief_images(settings, ids: list[str], media_library=None) -> list[dict]:
+def analyze_brief_images(settings, ids: list[str], media_library=None, instruction=None) -> list[dict]:
     """Describe each selected image and associate its response with its library ID."""
     if not ids:
         return []
@@ -149,7 +149,7 @@ def analyze_brief_images(settings, ids: list[str], media_library=None) -> list[d
     for item_id, image in zip(ids, images):
         result = provider.chat({"model": model, "stream": False, "think": False, "format": schema, "keep_alive": "10m",
             "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 700},
-            "messages": [{"role": "user", "content": (
+            "messages": [{"role": "user", "content": instruction or (
                 "Describe this reference image for a video planner. Return a JSON object with a description string. "
                 "Describe visible characters, clothing, setting, props, composition, palette and lighting. "
                 "Use only observable details; do not invent identities or events."

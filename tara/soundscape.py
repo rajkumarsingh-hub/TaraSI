@@ -16,7 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
-SOUNDS = ("rain", "wind", "birds", "water", "footsteps", "thunder", "fire", "room", "traffic", "door")
+SOUNDS = ("rain", "wind", "birds", "water", "footsteps", "thunder", "fire", "room", "traffic", "door",
+          "insects", "leaves", "chopping", "sizzle", "utensils", "appliance", "pouring", "impact")
 LEVELS = {"soft": 0.35, "medium": 0.65, "strong": 1.0}
 RATE = 24000
 
@@ -32,7 +33,46 @@ _SOURCES = {
     "room": r"\b(indoors|indoor|room|bedroom|kitchen|house|hallway|classroom|interior)\b",
     "traffic": r"\b(traffic|busy street|cars pass|roadside)\b",
     "door": r"\b(door opens|door closes|door slams|opening the door|closing the door)\b",
+    "insects": r"\b(crickets?|insects? (?:buzz|chirp|hum)|cicadas?|buzzing bees)\b",
+    "leaves": r"\b(rustling leaves|leaves rustle|foliage rustles|leaves flutter|leaves rustling)\b",
+    "chopping": r"\b(chop(?:s|ping)?|slic(?:e|es|ing)|dicing|minc(?:e|es|ing))\b",
+    "sizzle": r"\b(sizzl(?:e|es|ing)|frying|searing|sizzling oil)\b",
+    "utensils": r"\b(stir(?:s|ring)?|whisk(?:s|ing)?|clinking|clinks|utensils? clatter|scrap(?:e|es|ing) (?:the )?pan)\b",
+    "appliance": r"\b(blend(?:s|ing)?|grind(?:s|ing)?|mixer runs|blender runs|processor runs)\b",
+    "pouring": r"\b(pour(?:s|ing)?|tipp(?:ing|ed) .{0,30} into)\b",
+    "impact": r"\b(collid(?:e|es|ing)|crash(?:es|ing)?|knock(?:s|ing)?|slam(?:s|ming)?|thud(?:s|ding)?)\b",
 }
+
+
+def complete_soundscape(cues, shots, duration, brief=""):
+    """Add effects for visible actions the storyboard omitted, at shot times."""
+    cues = ground_cues(cues, shots, duration, brief)
+    effects = ("insects", "leaves", "chopping", "sizzle", "utensils", "appliance", "pouring", "impact")
+    for shot in shots:
+        description = " ".join(str(shot.get(key) or "") for key in ("scene_title", "action", "staging"))
+        start, end = float(shot["start_seconds"]), float(shot["end_seconds"])
+        garden = bool(re.search(r"\b(garden|orchard|forest|woodland|meadow|park)\b", description, re.I))
+        indoor = bool(re.search(_SOURCES["room"], description, re.I))
+        outdoor = garden or bool(re.search(_SOURCES["wind"], description, re.I))
+        candidates = list(effects)
+        if garden and not indoor:
+            candidates += ["wind", "birds"]
+        if indoor and not outdoor:
+            candidates += ["room"]
+        for sound in candidates:
+            inferred = garden and not indoor and sound in {"wind", "birds", "insects", "leaves"}
+            aliases = {"insects": r"insects?|crickets?|cicadas?|bees?", "leaves": r"leaves|foliage|rustling",
+                       "wind": r"wind|breeze", "birds": r"birds?|birdsong", "room": r"room tone"}
+            if re.search(r"\b(?:no|without|silent|omit|exclude)\s+(?:any\s+)?(?:" +
+                         aliases.get(sound, re.escape(sound)) + r")\b", str(brief), re.I):
+                continue
+            if not inferred and not re.search(_SOURCES[sound], description, re.I) and sound != "room":
+                continue
+            if any(c["sound"] == sound and c["start_seconds"] < end and c["end_seconds"] > start for c in cues):
+                continue
+            cues.append({"sound": sound, "start_seconds": start, "end_seconds": end,
+                         "level": "soft" if sound in {"insects", "leaves"} else "medium"})
+    return normalize_cues(cues, duration)
 
 
 def ground_cues(cues, shots, duration, brief=""):
@@ -107,7 +147,7 @@ def normalize_cues(rows, duration):
         level = row.get("level")
         result.append({"sound": row["sound"], "start_seconds": start, "end_seconds": end,
                        "level": level if isinstance(level, str) and level in LEVELS else "medium"})
-        if len(result) == 32:
+        if len(result) == 120:
             break
     return sorted(result, key=lambda cue: cue["start_seconds"])
 
@@ -116,7 +156,7 @@ def planned_cues(manifest, duration):
     story = manifest.get("story_plan") or {}
     cues = normalize_cues(story.get("soundscape"), duration)
     if cues:
-        return ground_cues(cues, story.get("shots") or [], duration, manifest.get("source_brief") or "")
+        return complete_soundscape(cues, story.get("shots") or [], duration, manifest.get("source_brief") or "")
     # Saved projects predating sound cues: infer only explicit sound sources
     # from each shot, avoiding invented action cues.
     patterns = {"rain": r"\b(rain|rainfall|raindrops|raining)\b",
@@ -134,7 +174,7 @@ def planned_cues(manifest, duration):
             if re.search(pattern, description, re.I):
                 cues.append({"sound": sound, "start_seconds": shot.get("start_seconds", 0),
                              "end_seconds": shot.get("end_seconds", duration), "level": "soft" if sound == "room" else "medium"})
-    return ground_cues(cues, story.get("shots") or [], duration, manifest.get("source_brief") or "")
+    return complete_soundscape(cues, story.get("shots") or [], duration, manifest.get("source_brief") or "")
 
 
 def fill_episode_ambience(cues, shots, duration):
@@ -200,6 +240,26 @@ def _render_sound(sound, n, seed, channel):
     rng = np.random.default_rng(seed + channel * 7919)
     t = np.arange(n) / RATE
     slow = 0.75 + 0.16 * np.sin(2 * np.pi * (0.23 + channel * 0.03) * t + 0.6)
+    if sound == "insects":
+        pulse = np.maximum(0, np.sin(2 * np.pi * (19 + channel) * t)) ** 3
+        return np.sin(2 * np.pi * (4200 * t + 2 * np.sin(2 * np.pi * 3 * t))) * pulse * slow
+    if sound in {"leaves", "sizzle", "pouring"}:
+        low, high = {"leaves": (250, 3500), "sizzle": (1600, 9000), "pouring": (350, 5000)}[sound]
+        modulation = (0.5 + 0.5 * slow) if sound == "sizzle" else slow ** 2
+        return _noise(rng, n, low, high) * modulation
+    if sound == "appliance":
+        phase = 2 * np.pi * (115 * t + 1.2 * np.sin(2 * np.pi * 2 * t))
+        return (np.sin(phase) + 0.35 * np.sin(2 * phase) + 0.2 * _noise(rng, n, 300, 1800)) * slow
+    if sound in {"chopping", "utensils", "impact"}:
+        signal = np.zeros(n)
+        interval = {"chopping": 0.32, "utensils": 0.55, "impact": 0.8}[sound]
+        for at in np.arange(0.03, n / RATE, interval):
+            pos = min(n - 1, int(at * RATE))
+            length = min(n - pos, int(RATE * 0.12))
+            x = np.arange(length) / RATE
+            hit = _noise(rng, length, 400 if sound == "utensils" else 70, 4500 if sound == "utensils" else 1500)
+            signal[pos:pos + length] += hit * np.exp(-x * 45)
+        return signal
     if sound in {"rain", "water"}:
         if sound == "rain":
             base = 0.65 * _noise(rng, n, 180, 6500) + 0.35 * _noise(rng, n, 700, 9500)
@@ -292,7 +352,103 @@ def render_soundscape(path, cues, duration, check_cancel=lambda: None):
     return rendered
 
 
-def mix_soundscape(video_path, manifest, duration, run_command=None, check_cancel=lambda: None):
+_SFX_PROMPTS = {
+    "rain": "steady natural rainfall, individual droplets on outdoor surfaces",
+    "wind": "gentle outdoor wind and rustling leaves",
+    "birds": "natural small birds chirping outdoors",
+    "water": "flowing water with gentle splashes",
+    "footsteps": "distinct human footsteps on a hard surface",
+    "thunder": "a distant rolling thunderclap",
+    "fire": "a softly crackling wood fire",
+    "room": "quiet indoor room tone, subtle air movement",
+    "traffic": "distant passing road traffic",
+    "door": "a door opening and closing",
+    "insects": "gentle outdoor crickets and insects chirping",
+    "leaves": "soft leaves rustling in a breeze",
+    "chopping": "rhythmic food chopping with a knife on a cutting board",
+    "sizzle": "food gently sizzling in a hot pan",
+    "utensils": "metal cooking utensils stirring and clinking against a pan",
+    "appliance": "a kitchen blender or grinder motor running",
+    "pouring": "liquid pouring into a container",
+    "impact": "a solid object knocking against a surface",
+}
+
+
+def render_stable_soundscape(path, cues, duration, check_cancel=lambda: None):
+    """Generate each effect once and crossfade repeats for long timelines."""
+    from tara import stable_audio
+    if not stable_audio.ready():
+        return None
+    directory = Path(path).parent
+    lengths = {}
+    for cue in cues:
+        sound = cue["sound"]
+        lengths[sound] = max(lengths.get(sound, 0), cue["end_seconds"] - cue["start_seconds"])
+    jobs = [{"prompt": "Sound effects: " + _SFX_PROMPTS[sound] + ". No music or speech.",
+             "duration": max(1, min(120, length)), "seed": 9100 + index,
+             "path": str(directory / (sound + ".wav"))}
+            for index, (sound, length) in enumerate(lengths.items())]
+    if not stable_audio.generate_jobs(jobs, directory, check_cancel):
+        return None
+    clips = {}
+    for sound, job in zip(lengths, jobs):
+        with wave.open(job["path"], "rb") as source:
+            rate, channels = source.getframerate(), source.getnchannels()
+            if source.getsampwidth() != 2 or channels not in (1, 2):
+                raise ValueError("Unsupported generated audio format.")
+            samples = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2").astype(np.float32).reshape(-1, channels) / 32768
+        if len(samples) < 2:
+            return None
+        if channels == 1:
+            samples = np.repeat(samples, 2, axis=1)
+        if rate != RATE:
+            positions = np.arange(round(len(samples) * RATE / rate)) * rate / RATE
+            samples = np.stack([np.interp(positions, np.arange(len(samples)), samples[:, ch]) for ch in range(2)], axis=1).astype(np.float32)
+        clips[sound] = samples
+    mix = np.zeros((max(1, round(duration * RATE)), 2), dtype=np.float32)
+    rendered = []
+    for cue in cues:
+        check_cancel()
+        start, end = round(cue["start_seconds"] * RATE), round(cue["end_seconds"] * RATE)
+        n = end - start
+        if n < 2:
+            continue
+        clip = clips[cue["sound"]]
+        signal = np.zeros((n, 2), dtype=np.float32)
+        pos = 0
+        while pos < n:
+            length = min(len(clip), n - pos)
+            overlap = min(int(RATE * 0.5), length // 2, pos)
+            if overlap:
+                fade = np.linspace(0, 1, overlap, dtype=np.float32)[:, None]
+                signal[pos:pos + overlap] = signal[pos:pos + overlap] * (1 - fade) + clip[:overlap] * fade
+            signal[pos + overlap:pos + length] = clip[overlap:length]
+            if pos + length >= n:
+                break
+            pos += length - min(int(RATE * 0.5), length // 2)
+        fade = min(n // 2, int(RATE * 0.045))
+        if fade:
+            signal[:fade] *= np.linspace(0, 1, fade)[:, None]
+            signal[-fade:] *= np.linspace(1, 0, fade)[:, None]
+        peak = float(np.max(np.abs(signal)))
+        if peak < 1e-8:
+            continue
+        rms = float(np.sqrt(np.mean(signal * signal)))
+        signal *= min(0.045 * LEVELS[cue["level"]] / max(rms, 1e-8), 0.55 / peak)
+        mix[start:end] += signal
+        rendered.append(cue)
+    peak = float(np.max(np.abs(mix)))
+    if peak > 0.7:
+        mix *= 0.7 / peak
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(2)
+        out.setsampwidth(2)
+        out.setframerate(RATE)
+        out.writeframes((np.clip(mix, -1, 1) * 32767).astype("<i2").tobytes())
+    return rendered
+
+
+def mix_soundscape(video_path, manifest, duration, run_command=None, check_cancel=lambda: None, use_stable_audio=False):
     """Mix a local soundscape under the existing voice track, preserving video."""
     if not manifest.get("ambience_requested"):
         return {"status": "not_requested"}
@@ -306,7 +462,13 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
     with tempfile.TemporaryDirectory(prefix="tara-soundscape-", dir=video_path.parent) as directory:
         bed = Path(directory) / "soundscape.wav"
         staged = Path(directory) / "mixed.mp4"
-        rendered = render_soundscape(bed, cues, duration, check_cancel)
+        generated = None
+        if use_stable_audio:
+            try:
+                generated = render_stable_soundscape(bed, cues, duration, check_cancel)
+            except (OSError, ValueError):
+                generated = None
+        rendered = generated or render_soundscape(bed, cues, duration, check_cancel)
         if not rendered:
             return {"status": "unverified", "reason": "No sound cues were rendered.", "cue_count": 0}
         probe = shutil.which("ffprobe")
@@ -339,4 +501,4 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
         staged.replace(video_path)
     return {"status": "mixed", "cue_count": len(rendered),
             "sounds": sorted({cue["sound"] for cue in rendered}),
-            "method": "Local synthesized cues; voice ducking when an audio track exists."}
+            "method": ("Stable Audio 3 Small SFX" if generated else "Local synthesized cues") + "; voice ducking when an audio track exists."}

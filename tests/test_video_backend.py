@@ -11,7 +11,7 @@ from tara.config import Settings
 from tara.video import (
     VideoProjects, acknowledge_model_terms, available_ollama_models, capability_model_catalog, create_project, generate_video_prompt,
     model_registry, save_capability_models, save_video_settings, video_generation_command, video_section_update_command, video_retake_command,
-    _ltx25_pack_sizes_match,
+    _ltx25_pack_sizes_match, CLEAN_FRAME_DIRECTIVE,
 )
 
 
@@ -306,13 +306,12 @@ class CapabilityModelTests(unittest.TestCase):
                     root / "french.mp4",
                 )
             self.assertIn("--no-audio", silent)
-            self.assertIn("Do not add speech", silent[silent.index("--prompt") + 1])
-            self.assertIn("Never display subtitles", silent[silent.index("--prompt") + 1])
+            self.assertIn(CLEAN_FRAME_DIRECTIVE, silent[silent.index("--prompt") + 1])
             self.assertNotIn("--no-audio", narrated)
-            self.assertIn("Include the requested narration", narrated[narrated.index("--prompt") + 1])
             self.assertNotIn("--no-audio", dialogue)
-            self.assertIn("do not invent additional dialogue", dialogue[dialogue.index("--prompt") + 1])
-            self.assertIn("Supported spoken languages selected for this video: French (fr)", french[french.index("--prompt") + 1])
+            self.assertIn("--no-audio", french)
+            for command in (narrated, dialogue, french):
+                self.assertIn(CLEAN_FRAME_DIRECTIVE, command[command.index("--prompt") + 1])
 
     def test_section_update_command_uses_reference_frame_and_rejects_long_sections(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -327,7 +326,7 @@ class CapabilityModelTests(unittest.TestCase):
             self.assertIn("--image",command)
             self.assertEqual(command[command.index("--image")+1],str(root/'frame.png'))
             self.assertIn("A fox", command[command.index("--prompt")+1])
-            self.assertIn("No on-screen text",command[command.index("--prompt")+1])
+            self.assertIn(CLEAN_FRAME_DIRECTIVE,command[command.index("--prompt")+1])
             self.assertEqual((command[command.index("--width")+1],command[command.index("--height")+1]),("576","320"))
             source_sized=video_section_update_command(settings,{"frame_rate":24,"aspect_ratio":"16:9","width":512,"height":256},root/'source.mp4',1,3,"A fox",root/'frame.png',root/'out.mp4')
             self.assertEqual((source_sized[source_sized.index("--width")+1],source_sized[source_sized.index("--height")+1]),("512","256"))
@@ -358,7 +357,7 @@ class VideoProjectsTests(unittest.TestCase):
 
     def test_create_stores_project_and_manifest(self):
         self.assertTrue(self.path.parent.is_dir())
-        project = self.projects.create(self.valid_data(), "/exports/videos")
+        project = self.projects.create(self.valid_data(subtitles=True), "/exports/videos")
         self.assertEqual(project["title"], "Morning")
         self.assertEqual(project["output_path"], "/exports/videos")
         self.assertEqual(project["status"], "draft")
@@ -411,7 +410,7 @@ class VideoProjectsTests(unittest.TestCase):
             self.projects.create(self.valid_data(aspect_ratio="1:1"), "")
 
     def test_duration_validation(self):
-        for value, message in (("nope", "seconds"), (0, "between"), (31, "between")):
+        for value, message in (("nope", "seconds"), (0, "between"), (601, "between")):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
                 self.projects.create(self.valid_data(target_duration=value), "")
 
@@ -608,6 +607,7 @@ class VideoPromptGenerationTests(unittest.TestCase):
 
     def test_generate_video_prompt_uses_configured_local_model_and_all_video_options(self):
         plan = {"rule_conflicts": [], "characters": [], "shots": [{"scene_id":"sunrise","scene_title":"Sunrise","start_seconds":0,"end_seconds":18,"characters":[],"action":"The sun rises over the sea.","staging":"The horizon remains in view.","camera":"A slow wide shot.","lighting":"Warm dawn light.","dialogue":[]}],"generation_prompt":"Cinematic shots of a sunrise."}
+        plan["environments"] = [{"scene_id": "sunrise", "description": "Open sea and a clear dawn horizon."}]
         response = io.BytesIO(json.dumps({"message": {"content": json.dumps(plan)}}).encode())
         data = {"prompt": "Sunrise over the sea", "target_duration": 18, "aspect_ratio": "9:16", "frame_rate": 30, "narration": True, "ambience": False}
         with mock.patch("tara.model_providers.urllib.request.urlopen", side_effect=lambda *a, **k: io.BytesIO(response.getvalue())) as open_url:

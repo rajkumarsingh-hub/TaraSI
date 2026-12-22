@@ -88,47 +88,45 @@ class ToolboxExtendedTests(unittest.TestCase):
             handler.assert_called_once_with(self.box, {"query": "local test"})
             self.assertEqual(prompts[0][1:], ("skill.enable.internet_read", "Enable internet read skill"))
 
-    def test_tauri_confirmation_gates_file_creation_and_keeps_image_endpoint_local(self):
+    def test_tauri_confirmation_gates_file_creation(self):
         file_handler = mock.Mock(return_value="staged artifact")
         arguments = {"filename": "notes.txt", "content": "private text"}
         with mock.patch.dict(os.environ, {"TARA_TAURI_WORKER": "1"}), \
-             mock.patch("tara.broker_client.request_authorization", return_value={"ok": False, "message": "Cancelled by user."}) as authorize, \
+             mock.patch("tara.broker_client.request_authorization", side_effect=[{"ok": True}, {"ok": False, "message": "Cancelled by user."}]) as authorize, \
              mock.patch.dict("tara.tools.HANDLERS", {"create_file": file_handler}):
             denied = self.box.dispatch("create_file", arguments)
             self.assertEqual(denied, "Cancelled by user.")
             file_handler.assert_not_called()
-            authorize.assert_called_once_with("authorization.confirm_once", {
-                "question": "Allow Tara to prepare notes.txt (12 bytes) for local download?",
-                "scope": "tool.create_file",
-                "label": "Allow create file",
-            })
+            self.assertEqual(authorize.call_args_list, [mock.call("tool.check", {"name": "create_file"}),
+                mock.call("tool.confirm", {"name": "create_file", "arguments": arguments})])
 
             authorize.reset_mock()
+            authorize.side_effect = None
             authorize.return_value = {"ok": True}
             self.assertEqual(self.box.dispatch("create_file", arguments), "staged artifact")
             file_handler.assert_called_once_with(self.box, arguments)
-            authorize.assert_called_once()
-
-            authorize.reset_mock()
-            self.settings.data["image_generation_url"] = "https://remote.example/generate"
-            image_handler = mock.Mock(return_value="generated")
-            with mock.patch.dict("tara.tools.HANDLERS", {"create_image": image_handler}):
-                blocked = self.box.dispatch("create_image", {"prompt": "test"})
-            self.assertIn("not a local loopback address", blocked)
-            image_handler.assert_not_called()
-            authorize.assert_not_called()
+            self.assertEqual(authorize.call_count, 2)
 
     def test_tauri_worker_routes_network_tools_through_authorized_handler(self):
         self.memory.set_skill_enabled("internet_read", False)
         handler = mock.Mock(return_value="network result")
         with mock.patch.dict(os.environ, {"TARA_TAURI_WORKER": "1"}), \
-             mock.patch.dict("tara.tools.HANDLERS", {"web_search": handler}):
+             mock.patch.dict("tara.tools.HANDLERS", {"web_search": handler}), \
+             mock.patch("tara.broker_client.request_authorization", return_value={"ok": True}) as authorize:
             self.box.confirm = mock.Mock(return_value=True)
             result = self.box.dispatch("web_search", {"query": "should not run"})
         self.assertEqual(result, "network result")
-        self.box.confirm.assert_called_once()
+        authorize.assert_called_once_with("tool.check", {"name": "web_search"})
         handler.assert_called_once()
-        self.assertTrue(self.memory.skill_enabled("internet_read"))
+        self.assertFalse(self.memory.skill_enabled("internet_read"))
+
+    def test_image_generation_rejects_remote_endpoint(self):
+        self.settings.data["image_generation_url"] = "https://remote.example/generate"
+        with mock.patch("tara.tools.selected_video_model", return_value={"generation_enabled": False}), \
+             mock.patch("tara.tools.urllib.request.urlopen") as request:
+            result = self.box.create_image({"prompt": "A garden"})
+        self.assertIn("Remote endpoints are not supported", result)
+        request.assert_not_called()
 
     def test_protocol_permission_matrix_separates_public_private_and_methods(self):
         self.assertEqual(permission_for_request("http://example.test/", "GET"), "web_access.public_get")

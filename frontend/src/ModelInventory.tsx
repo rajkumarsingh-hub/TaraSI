@@ -14,7 +14,7 @@ export default function ModelInventory({mount,initialModels}:Props) {
     return ()=>mount.removeEventListener('tara:model-inventory-state',sync)
   },[mount])
   return <>
-    {models.length?models.map((model,index)=><li className="model-inventory-item" key={`${model.provider}:${model.name}:${index}`}>
+    {models.length?[...models].sort((a,b)=>Number(b.installed)-Number(a.installed)).map((model,index)=><li className="model-inventory-item" key={`${model.provider}:${model.name}:${index}`}>
       <strong>{model.name} · {model.provider}</strong>
       <span>{model.installed?'Installed and compatible':model.hint||'Not installed'}</span>
     </li>):<li className="settings-empty">No model providers were detected.</li>}

@@ -6,6 +6,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tara.media_library import MediaLibrary
@@ -19,6 +20,7 @@ PNG = (Path(__file__).resolve().parents[1] / "tara" / "web" / "tara-logo.png").r
 
 
 class MediaServiceStub:
+    settings = SimpleNamespace(data={})
     def prepare_conversation_id(self, conversation_id): return conversation_id
     def start_turn(self, *_args): return "job-1"
     def current_user_id(self): return "user-1"

@@ -13,7 +13,13 @@ class ModelServiceMixin:
         result["huggingface_auth_configured"] = bool(
             svc.os.environ.get("HF_TOKEN") or svc.os.environ.get("HUGGINGFACE_HUB_TOKEN") or token_file.is_file()
         )
-        latest_job = next(reversed(self.model_install_jobs.values()), None)
+        # Curated split GGUFs no longer use Ollama. Old failed pulls cannot
+        # resume through that runtime and should not appear as current errors.
+        curated_gguf_ids = {f"ollama:{item['id']}" for item in result.get("text_models", []) if item.get("gguf")}
+        visible_jobs = [job for job in self.model_install_jobs.values()
+                        if not (job.get("kind") == "ollama_pull" and job.get("model_id") in curated_gguf_ids)]
+        latest_job = next((job for job in visible_jobs if job.get("status") in {"queued", "running", "cancelling"}),
+                          visible_jobs[-1] if visible_jobs else None)
         result["active_install"] = ({key: value for key, value in latest_job.items() if key not in {"target", "retry_payload"}} if latest_job else None)
         if result["active_install"] is not None:
             result["active_install"]["resumable"] = bool(latest_job.get("retry_payload"))
@@ -33,6 +39,8 @@ class ModelServiceMixin:
             "available": (any(item["id"] == selected_llama_id for item in registered_llama_models)
                           if selected_is_llama else any(item["name"] == self.settings.model for item in text_models)),
             "installed_models": [item["name"] for item in text_models],
+            "model_refs": {item["name"]: f"llama.cpp:{item['id']}" for item in registered_llama_models},
+            "llama_installed": bool(svc.os.environ.get("TARA_LLAMA_SERVER") and svc.Path(svc.os.environ["TARA_LLAMA_SERVER"]).is_file()) or bool(svc.shutil.which("llama-server")),
             "running_models": sorted(running_models) if running_models is not None else None,
             "usage_status_verified": running_models is not None,
             "suggested": result.get("text_models", []),
@@ -50,6 +58,35 @@ class ModelServiceMixin:
         if not isinstance(data, dict):
             raise ValueError("Choose a supported Tara model to install.")
         model_catalog = svc.model_setup_catalog(self.settings.data)
+        if data.get("model_id") == "stable_audio_3_small_sfx":
+            from tara import stable_audio
+            if data.get("accepted_terms") is not True:
+                raise ValueError("Review the Stability AI and Gemma terms before downloading.")
+            specs = model_catalog["specifications"]
+            if specs["platform"] != "Darwin" or specs["architecture"] != "arm64":
+                raise ValueError("This audio adapter requires Apple Silicon macOS.")
+            if specs["memory_gb"] < 8 or specs["free_disk_gb"] < 12:
+                raise ValueError("Stable Audio needs at least 8 GB memory and about 12 GB free disk.")
+            if stable_audio.ready():
+                raise ValueError("Stable Audio 3 Small SFX is already installed.")
+            token = svc.Path.home() / ".cache" / "huggingface" / "token"
+            if not (svc.os.environ.get("HF_TOKEN") or svc.os.environ.get("HUGGING_FACE_HUB_TOKEN") or token.is_file()):
+                raise ValueError("Accept the model terms on Hugging Face and sign in with hf auth login before downloading.")
+            commands = stable_audio.install_commands()
+            with self.lock:
+                if any(j.get("status") in {"queued", "running", "cancelling"} for j in self.model_install_jobs.values()):
+                    raise ValueError("A model download is already in progress.")
+                job_id = host_jobs.create("model", data.get("_host_ticket"))
+                job = {"job_id": job_id, "model_id": data["model_id"], "model_name": "Stable Audio 3 Small SFX",
+                       "kind": "stable_audio", "status": "queued", "phase": "preflight", "progress_percent": 2,
+                       "progress": "Preparing audio installation", "retry_payload": {"model_id": data["model_id"], "accepted_terms": True}}
+                self.model_install_jobs[job_id] = job
+                self._persist_model_install_jobs()
+            svc.threading.Thread(target=self._run_stable_audio_install, args=(job_id, commands), daemon=True).start()
+            return {k: v for k, v in job.items() if k != "retry_payload"}
+        if any(data.get("model_id") == f"ollama:{item['id']}" and item.get("gguf")
+               for item in model_catalog.get("text_models", [])):
+            raise ValueError("This split GGUF requires llama.cpp. Download it from Recommended chat models.")
         allowed_text_models = {f"ollama:{item['id']}": item for item in model_catalog.get("text_models", []) if item.get("adapter_available")}
         if data.get("model_id") == "hf_gguf":
             return self._start_discovered_gguf_install(data, model_catalog)
@@ -75,7 +112,7 @@ class ModelServiceMixin:
                 job.update(kind="ollama_pull", retry_payload={"model_id": model_id, "accepted_terms": True})
                 self.model_install_jobs[job_id] = job
                 self._persist_model_install_jobs()
-            svc.threading.Thread(target=self._run_ollama_model_install, args=(job_id, ollama, model_info["id"]), daemon=True).start()
+            svc.threading.Thread(target=self._run_ollama_model_install, args=(job_id, ollama, model_info["name"]), daemon=True).start()
             return dict(job)
         if data.get("accepted_terms") is not True:
             raise ValueError("Review the selected model license and confirm before downloading.")
@@ -122,6 +159,43 @@ class ModelServiceMixin:
         )
         thread.start()
         return {key: value for key, value in job.items() if key != "target"}
+
+    def _run_stable_audio_install(self, job_id, commands):
+        from tara import stable_audio
+        try:
+            stable_audio.ROOT.mkdir(parents=True, exist_ok=True)
+            stable_audio.VENV.parent.mkdir(parents=True, exist_ok=True)
+            for index, (label, command) in enumerate(commands):
+                self._update_model_install(job_id, status="running", phase="download",
+                                           progress=label + "…", progress_percent=(5, 20, 55)[index])
+                process = svc.subprocess.Popen(command, stdout=svc.subprocess.PIPE, stderr=svc.subprocess.STDOUT,
+                                               text=True, bufsize=1, start_new_session=True)
+                with self.lock:
+                    self._model_install_processes[job_id] = process
+                    if self.model_install_jobs[job_id].get("status") == "cancelling":
+                        self._terminate_model_process(process)
+                last_update = 0
+                for line in process.stdout:
+                    match = svc.re.search(r"(\d+(?:\.\d+)?)\s*%", line)
+                    if index == 2 and match and svc.time.monotonic() - last_update > 2:
+                        self._update_model_install(job_id, progress=label + "…",
+                            progress_percent=min(90, 55 + round(float(match.group(1)) * 0.35)))
+                        last_update = svc.time.monotonic()
+                if process.wait() != 0:
+                    raise RuntimeError(label + " failed. Check network access, Hugging Face license approval and available disk space, then retry.")
+            if not stable_audio.ready():
+                raise RuntimeError("The audio runtime was not ready after installation.")
+            self._update_model_install(job_id, status="complete", phase="ready", progress_percent=100,
+                                       progress="Stable Audio 3 Small SFX is ready for ambient video sounds.")
+        except Exception as exc:
+            with self.lock:
+                job = self.model_install_jobs[job_id]
+                cancelled = job.get("status") == "cancelling"
+            self._update_model_install(job_id, status="cancelled" if cancelled else "failed",
+                progress="Installation cancelled. Retry to resume cached downloads." if cancelled else str(exc))
+        finally:
+            with self.lock:
+                self._model_install_processes.pop(job_id, None)
 
     def _start_discovered_gguf_install(self, data: dict, model_catalog: dict) -> dict:
         """Pull a reviewed, permissively licensed Hugging Face GGUF through Ollama."""
@@ -374,6 +448,10 @@ class ModelServiceMixin:
         if not isinstance(payload, dict):
             raise ValueError("This download has no saved resume information.")
         model_name = str(job.get("model_name") or "")
+        catalog = svc.model_setup_catalog(self.settings.data)
+        if any(job.get("model_id") == f"ollama:{item['id']}" and item.get("gguf")
+               for item in catalog.get("text_models", [])):
+            raise ValueError("This old Ollama pull cannot resume. Download the model from Recommended chat models using llama.cpp.")
         if job.get("kind") == "ollama_pull" and model_name in svc.available_ollama_models(self.settings):
             resumed_id = host_jobs.create("model", host_ticket)
             self.settings.data["model"] = model_name

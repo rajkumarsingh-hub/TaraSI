@@ -55,6 +55,11 @@ function formatTime(seconds: number): string {
   return hours ? `${hours}h ${minutes}m ${secs}s` : minutes ? `${minutes}m ${secs}s` : `${secs}s`
 }
 
+function eventMillis(value: string | number | undefined): number {
+  if (typeof value === 'number') return value < 1e12 ? value * 1000 : value
+  return value ? Date.parse(value) : NaN
+}
+
 function remainingEstimate(elapsed: number, percent: number, reported?: number | null): number {
   if (typeof reported === 'number' && Number.isFinite(reported) && reported > 0) return Math.max(5, reported)
   return Math.max(5, elapsed > 0 ? elapsed * (100 - Math.max(1, Math.min(99, percent))) / Math.max(1, percent) : 60)
@@ -74,6 +79,7 @@ export default function VideoGenerationPipeline({
   steps = [],
   frameProgress,
   elapsedSeconds,
+  actualDurationSeconds,
   estimatedRemainingSeconds,
   complete = false,
   running = true,
@@ -91,6 +97,7 @@ export default function VideoGenerationPipeline({
   steps?: VideoPipelineStep[]
   frameProgress?: VideoFrameProgress | null
   elapsedSeconds?: number
+  actualDurationSeconds?: number | null
   estimatedRemainingSeconds?: number | null
   complete?: boolean
   running?: boolean
@@ -105,6 +112,21 @@ export default function VideoGenerationPipeline({
 }) {
   const percent = Math.max(0, Math.min(100, Number(progressPercent) || 0))
   const active = running && !complete
+  const visibleLog = operationLog.filter(entry => entry.event !== 'resource_sample')
+  const started = operationLog.find(entry => entry.event === 'generation_started')?.timestamp
+  const ended = [...operationLog].reverse().find(entry => entry.event === 'generation_complete')?.timestamp
+  const timestampDuration = started != null && ended != null
+    ? (eventMillis(ended) - eventMillis(started)) / 1000 : NaN
+  const finalElapsed = actualDurationSeconds != null && Number.isFinite(actualDurationSeconds) && actualDurationSeconds >= 0
+    ? actualDurationSeconds : Number.isFinite(timestampDuration) && timestampDuration >= 0
+      ? timestampDuration : runMetrics?.final ? runMetrics.total_seconds
+        : elapsedSeconds != null && Number.isFinite(elapsedSeconds) && elapsedSeconds >= 0 ? elapsedSeconds : undefined
+  // Older projects may retain the estimated duration in their progress text.
+  // Replace only that timing prefix, keeping the review result that follows it.
+  const displayProgress = complete && /^Video generated in [^.]+\./i.test(progress)
+    ? progress.replace(/^Video generated in [^.]+\./i,
+      finalElapsed == null ? 'Video generation completed.' : `Video generated in ${formatTime(finalElapsed)}.`)
+    : progress
   const [clock, setClock] = useState({ elapsed: elapsedSeconds || 0, remaining: remainingEstimate(elapsedSeconds || 0, percent, estimatedRemainingSeconds) })
   useEffect(() => {
     setClock({ elapsed: elapsedSeconds || 0, remaining: remainingEstimate(elapsedSeconds || 0, percent, estimatedRemainingSeconds) })
@@ -151,7 +173,7 @@ export default function VideoGenerationPipeline({
       <span>{processingMode === 'idle' ? 'Idle' : `${processingScope}${processing?.measuring ? ' · Measuring' : ''}`}</span>
     </div></>}
     <div className="video-generation-progress-heading">
-      <span><b>Overall progress{active ? ' (estimated)' : ''}</b> · {progress || 'Preparing video generation…'}</span>
+      <span><b>Overall progress{active ? ' (estimated)' : ''}</b> · {displayProgress || 'Preparing video generation…'}</span>
       <strong>{percent.toFixed(1)}%</strong>
     </div>
     <div className="video-generation-progress-track" role="progressbar" aria-label="Video generation progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(percent.toFixed(1))}>
@@ -190,7 +212,7 @@ export default function VideoGenerationPipeline({
       <small>{runMetrics.basis}</small>
     </div>}
     {(elapsedSeconds !== undefined || active || (complete && runMetrics?.final)) && <div className="video-generation-timing">
-      <span>{complete ? 'Completed in' : 'Elapsed'} <strong>{formatTime(complete ? (runMetrics?.final ? runMetrics.total_seconds : elapsedSeconds ?? 0) : clock.elapsed)}</strong></span>
+      <span>{complete ? 'Completed in' : 'Elapsed'} <strong>{complete ? (finalElapsed == null ? 'Unavailable' : formatTime(finalElapsed)) : formatTime(clock.elapsed)}</strong></span>
       {!complete && <span>Estimated remaining <strong>~{formatTime(clock.remaining)}</strong></span>}
     </div>}
     {frameProgress && (frameProgress.total > 0 || frameProgress.version) && <div className="video-generation-frame-progress">
@@ -224,8 +246,8 @@ export default function VideoGenerationPipeline({
       </li>)}
     </ol>
     <details className="video-generation-operation-log">
-      <summary>Operation log <span>{operationLog.length}</span></summary>
-      {operationLog.length ? <ol>{operationLog.map((entry, index) => <li key={`${entry.timestamp || index}-${entry.event}`}>
+      <summary>Operation log <span>{visibleLog.length}</span></summary>
+      {visibleLog.length ? <ol>{visibleLog.map((entry, index) => <li key={`${entry.timestamp || index}-${entry.event}`}>
         <time>{entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString() : '—'}</time>
         <strong>{eventLabel(entry)}</strong>
         {entry.serial_batch_seconds != null && entry.parallel_pair_seconds != null && <span> · Serial batch {entry.serial_batch_seconds}s · Concurrent pair {entry.parallel_pair_seconds}s</span>}

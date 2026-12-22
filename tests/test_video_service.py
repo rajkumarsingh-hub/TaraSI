@@ -148,7 +148,7 @@ class VideoServiceTests(unittest.TestCase):
         export_dir=self.granted/"exports";export_dir.mkdir()
         video=export_dir/"generated.mp4"
         subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=c=blue:s=320x240:d=1:r=24","-an","-c:v","libx264","-pix_fmt","yuv420p","-y",str(video)],check=True,capture_output=True)
-        project=self.service.create_video_project({"mode":"script","prompt":"A blue screen"})
+        project=self.service.create_video_project({"mode":"script","prompt":"A blue screen", "subtitles":True})
         self.service.video_projects.record_video_export(project["id"],str(video))
         result=self.service.save_video_subtitles(project["id"],0,"WEBVTT\n\n00:00:00.000 --> 00:00:00.800\nHello.\n")
         self.assertEqual(result["export"]["subtitle_path"],str(video))
@@ -509,7 +509,7 @@ class VideoServiceTests(unittest.TestCase):
         command=lambda settings,project,source,start,end,prompt,frame,generated:["ltx","--output",str(generated)]
         passing_review={"status":"passed","transitions":[{"frame":0,"burned_subtitles":False,"text_overlay_evidence":"none visible"}],"anomalies":[]}
         track_result={"audio_source":"silent_fallback","subtitle_source":"none","tracks":[{"codec_type":"video"},{"codec_type":"audio"},{"codec_type":"subtitle"}]}
-        with mock.patch("tara.service.video_section_update_command",side_effect=command), mock.patch("tara.service.subprocess.Popen",Process), mock.patch("tara.service.subprocess.run",side_effect=fake_run), mock.patch.object(self.service,"_review_updated_video",return_value=passing_review), mock.patch("tara.service.ensure_selectable_tracks",return_value=track_result) as mux:
+        with mock.patch("tara.service.validate_video_rules"), mock.patch("tara.video_tracks.verify_video_export"), mock.patch("tara.service.video_section_update_command",side_effect=command), mock.patch("tara.service.subprocess.Popen",Process), mock.patch("tara.service.subprocess.run",side_effect=fake_run), mock.patch.object(self.service,"_review_updated_video",return_value=passing_review), mock.patch("tara.service.ensure_selectable_tracks",return_value=track_result) as mux:
             self.service._run_video_section_update(job_id,project,0,source,1,2,"new shot",output,4,512,288)
         self.assertEqual(self.service.video_job(job_id)["status"],"complete",self.service.video_job(job_id))
         self.assertEqual(source.read_bytes(),b"original")
@@ -532,7 +532,7 @@ class VideoServiceTests(unittest.TestCase):
             def __init__(self,*args,**kwargs): pass
             def wait(self): return 1
         command=lambda settings,project,source,start,end,prompt,frame,generated:["ltx","--output",str(generated)]
-        with mock.patch("tara.service.video_section_update_command",side_effect=command), mock.patch("tara.service.subprocess.run"), mock.patch("tara.service.subprocess.Popen",FailedProcess):
+        with mock.patch("tara.service.validate_video_rules"), mock.patch("tara.service.video_section_update_command",side_effect=command), mock.patch("tara.service.subprocess.run"), mock.patch("tara.service.subprocess.Popen",FailedProcess):
             self.service._run_video_section_update(job_id,project,0,source,1,2,"new shot",output,4,512,288)
         self.assertEqual(self.service.video_job(job_id)["status"],"failed")
         self.assertEqual(len(self.service.video_projects.get(project["id"])["manifest"]["exports"]),1)
@@ -564,7 +564,7 @@ class VideoServiceTests(unittest.TestCase):
             return ["ltx",str(output)]
         def stitch(base, regions, output, *args):
             Path(output).write_bytes(Path(regions[0]["source_path"]).read_bytes())
-        with mock.patch("tara.service.capability_model_catalog",return_value=catalog), \
+        with mock.patch("tara.video_versions.conform_retake"), mock.patch("tara.service.capability_model_catalog",return_value=catalog), \
              mock.patch("tara.service.review_video_file",side_effect=review), \
              mock.patch("tara.service.video_retake_command",side_effect=command), \
              mock.patch("tara.diagnostics.LoggedProcess",Process), \
@@ -747,7 +747,7 @@ class VideoServiceTests(unittest.TestCase):
         self.assertEqual(restored.model_install_jobs[job_id]["status"],"interrupted")
         with mock.patch("tara.service.available_ollama_models",return_value=[]), mock.patch.object(restored,"start_model_install",return_value={"job_id":"resumed"}) as start:
             result=restored.resume_model_install(job_id)
-        start.assert_called_once_with({"model_id":"ollama:qwen3.5:4b","accepted_terms":True})
+        start.assert_called_once_with({"model_id":"ollama:qwen3.5:4b","accepted_terms":True, "_host_ticket":None})
         self.assertEqual(result["job_id"],"resumed")
 
     def test_uninstall_blocks_models_assigned_to_tara_or_loaded_by_ollama(self):
@@ -809,7 +809,11 @@ class VideoServiceTests(unittest.TestCase):
         command = lambda settings, project, output: ["ltx-2-mlx", "--width", "576", "--height", "320", "--frames", "97", str(output)]
 
         class CompletedProcess:
-            def __init__(self, args, **kwargs): self.stdout = io.StringIO("loading local model\nrendering frames\n")
+            returncode = 0
+            def __init__(self, args, **kwargs):
+                self.stdout = io.StringIO("loading local model\nrendering frames\n")
+                if args[0] == "ffmpeg": Path(args[-1]).write_bytes(b"processed video")
+            def poll(self): return 0
             def wait(self):
                 Path(command_output[0]).write_bytes(b"fake mp4 bytes")
                 return 0
@@ -818,6 +822,15 @@ class VideoServiceTests(unittest.TestCase):
         def command_for_project(settings, project, output):
             command_output.append(output)
             return command(settings, project, output)
+
+        def render_process(job_id, args):
+            Path(args[-1]).write_bytes(b"fake mp4 bytes")
+            return 0, ["rendered"]
+
+        render = mock.patch.object(self.service, "_run_video_process_with_progress", side_effect=render_process)
+        render.start(); self.addCleanup(render.stop)
+        verify = mock.patch("tara.video_tracks.verify_video_export", return_value={"status": "clear", "stream_check": {"status": "clear"}})
+        verify.start(); self.addCleanup(verify.stop)
 
         class ImmediateThread:
             def __init__(self, target, args=(), daemon=True, **kwargs): self.target, self.args = target, args
@@ -850,7 +863,7 @@ class VideoServiceTests(unittest.TestCase):
             def poll(self): return 0
         def stitch(base, regions, output, *args):
             Path(output).write_bytes(Path(regions[0]["source_path"]).read_bytes())
-        with mock.patch("tara.service.video_retake_command",side_effect=lambda settings,base,start,end,prompt,out,*_rules:["ltx",str(out)]), \
+        with mock.patch("tara.video_versions.conform_retake"), mock.patch("tara.service.video_retake_command",side_effect=lambda settings,base,start,end,prompt,out,*_rules:["ltx",str(out)]), \
              mock.patch("tara.service.review_video_file",return_value=assessment(98)) as review, \
              mock.patch("tara.diagnostics.LoggedProcess",Process), \
              mock.patch("tara.service.stitch_best_regions",side_effect=stitch):
@@ -876,7 +889,7 @@ class VideoServiceTests(unittest.TestCase):
             returncode = 0
             def __init__(self, command, operation): Path(command[1]).write_bytes(b"retake")
             def poll(self): return 0
-        with mock.patch("tara.service.video_retake_command",side_effect=lambda settings,base,start,end,prompt,out,*_rules:["ltx",str(out)]), \
+        with mock.patch("tara.video_versions.conform_retake"), mock.patch("tara.service.video_retake_command",side_effect=lambda settings,base,start,end,prompt,out,*_rules:["ltx",str(out)]), \
              mock.patch("tara.service.review_video_file",return_value=assessment(70)) as review, \
              mock.patch("tara.diagnostics.LoggedProcess",Process):
             result = self.service._select_video_versions(job_id,video,{"prompt":"fox"},"fox","reviewer",

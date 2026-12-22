@@ -7,12 +7,17 @@ import MediaThumbnail from './MediaThumbnail'
 import { downloadMediaFile, useMediaObjectUrl } from './useMediaObjectUrl'
 import { MediaCard } from './VideoMediaGroup'
 import { useDismissibleStudioMenus } from './useDismissibleStudioMenus'
+import StoryboardImageGallery from './StoryboardImageGallery'
+import { characterVisualStyle } from './CharacterVisualStylePicker'
+import ImageGenerationPipeline, { type ImagePipelineState } from './ImageGenerationPipeline'
 
 type ImageItem = { id: string; filename: string; url: string; width?: number; height?: number; source?: string }
+type SavedCharacter = { id: string; name: string; storyboard_style?: string; video_specs?: Record<string, string> }
 type Library = { id: string; name: string }
 type LibraryState = { libraries: Library[]; memberships: Record<string, string> }
-type Job = { id: string; status: 'running' | 'cancelling' | 'complete' | 'failed' | 'cancelled'; started_at: number; error?: string; media?: ImageItem }
+type Job = ImagePipelineState & { id: string; status: 'running' | 'cancelling' | 'complete' | 'failed' | 'cancelled'; started_at: number; media?: ImageItem }
 const recent = { id: 'recent', name: 'Recent' }
+const imageLibrary = { id: 'images', name: 'Images' }
 const storageKey = 'tara.image-studio.libraries.v1'
 const jobKey = 'tara.image-studio.job.v1'
 const jobFolderKey = 'tara.image-studio.job-folder.v1'
@@ -30,7 +35,7 @@ function post<T>(url: string, body: unknown = {}) {
 function readLibraries(): LibraryState {
   try {
     const value = JSON.parse(localStorage.getItem(storageKey) || '{}') as LibraryState
-    return { libraries: Array.isArray(value.libraries) ? value.libraries.filter(x => x.id && x.id !== 'recent' && x.name) : [], memberships: value.memberships || {} }
+    return { libraries: Array.isArray(value.libraries) ? value.libraries.filter(x => x.id && x.id !== 'recent' && x.id !== 'images' && x.name) : [], memberships: value.memberships || {} }
   } catch { return { libraries: [], memberships: {} } }
 }
 function Icon({ name }: { name: 'new' | 'image' | 'folder' | 'open' }) {
@@ -46,7 +51,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
   useDismissibleStudioMenus(mount)
   const doc = mount.ownerDocument
   const [view, setView] = useState<'new' | 'library'>('new')
-  const [folder, setFolder] = useState('recent')
+  const [folder, setFolder] = useState('images')
   const [library, setLibrary] = useState(readLibraries)
   const [expanded, setExpanded] = useState<Record<string, boolean>>({ recent: true })
   const [images, setImages] = useState<ImageItem[]>([])
@@ -57,12 +62,16 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
   const [name, setName] = useState('')
   const [style, setStyle] = useState('cinematic')
   const [aspect, setAspect] = useState('1:1')
+  const [subject, setSubject] = useState('scene')
   const [reference, setReference] = useState('')
+  const [characters, setCharacters] = useState<SavedCharacter[]>([])
+  const [sceneCharacter, setSceneCharacter] = useState('')
   const [mode, setMode] = useState<'generate' | 'edit' | 'variation'>('generate')
   const [job, setJob] = useState<Job | null>(() => {
     try { const id = localStorage.getItem(jobKey); return id ? { id, status: 'running', started_at: Date.now() / 1000 } : null } catch { return null }
   })
   const [starting, setStarting] = useState(false)
+  const [imageModel, setImageModel] = useState<{ ready: boolean; name: string; downloaded_bytes: number; total_bytes: number } | null>(null)
   const [pendingImage, setPendingImage] = useState<{ label: string; folder: string } | null>(() => {
     try {
       const label = localStorage.getItem(jobLabelKey)
@@ -74,9 +83,25 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
   const [addingUpload, setAddingUpload] = useState(false)
   const uploadInput = useRef<HTMLInputElement>(null)
   const [now, setNow] = useState(Date.now())
-  const folders = [recent, ...library.libraries]
-  const currentFolder = folders.find(item => item.id === folder) || recent
+  const folders = [imageLibrary, recent, ...library.libraries]
+  const currentFolder = folders.find(item => item.id === folder) || imageLibrary
   const busy = starting || job?.status === 'running' || job?.status === 'cancelling'
+
+  useEffect(() => {
+    let active = true
+    const refresh = () => { void api<NonNullable<typeof imageModel>>('/api/image-studio/model').then(model => { if (active) setImageModel(model) }).catch(() => {}) }
+    refresh()
+    const timer = window.setInterval(refresh, 15000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [view])
+
+  useEffect(() => {
+    const load = () => { void api<{ characters: SavedCharacter[] }>('/api/video/characters')
+      .then(result => setCharacters(result.characters || [])).catch(() => setCharacters([])) }
+    load()
+    mount.ownerDocument.addEventListener('tara:video-character-data', load)
+    return () => mount.ownerDocument.removeEventListener('tara:video-character-data', load)
+  }, [mount])
 
   const loadImages = async () => {
     try {
@@ -84,15 +109,17 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
       setImages([...data.generated, ...data.uploaded].reverse())
     } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
   }
-  const open = (next: 'new' | 'library', id = 'recent') => {
+  const open = (next: 'new' | 'library', id = next === 'library' ? 'images' : 'recent') => {
     dispatchBridgeEvent(doc, 'tara:open-image-studio', { view: next, folderId: id })
   }
   useEffect(() => {
     const onOpen = (event: Event) => {
       const detail = (event as CustomEvent<{ view?: string; folderId?: string }>).detail
       const next = detail?.view === 'library' ? 'library' : 'new'
-      setView(next); setFolder(detail?.folderId || 'recent'); setError(''); setSelected(null); setPreview(false)
-      setExpanded(current => ({ ...current, [detail?.folderId || 'recent']: true }))
+      const requested = detail?.folderId || (next === 'library' ? 'images' : 'recent')
+      const destination = next === 'library' && requested === 'recent' ? 'images' : requested
+      setView(next); setFolder(destination); setError(''); setSelected(null); setPreview(false)
+      setExpanded(current => ({ ...current, [destination]: true }))
       const title = doc.getElementById('workspaceTitle')
       const subtitle = doc.getElementById('workspaceSubtitle')
       if (title) dispatchBridgeEvent(title, 'tara:workspace-title', { text: 'Image Studio - ' + (next === 'new' ? 'New Image' : 'Images') })
@@ -119,7 +146,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
             const destination = localStorage.getItem(jobFolderKey)
             if (destination && next.media) {
               const id = next.media.id
-              setLibrary(current => current.libraries.some(f => f.id === destination)
+              setLibrary(current => (destination === 'images' || current.libraries.some(f => f.id === destination))
                 ? { ...current, memberships: { ...current.memberships, [id]: destination } } : current)
             }
             void loadImages(); setMode('generate'); setReference(''); setPrompt(''); setName('')
@@ -170,7 +197,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
     const pending = { label: (name.trim() || prompt.trim()).slice(0, 60) || 'New image', folder }
     setPendingImage(pending)
     try {
-      const next = await post<Job>('/api/image-studio/generate', { prompt, name, style, aspect, reference_id: reference || undefined })
+      const next = await post<Job>('/api/image-studio/generate', { prompt, name, style, aspect, subject, reference_id: reference || undefined, scene_character_id: sceneCharacter || undefined })
       localStorage.setItem(jobKey, next.id)
       localStorage.setItem(jobLabelKey, pending.label)
       if (folder !== 'recent') localStorage.setItem(jobFolderKey, folder)
@@ -227,33 +254,53 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
     setSelected(null); setPreview(false)
   }
   const inFolder = (id: string) => images.filter(item => (library.memberships[item.id] || 'recent') === id)
+  const moveOptions = (item: ImageItem, destination: string) => <>
+    {destination !== 'images' && <button type="button" onClick={e => {
+      move(item.id, 'images'); e.currentTarget.closest('details')?.removeAttribute('open')
+    }}>Move to Images</button>}
+    {destination !== 'recent' && <button type="button" onClick={e => {
+      move(item.id, 'recent'); e.currentTarget.closest('details')?.removeAttribute('open')
+    }}>Move to Recent</button>}
+    <label className="image-menu-move">Move to Library
+      <select aria-label={'Move ' + item.filename + ' to library'} value="" disabled={!library.libraries.some(f => f.id !== destination)} onChange={e => {
+        if (e.target.value) move(item.id, e.target.value)
+        e.currentTarget.closest('details')?.removeAttribute('open')
+      }}>
+        <option value="">Select library</option>
+        {library.libraries.filter(f => f.id !== destination).map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
+      </select>
+    </label>
+  </>
   const sidebarContent = <>
     <nav className="primary-nav video-sidebar-actions" aria-label="Image studio navigation">
       <button type="button" aria-current={view === 'new' ? 'page' : 'false'} onClick={() => busy ? open('new', pendingImage?.folder || 'recent') : startNew()}><span className="nav-icon"><Icon name="new"/></span>New Image{busy && <span className="studio-sidebar-spinner" role="status" aria-label="Image generation in progress"/>}</button>
-      <button type="button" aria-current={view === 'library' ? 'page' : 'false'} onClick={() => open('library', folder)}><span className="nav-icon"><Icon name="image"/></span>Images</button>
+      <button type="button" aria-current={view === 'library' && folder === 'images' ? 'page' : 'false'} onClick={() => open('library')}><span className="nav-icon"><Icon name="image"/></span>Images</button>
     </nav>
     <section className="video-library-panel" aria-label="Image Library">
       <div className="video-library-heading"><span className="side-label">Image Library</span>
         <button type="button" className="video-library-add-trigger" title="Add library" aria-label="Add image library" onClick={() => { setAdding(true); setError('') }}>+</button>
       </div>
-      <div className="video-library-options">{folders.map(item => <div className="video-library-group" key={item.id}>
+      <div className="video-library-options">{[recent, ...library.libraries].map(item => <div className="video-library-group" key={item.id}>
         <div className="video-library-option">
           <button className="video-library-select" type="button" aria-expanded={Boolean(expanded[item.id])} onClick={() => {
-            open('library', item.id); setExpanded(current => ({ ...current, [item.id]: !expanded[item.id] }))
-          }} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); const id = event.dataTransfer.getData('text/tara-image'); if (images.some(x => x.id === id)) { move(id, item.id); open('library', item.id) } }}>
+            if (item.id !== 'recent') open('library', item.id)
+            else setExpanded(current => ({ ...current, recent: !current.recent }))
+          }} onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); const id = event.dataTransfer.getData('text/tara-image'); if (images.some(x => x.id === id)) { move(id, item.id); if (item.id !== 'recent') open('library', item.id) } }}>
             <Icon name={expanded[item.id] ? 'open' : 'folder'}/><span>{item.name}</span>
             {busy && pendingImage?.folder === item.id && !expanded[item.id] && <span className="studio-sidebar-spinner" role="status" aria-label="Image generation in progress"/>}
           </button>
           <button className="video-library-add-conversation" type="button" title={'New image in ' + item.name} aria-label={'New image in ' + item.name} onClick={() => startNew(item.id)}>+</button>
           {item.id !== 'recent' && <button className="video-library-delete" type="button" aria-label={'Delete ' + item.name} onClick={() => void deleteFolder(item)}>×</button>}
         </div>
-        {expanded[item.id] && <div className="image-sidebar-items">
+        {item.id === 'recent' && expanded[item.id] && <div className="image-sidebar-items">
           {busy && pendingImage?.folder === item.id && <button type="button" className="image-sidebar-pending" onClick={() => open('new', item.id)}>
             <span className="studio-sidebar-spinner" role="status" aria-label="Image generation in progress"/>{pendingImage.label}
           </button>}
-          {inFolder(item.id).map(image =>
-          <button key={image.id} draggable onDragStart={event => event.dataTransfer.setData('text/tara-image', image.id)} type="button" onClick={() => { open('library', item.id); setSelected(image); setPreview(true) }}>{image.filename}</button>
-        )}</div>}
+          {item.id === 'recent' && inFolder(item.id).map(image => <div className="image-sidebar-row" key={image.id}>
+            <button draggable onDragStart={event => event.dataTransfer.setData('text/tara-image', image.id)} type="button" onClick={() => { setSelected(image); setPreview(true) }}>{image.filename}</button>
+            <details className="image-sidebar-menu"><summary aria-label={'More actions for ' + image.filename}>⋮</summary><div>{moveOptions(image, 'recent')}</div></details>
+          </div>)}
+        </div>}
       </div>)}</div>
       {adding && <form className="video-library-add-form" onSubmit={addFolder}><input autoFocus aria-label="New library name" placeholder="Library name" value={folderName} maxLength={48} onChange={e => setFolderName(e.target.value)}/><button type="submit">✓</button><button type="button" onClick={() => setAdding(false)}>×</button></form>}
       {adding && error && <p className="video-library-error" role="alert">{error}</p>}
@@ -264,15 +311,24 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
     <div className="image-studio">
       {view === 'new' ? <>
         <header className="image-studio-head"><p className="cat-video-eyebrow">IMAGE STUDIO</p><h1>{mode === 'edit' ? 'Edit Image' : mode === 'variation' ? 'Create Variation' : 'New Image'}</h1><p>Create an image locally from a prompt or reference.</p></header>
+        {imageModel && <p role="status">{imageModel.name} · {imageModel.ready ? 'Ready' : `Model files: ${(imageModel.downloaded_bytes / 1e9).toFixed(2)} / ${(imageModel.total_bytes / 1e9).toFixed(2)} GB. Install with scripts/install_character_image_macos.sh if the download is not running.`}</p>}
         <form className="image-studio-form" onSubmit={generate}>
           <label>Image name <input value={name} maxLength={100} placeholder="Optional name" onChange={e => setName(e.target.value)}/></label>
           <label>Prompt <textarea required value={prompt} maxLength={4000} placeholder="Describe the image or the changes to the reference…" onChange={e => setPrompt(e.target.value)}/></label>
-          <div className="image-studio-options"><label>Style <select value={style} onChange={e => setStyle(e.target.value)}><option value="cartoon">Cartoon</option><option value="cinematic">Cinematic</option><option value="realistic">Realistic</option></select></label>
-          <label>Aspect ratio <select value={aspect} onChange={e => setAspect(e.target.value)}><option>1:1</option><option>16:9</option><option>9:16</option></select></label></div>
+          <label>Saved character <select value={sceneCharacter} onChange={e => {
+            const id = e.target.value
+            setSceneCharacter(id)
+            const selected = characters.find(c => c.id === id)
+            if (selected) { setStyle(characterVisualStyle(selected)); setSubject('scene'); setReference('') }
+          }}><option value="">None</option>{characters.map(c => <option key={c.id} value={c.id}>{c.name} · {characterVisualStyle(c)}</option>)}</select></label>
+          <div className="image-studio-options"><label>Style <select value={style} disabled={!!sceneCharacter} onChange={e => setStyle(e.target.value)}><option value="cartoon">Cartoon</option><option value="cinematic">Cinematic</option><option value="realistic">Realistic</option></select></label>
+          <label>Image type <select value={subject} onChange={e => setSubject(e.target.value)}><option value="scene">Scene or image</option><option value="character">Character · transparent PNG</option><option value="prop">Prop or tool · transparent PNG</option></select></label>
+          <label>Aspect ratio <select value={subject === 'scene' ? aspect : '9:16'} disabled={subject !== 'scene'} onChange={e => setAspect(e.target.value)}><option>1:1</option><option>16:9</option><option>9:16</option></select></label></div>
           <label>Reference image <select value={reference} onChange={e => setReference(e.target.value)}><option value="">None</option>{images.map(item => <option key={item.id} value={item.id}>{item.filename}</option>)}</select></label>
           <button className="cat-video-primary" type="submit" disabled={busy || !prompt.trim()}>{busy ? 'Generating…' : 'Generate image'}</button>
           {busy && <div className="image-studio-progress" role="status"><progress/><span>{job?.status === 'cancelling' ? 'Cancelling…' : 'Generating locally…'} {job ? Math.max(0, Math.floor(now / 1000 - job.started_at)) + 's' : ''}</span><button type="button" onClick={() => void cancel()} disabled={!job || job.status === 'cancelling'}>Cancel</button></div>}
-          {job?.status === 'complete' && job.media && <div className="image-studio-result"><ImageTile item={job.media} onOpen={() => { setSelected(job.media!); setPreview(true) }}/><button type="button" onClick={() => open('library')}>View in Images</button></div>}
+          {job && <ImageGenerationPipeline job={job} />}
+          {job?.status === 'complete' && job.media && <div className="image-studio-result"><ImageTile item={job.media} onOpen={() => { setSelected(job.media!); setPreview(true) }}/><button type="button" onClick={() => { move(job.media!.id, 'images'); open('library') }}>View in Images</button></div>}
           {job?.status === 'cancelled' && <p role="status">Image generation cancelled.</p>}
         </form>
       </> : <>
@@ -285,24 +341,27 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
               <h3>{source === 'uploaded' ? 'Uploaded' : 'Generated'}</h3>
               <div className="studio-gallery-grid">
                 {source === 'uploaded' && <button type="button" className="studio-upload-tile" disabled={addingUpload} aria-label="Upload images" onClick={() => uploadInput.current?.click()}><span>+</span><small>{addingUpload ? 'Uploading…' : 'Upload'}</small></button>}
-                {items.map(item => <MediaCard key={item.id} item={{ ...item, kind: 'image' }} videoShape
+                {items.map(item => <MediaCard key={item.id} item={{ ...item, kind: 'image' }} smartFrame
                     onDragStart={e => e.dataTransfer.setData('text/tara-image', item.id)}
                     onOpen={() => { setSelected(item); setPreview(true) }}
                     onAction={name => { if (name === 'rename' || name === 'trash') void action(item, name) }}
                     extraMenu={<>
+                      {item.source === 'generated' && <button type="button" onClick={async e => {
+                        e.currentTarget.closest('details')?.removeAttribute('open')
+                        try {
+                          await post('/api/storyboard', { action: 'media_cutout', id: item.id, name: item.filename.replace(/\.[^.]+$/, '') })
+                          await loadImages()
+                        } catch (err) { setError(err instanceof Error ? err.message : String(err)) }
+                      }}>Create transparent PNG</button>}
                       <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); useReference(item, 'edit') }}>Edit Image</button>
                       <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); useReference(item, 'variation') }}>Create Variation</button>
                       <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); useInVideo(item) }}>Use in Video</button>
-                      <label className="image-menu-move">Move to library
-                        <select aria-label={'Move ' + item.filename + ' to library'} value={library.memberships[item.id] || 'recent'} onChange={e => { move(item.id, e.target.value); e.currentTarget.closest('details')?.removeAttribute('open') }}>
-                          {folders.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
-                        </select>
-                      </label>
+                      {moveOptions(item, currentFolder.id)}
                     </>}/>)}
-                {!items.length && <p className="studio-library-empty">No {source} images yet.</p>}
               </div>
             </section>
           })}
+          {currentFolder.id === 'images' && <StoryboardImageGallery />}
         </div>
       </>}
       {error && <p className="video-library-error" role="alert">{error}</p>}
@@ -326,7 +385,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
   </>
 }
 function ImageTile({ item, onOpen }: { item: ImageItem; onOpen: () => void }) {
-  const ratio = item.width && item.height && item.height > item.width ? '9 / 16' : '16 / 9'
+  const ratio = !item.width || !item.height ? '1 / 1' : item.width === item.height ? '1 / 1' : item.height > item.width ? '9 / 16' : '16 / 9'
   return <button type="button" className="image-studio-tile" style={{ '--media-ratio': ratio } as CSSProperties} onClick={onOpen} aria-label={'Open ' + item.filename}><MediaThumbnail id={item.id} kind="image" alt={item.filename}/></button>
 }
 function FullImage({ item }: { item: ImageItem }) {

@@ -11,6 +11,9 @@ from typing import Protocol
 import urllib.error
 import urllib.parse
 import urllib.request
+import json
+import socket
+from contextlib import contextmanager
 from pathlib import Path
 
 from tara.model_providers import LlamaCppProvider, ollama_for
@@ -112,6 +115,63 @@ class LlamaCppRuntime:
             process.kill()
             process.wait(timeout=2)
         self.process = None
+
+
+@contextmanager
+def vision_llama_provider(settings, model, cancelled=lambda: False):
+    """Use the active server if it serves this model, otherwise own a temporary one.
+
+    Never replace the chat server: the reviewer can be a different GGUF.
+    """
+    model_id = model.removeprefix("llama.cpp:")
+    runtime = LlamaCppRuntime(settings)
+    host = runtime.provider.host
+    records = settings.data.get("llama_cpp_models", [])
+    record = (records.get(model_id) if isinstance(records, dict) else
+              next((r for r in records if isinstance(r, dict) and r.get("id") == model_id), None))
+    if not isinstance(record, dict):
+        raise ValueError("The selected vision model is not registered.")
+    ids = set()
+    try:
+        with urllib.request.urlopen(f"{host}/v1/models", timeout=2) as response:
+            ids = {str(item.get("id") or "") for item in json.load(response).get("data", [])}
+    except (OSError, ValueError, TimeoutError):
+        pass
+    if model_id in ids or str(record.get("path") or "") in ids:
+        yield LlamaCppProvider(host, model_id)
+        return
+    if not runtime.executable:
+        raise RuntimeError("The llama.cpp runtime is unavailable for scene review.")
+    path = runtime._verified_model_path(record)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    host = f"http://127.0.0.1:{port}"
+    command = [runtime.executable, "--model", str(path), "--alias", model_id,
+               "--host", "127.0.0.1", "--port", str(port), "--ctx-size", "16384"]
+    if record.get("mmproj_path"):
+        command.extend(["--mmproj", str(runtime._verified_model_path(record, "mmproj_path", "mmproj_sha256"))])
+    runtime.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=(os.name != "nt"))
+    try:
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            if cancelled():
+                raise RuntimeError("Vision review cancelled.")
+            if runtime.process.poll() is not None:
+                raise RuntimeError("The scene review model stopped while loading.")
+            try:
+                with urllib.request.urlopen(f"{host}/health", timeout=1) as response:
+                    if response.status == 200:
+                        break
+            except (OSError, TimeoutError):
+                pass
+            time.sleep(0.25)
+        else:
+            raise RuntimeError("The scene review model did not become ready.")
+        yield LlamaCppProvider(host, model_id)
+    finally:
+        runtime.stop()
 
 
 class RuntimeManager:

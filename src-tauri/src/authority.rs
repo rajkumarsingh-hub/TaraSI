@@ -391,6 +391,18 @@ pub(crate) fn issue_model_ticket(request: &Value, remove: bool) -> Result<String
         if id == "hf_gguf" {
             let repo = request.get("repo").and_then(Value::as_str).ok_or("invalid_model")?;
             let quant = request.get("quant").and_then(Value::as_str).ok_or("invalid_model")?;
+            if let Some(curated) = request.get("curated_id").and_then(Value::as_str) {
+                let catalog: Value = serde_json::from_str(include_str!("../../tara/model_adapters/catalog.json"))
+                    .map_err(|_| "catalog_unavailable")?;
+                let entry = catalog["text_models"].as_array().and_then(|rows|
+                    rows.iter().find(|row| row["id"] == curated && row["gguf"]["repo"] == repo && row["gguf"]["quant"] == quant))
+                    .ok_or("unknown_model")?;
+                if request.get("provider").and_then(Value::as_str) != Some("llama.cpp") { return Err("invalid_model".into()); }
+                let (memory, disk) = model_capacity()?;
+                let min_memory = entry["memory_gb"].as_f64().ok_or("catalog_unavailable")?;
+                let size = entry["size_gb"].as_f64().ok_or("catalog_unavailable")?;
+                if memory < min_memory || disk < size + 2.0 { return Err("insufficient_resources".into()); }
+            } else {
             let valid_part = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c));
             if !repo.split_once('/').is_some_and(|(owner, name)| valid_part(owner) && valid_part(name))
                 || quant.len() > 24 || !quant.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_') {
@@ -412,6 +424,7 @@ pub(crate) fn issue_model_ticket(request: &Value, remove: bool) -> Result<String
             let min_memory = (size * 1.25 + 2.99).floor().max(4.0);
             let (memory, disk) = model_capacity()?;
             if memory < min_memory || disk < size + 2.0 { return Err("insufficient_resources".into()); }
+            }
         } else {
             let catalog: Value = serde_json::from_str(include_str!("../../tara/model_adapters/catalog.json"))
                 .map_err(|_| "catalog_unavailable")?;
@@ -419,6 +432,7 @@ pub(crate) fn issue_model_ticket(request: &Value, remove: bool) -> Result<String
             let entry = catalog["text_models"].as_array().and_then(|rows|
                 rows.iter().find(|row| text_id.is_some_and(|name| row["id"] == name)))
                 .or_else(|| catalog["models"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == id)))
+                .or_else(|| catalog["audio_models"].as_array().and_then(|rows| rows.iter().find(|row| row["id"] == id)))
                 .ok_or("unknown_model")?;
             let (memory, disk) = model_capacity()?;
             let min_memory = entry.get("minimum_memory_gb").or_else(|| entry.get("memory_gb")).and_then(Value::as_f64).ok_or("catalog_unavailable")?;

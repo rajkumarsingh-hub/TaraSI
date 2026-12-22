@@ -20,9 +20,10 @@ function ReferenceTile({ item, kind, selected, disabled, onSelect }: {
   </div>
 }
 
-export default function VideoBriefReferences({ imageIds, videoIds, disabled, onImages, onVideos, onBusy }: {
+export default function VideoBriefReferences({ imageIds, videoIds, disabled, onImages, onVideos, onBusy, sceneFrame = false }: {
   imageIds: string[]; videoIds: string[]; disabled: boolean
   onImages: (ids: string[]) => void; onVideos: (ids: string[], aspect?: string) => void; onBusy: (busy: boolean) => void
+  sceneFrame?: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
   const input = useRef<HTMLInputElement>(null)
@@ -31,6 +32,7 @@ export default function VideoBriefReferences({ imageIds, videoIds, disabled, onI
   const [loading, setLoading] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
+  const limit = sceneFrame ? 8 : 5
   const load = async () => {
     setLoading(true); setError('')
     try {
@@ -45,13 +47,13 @@ export default function VideoBriefReferences({ imageIds, videoIds, disabled, onI
     finally { setLoading(false) }
   }
   const open = () => {
-    setKind('video')
+    setKind(sceneFrame ? 'image' : 'video')
     dialog.current?.showModal()
     void load()
   }
   const select = (item: Media, type: Kind) => {
     const ids = type === 'image' ? imageIds : videoIds
-    const next = ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id].slice(0, 5)
+    const next = ids.includes(item.id) ? ids.filter(id => id !== item.id) : [...ids, item.id].slice(0, limit)
     if (type === 'image') onImages(next)
     else onVideos(next, item.aspect_ratio)
   }
@@ -71,7 +73,8 @@ export default function VideoBriefReferences({ imageIds, videoIds, disabled, onI
   }
   return <>
     <div className="cat-brief-reference-actions">
-      <button type="button" className="cat-brief-add" aria-label="Add reference images or videos" title="Add reference images or videos" disabled={disabled} onClick={open}>+</button>
+      <button type="button" className="cat-brief-add" aria-label={sceneFrame ? 'Choose kitchen scene frame' : 'Add reference images or videos'} title={sceneFrame ? 'Choose kitchen scene frame' : 'Add reference images or videos'} disabled={disabled} onClick={open}>+</button>
+      {sceneFrame && <small>Kitchen frames in scene order</small>}
       {(['image', 'video'] as const).flatMap(type => (type === 'image' ? imageIds : videoIds).map((id, index) =>
         <span key={id}>{items[type].find(item => item.id === id)?.filename || `${type} ${index + 1}`}
           <button type="button" aria-label={`Remove reference ${type} ${index + 1}`} onClick={() => {
@@ -82,22 +85,23 @@ export default function VideoBriefReferences({ imageIds, videoIds, disabled, onI
     <dialog ref={dialog} className="cat-brief-reference-dialog" aria-labelledby="cat-reference-title" onCancel={event => { if (uploading) event.preventDefault() }}>
       <header><h2 id="cat-reference-title">Reference media</h2><button type="button" aria-label="Close reference media" disabled={uploading} onClick={() => dialog.current?.close()}>×</button></header>
       <div className="cat-reference-body">
-        <div className="cat-reference-tabs" role="tablist" aria-label="Reference type" aria-orientation="vertical">
+        {!sceneFrame && <div className="cat-reference-tabs" role="tablist" aria-label="Reference type" aria-orientation="vertical">
           {(['image', 'video'] as const).map(type => <button type="button" key={type} role="tab" aria-selected={kind === type} disabled={uploading} onClick={() => { setKind(type); setError('') }}>{type === 'image' ? 'Images' : 'Videos'}</button>)}
-        </div>
+        </div>}
         <div className="cat-reference-grid studio-gallery-grid" role="tabpanel" aria-label={kind === 'image' ? 'Images' : 'Videos'}>
           {loading ? <p>Loading media…</p> : items[kind].length ? items[kind].map(item =>
             <ReferenceTile key={item.id} item={item} kind={kind} selected={(kind === 'image' ? imageIds : videoIds).includes(item.id)}
-              disabled={uploading || ((kind === 'image' ? imageIds : videoIds).length >= 5 && !(kind === 'image' ? imageIds : videoIds).includes(item.id))}
+              disabled={uploading || ((kind === 'image' ? imageIds : videoIds).length >= limit && !(kind === 'image' ? imageIds : videoIds).includes(item.id))}
               onSelect={() => select(item, kind)} />) : <p>No {kind === 'image' ? 'images' : 'videos'} in your library yet.</p>}
         </div>
       </div>
       {error && <p role="alert">{error}</p>}
       {kind === 'video' && <p>Select videos in story order. Tara uses the last selected video as the latest episode.</p>}
+      {sceneFrame && <p>Select up to eight composed kitchen images in scene order.</p>}
       <footer>
         <input ref={input} type="file" hidden accept={kind === 'image' ? 'image/*,.png,.jpg,.jpeg,.webp,.gif,.bmp,.tif,.tiff' : 'video/*,.mp4,.mov,.webm,.m4v,.avi'} onChange={event => { const file = event.target.files?.[0]; if (file) void upload(file) }} />
-        <small>{imageIds.length}/5 images · {videoIds.length}/5 videos selected</small>
-        <button type="button" className="cat-video-secondary" disabled={uploading || (kind === 'image' ? imageIds : videoIds).length >= 5} onClick={() => input.current?.click()}>{uploading ? 'Uploading…' : `Upload ${kind}`}</button>
+        <small>{imageIds.length}/{limit} images{!sceneFrame && ` · ${videoIds.length}/${limit} videos`} selected</small>
+        <button type="button" className="cat-video-secondary" disabled={uploading || (kind === 'image' ? imageIds : videoIds).length >= limit} onClick={() => input.current?.click()}>{uploading ? 'Uploading…' : `Upload ${kind}`}</button>
         <button type="button" className="cat-video-primary" disabled={uploading} onClick={() => dialog.current?.close()}>Done</button>
       </footer>
     </dialog>

@@ -1391,7 +1391,7 @@ export function startWorkspaceController() {
       const active=setup.active_install;
       const operationActive=Boolean(active&&['queued','running','cancelling'].includes(active.status));
       if(aiModelsTabIsActive())updateInstalledChatModelState(textModel,capabilityCatalog,operationActive);
-      const recommendedState={specifications:specs,text_model:{runner_installed:Boolean(textModel.runner_installed),installed_models:textModel.installed_models||[],selected:textModel.selected||'',suggested:textModel.suggested||[]},operation_active:operationActive};
+      const recommendedState={specifications:specs,text_model:{runner_installed:Boolean(textModel.runner_installed),llama_installed:Boolean(textModel.llama_installed),model_refs:textModel.model_refs||{},installed_models:textModel.installed_models||[],selected:textModel.selected||'',suggested:textModel.suggested||[]},operation_active:operationActive};
       grid.dataset.recommendedModelState=JSON.stringify(recommendedState);
       if(grid.dataset.reactRecommendedModels==='true')grid.dispatchEvent(new CustomEvent('tara:recommended-model-state',{detail:recommendedState}));
       else {
@@ -1430,29 +1430,13 @@ export function startWorkspaceController() {
           else if(progressText)progressText.textContent=`Download status unavailable. ${error.message}`;
         }
       },2500);
-      for(const textChoice of textModel.suggested||[]) {
-        const card=document.createElement('article');card.className='model-setup-card';
-        const header=document.createElement('header');const title=document.createElement('h4');title.textContent=`${textChoice.display_name||textChoice.name} · local chat`;
-        const installed=(textModel.installed_models||[]).includes(textChoice.name);const ready=installed&&textModel.selected===textChoice.name;
-        const compatible=Boolean(textModel.runner_installed)&&Number(specs.memory_gb||0)>=textChoice.memory_gb&&Number(specs.free_disk_gb||0)>=textChoice.size_gb+2;
-        const hasMemory=Number(specs.memory_gb||0)>=Number(textChoice.memory_gb||0);const hasDisk=Number(specs.free_disk_gb||0)>=Number(textChoice.size_gb||0)+2;
-        const badge=document.createElement('span');badge.className=`compatibility-pill ${compatible?'':'blocked'}`;badge.textContent=ready?'Ready for chat':!textModel.runner_installed?'Ollama required':!hasMemory?`Needs ${textChoice.memory_gb} GB · has ${specs.memory_gb} GB`:!hasDisk?`Needs ${Number(textChoice.size_gb)+2} GB free disk`:textChoice.warning?'Tight memory fit':textChoice.recommended?'Recommended':'Compatible';header.append(title,badge);
-        const description=document.createElement('p');description.textContent=ready?'Selected local language model.':installed?'Installed and ready to select for chat.':textChoice.description||(textModel.runner_installed?'Local model for chat and compatible Tara tasks.':'Install the Ollama model runner, then return here to add this model.');
-        const cells=[['Memory',`${textChoice.memory_gb} GB`],['Download',`~${textChoice.size_gb} GB`],['Runtime',textChoice.provider||'Ollama'],['License',textChoice.license||'Review license'],...(textChoice.recommended_context_window?[['Tara context cap',`${Number(textChoice.recommended_context_window).toLocaleString()} tokens`]]:[])];
-        const details=document.createElement('div');details.className='model-setup-specs';for(const [label,value] of cells){const cell=document.createElement('div');const small=document.createElement('small');small.textContent=label;const strong=document.createElement('strong');strong.textContent=value;cell.append(small,strong);details.append(cell);}
-        card.append(header,description,details);
-        if(textChoice.warning){const warning=document.createElement('p');warning.className='model-setup-warning';warning.textContent=textChoice.warning;card.append(warning);}
-        const source=document.createElement('p');source.textContent='Model source: ';
-        const link=document.createElement('a');link.href=textChoice.source_url||textChoice.license_url||'https://ollama.com/library';link.textContent='Open model card or library';link.rel='noreferrer';source.append(link);card.append(source);
-        let action=null;
-        if(installed){action=document.createElement('button');action.type='button';action.className=`model-install-button${ready?' is-selected':''}`;action.textContent=ready?'Selected for chat':'Use this model';action.disabled=ready;action.addEventListener('click',async()=>{action.disabled=true;action.textContent='Selecting…';try{await postJSON('/api/settings/model-capabilities',{assignments:{text_generation:`ollama:${textChoice.name}`}});await loadSettings();toast(`${textChoice.name} selected for chat.`);}catch(error){toast(error.message);action.textContent='Use this model';action.disabled=false;}});}
-        else {action=document.createElement('button');action.type='button';action.className='model-install-button';action.textContent=`Download ${textChoice.size_gb} GB`;action.disabled=!compatible||operationActive;action.addEventListener('click',async()=>{const yes=await confirmAction(`Tara detected ${specs.memory_gb} GB unified memory and ${specs.free_disk_gb} GB free. ${textChoice.display_name||textChoice.name} needs about ${textChoice.size_gb} GB of disk and ${textChoice.memory_gb} GB of runtime memory.${textChoice.warning?`\n\nMemory warning: ${textChoice.warning}`:''}\n\nDownload and configure it for Tara chat?`);if(!yes)return;action.disabled=true;try{await postJSON('/api/models/install',{model_id:`ollama:${textChoice.id}`,accepted_terms:true});await loadSettings();}catch(error){toast(error.message);action.disabled=false;}});}
-        card.append(action);
-        if(!textModel.runner_installed){const help=document.createElement('p');help.textContent='Ollama is not installed. Download the official app from ollama.com, install it, then reopen Tara.';const ollamaLink=document.createElement('a');ollamaLink.href='https://ollama.com/download/mac';ollamaLink.textContent='Get Ollama for macOS';ollamaLink.rel='noreferrer';card.append(help,ollamaLink);}
-        grid.append(card);
       }
-      }
+      const videoGrid=document.getElementById('videoModelSetupGrid');
+      videoGrid.replaceChildren();
+      const seenVideoModels=new Set();
       for(const model of setup.models||[]) {
+        if(seenVideoModels.has(model.id))continue;
+        seenVideoModels.add(model.id);
         const card=document.createElement('article');card.className='model-setup-card';
         const header=document.createElement('header');const title=document.createElement('h4');title.textContent=model.name;
         const badge=document.createElement('span');badge.className=`compatibility-pill ${model.compatible?(model.limited?'limited':''):'blocked'}`;
@@ -1490,7 +1474,7 @@ export function startWorkspaceController() {
           catch(error){toast(error.message);action.disabled=false;}
         });}
         if(action)card.append(action);
-        grid.append(card);
+        videoGrid.append(card);
       }
     }
     const recommendedGrid=document.getElementById('modelSetupGrid');

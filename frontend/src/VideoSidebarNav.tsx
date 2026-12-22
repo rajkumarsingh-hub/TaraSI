@@ -5,7 +5,7 @@ export default function VideoSidebarNav({ mount }: { mount: HTMLElement }) {
   useEffect(() => {
     const doc = mount.ownerDocument
     const onOpen = (event: Event) => {
-      const detail = (event as CustomEvent<{ view?: string; section?: string; newProject?: boolean; conversationTitle?: string }>).detail
+      const detail = (event as CustomEvent<{ view?: string; section?: string; newProject?: boolean; storyboard?: boolean; conversationTitle?: string }>).detail
       if (detail?.view === 'new-video') {
         for (const id of ['videoSidebarNewVideo', 'videoSidebarStudio']) {
           const button = doc.getElementById(id)
@@ -13,7 +13,7 @@ export default function VideoSidebarNav({ mount }: { mount: HTMLElement }) {
         }
         const heading = doc.getElementById('workspaceTitle')
         const subtitle = doc.getElementById('workspaceSubtitle')
-        if (heading) dispatchBridgeEvent(heading, 'tara:workspace-title', { text: 'Video Studio - ' + (detail.conversationTitle || 'New Video') })
+        if (heading) dispatchBridgeEvent(heading, 'tara:workspace-title', { text: 'Video Studio - ' + (detail.conversationTitle || (detail.storyboard ? 'Storyboard Animation' : 'New Video')) })
         if (subtitle) dispatchBridgeEvent(subtitle, 'tara:workspace-subtitle', { text: 'Build a story prompt, review its production details, and generate the video.' })
         return
       }

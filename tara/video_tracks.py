@@ -77,8 +77,12 @@ def conform_video_length(path: Path, frame_count: int, fps: int, run_command=Non
         staged.unlink(missing_ok=True)
         filters = f"fps={fps},tpad=stop_mode=clone:stop_duration={duration:.9f},trim=end_frame={frame_count},setpts=N/({fps}*TB)"
         if width and height and not geometry_matches(source):
-            filters += (f",scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            filters += (f",scale={width}:{height}:force_original_aspect_ratio=increase:force_divisible_by=2:flags=lanczos,"
+                        f"crop={width}:{height},setsar=1")
+            video = next((row for row in source[3] if row.get("codec_type") == "video"), {})
+            if int(video.get("width") or width) < width or int(video.get("height") or height) < height:
+                # Restore a little edge contrast after a memory fallback upscale.
+                filters += ",unsharp=5:5:0.20:5:5:0"
         command = [*base, "-vf", filters, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18"]
         if any(row.get("codec_type") == "audio" for row in source[3]):
             command.extend(["-af", f"apad,atrim=duration={duration:.9f}", "-c:a", "aac", "-b:a", "192k"])

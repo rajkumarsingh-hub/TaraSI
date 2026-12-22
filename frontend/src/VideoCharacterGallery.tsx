@@ -2,8 +2,9 @@ import { useEffect, useState, type MouseEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { useDismissibleStudioMenus } from './useDismissibleStudioMenus'
 import MediaThumbnail from './MediaThumbnail'
+import CharacterVisualStylePicker, { characterVisualStyle, type CharacterVisualStyle } from './CharacterVisualStylePicker'
 
-type Character = { id: string; name: string; description: string; [key: string]: unknown }
+type Character = { id: string; name: string; description: string; storyboard_style?: string; character_image_id?: string; video_specs?: Record<string, string>; [key: string]: unknown }
 
 function readCharacters(mount: HTMLElement): Character[] {
   try { const parsed = JSON.parse(mount.dataset.characters || '[]'); return Array.isArray(parsed) ? parsed : [] } catch { return [] }
@@ -12,15 +13,19 @@ function readCharacters(mount: HTMLElement): Character[] {
 export default function VideoCharacterGallery({ mount }: { mount: HTMLElement }) {
   useDismissibleStudioMenus(mount)
   const [characters, setCharacters] = useState(() => readCharacters(mount))
+  const [style, setStyle] = useState<CharacterVisualStyle>('cinematic')
   const [pending, setPending] = useState('')
   useEffect(() => {
     const update = (event: Event) => {
       const next = (event as CustomEvent<{ characters?: Character[] }>).detail?.characters
       if (Array.isArray(next)) setCharacters(next)
     }
+    const updateStyle = (event: Event) => setStyle((event as CustomEvent<{ style: CharacterVisualStyle }>).detail.style)
+    mount.addEventListener('tara:character-gallery-style', updateStyle)
     mount.addEventListener('tara:video-character-gallery-update', update)
     mount.ownerDocument.addEventListener('tara:video-character-data', update)
     return () => {
+      mount.removeEventListener('tara:character-gallery-style', updateStyle)
       mount.removeEventListener('tara:video-character-gallery-update', update)
       mount.ownerDocument.removeEventListener('tara:video-character-data', update)
     }
@@ -62,7 +67,7 @@ export default function VideoCharacterGallery({ mount }: { mount: HTMLElement })
       for (const [name, id] of Object.entries(panels)) { const panel = doc.getElementById(id); if (panel) panel.hidden = name !== screen }
     }
     if (action === 'add' || action === 'rename') {
-      editor?.dispatchEvent(new (doc.defaultView?.CustomEvent || CustomEvent)('tara:video-character-editor-setup', { detail: { character: character || null } }))
+      editor?.dispatchEvent(new (doc.defaultView?.CustomEvent || CustomEvent)('tara:video-character-editor-setup', { detail: { character: character || null, style } }))
       setScreen('form')
       return
     }
@@ -75,18 +80,16 @@ export default function VideoCharacterGallery({ mount }: { mount: HTMLElement })
   const stop = (event: MouseEvent) => event.stopPropagation()
 
   return <>
+    <div className="character-gallery-style-picker"><strong>Visual style</strong><CharacterVisualStylePicker value={style} onChange={setStyle} /></div>
     <button type="button" className="studio-upload-tile" aria-label="Add a character" onClick={() => request('add')}>
       <span>+</span><small>Add Character</small>
     </button>
-    {characters.map((character) => {
-      const specs = character.video_specs && typeof character.video_specs === 'object' ? character.video_specs as Record<string, unknown> : {}
-      const landscape = specs.aspect_ratio === '16:9'
-      const referenceImages = Array.isArray(character.reference_images) ? character.reference_images as string[] : []
-      const previewId = String(referenceImages[0] || character.generated_media_id || '')
-      return <div className={`studio-character-card-wrap ${landscape ? 'studio-character-landscape' : 'studio-character-portrait'}`} key={character.id}>
+    {characters.filter(character => characterVisualStyle(character) === style).map((character) => {
+      const previewId = character.character_image_id || ''
+      return <div className="studio-character-card-wrap studio-character-portrait" key={character.id}>
       <button type="button" className={`studio-character-card ${previewId ? 'has-preview' : ''}`} aria-label={`View ${character.name} character details`} onClick={() => request('view', character)}>
         {previewId && <MediaThumbnail className="studio-character-thumbnail" id={previewId}
-          kind={referenceImages[0] ? 'image' : 'video'} alt={`${character.name} preview`} />}
+          kind="image" alt={`${character.name} generated portrait`} />}
         <span className="studio-character-card-caption"><strong>{character.name}</strong><small>{character.description}</small></span>
       </button>
       <details className="studio-card-menu" onClick={stop}>

@@ -1,0 +1,68 @@
+[
+  {
+    "path": "text_encoder/0.safetensors",
+    "size": 2145931342,
+    "sha256": "7ade633770cf559682796c8c121e23bacde8f2c7829a443e7cffe6b74c608945",
+    "git_blob": "c8d17df7245e8c3a4b2d349662ae2ecf33f98edf"
+  },
+  {
+    "path": "text_encoder/1.safetensors",
+    "size": 2128222177,
+    "sha256": "2ea6adf4f44137d63dd5153e4dbac1be61536cbe209d34036f982e6bee077640",
+    "git_blob": "bb02b30b87b67cced6fd40036cb5d8bb3e9a10a8"
+  },
+  {
+    "path": "text_encoder/model.safetensors.index.json",
+    "size": 51369,
+    "sha256": null,
+    "git_blob": "20a0ab7617f775b1356cc0345763f8f82e3f58c9"
+  },
+  {
+    "path": "tokenizer/chat_template.jinja",
+    "size": 4168,
+    "sha256": null,
+    "git_blob": "01be9b307daa2d425f7c168c9fb145a286e0afb4"
+  },
+  {
+    "path": "tokenizer/tokenizer.json",
+    "size": 11422650,
+    "sha256": "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506",
+    "git_blob": "c7afbed2efcdf019f88ab0572ec29d3bf595dfe2"
+  },
+  {
+    "path": "tokenizer/tokenizer_config.json",
+    "size": 703,
+    "sha256": null,
+    "git_blob": "3ee05b3fdc8db76babb37dbc3730682c4b080b87"
+  },
+  {
+    "path": "transformer/0.safetensors",
+    "size": 2142058135,
+    "sha256": "6993922ef397f120ce3a92da9674634ff72e0191968e9cae4801446644083c27",
+    "git_blob": "23156b50534ab155d2fd411943e2e38425d51dde"
+  },
+  {
+    "path": "transformer/1.safetensors",
+    "size": 1975761735,
+    "sha256": "67bafc58092d7388230a4132bf09b978712b3d12db7ea34ffdc90c0951227c35",
+    "git_blob": "631f7dfdb96faab875164a3f40f3fd61ff2cea71"
+  },
+  {
+    "path": "transformer/model.safetensors.index.json",
+    "size": 26945,
+    "sha256": null,
+    "git_blob": "e8cad6edcfe1357e7e87ce04470aac75d13de0fe"
+  },
+  {
+    "path": "vae/0.safetensors",
+    "size": 166156527,
+    "sha256": "20beef4ab71c0ff1963a44f6af5d9318d7d7eefef67c415f734764cfc2f0d6f6",
+    "git_blob": "4a58abe0eb2f89a967ecb3ef146e4f8c3709bca7"
+  },
+  {
+    "path": "vae/model.safetensors.index.json",
+    "size": 17584,
+    "sha256": null,
+    "git_blob": "c8ad44b72c19e7b87b62383d6cc942145ac3feef"
+  }
+]

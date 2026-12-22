@@ -729,6 +729,29 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
             raise ValueError("Review the model card and license and confirm before downloading.")
         repo = str(data.get("repo") or "").strip()
         quant = str(data.get("quant") or "").upper()
+        curated_id = data.get("curated_id")
+        if curated_id:
+            catalog = json.loads((Path(__file__).resolve().parent / "model_adapters" / "catalog.json").read_text())
+            entry = next((item for item in catalog["text_models"] if item["id"] == curated_id and item.get("gguf")), None)
+            manifest = (entry or {}).get("gguf") or {}
+            if not entry or manifest.get("repo") != repo or manifest.get("quant") != quant:
+                raise ValueError("Choose a verified Tara GGUF model.")
+            specs = system_specifications()
+            size_bytes = sum(item["size_bytes"] for item in manifest["files"])
+            size_gb = round(size_bytes / (1024 ** 3), 1)
+            if specs["memory_gb"] < entry["memory_gb"] or specs["free_disk_gb"] < max(size_gb, entry["size_gb"]) + 2:
+                raise ValueError("This device needs more memory or free disk space for this model.")
+            if not (os.environ.get("TARA_LLAMA_SERVER") and Path(os.environ["TARA_LLAMA_SERVER"]).is_file()) and not shutil.which("llama-server"):
+                raise ValueError("Tara's bundled llama.cpp runtime is missing. Reinstall the current Tara build and try again.")
+            model_id = f"{repo.replace('/', '--')}-{quant.lower()}"
+            if any(item.get("id") == model_id for item in llama_cpp_models(self.settings)):
+                raise ValueError("This GGUF model is already installed in llama.cpp.")
+            root = Path(os.environ.get("TARA_DATA_DIR", Path.home() / ".tara")).expanduser()
+            return {"id": model_id, "repo": repo, "quant": quant, "name": entry["name"],
+                    "revision": manifest["revision"], "source_prefix": quant,
+                    "output_dir": str(root / "models" / "llama_cpp" / model_id),
+                    "files": manifest["files"], "vision_projector": None,
+                    "size_bytes": size_bytes, "size_gb": size_gb, "minimum_memory_gb": entry["memory_gb"]}
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
             raise ValueError("Choose a valid Hugging Face model repository.")
         if not re.fullmatch(r"(?:Q[2-8](?:_K(?:_[SML])?|_[0-9])|IQ[1-4]_[A-Z]{1,3})", quant):

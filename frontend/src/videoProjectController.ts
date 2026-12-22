@@ -571,6 +571,11 @@ export default function createVideoProjectsUI({ document, fetch, postJSON, ensur
       const view = ['settings', 'library', 'projects', 'new-video'].includes(requestedView) ? requestedView : 'projects';
       setPane(view === 'settings' ? 'setup' : view === 'library' ? 'library' : view === 'projects' ? 'projects' : view === 'new-video' ? 'new-video' : 'projects');
       document.getElementById('videoContent').scrollTop = 0;
+      // Each library section loads its own data.
+      if (view === 'library') {
+        setVideoFeedback('videoSaveFeedback', '', '');
+        return;
+      }
       setVideoFeedback('videoSaveFeedback', 'Loading saved projects…', 'saving');
       setVideoFeedback('videoSettingsFeedback', '', '');
       try {

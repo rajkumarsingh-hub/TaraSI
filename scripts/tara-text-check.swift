@@ -57,12 +57,17 @@ do {
     reader.add(output)
     guard reader.startReading() else { fail("Cannot start video reader") }
     var count = 0
+    var lastChecked = -Double.infinity
     var recent: [TextHit] = []
     while let sample = output.copyNextSampleBuffer() {
         try autoreleasepool {
             guard let buffer = CMSampleBufferGetImageBuffer(sample) else { fail("Missing frame pixels") }
             let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
             guard time.isFinite else { fail("Invalid frame timestamp") }
+            // Persistent captions need temporal confirmation, not OCR on every
+            // frame. Sampling keeps high resolution scene checks bounded.
+            if time - lastChecked < 1.0 / 6.0 - 0.001 { return }
+            lastChecked = time
             recent.removeAll { time - $0.time > 0.8 || time < $0.time }
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate

@@ -840,40 +840,80 @@ class Toolbox:
         finally:
             working.unlink(missing_ok=True)
 
-    def create_image(self, arguments: dict, *, studio_library=None, cancel_event=None) -> str:
+    def create_image(self, arguments: dict, *, studio_library=None, cancel_event=None, progress_callback=None) -> str:
+        def report(stage, fraction=None, units=None):
+            if progress_callback:
+                progress_callback(stage, fraction, units)
+        subject = arguments.get("subject_type") in {"character", "prop", "tool"}
         prompt = _need(arguments, "prompt")
         if prompt.startswith("Missing "):
             return prompt
-        if len(prompt) > (4200 if studio_library else 4000):
-            return "Image prompts are limited to 4,000 characters."
+        if len(prompt) > (8000 if studio_library else 4000):
+            return "Image prompts are too long. Shorten the description and try again."
         reference_images = arguments.get("reference_images") or []
         if not isinstance(reference_images, list) or any(not isinstance(item, str) for item in reference_images):
             return "The reference image input is invalid."
         width = int(arguments.get("width", 768)) if studio_library else 768
         height = int(arguments.get("height", 768)) if studio_library else 768
+        if subject:
+            width, height = 576, 1024
         if width not in {512, 576, 768, 1024} or height not in {512, 576, 768, 1024}:
             return "Unsupported image dimensions."
         model = selected_video_model(self.settings.data)
-        explicit_style = bool(re.search(r"\b(cartoon|animated|anime|manga|illustrat(?:ion|ed)|painting|painted|drawing|sketch|watercolor|oil painting|pixel art|3d render|claymation|comic|vector)\b", prompt, re.I))
+        explicit_style = bool(re.search(r"\b(cartoon|animated|anime|manga|illustrat(?:ion|ed)|painting|painted|drawing|sketch|watercolor|oil painting|pixel art|3d render|claymation|comic|vector|cinematic stylized 3d|photorealistic 3d)\b", prompt, re.I))
         scene = prompt.strip()
+        tone = arguments.get("skin_tone_hex") or ((arguments.get("scene_character") or {}).get("skin_tone_hex")
+            if isinstance(arguments.get("scene_character"), dict) else "")
+        if isinstance(tone, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", tone):
+            scene += (f" Preserve the reference character's base skin complexion, approximately sRGB {tone}, "
+                      "with the same undertone and relative lightness in the selected visual style. "
+                      "Lighting may vary naturally; keep the underlying skin color consistent.")
+        if arguments.get("reference_identity"):
+            scene += ("\n\nObserved appearance details from the source (use only to supplement the approved identity): "
+                      + str(arguments["reference_identity"])[:3000]
+                      + ". Do not copy source pose, composition, background or rendering style.")
+        selected_character = arguments.get("scene_character")
+        if isinstance(selected_character, dict):
+            scene += (f"\n\nInclude the saved character {selected_character.get('name', '')}. "
+                      f"Preserve this visual identity: {selected_character.get('description', '')}. "
+                      "Use the reference for identity; choose the pose and setting for the scene.")
+        if subject:
+            scene += " Isolated fully visible subject, centered on a plain contrasting studio background."
         configured_characters = self.settings.data.get("video_characters", [])
         if isinstance(configured_characters, list):
-            referenced = [item for item in configured_characters if isinstance(item, dict) and item.get("name") and re.search(rf"(?<!\w){re.escape(str(item['name']))}(?!\w)", scene, re.I)]
+            referenced = [item for item in configured_characters if isinstance(item, dict) and item.get("name")
+                          and item.get("id") != arguments.get("character_id")
+                          and not (isinstance(selected_character, dict) and item.get("id") == selected_character.get("id"))
+                          and re.search(rf"(?<!\w){re.escape(str(item['name']))}(?!\w)", scene, re.I)]
             for character in referenced:
                 scene += f"\n\nPreserve this saved character exactly: {character['name']}. Visual identity: {str(character.get('description', '')).strip()}."
                 if character.get("image_guidance"):
                     scene += f" Image-generation guidance: {str(character['image_guidance']).strip()}."
         if not explicit_style:
-            scene = "Photorealistic real-world image. Natural photographic detail, physically plausible materials and lighting, realistic proportions. " + scene
+            from tara.video_styles import style_direction
+            scene = style_direction("realistic") + " " + scene
         else:
             scene = "Create the requested image in the explicitly requested visual style. " + scene
+        if not subject:
+            from tara.world_visuals import world_direction
+            scene += "\n" + world_direction(scene)
         scene += " Compose a single still scene with the requested subject clearly recognizable. No captions, labels, borders, or watermarks unless requested."
         ARTIFACT_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
         preview_image = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}.png"
         source_video = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}.mp4"
         reference_image_path = None
+        reference_image_paths = []
         try:
-            if model.get("id") in {"ltx23_mlx_q4", "ltx25_mlx_q8"} and model.get("generation_enabled"):
+            from tara.image_model import image_model_status, render_local_image
+            local_image = image_model_status()["ready"]
+            if studio_library and (local_image or arguments.get("character_id")):
+                report("render")
+                rendered = render_local_image(scene, reference_images, preview_image, width, height,
+                                              cancel_event, report)
+                if rendered.returncode or not preview_image.is_file():
+                    detail = rendered.stderr.strip().splitlines()
+                    return detail[-1][:400] if detail else "The local image model did not produce a PNG."
+            elif model.get("id") in {"ltx23_mlx_q4", "ltx25_mlx_q8"} and model.get("generation_enabled"):
                 cli = Path(str(model.get("runtime_path") or self.settings.data.get("ltx_runtime_path") or DEFAULT_LTX_CLI)).expanduser()
                 default_weights = DEFAULT_LTX_MODEL if model.get("id") == "ltx23_mlx_q4" else DEFAULT_LTX25_MODEL
                 configured_weights_key = "ltx_model_path" if model.get("id") == "ltx23_mlx_q4" else "ltx25_model_path"
@@ -895,14 +935,32 @@ class Toolbox:
                         return "The attached image must be PNG or JPEG to use as an LTX reference."
                     reference_image_path = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}{reference_suffix}"
                     reference_image_path.write_bytes(reference_bytes)
-                    command.extend(["--image", str(reference_image_path)])
+                    if arguments.get("identity_guide"):
+                        if arguments.get("full_body_guide"):
+                            command.extend(["--image", str(reference_image_path), "0", "0.30", "guide"])
+                        else:
+                            command.extend(["--image", str(reference_image_path), "-1", "0.8", "guide"])
+                        reference_image_paths.append(reference_image_path)
+                        for index, encoded in enumerate(reference_images[1:], start=2):
+                            path = ARTIFACT_DIR / f"working-{uuid.uuid4().hex}.png"
+                            path.write_bytes(base64.b64decode(encoded, validate=True))
+                            reference_image_paths.append(path)
+                            command.extend(["--image", str(path), str(-index), "0.25", "guide"])
+                    elif arguments.get("character_id"):
+                        command.extend(["--image", str(reference_image_path), "0", "0.55", "guide"])
+                    else:
+                        command.extend(["--image", str(reference_image_path)])
                 command.extend(["--model", str(weights)])
                 if model.get("id") == "ltx23_mlx_q4":
                     gemma = Path(str(self.settings.data.get("ltx_text_encoder_path") or DEFAULT_GEMMA_MODEL)).expanduser()
                     command.extend(["--gemma", str(gemma)])
-                command.extend(["--distilled", "--low-ram", "--no-audio", "--height", str(height if studio_library else 512), "--width", str(width if studio_library else 512),
+                command.extend(["--distilled", "--low-ram", "--no-audio", "--height", str(height if studio_library or subject else 512), "--width", str(width if studio_library or subject else 512),
                                 "--frames", "17", "--frame-rate", "24", "--output", str(source_video)])
-                if cancel_event is None:
+                report("render")
+                if progress_callback and sys.platform != "win32":
+                    from tara.image_render_progress import run_image_renderer
+                    rendered = run_image_renderer(command, cancel_event, report)
+                elif cancel_event is None:
                     rendered = subprocess.run(command, capture_output=True, text=True, timeout=1800)
                 else:
                     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as process:
@@ -920,6 +978,7 @@ class Toolbox:
                 if rendered.returncode or not source_video.is_file() or source_video.stat().st_size == 0:
                     detail = rendered.stderr.strip().splitlines()
                     return detail[-1][:400] if detail else "LTX-2.5 did not create the image clip."
+                report("extract")
                 extract_args = [ffmpeg, "-nostdin", "-v", "error", "-i", str(source_video)]
                 if reference_images:
                     extract_args.extend(["-vf", r"select=eq(n\,8)"])
@@ -928,11 +987,14 @@ class Toolbox:
                 if extracted.returncode or not preview_image.is_file():
                     return extracted.stderr.strip()[-400:] or "LTX-2.5 created a clip, but Tara could not extract its first frame."
             else:
+                report("render")
                 endpoint = self.settings.image_generation_url
                 parsed = urlparse(endpoint)
                 if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.scheme not in {"http", "https"}:
                     return "Set a local image-generation backend in Tara Settings. Remote endpoints are not supported."
                 negative = "text, watermark, border" if explicit_style else "cartoon, illustration, drawing, vector art, text, watermark, border"
+                if re.search(r"\b(lettering|word|written text|text reads|graphic text)\b", prompt, re.I):
+                    negative = ", ".join(part for part in negative.split(", ") if part != "text")
                 payload = {"prompt": scene, "negative_prompt": negative, "steps": 28, "width": width, "height": height, "cfg_scale": 7, "batch_size": 1}
                 image_endpoint = "/sdapi/v1/txt2img"
                 if reference_images:
@@ -953,6 +1015,11 @@ class Toolbox:
             filename = Path(output_path).name if output_path else f"image-{datetime.now():%Y%m%d-%H%M%S}.png"
             if cancel_event is not None and cancel_event.is_set():
                 return "Image generation cancelled."
+            if subject or (studio_library is not None and arguments.get("transparent")):
+                report("cutout")
+                from tara.cutout import make_cutout
+                make_cutout(preview_image, preview_image)
+            report("save")
             if studio_library is not None:
                 record = studio_library.add_path(preview_image, filename, "image", "generated")
                 return "TARA_STUDIO_IMAGE:" + json.dumps(record) if record else "Could not save the generated image."
@@ -975,6 +1042,8 @@ class Toolbox:
             preview_image.unlink(missing_ok=True)
             if reference_image_path:
                 reference_image_path.unlink(missing_ok=True)
+            for path in reference_image_paths:
+                path.unlink(missing_ok=True)
 
     def create_lipsync_video(self, arguments: dict) -> str:
         raw = arguments.get("path")
@@ -1651,7 +1720,7 @@ TOOL_SCHEMAS = [
         "function": {
             "name": "create_image",
             "description": "Generate a full raster image using Tara's selected local LTX-2.5 model and insert it inline in the chat. Default to photorealistic real-world imagery unless the current request or active image context specifies a style. Explicit paths are honored at download time; otherwise the configured Images location is used, falling back to system Downloads.",
-            "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}, "path": {"type": "string", "description": "Optional user-requested destination; saved only when the person clicks Download."}}, "required": ["prompt"]},
+            "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}, "subject_type": {"type": "string", "enum": ["scene", "character", "prop", "tool"], "description": "Use character, prop or tool for an isolated subject asset; these are saved as transparent portrait PNGs. Use scene for complete images with backgrounds."}, "path": {"type": "string", "description": "Optional user-requested destination; saved only when the person clicks Download."}}, "required": ["prompt"]},
         },
     },
     {

@@ -1,9 +1,11 @@
-import { useEffect, useState, type CSSProperties, type DragEventHandler, type MouseEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type DragEventHandler, type MouseEvent, type ReactNode } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestTextInput } from './adminRequests'
 import { downloadMediaFile, mediaDownloadHref, useMediaObjectUrl } from './useMediaObjectUrl'
 import { isTauriRuntime } from './isTauriRuntime'
 import { useDismissibleStudioMenus } from './useDismissibleStudioMenus'
+import { StoryboardVideoGallery } from './StoryboardImageGallery'
+import { useSmartFrame } from './useSmartFrame'
 
 export type MediaItem = {
   id: string
@@ -173,28 +175,56 @@ export default function VideoMediaGroup({ mount }: { mount: HTMLElement }) {
     </button>}
     {items.map((item) => <MediaCard key={item.id} item={{ ...item, kind }} onOpen={(mediaUrl) => request('tara:studio-media-open', item, undefined, mediaUrl)} onAction={(action) => request('tara:studio-media-action', item, action)} />)}
     {!items.length && <p className="studio-library-empty">{source === 'uploaded' ? `No uploaded ${kind === 'image' ? 'images' : 'videos'} yet.` : `No generated ${kind === 'image' ? 'images' : 'videos'} yet.`}</p>}
+    {kind === 'video' && source === 'generated' && <StoryboardVideoGallery />}
   </>
 }
 
-export function MediaCard({ item, onOpen, onAction, videoShape = false, extraMenu, onDragStart }: {
+export function MediaCard({ item, onOpen, onAction, extraMenu, onDragStart, smartFrame = false }: {
   item: MediaItem; onOpen: (mediaUrl?: string) => void; onAction: (action: string) => void
-  videoShape?: boolean; extraMenu?: ReactNode; onDragStart?: DragEventHandler<HTMLDivElement>
+  videoShape?: boolean; smartFrame?: boolean; extraMenu?: ReactNode; onDragStart?: DragEventHandler<HTMLDivElement>
 }) {
   const [loadOriginal, setLoadOriginal] = useState(false)
   const [openPending, setOpenPending] = useState(false)
-  const previewSource = item.thumbnail_url || (item.kind === 'image' ? item.url : undefined)
-  const thumbnailUrl = useMediaObjectUrl(previewSource)
-  const originalUrl = useMediaObjectUrl(item.url, loadOriginal) || (!item.thumbnail_url && item.kind === 'image' ? thumbnailUrl : undefined)
+  const tile = useRef<HTMLButtonElement>(null)
+  const [inView, setInView] = useState(false)
+  const [previewError, setPreviewError] = useState('')
+  const [retry, setRetry] = useState(0)
+  const handlePreviewError = useCallback((message: string) => setPreviewError(message), [])
+  useEffect(() => {
+    const element = tile.current
+    const Observer = element?.ownerDocument.defaultView?.IntersectionObserver
+    if (!element || !Observer) { setInView(true); return }
+    const observer = new Observer(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        setInView(true)
+        observer.disconnect()
+      }
+    }, { rootMargin: '600px' })
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+  useEffect(() => { setPreviewError('') }, [item.thumbnail_url, item.url])
   const [dimensions, setDimensions] = useState({ width: item.width || 0, height: item.height || 0 })
-  const portrait = item.kind === 'image' ? dimensions.height > dimensions.width : item.aspect_ratio === '9:16'
-  const style = { '--media-ratio': !videoShape && item.kind === 'image' && dimensions.width && dimensions.height ? `${dimensions.width} / ${dimensions.height}` : portrait ? '9 / 16' : '16 / 9' } as CSSProperties
-  const className = `studio-media-card ${portrait ? 'studio-media-portrait' : 'studio-media-landscape'}`
+  const ratio = dimensions.width && dimensions.height ? dimensions.width / dimensions.height : item.aspect_ratio === '9:16' ? 9/16 : 16/9
+  const shape = ratio < 0.8 ? 'portrait' : ratio > 1.3 ? 'landscape' : 'square'
+  const frameAspect = shape === 'portrait' ? '9:16' : shape === 'square' ? '1:1' : '16:9'
+  const position = useSmartFrame('media', item.id, frameAspect, smartFrame && item.kind === 'image' && inView)
+  const previewSource = item.kind === 'image' && /\.png$/i.test(item.filename) && shape === 'portrait'
+    ? item.url : item.thumbnail_url || (item.kind === 'image' ? item.url : undefined)
+  const thumbnailUrl = useMediaObjectUrl(previewSource, inView, handlePreviewError, retry)
+  const originalUrl = useMediaObjectUrl(item.url, loadOriginal) || (!item.thumbnail_url && item.kind === 'image' ? thumbnailUrl : undefined)
+  const style = { '--media-ratio': shape === 'portrait' ? '9 / 16' : shape === 'square' ? '1 / 1' : '16 / 9' } as CSSProperties
+  const className = `studio-media-card studio-media-${shape}`
   const action = (event: MouseEvent, name: string) => {
     event.stopPropagation()
     event.currentTarget.closest('details')?.removeAttribute('open')
     onAction(name)
   }
   const open = () => {
+    if (previewError) {
+      setPreviewError(''); setRetry(n => n + 1)
+      return
+    }
     if (originalUrl) onOpen(originalUrl)
     else { setOpenPending(true); setLoadOriginal(true) }
   }
@@ -214,9 +244,9 @@ export function MediaCard({ item, onOpen, onAction, videoShape = false, extraMen
   }
 
   return <div className={className} draggable={Boolean(onDragStart)} onDragStart={onDragStart}>
-    <button type="button" data-filename={item.filename} className={`studio-media-tile ${item.kind === 'image' ? 'studio-image-tile' : 'studio-video-tile'} ${videoShape ? 'studio-video-tile' : ''}`} style={style} title={`Open ${item.filename}`} aria-label={`Open ${item.kind} ${item.filename}`} onClick={open}>
+    <button ref={tile} type="button" data-filename={item.filename} className={`studio-media-tile ${item.kind === 'image' ? 'studio-image-tile' : 'studio-video-tile'}`} style={style} title={previewError ? `Retry loading ${item.filename}` : `Open ${item.filename}`} aria-label={previewError ? `Retry loading ${item.filename}` : `Open ${item.kind} ${item.filename}`} onClick={open}>
       {item.kind === 'image' || item.thumbnail_url
-        ? thumbnailUrl ? <img src={thumbnailUrl} alt={item.kind === 'image' ? item.filename : ''} loading="lazy" onLoad={(event) => setDimensions({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} /> : <span className="studio-video-placeholder" aria-label="Loading media">…</span>
+        ? thumbnailUrl ? <img src={thumbnailUrl} alt={item.kind === 'image' ? item.filename : ''} loading="lazy" style={smartFrame && item.kind === 'image' ? { objectFit: 'cover', objectPosition: position } : undefined} onError={() => setPreviewError('Image could not be displayed.')} onLoad={(event) => setDimensions({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} /> : <span className="studio-video-placeholder" aria-label={previewError ? 'Image failed to load' : 'Loading media'}>{previewError ? 'Retry' : '…'}</span>
         : <span className="studio-video-placeholder">▶</span>}
       <span className="studio-media-name">{item.filename}</span>
     </button>

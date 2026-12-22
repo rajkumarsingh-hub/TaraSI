@@ -4,6 +4,38 @@ import { dispatchBridgeEvent } from './bridgeEvent'
 import { isTauriRuntime } from './isTauriRuntime'
 
 const liveUrls = new Map<string, number>()
+// Desktop media responses cross the native bridge in chunks. Limit concurrent
+// transfers so opening a large library cannot stall the bridge.
+let activeTransfers = 0
+const waitingTransfers: Array<() => void> = []
+
+async function withMediaTransfer<T>(signal: AbortSignal, transfer: () => Promise<T>): Promise<T> {
+  await new Promise<void>((resolve, reject) => {
+    if (signal.aborted) { reject(new DOMException('Cancelled', 'AbortError')); return }
+    const start = () => {
+      signal.removeEventListener('abort', cancel)
+      activeTransfers++
+      resolve()
+    }
+    const cancel = () => {
+      const index = waitingTransfers.indexOf(start)
+      if (index >= 0) waitingTransfers.splice(index, 1)
+      reject(new DOMException('Cancelled', 'AbortError'))
+    }
+    if (activeTransfers < 4) start()
+    else {
+      waitingTransfers.push(start)
+      signal.addEventListener('abort', cancel, { once: true })
+    }
+  })
+  try {
+    if (signal.aborted) throw new DOMException('Cancelled', 'AbortError')
+    return await transfer()
+  } finally {
+    activeTransfers--
+    waitingTransfers.shift()?.()
+  }
+}
 
 function base64FromBytes(bytes: Uint8Array): string {
   let binary = ''
@@ -82,19 +114,20 @@ export async function downloadMediaFile(doc: Document, source: string, filename?
 }
 
 /** Resolve API media through the desktop fetch bridge before assigning it to a native media element. */
-export function useMediaObjectUrl(source?: string, enabled = true, onError?: (message: string) => void): string | undefined {
+export function useMediaObjectUrl(source?: string, enabled = true, onError?: (message: string) => void, retry = 0): string | undefined {
   const isDesktop = isTauriRuntime()
-  const [resolved, setResolved] = useState<string | undefined>(() => isDesktop ? undefined : source)
+  const [resolved, setResolved] = useState<string | undefined>(() => isDesktop || !enabled ? undefined : source)
 
   useEffect(() => {
     if (!source) { setResolved(undefined); return }
-    if (!isDesktop) { setResolved(source); return }
     if (!enabled) { setResolved(undefined); return }
+    if (!isDesktop) { setResolved(source); return }
 
     const controller = new AbortController()
     let objectUrl: string | undefined
     setResolved(undefined)
-    void fetch(source, { signal: controller.signal }).then(async response => {
+    void withMediaTransfer(controller.signal, async () => {
+      const response = await fetch(source, { signal: controller.signal })
       if (!response.ok) {
         let message = `Could not load media (${response.status}).`
         try { const body = await response.clone().json(); if (body.error) message = body.error } catch { /* media bodies are usually binary */ }
@@ -117,7 +150,7 @@ export function useMediaObjectUrl(source?: string, enabled = true, onError?: (me
       controller.abort()
       if (objectUrl) releaseMediaObjectUrl(objectUrl)
     }
-  }, [source, isDesktop, enabled, onError])
+  }, [source, isDesktop, enabled, onError, retry])
 
   return resolved
 }

@@ -8,6 +8,8 @@ import VideoFlowComparison from './VideoFlowComparison'
 import VideoBriefReferences from './VideoBriefReferences'
 import ParallelRecovery from './ParallelRecovery'
 import MediaVideoPlayer from './MediaVideoPlayer'
+import MediaThumbnail from './MediaThumbnail'
+import StoryboardStudio from './StoryboardStudio'
 import { beginStudioActivity, trackVideoActivity } from './studioActivity'
 import cartoonThumbnail from './assets/video-styles/cartoon-3d.jpg'
 import stylizedThumbnail from './assets/video-styles/stylized-3d.png'
@@ -17,6 +19,8 @@ const visualStyles = [
   { id: 'cinematic_cartoon_3d', label: 'Cartoon', description: 'Playful shapes and exaggerated expressions.', thumbnail: cartoonThumbnail },
   { id: 'cinematic_stylized_3d', label: 'Cinematic', description: 'Designed shapes with polished cinematic lighting.', thumbnail: stylizedThumbnail },
   { id: 'photorealistic_3d', label: 'Realistic', description: 'Natural materials and high quality camera realism.', thumbnail: photorealisticThumbnail },
+  { id: 'culinary_stylized_3d', label: 'Culinary', description: 'Stylized 3D cooking demonstrations.', thumbnail: stylizedThumbnail },
+  { id: 'culinary_photorealistic_3d', label: 'Culinary', description: 'Photorealistic 3D cooking demonstrations.', thumbnail: photorealisticThumbnail },
 ] as const
 type VisualStyle = typeof visualStyles[number]['id']
 const readVisualStyle = (value: unknown): VisualStyle => visualStyles.find(style => style.id === value)?.id || 'cinematic_stylized_3d'
@@ -31,6 +35,9 @@ type Character = {
   id: string
   name: string
   description: string
+  reference_images?: string[]
+  generated_media_id?: string
+  character_image_id?: string
   dialogue_style?: string
   video_specs?: { aspect_ratio?: string; frame_rate?: string | number; resolution?: string; style?: string }
 }
@@ -58,7 +65,7 @@ type StoryPlan = {
 type Props = { mount: HTMLElement }
 type Phase = 'brief' | 'review' | 'complete'
 type GenerationStatus = 'idle' | 'running' | 'complete' | 'failed' | 'cancelled' | 'interrupted'
-type ExecutionMode = 'current' | 'parallel' | 'fast'
+type ExecutionMode = 'auto' | 'current' | 'parallel' | 'fast'
 type SceneQualification = {
   status: string
   serial_seconds: number | null
@@ -104,6 +111,25 @@ function readProcessing(value: Record<string, unknown> | null | undefined): Vide
 const videoLanguageNames = new Intl.DisplayNames(['en'], { type: 'language' })
 const videoLanguageLabel = (code: string) => videoLanguageNames.of(code) || code
 const videoDurations = Array.from({ length: 600 }, (_, index) => index + 1)
+function briefVideoFormat(text: string): { aspect?: string; duration?: string } {
+  const ratio = text.match(/\b(9\s*:\s*16|16\s*:\s*9)\b/i)
+  const aspect = ratio ? ratio[1].replace(/\s+/g, '')
+    : /\b(?:portrait|vertical)\s+(?:video|format|reel)\b/i.test(text) ? '9:16'
+    : /\b(?:landscape|horizontal)\s+(?:video|format)\b/i.test(text) ? '16:9' : undefined
+  const n = '(\\d+(?:\\.\\d+)?)', unit = '(seconds?|secs?|s|minutes?|mins?|m)\\b'
+  const patterns = [
+    /^\s*OUTPUT:\s*(\d+(?:\.\d+)?)s\b/im,
+    new RegExp('\\b(?:video\\s+)?(?:duration|length)\\s*(?:[:=]|of|is|should\\s+be)?\\s*' + n + '\\s*(?:[- ]?' + unit + ')?', 'i'),
+    new RegExp('\\b' + n + '\\s*[- ]?' + unit + '\\s*(?:long\\s+)?(?:video|clip|reel|duration)\\b', 'i'),
+    new RegExp('\\b(?:video|clip|reel)\\s+(?:of|lasting|for)\\s+' + n + '\\s*[- ]?' + unit, 'i'),
+  ]
+  if (aspect) patterns.push(new RegExp('(?:\\band\\s+|[,;]\\s*)' + n + '\\s*[- ]?' + unit + '(?=\\s*(?:$|[.,;\\n]))', 'i'))
+  for (const pattern of patterns) {
+    const match = text.match(pattern)
+    if (match) return { aspect, duration: String(Number(match[1]) * (match[2]?.toLowerCase().startsWith('m') ? 60 : 1)) }
+  }
+  return { aspect }
+}
 
 async function readResponse<T = Record<string, any>>(response: Response): Promise<T> {
   const raw = await response.text()
@@ -123,7 +149,13 @@ async function readResponse<T = Record<string, any>>(response: Response): Promis
 }
 
 export default function NewVideoPage({ mount }: Props) {
+  const [storyboard, setStoryboard] = useState(false)
+  const [storyboardId, setStoryboardId] = useState('')
+  const [inputMode, setInputMode] = useState<'topic' | 'video_prompt'>('topic')
   const [visualStyle, setVisualStyle] = useState<VisualStyle>('cinematic_stylized_3d')
+  const culinary = visualStyle.startsWith('culinary_')
+  const directInput = inputMode === 'video_prompt' || culinary
+  const stacked = inputMode === 'video_prompt' || culinary
   const styleLabel = visualStyles.find(style => style.id === visualStyle)!.label
   const category = 'cinematic' as const // Internal rule set; visual style and audio are independent.
   const [voiceStyle, setVoiceStyle] = useState<VoiceStyle>('auto')
@@ -133,11 +165,13 @@ export default function NewVideoPage({ mount }: Props) {
   const [charactersError, setCharactersError] = useState('')
   const [title, setTitle] = useState('')
   const [brief, setBrief] = useState('')
+  const [directPrompt, setDirectPrompt] = useState('')
+  const suppliedScript = culinary ? brief : directPrompt
   const [referenceVideoIds, setReferenceVideoIds] = useState<string[]>([])
   const [referenceImageIds, setReferenceImageIds] = useState<string[]>([])
   const [referenceCharacters, setReferenceCharacters] = useState<Record<string, string>>({})
   const episodeSourceId = referenceVideoIds[0] || ''
-  const effectiveBrief = brief.trim() || (referenceVideoIds.length
+  const effectiveBrief = culinary ? brief.trim() : brief.trim() || (referenceVideoIds.length
     ? 'Analyze the uploaded videos in selection order and choose the next episode yourself. Continue from the ending of the last video with a new, coherent event. Preserve recurring characters, clothing, visual style and story continuity.'
     : '')
   const [episodeUploading, setEpisodeUploading] = useState(false)
@@ -146,11 +180,32 @@ export default function NewVideoPage({ mount }: Props) {
   const [aspect, setAspect] = useState('16:9')
   const [fps, setFps] = useState('24')
   const [resolution, setResolution] = useState('576p')
+  const requestedFormat = briefVideoFormat(brief)
+  const outputAspect = inputMode === 'topic' ? requestedFormat.aspect || aspect : aspect
+  const outputDuration = inputMode === 'topic' ? requestedFormat.duration || duration : duration
+  const durationLimit = outputAspect === '9:16' ? 60 : 600
+  const formatError = Number(outputDuration) > durationLimit || Number(outputDuration) < 1
+    ? `For ${outputAspect}, choose a duration from 1 to ${durationLimit} seconds.` : ''
+  const updateBrief = (value: string) => {
+    setBrief(value)
+    const format = briefVideoFormat(value)
+    if (culinary) {
+      const rate = value.match(/\b(\d{1,3})\s*fps\b/i)?.[1]
+      const resolution = value.match(/\b(320p|448p|576p)\b/i)?.[1]
+      if (rate && ['12', '15', '24', '25', '30', '50', '60'].includes(rate)) setFps(rate)
+      if (resolution) setResolution(resolution.toLowerCase())
+    }
+    if (format.aspect) setAspect(format.aspect)
+    if (format.duration) setDuration(format.duration)
+    else if (format.aspect === '9:16') setDuration(current => String(Math.min(60, Number(current))))
+    resetGenerated()
+  }
   const [lipSyncEnabled, setLipSyncEnabled] = useState(true)
   const [narrationEnabled, setNarrationEnabled] = useState(false)
   const [ambientSoundEnabled, setAmbientSoundEnabled] = useState(true)
   const [subtitlesEnabled, setSubtitlesEnabled] = useState(false)
-  const [executionMode, setExecutionMode] = useState<ExecutionMode>('current')
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>('auto')
+  const effectiveExecutionMode: ExecutionMode = 'auto'
   const [comparisonMode, setComparisonMode] = useState<ExecutionMode>('parallel')
   const [comparisonRunning, setComparisonRunning] = useState(false)
   const [comparisonStarted, setComparisonStarted] = useState(false)
@@ -190,6 +245,7 @@ export default function NewVideoPage({ mount }: Props) {
   const [preparationStarted, setPreparationStarted] = useState<number | null>(null)
   const [frameProgress, setFrameProgress] = useState<VideoFrameProgress | undefined>()
   const [elapsedSeconds, setElapsedSeconds] = useState<number | undefined>()
+  const [actualDurationSeconds, setActualDurationSeconds] = useState<number | null>(null)
   const [estimatedRemainingSeconds, setEstimatedRemainingSeconds] = useState<number | null>(null)
   const [videoPath, setVideoPath] = useState('')
   const [projectStatus, setProjectStatus] = useState('draft')
@@ -330,7 +386,7 @@ export default function NewVideoPage({ mount }: Props) {
 
   const projectTitle = (name = title) => {
     if (name.trim()) return name.trim().slice(0, 120)
-    const firstLine = brief.trim().split(/[.!?\n]/)[0].trim()
+    const firstLine = (inputMode === 'video_prompt' ? directPrompt : brief).trim().split(/[.!?\n]/)[0].trim()
       .replace(/^(?:create|make|generate)\s+(?:a\s+)?(?:video|film|clip)\s+(?:about|of|showing)\s+/i, '')
       .replace(/[.!?]+$/, '')
     return firstLine.slice(0, 120) || (referenceVideoIds.length ? 'Next episode' : 'Video Project')
@@ -353,9 +409,10 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const resetToNewProject = (libraryId = 'recent') => {
+    setInputMode('topic')
     currentConversation.current = ''
     setComparisonStarted(false)
-    setExecutionMode('current')
+    setExecutionMode('auto')
     conversationLoadGeneration.current += 1
     promptRequest.current?.abort()
     promptRequest.current = null
@@ -367,6 +424,7 @@ export default function NewVideoPage({ mount }: Props) {
     setSelectedIds([])
     setTitle('')
     setBrief('')
+    setDirectPrompt('')
     setReferenceVideoIds([])
     setReferenceImageIds([])
     setReferenceCharacters({})
@@ -409,6 +467,8 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const loadConversationProject = async (id: string, conversationTitle = '') => {
+    setInputMode('topic')
+    setDirectPrompt('')
     currentConversation.current = id
     setComparisonStarted(false)
     const generation = ++conversationLoadGeneration.current
@@ -426,7 +486,7 @@ export default function NewVideoPage({ mount }: Props) {
     setReferenceCharacters({})
     setVisualStyle('cinematic_stylized_3d')
     setVoiceStyle('auto')
-    setExecutionMode('current')
+    setExecutionMode('auto')
     setSelectedIds([])
     setDuration('15')
     setFitLengthToScript(false)
@@ -465,17 +525,20 @@ export default function NewVideoPage({ mount }: Props) {
       const project = projects.find(item => item.manifest?.conversation_id === id)
       if (!project) return
       const manifest = project.manifest && typeof project.manifest === 'object' ? project.manifest : {}
+      const savedCulinary = String(manifest.visual_style || '').startsWith('culinary_')
+      setInputMode(manifest.input_mode === 'video_prompt' && !savedCulinary ? 'video_prompt' : 'topic')
       const storyPlan = manifest.story_plan && typeof manifest.story_plan === 'object' ? manifest.story_plan as StoryPlan : null
       const projectTitle = String(conversationTitle || project.title || '')
-      const sourceBrief = String(manifest.source_brief || (storyPlan ? '' : project.prompt || ''))
+      const sourceBrief = manifest.input_mode === 'video_prompt' ? '' : String(manifest.source_brief || (storyPlan ? '' : project.prompt || ''))
       setTitle(projectTitle)
       publishProjectHeader(projectTitle)
-      setBrief(sourceBrief)
+      setBrief(savedCulinary ? String(project.prompt || sourceBrief) : sourceBrief)
+      setDirectPrompt(manifest.input_mode === 'video_prompt' && !savedCulinary ? String(project.prompt || '') : '')
       setReferenceVideoIds(Array.isArray(manifest.brief_reference_video_ids)
         ? manifest.brief_reference_video_ids.filter((id: unknown): id is string => typeof id === 'string').slice(0, 5)
         : manifest.episode_source_id ? [String(manifest.episode_source_id)] : [])
       setReferenceImageIds(Array.isArray(manifest.brief_reference_image_ids)
-        ? manifest.brief_reference_image_ids.filter((id: unknown): id is string => typeof id === 'string').slice(0, 5) : [])
+        ? manifest.brief_reference_image_ids.filter((id: unknown): id is string => typeof id === 'string').slice(0, 8) : [])
       setReferenceCharacters(manifest.reference_characters && typeof manifest.reference_characters === 'object'
         ? manifest.reference_characters : {})
       setVisualStyle(readVisualStyle(manifest.visual_style))
@@ -490,7 +553,7 @@ export default function NewVideoPage({ mount }: Props) {
       setNarrationEnabled(Boolean(manifest.narration_requested))
       setAmbientSoundEnabled(Boolean(manifest.ambience_requested))
       setSubtitlesEnabled(Boolean(manifest.subtitles_requested))
-      setExecutionMode(manifest.generation_flow === 'fast' || manifest.generation_flow === 'parallel' ? manifest.generation_flow : 'current')
+      setExecutionMode('auto')
       const originalPrompt = String(manifest.story_plan_prompt_original || (storyPlan ? project.prompt || '' : ''))
       setPlan(storyPlan)
       setGeneratedPrompt(originalPrompt)
@@ -501,6 +564,7 @@ export default function NewVideoPage({ mount }: Props) {
       setSelectedVideoLanguages(Array.isArray(manifest.video_languages) ? manifest.video_languages.map((item: unknown) => typeof item === 'string' ? item : item && typeof item === 'object' ? String((item as { code?: unknown }).code || '') : '').filter(Boolean) : [])
       const activeJobId = String(project.active_job_id || '')
       const savedGeneration = manifest.generation_state && typeof manifest.generation_state === 'object' ? manifest.generation_state as Record<string, any> : null
+      setActualDurationSeconds(typeof savedGeneration?.generation_duration_seconds === 'number' ? savedGeneration.generation_duration_seconds : null)
       const exports = Array.isArray(manifest.exports) ? manifest.exports : []
       const latestExport = exports.at(-1)
       if (!activeJobId && latestExport?.execution_mode === 'parallel' && typeof latestExport.run_id === 'string') {
@@ -566,14 +630,23 @@ export default function NewVideoPage({ mount }: Props) {
     }
     const refresh = () => void loadCharacters()
     const onOpen = (event: Event) => {
-      const detail = (event as CustomEvent<{ view?: string; conversationId?: string; conversationTitle?: string; newProject?: boolean; libraryId?: string; referenceImageId?: string }>).detail
+      const detail = (event as CustomEvent<{ view?: string; storyboard?: boolean; storyboardId?: string; conversationId?: string; conversationTitle?: string; newProject?: boolean; libraryId?: string; referenceImageId?: string }>).detail
       if (detail?.view === 'new-video') {
+        setStoryboard(Boolean(detail.storyboard))
+        setStoryboardId(detail.storyboardId || '')
         void loadCharacters()
         if (detail.newProject) {
           resetToNewProject(detail.libraryId || 'recent')
           if (detail.referenceImageId) setReferenceImageIds([detail.referenceImageId])
         }
-        else if (detail.conversationId && detail.conversationId !== currentConversation.current) void loadConversationProject(detail.conversationId, detail.conversationTitle || '')
+        else if (!detail.storyboard && detail.conversationId && detail.conversationId !== currentConversation.current) {
+          const id = detail.conversationId
+          void fetch('/api/storyboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'summaries' }) })
+            .then(r => r.json()).then(data => {
+              if (data.projects?.some((p: { id: string }) => p.id === id)) { setStoryboardId(id); setStoryboard(true) }
+              else void loadConversationProject(id, detail.conversationTitle || '')
+            }).catch(() => void loadConversationProject(id, detail.conversationTitle || ''))
+        }
       }
     }
     mount.ownerDocument.addEventListener('tara:open-video-studio', onOpen)
@@ -643,6 +716,7 @@ export default function NewVideoPage({ mount }: Props) {
         setProcessing(readProcessing(job))
         setFrameProgress(job.frame_progress && typeof job.frame_progress === 'object' ? job.frame_progress as VideoFrameProgress : undefined)
         setElapsedSeconds(typeof job.elapsed_seconds === 'number' ? job.elapsed_seconds : undefined)
+        setActualDurationSeconds(job.status === 'complete' && typeof job.generation_duration_seconds === 'number' ? job.generation_duration_seconds : null)
         setEstimatedRemainingSeconds(typeof job.estimated_remaining_seconds === 'number' ? job.estimated_remaining_seconds : null)
         if (job.status === 'complete') {
           setProjectStatus('generated')
@@ -703,17 +777,30 @@ export default function NewVideoPage({ mount }: Props) {
   const chooseStyle = (next: VisualStyle) => {
     if (next === visualStyle) return
     setVisualStyle(next)
+    if (next.startsWith('culinary_') && !culinary) {
+      const format = briefVideoFormat(brief)
+      const nextAspect = format.aspect || aspect
+      setInputMode('topic'); setDuration(format.duration || (nextAspect === '9:16' ? String(Math.min(60, Number(duration))) : duration === '15' ? '90' : duration))
+      setResolution('576p'); setFps('24'); setAspect(nextAspect)
+      setLipSyncEnabled(true); setNarrationEnabled(false); setSubtitlesEnabled(false); setVoiceStyle('speech')
+      setFitLengthToScript(false); setExecutionMode('auto'); setSelectedIds(current => current.slice(0, 1))
+      setSelectedVideoLanguages(current => current.slice(0, 1))
+      setReferenceVideoIds([]); setReferenceImageIds([]); setReferenceCharacters({})
+    }
+    if (!next.startsWith('culinary_') && culinary) setVoiceStyle('auto')
     resetGenerated()
   }
 
   const toggleCharacter = (character: Character) => {
     const selecting = !selectedIds.includes(character.id)
-    const next = selecting ? [...selectedIds, character.id] : selectedIds.filter(id => id !== character.id)
+    const next = selecting ? (culinary ? [character.id] : [...selectedIds, character.id]) : selectedIds.filter(id => id !== character.id)
     if (next.length > 8) { setError('Choose up to 8 saved characters for one story.'); return }
     setError('')
     setSelectedIds(next)
-    if (selecting && next.length === 1 && character.video_specs) {
-      setAspect(character.video_specs.aspect_ratio || '16:9')
+    if (!culinary && inputMode === 'topic' && selecting && next.length === 1 && character.video_specs) {
+      const nextAspect = requestedFormat.aspect || character.video_specs.aspect_ratio || '16:9'
+      setAspect(nextAspect)
+      if (nextAspect === '9:16' && !requestedFormat.duration) setDuration(current => String(Math.min(60, Number(current))))
       setFps(String(character.video_specs.frame_rate || '24'))
       setResolution(character.video_specs.resolution || '320p')
     }
@@ -721,7 +808,7 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const buildRequest = () => ({
-    prompt: effectiveBrief, category, visual_style: visualStyle, voice_style: voiceStyle, target_duration: Number(duration), fit_length_to_script: referenceVideoIds.length ? false : fitLengthToScript, aspect_ratio: aspect,
+    prompt: effectiveBrief, category, visual_style: visualStyle, voice_style: voiceStyle, target_duration: Number(outputDuration), fit_length_to_script: referenceVideoIds.length || requestedFormat.duration ? false : fitLengthToScript, aspect_ratio: outputAspect,
     episode_source_id: episodeSourceId,
     brief_reference_video_ids: referenceVideoIds,
     brief_reference_image_ids: referenceImageIds,
@@ -735,7 +822,9 @@ export default function NewVideoPage({ mount }: Props) {
   const generatePrompt = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (busy || episodeUploading) return
-    if (!effectiveBrief) { setError('Describe the story or select a reference video.'); return }
+    if (formatError) { setError(formatError); return }
+    if (!effectiveBrief) { setError(culinary ? 'Enter the name of the dish.' : 'Describe the story or select a reference video.'); return }
+    if (culinary && selectedIds.length !== 1) { setError('Choose one character to cook the dish.'); return }
     const controller = new AbortController()
     promptRequest.current = controller
     setBusy(true); setError(''); setNotice(''); setPhase('brief')
@@ -751,6 +840,7 @@ export default function NewVideoPage({ mount }: Props) {
       setPlan(result.story_plan)
       const finalDuration = Number(result.story_plan?.duration_seconds || duration)
       setDuration(String(finalDuration))
+      if (result.story_plan?.aspect_ratio) setAspect(String(result.story_plan.aspect_ratio))
       setGeneratedPrompt(result.prompt || '')
       setEditablePrompt(result.prompt || '')
       setDraftSaved(false)
@@ -823,33 +913,45 @@ export default function NewVideoPage({ mount }: Props) {
   const makeProjectPayload = (linkedConversationId = conversationId, storyPlan = plan, originalPrompt = generatedPrompt, promptText = editablePrompt) => {
     const derivedTitle = projectTitle()
     return {
-      mode: 'prompt', category, visual_style: visualStyle, voice_style: voiceStyle, title: derivedTitle, prompt: (storyPlan ? promptText.trim() : effectiveBrief), source_brief: effectiveBrief,
-      episode_source_id: episodeSourceId,
-      brief_reference_video_ids: referenceVideoIds,
-      brief_reference_image_ids: referenceImageIds,
-      reference_characters: Object.fromEntries(Object.entries(referenceCharacters).filter(([image, character]) => referenceImageIds.includes(image) && selectedIds.includes(character))),
-      story_plan: storyPlan, story_plan_prompt_original: originalPrompt,
-      story_plan_text_edited: promptText !== originalPrompt,
+      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, visual_style: visualStyle, voice_style: voiceStyle, title: derivedTitle,
+      prompt: directInput ? suppliedScript : (storyPlan ? promptText.trim() : effectiveBrief),
+      source_brief: directInput ? '' : effectiveBrief,
+      episode_source_id: directInput ? '' : episodeSourceId,
+      brief_reference_video_ids: directInput ? [] : referenceVideoIds,
+      brief_reference_image_ids: culinary ? referenceImageIds.slice(0, 8) : directInput ? [] : referenceImageIds,
+      reference_characters: directInput ? {} : Object.fromEntries(Object.entries(referenceCharacters).filter(([image, character]) => referenceImageIds.includes(image) && selectedIds.includes(character))),
+      story_plan: directInput ? null : storyPlan, story_plan_prompt_original: directInput ? '' : originalPrompt,
+      story_plan_text_edited: !directInput && promptText !== originalPrompt,
       conversation_id: linkedConversationId,
-      target_duration: Number(duration), aspect_ratio: aspect, frame_rate: Number(fps), resolution,
+      target_duration: Number(outputDuration), aspect_ratio: outputAspect, frame_rate: Number(fps), resolution,
       narration: narrationEnabled, ambience: ambientSoundEnabled, subtitles: executionMode !== 'fast' && subtitlesEnabled, lip_synced: lipSyncEnabled,
-      generation_flow: executionMode,
-      fit_length_to_script: referenceVideoIds.length ? false : fitLengthToScript,
+      generation_flow: 'auto',
+      fit_length_to_script: referenceVideoIds.length || requestedFormat.duration ? false : fitLengthToScript,
       character_ids: selectedIds,
       video_languages: selectedVideoLanguages.map(code => ({ code, name: videoLanguageLabel(code) })),
     }
   }
 
+  const applyDirectSettings = (project: Record<string, any>) => {
+    if (!directInput) return
+    setDuration(String(project.target_duration || 15))
+    setAspect(String(project.aspect_ratio || '16:9'))
+    setFps(String(project.frame_rate || 24))
+    setResolution(String(project.manifest?.resolution || '576p'))
+    setEditablePrompt(suppliedScript)
+  }
+
   const saveDraft = async () => {
-    if (busy || !effectiveBrief) return
+    if (busy || !(directInput ? suppliedScript.trim() : effectiveBrief)) return
     setBusy(true); setError(''); setNotice(plan ? 'Saving your prompt as a project draft…' : 'Saving your initial prompt as a draft…')
     try {
       const linkedConversationId = await ensureVideoConversation()
       const payload = makeProjectPayload(linkedConversationId)
       const result = await readResponse(await fetch(projectId ? '/api/video/projects/update' : '/api/video/projects', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(projectId ? { ...payload, project_id: projectId, create_revision: true } : payload),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(projectId ? { ...payload, project_id: projectId, create_revision: true, refresh_story_plan: directInput } : payload),
       }))
       setProjectId(result.project.id)
+      applyDirectSettings(result.project)
       setProjectStatus('draft')
       setDraftSaved(true)
       setNotice('Draft saved: ' + result.project.title)
@@ -875,9 +977,12 @@ export default function NewVideoPage({ mount }: Props) {
   const generateVideo = async () => {
     setComparisonStarted(false)
     if (qualificationRequest.current) return
-    if (busy || !plan) return
+    if (busy || (directInput ? !suppliedScript.trim() : !plan)) return
+    if (culinary && selectedIds.length !== 1) { setError('Choose one chef for the culinary video.'); return }
+    if (culinary && formatError) { setError(formatError); return }
     setBusy(true); setError(''); setNotice('')
     setElapsedSeconds(0)
+    setActualDurationSeconds(null)
     setEstimatedRemainingSeconds(null)
     setFrameProgress(undefined)
     setProgressPercent(2)
@@ -900,24 +1005,27 @@ export default function NewVideoPage({ mount }: Props) {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(makeProjectPayload(linkedConversationId)),
         }))
         id = saved.project.id
+        applyDirectSettings(saved.project)
         setProjectId(id)
         setProjectStatus('draft')
         setDraftSaved(true)
-      } else if (!draftSaved || projectStatus === 'generated') {
+      } else if (!draftSaved || projectStatus === 'generated' || directInput) {
         setProgress('Updating your saved prompt and character references…')
-        await readResponse(await fetch('/api/video/projects/update', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...makeProjectPayload(linkedConversationId), project_id: id, create_revision: true }),
+        const updated = await readResponse(await fetch('/api/video/projects/update', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...makeProjectPayload(linkedConversationId), project_id: id, create_revision: true, refresh_story_plan: directInput }),
         }))
+        applyDirectSettings(updated.project)
         setProjectStatus('draft')
         setDraftSaved(true)
       }
       setProgress('Starting local video generation…')
+      if (directInput) setEditablePrompt(suppliedScript)
       setGenerationStatus('running')
       setPhase('complete')
       preparingAt = Date.now()
       setPreparationStarted(preparingAt)
       const generated = await readResponse(await fetch('/api/video/generate', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_id: id, execution_mode: executionMode }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_id: id, execution_mode: effectiveExecutionMode }),
       }))
       setPreparationStarted(null)
       setRunMetrics(null)
@@ -987,6 +1095,20 @@ export default function NewVideoPage({ mount }: Props) {
     view: 'library', section: 'videos', filename: videoPath.split(/[\\/]/).pop() || '',
   })
 
+  const castSection = (
+        <section className="cat-video-card cat-video-cast-section">
+          <div className="cat-video-section-head"><span className="cat-video-step-number">{stacked ? '02' : '04'}</span><div><h2>{culinary ? 'Choose the chef' : 'Choose the cast'}</h2><p>{culinary ? 'Select one saved character to demonstrate and explain the recipe.' : 'Select up to 8 saved characters. Tara will preserve their descriptions and dialogue styles.'}</p></div></div>
+          {charactersLoading ? <div className="cat-video-inline-state">Loading saved characters…</div> : charactersError ? <div className="cat-video-inline-error">{charactersError}<button type="button" className="cat-video-text-button" onClick={() => dispatchBridgeEvent(mount.ownerDocument, 'tara:video-character-list-refresh-request')}>Try again</button></div> : characters.length ? <div className="cat-video-character-grid">{characters.map(character => <button type="button" className="cat-video-character-card" aria-pressed={selectedIds.includes(character.id)} key={character.id} title={character.description} onClick={() => toggleCharacter(character)}><span className="cat-video-cast-frame">
+            {(character.character_image_id || character.generated_media_id)
+              ? <MediaThumbnail className="cat-video-cast-preview" id={character.character_image_id || character.generated_media_id!} kind={character.character_image_id ? 'image' : 'video'} alt={`${character.name} preview`} />
+              : <span className="cat-video-character-avatar" aria-label="No character image">♙</span>}
+            </span><span className="cat-video-character-copy"><strong>{character.name}</strong><small>{character.description}</small>{character.dialogue_style && <em>{character.dialogue_style}</em>}</span><span className="cat-video-checkmark" aria-hidden="true">{selectedIds.includes(character.id) ? '✓' : '+'}</span></button>)}</div> : <div className="cat-video-empty-cast"><span className="cat-video-cast-icon">♙</span><span><strong>No saved characters yet</strong><small>Add characters in Studio → Characters, or continue and let Tara create a consistent cast for this video.</small></span><button type="button" className="cat-video-secondary" onClick={openCharacters}>Open Characters</button></div>}
+          <p className="cat-video-footnote">Selected characters: {selectedCharacters.length ? selectedCharacters.map(character => character.name).join(', ') : inputMode === 'video_prompt' ? 'No saved characters selected.' : 'Tara will create a small, consistent cast for this story.'}</p>
+        </section>
+  )
+
+  if (storyboard) return <StoryboardStudio key={storyboardId} document={mount.ownerDocument} initialId={storyboardId} onBack={() => { setStoryboard(false); setStoryboardId('') }} />
+
   return <div className="category-video-page-content">
     <ParallelRecovery projectId={projectId || ''} onStarted={id => {
       trackVideoActivity(currentConversation.current || conversationId, id)
@@ -998,43 +1120,98 @@ export default function NewVideoPage({ mount }: Props) {
       <div className="cat-video-header-badge"><span className="cat-video-badge-icon">✦</span><span><strong>{styleLabel}</strong><small>Selected visual style</small></span></div>
     </header>
 
+    {!culinary && <fieldset className="cat-video-input-mode" disabled={busy || generationStatus === 'running'}>
+      <legend>Input type</legend>
+      <label><input type="radio" name="video-input-mode" checked={inputMode === 'topic'} onChange={() => { setInputMode('topic'); resetGenerated() }} /> Topic or Brief</label>
+      <label><input type="radio" name="video-input-mode" checked={inputMode === 'video_prompt'} onChange={() => { setInputMode('video_prompt'); if (culinary) setVisualStyle('cinematic_stylized_3d'); resetGenerated() }} /> Video Prompt</label>
+    </fieldset>}
     <div className="cat-video-stepbar" aria-label="Creation steps">
-      <button type="button" className={phase === 'brief' ? 'active' : plan ? 'complete' : ''} aria-current={phase === 'brief' ? 'step' : undefined} onClick={() => setPhase('brief')} disabled={busy && !plan}><i>1</i> Brief & cast</button><b aria-hidden="true">—</b>
-      <button type="button" className={phase === 'review' ? 'active' : phase === 'complete' ? 'complete' : ''} aria-current={phase === 'review' ? 'step' : undefined} onClick={() => setPhase('review')} disabled={!plan}><i>2</i> Prompt review</button><b aria-hidden="true">—</b>
-      <button type="button" className={phase === 'complete' ? 'active' : ''} aria-current={phase === 'complete' ? 'step' : undefined} onClick={() => setPhase('complete')} disabled={!plan}><i>3</i> Video</button>
+      <button type="button" className={phase === 'brief' ? 'active' : plan ? 'complete' : ''} aria-current={phase === 'brief' ? 'step' : undefined} onClick={() => setPhase('brief')} disabled={busy && !plan}><i>1</i> {culinary ? 'Culinary script' : directInput ? 'Video Prompt' : 'Brief & cast'}</button><b aria-hidden="true">—</b>
+      {!directInput && <><button type="button" className={phase === 'review' ? 'active' : phase === 'complete' ? 'complete' : ''} aria-current={phase === 'review' ? 'step' : undefined} onClick={() => setPhase('review')} disabled={!plan}><i>2</i> Prompt review</button><b aria-hidden="true">—</b></>}
+      <button type="button" className={phase === 'complete' ? 'active' : ''} aria-current={phase === 'complete' ? 'step' : undefined} onClick={() => setPhase('complete')} disabled={directInput ? !projectId : !plan}><i>{directInput ? 2 : 3}</i> Video</button>
     </div>
 
-    {phase === 'brief' && <form className="cat-video-workbench" onSubmit={generatePrompt}>
+    {phase === 'brief' && <form className={`cat-video-workbench${stacked ? ' cat-video-direct-workbench' : ''}`} onSubmit={event => {
+      if (directInput) { event.preventDefault(); void generateVideo() }
+      else void generatePrompt(event)
+    }}>
       <main className="cat-video-main-column">
         <section className="cat-video-card cat-video-category-section">
           <div className="cat-video-section-head"><span className="cat-video-step-number">01</span><div><h2>Choose a visual style</h2><p>Applies to characters, scenery, objects and lighting throughout the video.</p></div></div>
           <div className="cat-video-category-row" role="group" aria-label="Video visual style">
-            {visualStyles.map(style => <div className="cat-video-category-choice" key={style.id}>
+            {visualStyles.filter(style => !style.id.startsWith('culinary_')).map(style => <div className="cat-video-category-choice" key={style.id}>
               <button type="button" className="cat-video-style-choice" aria-pressed={visualStyle === style.id} aria-label={`Select ${style.label}`} title={style.description} onClick={() => chooseStyle(style.id)}>
                 <span className="cat-video-category-icon"><img src={style.thumbnail} alt="" /></span>
                 <strong>{style.label}</strong>
               </button>
             </div>)}
+            <div className="cat-video-category-choice">
+              <button type="button" className="cat-video-style-choice" onClick={() => { setStoryboardId(''); setStoryboard(true) }}>
+                <span className="cat-video-category-icon storyboard-category-icon" aria-hidden="true"><svg viewBox="0 0 80 64" fill="none">
+                  <rect x="7" y="8" width="53" height="37" rx="6" fill="#7963c9" stroke="#bfb0ff" strokeWidth="2"/>
+                  <rect x="13" y="14" width="41" height="25" rx="3" fill="#37265f"/>
+                  <rect x="19" y="19" width="53" height="37" rx="6" fill="#a38af1" stroke="#e5d9ff" strokeWidth="2"/>
+                  <rect x="25" y="25" width="41" height="25" rx="3" fill="#463277"/>
+                  <circle cx="55" cy="32" r="4" fill="#ffd28c"/><path d="m26 46 11-13 10 10 6-7 12 12H26z" fill="#bcb2ff"/>
+                  <path d="M12 13v4m0 5v4m52 25v4" stroke="#eee5ff" strokeWidth="2" strokeLinecap="round"/>
+                </svg></span><strong>Storyboard Animation</strong>
+              </button>
+            </div>
+            <div className="cat-video-category-choice">
+              <button type="button" className="cat-video-style-choice" aria-pressed={culinary} onClick={() => { if (!culinary) chooseStyle('culinary_stylized_3d') }}>
+                <span className="cat-video-category-icon cat-video-culinary-icon" aria-hidden="true">🍳</span><strong>Culinary</strong>
+              </button>
+            </div>
           </div>
+          {culinary && <fieldset className="cat-video-culinary-options">
+            <legend>Cooking animation style</legend>
+            <label><input type="radio" name="culinary-style" checked={visualStyle === 'culinary_stylized_3d'} onChange={() => chooseStyle('culinary_stylized_3d')} /> Stylized 3D</label>
+            <label><input type="radio" name="culinary-style" checked={visualStyle === 'culinary_photorealistic_3d'} onChange={() => chooseStyle('culinary_photorealistic_3d')} /> Photorealistic 3D</label>
+          </fieldset>}
         </section>
 
+        {stacked && castSection}
+
         <section className="cat-video-card">
-          <div className="cat-video-section-head"><span className="cat-video-step-number">02</span><div><h2>Describe the story</h2><p>Give Tara the central idea, audience, and any must-keep moments.</p></div></div>
-          <label className="cat-video-field">Project name (Optional)<input value={title} maxLength={120} placeholder="A short name for this video" onChange={event => { setTitle(event.target.value); publishProjectHeader(projectTitle(event.target.value)); if (projectId) setDraftSaved(false) }} onBlur={() => void saveProjectName()} /></label>
+          <div className="cat-video-section-head"><span className="cat-video-step-number">{stacked ? '03' : '02'}</span><div><h2>{culinary ? 'Culinary script' : inputMode === 'video_prompt' ? 'Video Prompt' : 'Describe the story'}</h2><p>{culinary ? 'Paste the complete recipe script with actions and dialogue. Tara will generate the video directly.' : inputMode === 'video_prompt' ? 'Paste your complete generation prompt. Include output settings here.' : 'Give Tara the central idea, audience, and any must-keep moments.'}</p></div></div>
+          {culinary && <>
+            <label className="cat-video-field">Project Title
+              <input required value={title} maxLength={120} placeholder="For example: Reeta cooks Shahi Paneer" onChange={event => { setTitle(event.target.value); publishProjectHeader(projectTitle(event.target.value)); if (projectId) setDraftSaved(false) }} onBlur={() => void saveProjectName()} />
+            </label>
+          </>}
+          {!culinary && <label className="cat-video-field">Project name (Optional)<input value={title} maxLength={120} placeholder="A short name for this video" onChange={event => { setTitle(event.target.value); publishProjectHeader(projectTitle(event.target.value)); if (projectId) setDraftSaved(false) }} onBlur={() => void saveProjectName()} /></label>}
           <div className="cat-video-field">
-            <label htmlFor="cat-video-topic">Topic or brief{referenceVideoIds.length ? ' (optional)' : ''}</label>
+            <label htmlFor="cat-video-topic">{culinary ? 'Recipe script' : inputMode === 'video_prompt' ? 'Video Prompt' : `Topic or brief${referenceVideoIds.length ? ' (optional)' : ''}`}</label>
             <div className="cat-brief-input">
-              <textarea id="cat-video-topic" required={!referenceVideoIds.length} maxLength={20000} rows={6} value={brief} placeholder={referenceVideoIds.length ? 'Leave blank for Tara to choose the next episode, or add guidance…' : 'What happens in the video? Describe the setting, key moments, mood, and ending…'} onChange={event => { setBrief(event.target.value); resetGenerated() }} />
-              <VideoBriefReferences imageIds={referenceImageIds} videoIds={referenceVideoIds} disabled={busy}
+              {culinary && <VideoBriefReferences sceneFrame imageIds={referenceImageIds.slice(0, 8)} videoIds={[]} disabled={busy}
+                onBusy={setEpisodeUploading} onImages={ids => { setReferenceImageIds(ids); resetGenerated() }} onVideos={() => {}} />}
+              <textarea id="cat-video-topic" required={directInput || !referenceVideoIds.length} maxLength={20000} rows={culinary || inputMode === 'video_prompt' ? 14 : 6} value={culinary ? brief : inputMode === 'video_prompt' ? directPrompt : brief} placeholder={culinary ? 'Paste your recipe script, including scene actions, timings and spoken dialogue…' : inputMode === 'video_prompt' ? 'Paste the complete video prompt, including format, duration, frame rate and audio settings…' : referenceVideoIds.length ? 'Leave blank for Tara to choose the next episode, or add guidance…' : 'What happens in the video? Describe the setting, key moments, mood, and ending…'} onChange={event => { if (inputMode === 'video_prompt' && !culinary) setDirectPrompt(event.target.value); else { updateBrief(event.target.value); return }; resetGenerated() }} />
+              {inputMode === 'topic' && !culinary && <VideoBriefReferences imageIds={referenceImageIds} videoIds={referenceVideoIds} disabled={busy}
                 onBusy={setEpisodeUploading}
                 onImages={ids => {
                   setReferenceImageIds(ids)
                   setReferenceCharacters(current => Object.fromEntries(Object.entries(current).filter(([id]) => ids.includes(id))))
                   resetGenerated()
                 }}
-                onVideos={(ids, ratio) => { setReferenceVideoIds(ids); if (ids.length === 1 && (ratio === '16:9' || ratio === '9:16')) setAspect(ratio); resetGenerated() }} />
+                onVideos={(ids, ratio) => { setReferenceVideoIds(ids); if (ids.length === 1 && (ratio === '16:9' || ratio === '9:16')) setAspect(ratio); resetGenerated() }} />}
             </div>
-            {selectedCharacters.length > 0 && referenceImageIds.map((id, index) =>
+            {culinary && <div className="cat-video-culinary-options">
+              <label>Frame layout <select value={aspect} disabled={Boolean(requestedFormat.aspect)} onChange={event => { setAspect(event.target.value); if (event.target.value === '9:16') setDuration(current => String(Math.min(60, Number(current)))); resetGenerated() }}><option value="16:9">16:9 · Landscape</option><option value="9:16">9:16 · Portrait</option></select></label>
+              <label>Spoken Language
+                <select required value={selectedVideoLanguages[0] || ''} disabled={videoLanguagesLoading || !supportedVideoLanguages.length} onChange={event => { setSelectedVideoLanguages([event.target.value]); resetGenerated() }}>
+                  <option value="">{videoLanguagesLoading ? 'Loading languages…' : 'Select a language'}</option>
+                  {supportedVideoLanguages.map(code => <option key={code} value={code}>{videoLanguageLabel(code)}</option>)}
+                </select>
+              </label>
+              {!videoLanguagesLoading && !supportedVideoLanguages.length && <small>Add supported languages in Settings → Video Languages.</small>}
+              <label>Length (seconds) <input type="number" min="1" max={durationLimit} value={duration} disabled={Boolean(requestedFormat.duration) || fitLengthToScript} onChange={event => { setDuration(event.target.value); resetGenerated() }} /></label>
+              <label>Resolution <select value={resolution} onChange={event => { setResolution(event.target.value); resetGenerated() }}><option value="320p">320p · Draft</option><option value="448p">448p · Standard</option><option value="576p">576p · High</option></select></label>
+              <label>Frame rate <select value={fps} onChange={event => { setFps(event.target.value); resetGenerated() }}>{[12, 15, 24, 25, 30, 50, 60].map(rate => <option key={rate} value={rate}>{rate} fps</option>)}</select></label>
+              <small>Format and duration in the dish prompt take precedence. Portrait: up to 60s. Landscape: up to 600s.</small>
+            </div>}
+            {inputMode === 'topic' && formatError && <small role="alert">{formatError}</small>}
+            {inputMode === 'video_prompt' && <small>For precise settings, include lines such as “Duration: 10”, “16:9”, “576p”, “24 fps”, “Narration: on”, “Lip-sync: off”, and “Ambient sound: on”. Defaults: 15 seconds, 16:9, 576p, 24 fps, audio off. Subtitles require “Subtitles: on” and SRT cues.</small>}
+            {inputMode === 'topic' && !culinary && selectedCharacters.length > 0 && referenceImageIds.map((id, index) =>
               <label className="cat-video-field" key={id}>Reference image {index + 1} depicts
                 <select value={referenceCharacters[id] || ''} onChange={event => {
                   setReferenceCharacters(current => ({ ...current, [id]: event.target.value })); resetGenerated()
@@ -1044,27 +1221,27 @@ export default function NewVideoPage({ mount }: Props) {
                 </select>
               </label>)}
           </div>
-          {episodeSourceId && <button type="button" className="cat-video-secondary" disabled={busy} onClick={() => {
+          {inputMode === 'topic' && !culinary && episodeSourceId && <button type="button" className="cat-video-secondary" disabled={busy} onClick={() => {
             setBrief('Create the next episode of the uploaded video. Keep the same characters, outfits, visual style, setting, camera movement and pacing. Continue from the ending with a new event: [describe what happens next]. Keep the dialogue and mood consistent.'); resetGenerated()
           }}>Use example episode prompt</button>}
         </section>
 
         <div className="cat-video-prompt-actions" data-generating={busy && Boolean(promptRequest.current)}>
-          <button className="cat-video-primary" type="submit" disabled={busy || episodeUploading || !effectiveBrief}>{busy && promptRequest.current ? <><span className="cat-video-spinner"/> Writing the plan…</> : referenceVideoIds.length ? 'Plan next episode' : 'Generate prompt'}<span aria-hidden="true">→</span></button>
+          <button className="cat-video-primary" type="submit" disabled={busy || episodeUploading || (inputMode === 'topic' && Boolean(formatError)) || (culinary && selectedIds.length !== 1) || !(directInput ? suppliedScript.trim() : effectiveBrief)}>{busy && promptRequest.current ? <><span className="cat-video-spinner"/> Writing the plan…</> : directInput ? 'Generate Video' : referenceVideoIds.length ? 'Plan next episode' : 'Generate prompt'}<span aria-hidden="true">→</span></button>
           {busy && promptRequest.current && <button className="cat-video-secondary" type="button" onClick={cancelPromptGeneration}>Cancel generation</button>}
-          <button className="cat-video-secondary" type="button" onClick={() => void saveDraft()} disabled={busy || episodeUploading || !effectiveBrief || draftSaved}>{draftSaved ? 'Draft saved' : 'Save draft'}</button>
+          <button className="cat-video-secondary" type="button" onClick={() => void saveDraft()} disabled={busy || episodeUploading || !(directInput ? suppliedScript.trim() : effectiveBrief) || draftSaved}>{draftSaved ? 'Draft saved' : 'Save draft'}</button>
         </div>
       </main>
 
       <aside className="cat-video-side-column">
-        <section className="cat-video-card cat-video-output-card">
+        {inputMode === 'topic' && !culinary && <section className="cat-video-card cat-video-output-card">
           <div className="cat-video-section-head"><span className="cat-video-step-number">03</span><div><h2>Video settings</h2><p>Choose the format, timing, and sound before Tara plans shots.</p></div></div>
           <div className="cat-video-output-fields">
             <span>Frame layout</span><span>Resolution</span><span>Frame rate</span><span>Length (sec)</span>
-            <select aria-label="Frame layout" value={aspect} onChange={event => { setAspect(event.target.value); resetGenerated() }}><option value="16:9">16:9 · Landscape</option><option value="9:16">9:16 · Portrait</option></select>
+            <select aria-label="Frame layout" value={aspect} disabled={Boolean(requestedFormat.aspect)} onChange={event => { setAspect(event.target.value); if (event.target.value === '9:16') setDuration(current => String(Math.min(60, Number(current)))); resetGenerated() }}><option value="16:9">16:9 · Landscape</option><option value="9:16">9:16 · Portrait</option></select>
             <select aria-label="Resolution" value={resolution} onChange={event => { setResolution(event.target.value); resetGenerated() }}><option value="320p">320p · Draft</option><option value="448p">448p · Standard</option><option value="576p">576p · High</option></select>
             <select aria-label="Frame rate" value={fps} onChange={event => { setFps(event.target.value); resetGenerated() }}><option value="12">12 fps</option><option value="15">15 fps</option><option value="24">24 fps · Cinematic</option><option value="25">25 fps</option><option value="30">30 fps · Smooth</option><option value="50">50 fps</option><option value="60">60 fps</option></select>
-            <select aria-label="Length (sec)" disabled={fitLengthToScript && !referenceVideoIds.length} value={duration} onChange={event => { setDuration(event.target.value); resetGenerated() }}>{videoDurations.map(seconds => <option key={seconds} value={seconds}>{seconds}</option>)}</select>
+            <select aria-label="Length (sec)" disabled={Boolean(requestedFormat.duration) || (fitLengthToScript && !referenceVideoIds.length)} value={duration} onChange={event => { setDuration(event.target.value); resetGenerated() }}>{videoDurations.filter(seconds => seconds <= durationLimit).map(seconds => <option key={seconds} value={seconds}>{seconds}</option>)}</select>
           </div>
           <label className="cat-video-fit-length"><input type="checkbox" checked={fitLengthToScript && !referenceVideoIds.length} disabled={Boolean(referenceVideoIds.length)} onChange={event => { setFitLengthToScript(event.target.checked); resetGenerated() }} /> Let Tara fit length to script</label>
           {referenceVideoIds.length > 0 && <small>Next episodes use the selected length, regardless of the source videos’ lengths.</small>}
@@ -1080,14 +1257,9 @@ export default function NewVideoPage({ mount }: Props) {
             </select>
             <small>Auto detects the form from your brief. Rhymes use meter; songs request singing and melody. Enable narration or lip-sync for voices.</small>
           </label>
-          <label className="cat-video-field">Generation flow
-            <select value={executionMode} onChange={event => { setExecutionMode(event.target.value as ExecutionMode); setDraftSaved(false) }}>
-              <option value="current">Current flow</option>
-              <option value="parallel">Parallel generation</option>
-              <option value="fast">Fast mode</option>
-            </select>
-            <small>Fast mode renders the prompt once, with selected audio and no review, retakes or subtitles. Parallel flow can overlap reviews and retakes.</small>
-          </label>
+          <div className="cat-video-field"><strong>Generation flow</strong>
+            <small>Automatic · Tara chooses serial or parallel work according to available resources and continuity requirements.</small>
+          </div>
           <fieldset className="cat-video-language-settings">
             <legend>Languages</legend>
             {videoLanguagesLoading ? <small>Loading supported languages…</small> : supportedVideoLanguages.length ? <>
@@ -1104,12 +1276,8 @@ export default function NewVideoPage({ mount }: Props) {
           </fieldset>
           {plan && <button className="cat-video-text-button cat-video-return-prompt" type="button" onClick={() => setPhase('review')}>Return to generated prompt</button>}
           <p className="cat-video-privacy-note">Tara prepares a reviewable storyboard first. Video generation starts only after you choose Generate video.</p>
-        </section>
-        <section className="cat-video-card">
-          <div className="cat-video-section-head"><span className="cat-video-step-number">04</span><div><h2>Choose the cast</h2><p>Select up to 8 saved characters. Tara will preserve their descriptions and dialogue styles.</p></div></div>
-          {charactersLoading ? <div className="cat-video-inline-state">Loading saved characters…</div> : charactersError ? <div className="cat-video-inline-error">{charactersError}<button type="button" className="cat-video-text-button" onClick={() => dispatchBridgeEvent(mount.ownerDocument, 'tara:video-character-list-refresh-request')}>Try again</button></div> : characters.length ? <div className="cat-video-character-grid">{characters.map(character => <button type="button" className="cat-video-character-card" aria-pressed={selectedIds.includes(character.id)} key={character.id} onClick={() => toggleCharacter(character)}><span className="cat-video-character-avatar">{character.name.trim().slice(0, 1).toLocaleUpperCase()}</span><span className="cat-video-character-copy"><strong>{character.name}</strong><small>{character.description}</small>{character.dialogue_style && <em>{character.dialogue_style}</em>}</span><span className="cat-video-checkmark" aria-hidden="true">{selectedIds.includes(character.id) ? '✓' : '+'}</span></button>)}</div> : <div className="cat-video-empty-cast"><span className="cat-video-cast-icon">♙</span><span><strong>No saved characters yet</strong><small>Add characters in Studio → Characters, or continue and let Tara create a consistent cast for this video.</small></span><button type="button" className="cat-video-secondary" onClick={openCharacters}>Open Characters</button></div>}
-          <p className="cat-video-footnote">Selected characters: {selectedCharacters.length ? selectedCharacters.map(character => character.name).join(', ') : 'Tara will create a small, consistent cast for this story.'}</p>
-        </section>
+        </section>}
+        {inputMode === 'topic' && !culinary && castSection}
       </aside>
     </form>}
 
@@ -1128,14 +1296,9 @@ export default function NewVideoPage({ mount }: Props) {
           <section className="cat-video-review-section cat-video-prompt-editor"><div className="cat-video-review-section-heading"><span>07</span><div><h3>Complete generation prompt</h3><small>Editable · saved with the video project</small></div></div><textarea value={editablePrompt} rows={18} maxLength={20000} aria-label="Complete generation prompt" disabled={qualifying} onChange={event => { setEditablePrompt(event.target.value); setDraftSaved(false) }} /><div className="cat-video-prompt-meta"><span>{editablePrompt.length.toLocaleString()} characters</span><span>{editablePrompt === generatedPrompt ? 'Tara generated this prompt' : 'Prompt edited'}</span></div></section>
         </main>
         <aside className="cat-video-review-actions">
-          <label className="cat-video-field">Generation flow
-            <select value={executionMode} onChange={event => { setExecutionMode(event.target.value as ExecutionMode); setDraftSaved(false) }}>
-              <option value="current">Current flow</option>
-              <option value="parallel">Parallel generation</option>
-              <option value="fast">Fast mode</option>
-            </select>
-            {executionMode === 'fast' && <small>One render. Visual review, retakes and subtitles are skipped. Selected audio is included.</small>}
-          </label>
+          <div className="cat-video-field"><strong>Generation flow</strong>
+            <small>Automatic · Tara selects the execution method.</small>
+          </div>
           {executionMode === 'parallel' && <div className="cat-video-card">
             <h3>Scene qualification</h3>
             <p>{machineProfile?.benchmark
@@ -1189,7 +1352,7 @@ export default function NewVideoPage({ mount }: Props) {
       </div>
     </div>}
 
-    {phase === 'complete' && !comparisonStarted && generationStatus !== 'complete' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'idle' ? 'Ready to generate' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={generationStatus === 'running' ? pipelineSteps.find(step => step.status === 'active')?.id || '' : ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : generationStatus !== 'idle' && <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={busy || qualifying || !editablePrompt.trim()}>Retry generation</button>}{generationStatus === 'idle' && <button className="cat-video-primary" type="button" onClick={() => setPhase('review')}>Review prompt</button>}</div></section>}
+    {phase === 'complete' && !comparisonStarted && generationStatus !== 'complete' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'idle' ? 'Ready to generate' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={generationStatus === 'running' ? pipelineSteps.find(step => step.status === 'active')?.id || '' : ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : generationStatus !== 'idle' && <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={busy || qualifying || !(directInput ? suppliedScript.trim() : editablePrompt.trim())}>Retry generation</button>}{generationStatus === 'idle' && <button className="cat-video-primary" type="button" onClick={() => directInput ? void generateVideo() : setPhase('review')}>{directInput ? 'Generate Video' : 'Review prompt'}</button>}</div></section>}
 
     {phase === 'complete' && generationStatus === 'failed' && currentOperation === 'Could not start generation' && error &&
       <div className="cat-video-error" role="alert">{error}</div>}
@@ -1201,8 +1364,8 @@ export default function NewVideoPage({ mount }: Props) {
       }}>Regenerate reading prompt</button>}
 
     {phase === 'complete' && generationStatus === 'complete' && <section className="cat-video-video-result">
-      <header><div><p className="cat-video-eyebrow">VIDEO</p><h2>{title || projectTitle()}</h2><p>Your generated video and project settings are saved in Recent.</p></div><button className="cat-video-secondary" type="button" onClick={() => setPhase('review')}>← Prompt review</button></header>
-      <VideoGenerationPipeline progress={progress || 'Video generation and export completed.'} progressPercent={100} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={0} complete currentOperation={currentOperation || 'Generation complete'} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} />
+      <header><div><p className="cat-video-eyebrow">VIDEO</p><h2>{title || projectTitle()}</h2><p>Your generated video and project settings are saved in Recent.</p></div><button className="cat-video-secondary" type="button" onClick={() => setPhase(directInput ? 'brief' : 'review')}>{culinary ? '← Culinary script' : directInput ? '← Video Prompt' : '← Prompt review'}</button></header>
+      <VideoGenerationPipeline progress={progress || 'Video generation and export completed.'} progressPercent={100} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} actualDurationSeconds={actualDurationSeconds} estimatedRemainingSeconds={0} complete currentOperation={currentOperation || 'Generation complete'} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} />
       {videoUrl ? <MediaVideoPlayer className="cat-video-result-player" source={videoUrl} label={title || 'Generated video'} /> : <div className="cat-video-result-unavailable">{videoPath ? 'Video generated: ' + videoPath : progress}</div>}
       {savedExports.at(-1)?.quality_review?.audio_review?.soundscape && <p role="status">
         {(() => {
@@ -1232,7 +1395,7 @@ export default function NewVideoPage({ mount }: Props) {
         <p>Prepare a 10 second New Video brief for comparison.</p>
         <button className="cat-video-secondary" type="button" onClick={prepareShortSample}>Prepare 10 second sample</button>
       </section>}
-      <div className="cat-video-result-details"><div><span>Visual style</span><strong>{styleLabel}</strong></div><div><span>Format</span><strong>{aspect} · {resolution}</strong></div><div><span>Length</span><strong>{duration} seconds</strong></div><div><span>Frame rate</span><strong>{fps} fps</strong></div><div><span>Cast</span><strong>{plan?.characters.map(character => character.name).join(', ') || 'Story-specific cast'}</strong></div><div><span>Project</span><strong>{title || projectTitle()}</strong></div></div>
+      <div className="cat-video-result-details"><div><span>Visual style</span><strong>{styleLabel}</strong></div><div><span>Format</span><strong>{aspect} · {resolution}</strong></div><div><span>Length</span><strong>{duration} seconds</strong></div><div><span>Frame rate</span><strong>{fps} fps</strong></div><div><span>Cast</span><strong>{directInput ? selectedCharacters.map(character => character.name).join(', ') || 'No saved cast' : plan?.characters.map(character => character.name).join(', ') || 'Story-specific cast'}</strong></div><div><span>Project</span><strong>{title || projectTitle()}</strong></div></div>
       <div className="cat-video-complete-actions"><button className="cat-video-primary" type="button" onClick={openVideoLibrary}>View in Videos<span aria-hidden="true">→</span></button><button className="cat-video-secondary" type="button" onClick={() => dispatchBridgeEvent(mount.ownerDocument, 'tara:open-video-studio', { view: 'new-video', newProject: true })}>Start another video</button></div>
     </section>}
     {phase === 'brief' && error && <div className="cat-video-error cat-video-brief-error" role="alert">{error}</div>}

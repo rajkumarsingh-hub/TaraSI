@@ -6,11 +6,12 @@ type Choice = {
   id: string; name: string; display_name?: string; memory_gb: number; size_gb: number
   provider?: string; license?: string; recommended_context_window?: number; warning?: string
   recommended?: boolean; description?: string; source_url?: string; license_url?: string
+  gguf?: { repo: string; quant: string }
 }
 type State = {
   loaded?: boolean
   specifications: { memory_gb?: number; free_disk_gb?: number }
-  text_model: { runner_installed: boolean; installed_models: string[]; selected: string; suggested: Choice[] }
+  text_model: { runner_installed: boolean; llama_installed?: boolean; model_refs?: Record<string, string>; installed_models: string[]; selected: string; suggested: Choice[] }
   operation_active: boolean
 }
 type Props = { mount: HTMLElement; initialState: State }
@@ -40,8 +41,10 @@ export default function RecommendedChatModels({ mount, initialState }: Props) {
     try {
       const endpoint = action === 'select' ? '/api/settings/model-capabilities' : '/api/models/install'
       const body = action === 'select'
-        ? { assignments: { text_generation: `ollama:${choice.name}` } }
-        : { model_id: `ollama:${choice.id}`, accepted_terms: true }
+        ? { assignments: { text_generation: state.text_model.model_refs?.[choice.name] || `ollama:${choice.name}` } }
+        : choice.gguf
+          ? { model_id: 'hf_gguf', provider: 'llama.cpp', curated_id: choice.id, repo: choice.gguf.repo, quant: choice.gguf.quant, accepted_terms: true }
+          : { model_id: `ollama:${choice.id}`, accepted_terms: true }
       const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || `Could not ${action} this chat model.`)
@@ -58,16 +61,18 @@ export default function RecommendedChatModels({ mount, initialState }: Props) {
 
   const specs = state.specifications || {}
   const textModel = state.text_model
+  const isInstalled = (choice: Choice) => textModel.installed_models.includes(choice.name) || Boolean(textModel.model_refs?.[choice.name])
   if (!state.loaded) return <p role="status" aria-live="polite">Loading local model recommendations…</p>
   if (textModel.suggested.length === 0) return <p role="status">No chat models are recommended for this device right now.</p>
   return <>
-    {textModel.suggested.map((choice) => {
-      const installed = textModel.installed_models.includes(choice.name)
-      const ready = installed && textModel.selected === choice.name
-      const compatible = textModel.runner_installed && Number(specs.memory_gb || 0) >= choice.memory_gb && Number(specs.free_disk_gb || 0) >= choice.size_gb + 2
+    {[...textModel.suggested].sort((a,b)=>Number(isInstalled(b))-Number(isInstalled(a))).map((choice) => {
+      const installed = isInstalled(choice)
+      const ready = installed && (textModel.selected === choice.name || textModel.selected === textModel.model_refs?.[choice.name])
+      const runtimeInstalled = choice.gguf ? Boolean(textModel.llama_installed) : textModel.runner_installed
+      const compatible = runtimeInstalled && Number(specs.memory_gb || 0) >= choice.memory_gb && Number(specs.free_disk_gb || 0) >= choice.size_gb + 2
       const hasMemory = Number(specs.memory_gb || 0) >= Number(choice.memory_gb || 0)
       const hasDisk = Number(specs.free_disk_gb || 0) >= Number(choice.size_gb || 0) + 2
-      const badge = ready ? 'Ready for chat' : !textModel.runner_installed ? 'Ollama required' : !hasMemory ? `Needs ${choice.memory_gb} GB · has ${specs.memory_gb} GB` : !hasDisk ? `Needs ${Number(choice.size_gb) + 2} GB free disk` : choice.warning ? 'Tight memory fit' : choice.recommended ? 'Recommended' : 'Compatible'
+      const badge = ready ? 'Ready for chat' : !runtimeInstalled ? (choice.gguf ? 'llama.cpp required' : 'Ollama required') : !hasMemory ? `Needs ${choice.memory_gb} GB · has ${specs.memory_gb} GB` : !hasDisk ? `Needs ${Number(choice.size_gb) + 2} GB free disk` : choice.warning ? 'Tight memory fit' : choice.recommended ? 'Recommended' : 'Compatible'
       const description = ready ? 'Selected local language model.' : installed ? 'Installed and ready to select for chat.' : choice.description || (textModel.runner_installed ? 'Local model for chat and compatible Tara tasks.' : 'Install the Ollama model runner, then return here to add this model.')
       const source = choice.source_url || choice.license_url || 'https://ollama.com/library'
       return <article className="model-setup-card" key={choice.id}>
@@ -76,7 +81,7 @@ export default function RecommendedChatModels({ mount, initialState }: Props) {
         <div className="model-setup-specs">
           {[
             ['Memory', `${choice.memory_gb} GB`], ['Download', `~${choice.size_gb} GB`],
-            ['Runtime', choice.provider || 'Ollama'], ['License', choice.license || 'Review license'],
+            ['Runtime', choice.gguf ? 'llama.cpp' : choice.provider || 'Ollama'], ['License', choice.license || 'Review license'],
             ...(choice.recommended_context_window ? [['Tara context cap', `${Number(choice.recommended_context_window).toLocaleString()} tokens`]] : []),
           ].map(([label, value]) => <div key={label}><small>{label}</small><strong>{value}</strong></div>)}
         </div>
@@ -85,7 +90,7 @@ export default function RecommendedChatModels({ mount, initialState }: Props) {
         {installed
           ? <button type="button" className={`model-install-button${ready ? ' is-selected' : ''}`} disabled={ready || pending === choice.id} onClick={() => request('select', choice)}>{ready ? 'Selected for chat' : pending === choice.id ? 'Selecting…' : 'Use this model'}</button>
           : <button type="button" className="model-install-button" disabled={!compatible || state.operation_active || pending === choice.id} onClick={() => request('download', choice)}>{pending === choice.id ? 'Preparing…' : `Download ${choice.size_gb} GB`}</button>}
-        {!textModel.runner_installed && <p>Ollama is not installed. Download the official app from ollama.com, install it, then reopen Tara. <a href="https://ollama.com/download/mac" rel="noreferrer">Get Ollama for macOS</a></p>}
+        {!choice.gguf && !textModel.runner_installed && <p>Ollama is not installed. Download the official app from ollama.com, install it, then reopen Tara. <a href="https://ollama.com/download/mac" rel="noreferrer">Get Ollama for macOS</a></p>}
       </article>
     })}
   </>

@@ -1,2 +1,3 @@
 certifi>=2026.11.20
 faster-whisper==1.2.1
+Pillow>=12.1

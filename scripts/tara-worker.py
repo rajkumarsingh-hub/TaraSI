@@ -37,6 +37,7 @@ PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 1_048_576
 MAX_HTTP_BODY_BYTES = 540_000_000
 MAX_ACTIVE_LOCAL_REQUESTS = 16
+MAX_PENDING_API_REQUESTS = 128
 WORKER_VERSION = "0.1.0"
 OPERATIONS = ["worker.ping", "conversation.list", "conversation.history", "legacy.api_request", "runtime.start", "model.discovery.store", "model.gguf.plan", "model.gguf.register", "model.gguf.remove_plan", "model.gguf.unregister", "parallel.prepare", "parallel.render", "parallel.review", "parallel.export", "parallel.qualify", "parallel.profile"]
 _service: Any = None
@@ -48,6 +49,8 @@ _handler_lock = threading.Lock()
 _send_lock = threading.Lock()
 _active_lock = threading.Lock()
 _active_requests: dict[str, threading.Event] = {}
+_api_slots = threading.BoundedSemaphore(MAX_ACTIVE_LOCAL_REQUESTS)
+_pending_api_requests: set[str] = set()
 _parallel_threads: dict[str, threading.Thread] = {}
 _broker_condition = threading.Condition()
 _broker_responses: dict[str, dict] = {}
@@ -263,7 +266,9 @@ def _dispatch_api(payload: dict) -> dict:
     body_bytes = response[boundary + 4:]
     try:
         response_text = body_bytes.decode("utf-8")
-        if len(body_bytes) <= 700_000:
+        # The response body is itself a JSON string in the protocol frame.
+        # Account for escaping before deciding to send it inline.
+        if len(body_bytes) <= 700_000 and len(json.dumps(response_text, ensure_ascii=False).encode("utf-8")) <= 800_000:
             body_handle = None
         else:
             response_text = ""
@@ -392,6 +397,27 @@ def _run_api_request(request_id: str, payload: dict, cancelled: threading.Event)
             _active_requests.pop(request_id, None)
 
 
+def _run_queued_api_request(request_id: str, payload: dict, cancelled: threading.Event) -> None:
+    """Wait for API capacity without blocking the protocol reader."""
+    acquired = False
+    try:
+        while not cancelled.is_set():
+            if _api_slots.acquire(timeout=0.2):
+                acquired = True
+                break
+        if not acquired:
+            send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error",
+                  "code": "cancelled", "message": "The request was cancelled before it started.", "retryable": False})
+            return
+        _run_api_request(request_id, payload, cancelled)
+    finally:
+        if acquired:
+            _api_slots.release()
+        with _active_lock:
+            _active_requests.pop(request_id, None)
+            _pending_api_requests.discard(request_id)
+
+
 def _run_parallel_task(request_id: str, operation: str, payload: dict, cancelled: threading.Event) -> None:
     log_event("tara-worker", operation, "started", request_id=request_id)
     try:
@@ -452,7 +478,7 @@ def _run_conversation_list(request_id: str, cancelled: threading.Event) -> None:
 
 def _start_conversation_list(request_id: str) -> threading.Thread | None:
     with _active_lock:
-        if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
+        if request_id in _active_requests or len(_active_requests) - len(_pending_api_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
             send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
             return None
         cancelled = threading.Event()
@@ -480,7 +506,7 @@ def _run_conversation_history(request_id: str, conversation_id: str, cancelled: 
 
 def _start_conversation_history(request_id: str, conversation_id: str) -> threading.Thread | None:
     with _active_lock:
-        if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
+        if request_id in _active_requests or len(_active_requests) - len(_pending_api_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
             send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
             return None
         cancelled = threading.Event()
@@ -583,7 +609,7 @@ def main() -> int:
                 if not isinstance(payload, dict):
                     raise ValueError("Invalid parallel render request.")
                 with _active_lock:
-                    if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
+                    if request_id in _active_requests or len(_active_requests) - len(_pending_api_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
                         send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error",
                               "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
                         continue
@@ -611,12 +637,13 @@ def main() -> int:
                 if not isinstance(payload, dict):
                     raise ValueError("Invalid local API request.")
                 with _active_lock:
-                    if request_id in _active_requests or len(_active_requests) >= MAX_ACTIVE_LOCAL_REQUESTS:
-                        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": "Too many local requests are active.", "retryable": True})
+                    if request_id in _active_requests or len(_pending_api_requests) >= MAX_PENDING_API_REQUESTS:
+                        send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "resource_limit", "message": "The local request queue is full. Try again shortly.", "retryable": True})
                         continue
                     cancelled = threading.Event()
                     _active_requests[request_id] = cancelled
-                threading.Thread(target=_run_api_request, args=(request_id, payload, cancelled), daemon=True).start()
+                    _pending_api_requests.add(request_id)
+                threading.Thread(target=_run_queued_api_request, args=(request_id, payload, cancelled), daemon=True).start()
             else:
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "error", "code": "unsupported", "message": "The worker operation is not supported.", "retryable": False})
                 continue
