@@ -1,0 +1,106 @@
+"""Measure voices and allocate scene frames before rendering any images."""
+import math
+from pathlib import Path
+
+
+def prepare_timing(project, root, settings, stop):
+    from tara.video_production import schedule, speech_manifest, run, check_stop
+    from tara.scene_speech import _cue_key, _speech_seconds, _synthesize_cue, scene_speech
+    from tara.video_format import brief_video_format
+
+    scenes = schedule(project)
+    manifest = speech_manifest(project)
+    plan = manifest.get("story_plan") or {}
+    from tara.vocal_performance import performance_direction
+    if performance_direction(manifest)[0] == "song":
+        from tara.song_performance import prepare_song
+        return prepare_song(project, root, settings, stop)
+    cues = sorted([(dict(c), True) for c in plan.get("dialogues", []) if manifest.get("lip_synced_requested")]
+                  + [(dict(c), False) for c in plan.get("narration", []) if manifest.get("narration_requested")],
+                  key=lambda x: float(x[0]["time_seconds"]))
+    if not cues:
+        return project, scenes, False
+    folder = Path(root) / "speech"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    files, lengths = {}, {}
+    for cue, visible in cues:
+        check_stop(stop)
+        key = _cue_key(cue, visible)
+        if key not in files:
+            audio, _ = _synthesize_cue(cue, visible, manifest, folder, len(files),
+                                         lambda cmd: run(cmd, stop), settings)
+            files[key], lengths[key] = str(audio), _speech_seconds(audio)
+            if not math.isfinite(lengths[key]) or lengths[key] <= 0:
+                raise ValueError("A voice clip has no usable duration.")
+    fps = int(project["frame_rate"])
+    groups = [[] for _ in scenes]
+    for cue, visible in cues:
+        at = float(cue["time_seconds"])
+        index = next((i for i, s in enumerate(scenes) if s["start"]/fps <= at < s["end"]/fps), len(scenes)-1)
+        groups[index].append((cue, visible, lengths[_cue_key(cue, visible)]))
+    original = [s["end"]-s["start"] for s in scenes]
+
+    def layout(speed):
+        offsets, minimum = [], []
+        for scene, group in zip(scenes, groups):
+            cursor, positions = 0.0, []
+            for cue, visible, seconds in group:
+                at = max(float(cue["time_seconds"])-scene["start"]/fps, cursor)
+                positions.append((cue, visible, at))
+                cursor = at + seconds/speed + .12
+            offsets.append(positions)
+            # Preserve at least a brief readable visual beat, without forcing
+            # every shot to retain its original length when speech needs room.
+            minimum.append(max(min(scene["end"]-scene["start"], fps), math.ceil(cursor*fps)))
+        return offsets, minimum
+
+    explicit = brief_video_format(str(project["manifest"].get("source_brief") or
+                                      (project["prompt"] if project["manifest"].get("input_mode") == "video_prompt" else "")))
+    auto = project["manifest"].get("auto_duration") is True and "target_duration" not in explicit
+    limit = (60 if project["aspect_ratio"] == "9:16" else 600)*fps
+    speed = 1.0
+    offsets, minimum = layout(1.0)
+    counts = [max(a, b) for a, b in zip(original, minimum)]
+    # Reallocate spare time from later visual beats before extending an automatic
+    # plan. Growing each shot independently adds unnecessary time to the video.
+    budget = sum(original)
+    if sum(counts) > budget:
+        if auto and sum(minimum) > budget:
+            budget = min(limit, sum(minimum))
+        if sum(minimum) > budget:
+            speed = 1.30
+            offsets, minimum = layout(speed)
+        if sum(minimum) > budget:
+            raise ValueError("The selected voices need more time than the requested video allows. "
+                             "Shorten the dialogue or request a longer video.")
+        total = min(limit, max(sum(original), sum(minimum))) if auto else sum(original)
+        spare = total-sum(minimum)
+        weights = [max(0, a-b) for a, b in zip(original, minimum)]
+        if not sum(weights):
+            weights = [1]*len(weights)
+        shares = [spare*w/sum(weights) for w in weights]
+        counts = [n+int(s) for n, s in zip(minimum, shares)]
+        for i in sorted(range(len(counts)), key=lambda n: shares[n] % 1, reverse=True)[:total-sum(counts)]:
+            counts[i] += 1
+    # Freeze the adjusted cue times and split long visual clips at the model limit.
+    timed, timeline, intervals, cursor = {True: [], False: []}, [], [], 0
+    for scene, positions, count in zip(scenes, offsets, counts):
+        for cue, visible, at in positions:
+            time = (cursor+round(at*fps))/fps
+            timed[visible].append({**cue, "time_seconds": time})
+            if visible:
+                intervals.append([time, time+lengths[_cue_key(cue, visible)]/speed])
+        parts = max(1, math.ceil(count/(12*fps)))
+        for part in range(parts):
+            a, b = cursor+round(count*part/parts), cursor+round(count*(part+1)/parts)
+            timeline.append({**scene, "start": a, "end": b, "part": part, "parts": parts})
+        cursor += count
+    duration = cursor/fps
+    timing = {"scenes": [{k: s[k] for k in ("start", "end", "shot", "part", "parts")} for s in timeline],
+              "dialogues": timed[True], "narration": timed[False], "dialogue_intervals": intervals}
+    updated_manifest = {**project["manifest"], "production_timing": timing}
+    speech = {**manifest, "prepared_speech_files": files,
+              "story_plan": {**plan, "dialogues": timed[True], "narration": timed[False]}}
+    check_stop(stop)
+    scene_speech(speech, duration, folder, lambda cmd: run(cmd, stop), settings)
+    return {**project, "target_duration": duration, "manifest": updated_manifest}, timeline, True

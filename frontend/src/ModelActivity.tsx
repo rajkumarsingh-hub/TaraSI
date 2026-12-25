@@ -49,6 +49,16 @@ export default function ModelActivity({ panel }: { panel: HTMLElement }) {
         const response = await fetch('/api/models/activity', { cache: 'no-store' })
         const result = await response.json()
         if (!response.ok) throw new Error(result.error || 'Could not load model activity.')
+        const progress = panel.ownerDocument.getElementById('modelSetupProgress')
+        const active = result.active_setup
+        if (progress && active?.job_id) {
+          let current = ''
+          try { current = JSON.parse(progress.dataset.setupProgressState || '{}').active?.job_id || '' } catch { /* no current job */ }
+          if (current !== active.job_id) {
+            progress.dataset.setupProgressState = JSON.stringify({ active })
+            progress.dispatchEvent(new CustomEvent('tara:model-setup-progress-state', { detail: { active } }))
+          }
+        }
         if (!stopped) { setModels(Array.isArray(result.models) ? result.models : []); setError('') }
       } catch (reason) {
         if (!stopped) setError(reason instanceof Error ? reason.message : 'Could not load model activity.')
@@ -61,7 +71,7 @@ export default function ModelActivity({ panel }: { panel: HTMLElement }) {
     return () => { stopped = true; window.clearInterval(timer); observer.disconnect() }
   }, [panel])
   const audio = models.filter(model => ['mlx-audio', 'qwen2-audio', 'stable_audio_3_small_sfx'].includes(model.id))
-  const otherModels = models.filter(model => !['mlx-audio', 'qwen2-audio', 'stable_audio_3_small_sfx'].includes(model.id))
+  const otherModels = models.filter(model => !['mlx-audio', 'qwen2-audio', 'stable_audio_3_small_sfx'].includes(model.id) && model.status !== 'downloading')
   const downloadStable = async () => {
     const accepted = await requestConfirmation(panel.ownerDocument, 'Stable Audio 3 Small SFX requires accepting the Stability AI and Gemma terms on Hugging Face and signing in locally. It needs about 12 GB free disk. Download and install?')
     if (!accepted) return

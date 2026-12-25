@@ -916,6 +916,9 @@ fn api_permission_intent(
     body: &str,
 ) -> Result<Option<(String, String)>, String> {
     let route = path.split('?').next().unwrap_or(path);
+    if route == "/api/operation-log" && matches!(method, "GET" | "DELETE") {
+        return Ok(None);
+    }
     if method == "GET" {
         if !route.starts_with("/api/charts/download/") {
             let one_segment_id = |prefix: &str| {
@@ -956,6 +959,7 @@ fn api_permission_intent(
                     | "/api/video/languages"
                     | "/api/video/rules"
                     | "/api/image-studio/model"
+                    | "/api/operation-log"
             ) || media_content
                 || artifact_content
                 || storyboard_content
@@ -1025,6 +1029,18 @@ fn api_permission_intent(
         }
         // Generate is an explicit local action in Video Studio. The project and
         // output location are resolved and validated by the generation service.
+        return Ok(None);
+    }
+    if method == "POST" && matches!(route,
+        "/api/video/projects/activity" | "/api/video/projects/reset-generation") {
+        let data: Value = serde_json::from_str(body).map_err(|_| "invalid_request")?;
+        let project_id = data.get("project_id").and_then(Value::as_str).ok_or("invalid_request")?;
+        if Uuid::parse_str(project_id).is_err()
+            || (route.ends_with("/reset-generation") && !data.get("clear_prompt").is_some_and(Value::is_boolean)) {
+            return Err("invalid_request".into());
+        }
+        // Activity is read only. Reset is part of the explicit Generate prompt
+        // or Start fresh action; the service validates project ownership and activity.
         return Ok(None);
     }
     if route == "/api/preferences" && method == "POST" {
@@ -1133,6 +1149,7 @@ fn api_permission_intent(
                 | "/api/conversations/rename"
                 | "/api/video/projects"
                 | "/api/video/projects/update"
+                | "/api/video/production"
                 | "/api/video/prompt"
                 | "/api/video/story-plan"
                 | "/api/video/segments/prompt"
@@ -1831,6 +1848,70 @@ fn safe_worker_diagnostic(line: &str) -> Option<String> {
         return Some("Tara worker diagnostic: Keychain credential write failed.".into());
     }
     None
+}
+
+fn operation_log_query_value(path: &str, key: &str) -> Option<String> {
+    path.split_once('?')?.1.split('&').find_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        if name != key { return None; }
+        let value = value.replace('+', " ");
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'%' && index + 2 < bytes.len() {
+                if let Ok(hex) = u8::from_str_radix(std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?, 16) {
+                    decoded.push(hex);
+                    index += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+        String::from_utf8(decoded).ok()
+    })
+}
+
+fn operation_log_request(method: &str, path: &str) -> Result<LegacyResponse, String> {
+    let log_path = storage::data_root()?.join("operation-log.jsonl");
+    let mut rows = Vec::<Value>::new();
+    if let Ok(contents) = fs::read_to_string(&log_path) {
+        rows.extend(contents.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|row| row.is_object() && row["id"].is_string()));
+    }
+    if method == "GET" {
+        let item_id = operation_log_query_value(path, "item_id").unwrap_or_default();
+        let activity = operation_log_query_value(path, "activity").unwrap_or_default();
+        let event_id = operation_log_query_value(path, "event_id").unwrap_or_default();
+        rows.retain(|row| (item_id.is_empty() || row["item_id"] == item_id)
+            && (activity.is_empty() || row["activity"] == activity)
+            && (event_id.is_empty() || row["id"] == event_id));
+        let bytes = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+        return Ok(json_legacy_response(200, json!({"events":rows,"bytes":bytes})));
+    }
+    if method != "DELETE" { return Ok(json_legacy_response(405, json!({"error":"method_not_allowed"}))); }
+    let event_id = operation_log_query_value(path, "event_id").unwrap_or_default();
+    let item_id = operation_log_query_value(path, "item_id").unwrap_or_default();
+    let activity = operation_log_query_value(path, "activity").unwrap_or_default();
+    let all = operation_log_query_value(path, "all").is_some_and(|value| value == "true");
+    let before = rows.len();
+    rows.retain(|row| !(all || (!event_id.is_empty() && row["id"] == event_id)
+        || (!item_id.is_empty() && row["item_id"] == item_id)
+        || (!activity.is_empty() && row["activity"] == activity)));
+    let deleted = before - rows.len();
+    if deleted > 0 {
+        let temp = log_path.with_extension("jsonl.tmp");
+        let mut file = File::create(&temp).map_err(|_| "operation_log_write_failed")?;
+        for row in &rows {
+            serde_json::to_writer(&mut file, row).map_err(|_| "operation_log_write_failed")?;
+            file.write_all(b"\n").map_err(|_| "operation_log_write_failed")?;
+        }
+        file.sync_all().map_err(|_| "operation_log_write_failed")?;
+        fs::rename(&temp, &log_path).map_err(|_| "operation_log_write_failed")?;
+    }
+    let bytes = fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or(0);
+    Ok(json_legacy_response(200, json!({"deleted":deleted,"bytes":bytes})))
 }
 
 fn relay_worker_stderr(bytes: &[u8]) {
@@ -3006,6 +3087,16 @@ fn launch_parallel_coordinator(
                 &json!({"id":project_id,"status":restore_status,"updated_at":parallel_now()}),
             );
         }
+        if status == "complete" {
+            // The export has been published and registered in the project.
+            // Run artifacts are scratch files; retain the database history.
+            let cleanup = storage::video_operation("parallel_discardable_runs", &json!({"project_id":project_id}))
+                .and_then(|runs| parallel_video::discard_run_files(
+                    runs["runs"].as_array().ok_or("parallel_run_read_failed")?));
+            if let Err(error) = cleanup {
+                eprintln!("Tara parallel workspace cleanup deferred: {error}");
+            }
+        }
         if let Ok(mut jobs) = owner.parallel_jobs.lock() {
             if let Some(job) = jobs.get_mut(&task_run) {
                 job.finished = true;
@@ -4122,6 +4213,9 @@ async fn legacy_api_request(
     }
     // Validate the requested operation before dispatching it.
     let _ = api_permission_intent(&method, &path, &body)?;
+    if path.split('?').next() == Some("/api/operation-log") {
+        return operation_log_request(&method, &path);
+    }
     if method == "POST" && matches!(path.split('?').next(), Some("/api/settings/skill" | "/api/settings/web-permission")) {
         let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
         let operation = if path.split('?').next() == Some("/api/settings/skill") {
@@ -4147,11 +4241,17 @@ async fn legacy_api_request(
     }
     if method == "GET" && route == "/api/models/activity" {
         let mut rows = model_activity::audio_assets();
+        let mut active_setup = Value::Null;
+        let installed_ollama = tokio::task::spawn_blocking(model_activity::installed_ollama_models)
+            .await.ok().flatten();
         if let Ok(jobs) = worker.0.gguf_jobs.lock() {
             let mut models: HashMap<String, (&GgufJob, u8)> = HashMap::new();
             for job in jobs.values() {
                 let state = &job.state;
                 let status = state["status"].as_str().unwrap_or("unknown");
+                if matches!(status, "queued" | "running" | "cancelling") {
+                    active_setup = state.clone();
+                }
                 let priority = match status {
                     "queued" | "running" | "cancelling" => 3,
                     "complete" => 2,
@@ -4190,25 +4290,35 @@ async fn legacy_api_request(
                         continue;
                     }
                     if job["kind"] != "ollama_pull" { continue; }
+                    if active_setup.is_null() && matches!(job["status"].as_str(), Some("queued" | "running" | "cancelling")) {
+                        active_setup = job.clone();
+                    }
                     if matches!(job["model_id"].as_str(), Some("ollama:qwen4-35b-a3b-ud-iq4-xs" | "ollama:qwen4-35b-a3b-ud-iq3-xxs")) {
                         continue;
                     }
+                    let Some(model_id) = job["model_id"].as_str() else { continue };
+                    let installed = model_id.strip_prefix("ollama:").is_some_and(|name|
+                        installed_ollama.as_ref().is_some_and(|models| models.contains(name)));
                     let status = match job["status"].as_str() {
                         Some("queued" | "running" | "cancelling") => "downloading",
+                        Some("failed" | "interrupted" | "cancelled") if installed => "installed",
                         Some("failed" | "interrupted" | "cancelled") => "incomplete",
                         _ => continue,
                     };
-                    let Some(model_id) = job["model_id"].as_str() else { continue };
                     let name = match model_id {
                         "ollama:qwen4-35b-a3b-ud-iq4-xs" => "Qwen4 35B-A3B · 4-bit low-memory GGUF",
                         "ollama:qwen4-35b-a3b-ud-iq3-xxs" => "Qwen4 35B-A3B · 3-bit low-memory GGUF",
                         _ => job["model_name"].as_str().unwrap_or(model_id),
                     };
                     let row = json!({"id":id,"name":name,"kind":"ollama","status":status,
-                        "detail":job["progress"],"progress_percent":job["progress_percent"],
-                        "resumable":job.get("retry_payload").is_some()});
-                    // Prefer an active attempt over older failed attempts for the same model.
-                    if pulls.get(model_id).is_none_or(|old| old["status"] != "downloading") {
+                        "detail":if status == "installed" { json!("Verified in Ollama's installed model list.") } else { job["progress"].clone() },
+                        "progress_percent":if status == "installed" { json!(100) } else { job["progress_percent"].clone() },
+                        "resumable":status == "incomplete" && job.get("retry_payload").is_some()});
+                    // A live transfer takes priority, followed by the installed model.
+                    let priority = |s: &Value| match s.as_str() {
+                        Some("downloading") => 3, Some("installed") => 2, _ => 1,
+                    };
+                    if pulls.get(model_id).is_none_or(|old| priority(&row["status"]) > priority(&old["status"])) {
                         pulls.insert(model_id.to_owned(), row);
                     }
                 }
@@ -4218,8 +4328,12 @@ async fn legacy_api_request(
         rows.sort_by_key(|row| match row["status"].as_str() {
             Some("installed") => 0, Some("downloading") => 1, _ => 2,
         });
-        return Ok(json_legacy_response(200, json!({"models":rows})));
+        return Ok(json_legacy_response(200, json!({"models":rows,"active_setup":active_setup})));
     }
+    static GENERATION_START: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _generation_start_guard = if method == "POST" && route == "/api/video/generate" {
+        Some(GENERATION_START.lock().await)
+    } else { None };
     if method == "POST" && route == "/api/video/generate" {
         if worker
             .0
@@ -4233,7 +4347,25 @@ async fn legacy_api_request(
                 json!({"error":"Wait for scene qualification to finish or cancel it first."}),
             ));
         }
-        let data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        let mut data: Value = serde_json::from_str(&body).map_err(|_| "invalid_request")?;
+        match data["generation_policy"].as_str().unwrap_or("resume") {
+            "resume" => {}
+            "fresh" => {
+                if data["comparison"] == true { return Err("invalid_request".into()); }
+                let project_id = data["project_id"].as_str().ok_or("invalid_request")?;
+                let project = storage::video_operation("get", &json!({"id":project_id}))?;
+                if project["project"]["status"] != "draft" {
+                    return Ok(json_legacy_response(409, json!({"error":"Stop the current generation before starting fresh."})));
+                }
+                let runs = storage::video_operation("parallel_discardable_runs", &json!({"project_id":project_id}))?;
+                worker_request(&worker.0, "video.discard_workspaces", json!({"project_id":project_id}), 120).await?;
+                parallel_video::discard_run_files(runs["runs"].as_array().ok_or("parallel_run_read_failed")?)?;
+                // Cleanup has already been performed under the generation start lock.
+                data["generation_policy"] = json!("resume");
+                body = serde_json::to_string(&data).map_err(|_| "invalid_request")?;
+            }
+            _ => return Err("invalid_generation_policy".into()),
+        }
         match data
             .get("execution_mode")
             .and_then(Value::as_str)
@@ -4540,27 +4672,21 @@ fn load_gguf_jobs() -> HashMap<String, GgufJob> {
             dir.starts_with(root) && !dir.components().any(|c| matches!(c, std::path::Component::ParentDir)))
     });
     for job in jobs.values_mut() {
-        if matches!(job.state["status"].as_str(), Some("queued" | "running" | "cancelling")) {
-            let mut bytes = 0u64;
-            let mut total = 0u64;
-            if let Some(dir) = job.plan["output_dir"].as_str() {
-                let files = job.plan["files"].as_array().into_iter().flatten()
-                    .chain(job.plan.get("vision_projector").filter(|v| v.is_object()).into_iter());
-                for file in files {
-                    let Some(name) = file["filename"].as_str() else { continue };
-                    if name.contains('/') || name.contains('\\') { continue; }
-                    let expected = file["size_bytes"].as_u64().unwrap_or(0);
-                    let target = PathBuf::from(dir).join(name);
-                    let size = fs::metadata(&target).or_else(|_| fs::metadata(target.with_extension("gguf.partial")))
-                        .map(|m| m.len()).unwrap_or(0);
-                    bytes = bytes.saturating_add(if expected > 0 { size.min(expected) } else { size });
-                    total = total.saturating_add(expected);
-                }
-            }
+        let interrupted = matches!(job.state["status"].as_str(), Some("queued" | "running" | "cancelling"));
+        if interrupted {
             job.state["status"] = json!("interrupted");
             job.state["phase"] = json!("download");
             job.state["progress"] = json!("Download interrupted by Tara closing. Resume to continue from partial files.");
-            job.state["resumable"] = json!(true);
+        }
+        if interrupted || matches!(job.state["status"].as_str(), Some("cancelled" | "failed" | "interrupted")) {
+            let (bytes, total) = retained_gguf_bytes(&job.plan);
+            let previous = job.state["downloaded_bytes"].as_u64().unwrap_or(0);
+            job.state["resumable"] = json!(bytes > 0);
+            if bytes == 0 {
+                job.state["progress"] = json!("No retained model files remain. Start a new download to try again.");
+            } else if previous > bytes {
+                job.state["progress"] = json!(format!("Only {:.2} GB remains on disk; the earlier progress is no longer available.", bytes as f64 / 1e9));
+            }
             job.state["downloaded_bytes"] = json!(bytes);
             job.state["download_percent"] = json!(if total > 0 { (bytes as f64 * 100.0 / total as f64).min(100.0) } else { 0.0 });
             job.state["total_bytes"] = json!(total);
@@ -4569,6 +4695,25 @@ fn load_gguf_jobs() -> HashMap<String, GgufJob> {
     }
     save_gguf_jobs(&jobs);
     jobs
+}
+
+fn retained_gguf_bytes(plan: &Value) -> (u64, u64) {
+    let Some(dir) = plan["output_dir"].as_str() else { return (0, 0) };
+    let mut bytes = 0u64;
+    let mut total = 0u64;
+    let files = plan["files"].as_array().into_iter().flatten()
+        .chain(plan.get("vision_projector").filter(|v| v.is_object()).into_iter());
+    for file in files {
+        let Some(name) = file["filename"].as_str() else { continue };
+        if name.contains('/') || name.contains('\\') { continue; }
+        let expected = file["size_bytes"].as_u64().unwrap_or(0);
+        let target = PathBuf::from(dir).join(name);
+        let size = fs::metadata(&target).or_else(|_| fs::metadata(target.with_extension("gguf.partial")))
+            .map(|m| m.len()).unwrap_or(0);
+        bytes = bytes.saturating_add(if expected > 0 { size.min(expected) } else { size });
+        total = total.saturating_add(expected);
+    }
+    (bytes, total)
 }
 
 fn update_gguf_job(inner: &Arc<Inner>, job_id: &str, fields: Value) {
@@ -4660,6 +4805,9 @@ fn resume_gguf_download(inner: &Arc<Inner>, job_id: &str) -> Result<(), String> 
         ) {
             return Err("invalid_state".into());
         }
+        if retained_gguf_bytes(&job.plan).0 == 0 {
+            return Err("No retained model files remain. Start a new download instead.".into());
+        }
         job.state["status"] = json!("queued");
         job.state["phase"] = json!("preflight");
         job.state["progress"] = json!("Resuming from retained partial files…");
@@ -4737,12 +4885,8 @@ fn download_gguf_files(inner: &Arc<Inner>, job_id: &str, plan: &Value) -> Result
         let already_verified = target.is_file()
             && sha256_file(&target).is_ok_and(|digest| digest.eq_ignore_ascii_case(expected));
         if !already_verified {
-            run_gguf_curl(inner, job_id, &temp, &url, completed_bytes, total_bytes, spec.get("size_bytes").and_then(Value::as_u64).unwrap_or(0))?;
-            let digest = sha256_file(&temp)?;
-            if !digest.eq_ignore_ascii_case(expected) {
-                let _ = fs::remove_file(&temp);
-                return Err("checksum_mismatch".into());
-            }
+            download_verified_gguf(inner, job_id, &temp, &url, completed_bytes, total_bytes,
+                spec.get("size_bytes").and_then(Value::as_u64).unwrap_or(0), expected)?;
             fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
         }
         let digest = sha256_file(&target)?;
@@ -4792,12 +4936,8 @@ fn download_gguf_files(inner: &Arc<Inner>, job_id: &str, plan: &Value) -> Result
         let already_verified = target.is_file()
             && sha256_file(&target).is_ok_and(|digest| digest.eq_ignore_ascii_case(expected));
         if !already_verified {
-            run_gguf_curl(inner, job_id, &temp, &url, completed_bytes, total_bytes, projector.get("size_bytes").and_then(Value::as_u64).unwrap_or(0))?;
-            let digest = sha256_file(&temp)?;
-            if !digest.eq_ignore_ascii_case(expected) {
-                let _ = fs::remove_file(&temp);
-                return Err("checksum_mismatch".into());
-            }
+            download_verified_gguf(inner, job_id, &temp, &url, completed_bytes, total_bytes,
+                projector.get("size_bytes").and_then(Value::as_u64).unwrap_or(0), expected)?;
             fs::rename(&temp, &target).map_err(|_| "model_storage_error")?;
         }
         let digest = sha256_file(&target)?;
@@ -4816,6 +4956,34 @@ fn download_gguf_files(inner: &Arc<Inner>, job_id: &str, plan: &Value) -> Result
         "path":model_path,"sha256":model_sha,"files":registered_files,
         "vision_projector":if projector_record.is_null(){Value::Null}else{projector_record}});
     Ok(registration)
+}
+
+fn download_verified_gguf(
+    inner: &Arc<Inner>, job_id: &str, temp: &std::path::Path, url: &str,
+    completed_bytes: u64, total_bytes: u64, expected_bytes: u64, expected_hash: &str,
+) -> Result<(), String> {
+    // A successful curl exit can still leave a short transfer. Keep the
+    // partial and request the remaining range before checking its hash.
+    for attempt in 0..4 {
+        let size = fs::metadata(temp).map(|m| m.len()).unwrap_or(0);
+        if expected_bytes == 0 || size < expected_bytes {
+            run_gguf_curl(inner, job_id, temp, url, completed_bytes, total_bytes, expected_bytes)?;
+        }
+        let size = fs::metadata(temp).map_err(|_| "download_failed")?.len();
+        if expected_bytes > 0 && size < expected_bytes {
+            if attempt < 3 { continue; }
+            return Err("incomplete_download".into());
+        }
+        let digest = sha256_file(temp)?;
+        if digest.eq_ignore_ascii_case(expected_hash) && (expected_bytes == 0 || size == expected_bytes) {
+            return Ok(());
+        }
+        // Do not delete an expensive transfer or resume a corrupt full file.
+        let quarantine = temp.with_extension(format!("checksum-failed-{}", Uuid::new_v4().simple()));
+        fs::rename(temp, quarantine).map_err(|_| "model_storage_error")?;
+        return Err("checksum_mismatch".into());
+    }
+    Err("incomplete_download".into())
 }
 
 fn run_gguf_curl(
@@ -5294,6 +5462,18 @@ pub fn run() {
         .setup(move |app| {
             spawn_worker(app.handle().clone(), startup_worker.0.clone())
                 .map_err(std::io::Error::other)?;
+            // An explicit launch argument can resume one retained download.
+            // Normal launches never restart cancelled downloads.
+            let mut args = std::env::args().skip(1);
+            while let Some(arg) = args.next() {
+                if arg == "--resume-gguf-job" {
+                    if let Some(job_id) = args.next() {
+                        if let Err(error) = resume_gguf_download(&startup_worker.0, &job_id) {
+                            eprintln!("Tara could not resume the requested download: {error}");
+                        }
+                    }
+                }
+            }
             // Storage may not have been configured yet. Run access also reconciles
             // expired leases once the protected database is available.
             std::thread::spawn(|| {

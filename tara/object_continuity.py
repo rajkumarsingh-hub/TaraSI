@@ -4,7 +4,7 @@ import base64
 import json
 import re
 
-from tara.model_providers import LlamaCppProvider, OllamaProvider
+from tara.model_providers import provider_for_endpoint
 
 
 def _inventory_conflict(frames, indices):
@@ -50,7 +50,7 @@ def assess_object_path(host, model, brief, indices, images):
     """Inspect ordered, spaced frames from one continuous shot."""
     if len(indices) < 2 or len(indices) != len(images):
         raise ValueError("Provide matching ordered frames.")
-    provider = LlamaCppProvider(host, model) if model.startswith("llama.cpp:") else OllamaProvider(host)
+    provider = provider_for_endpoint(host, model)
     body = {
         "model": model, "stream": False, "think": False, "format": "json",
         "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 1000},

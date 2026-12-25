@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { refreshDiscovery } from './modelDiscovery'
 
 type ProgressState = {
   job_id: string
+  model_id?: string
   model_name: string
   kind: string
   status: string
@@ -19,11 +21,13 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
   const [state, setState] = useState(initialState)
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
+  const [slot, setSlot] = useState<HTMLElement | null>(null)
   useEffect(() => {
-    mount.hidden = !initialState
+    mount.hidden = true
     const sync = (event: Event) => {
       const active = (event as CustomEvent<{ active: ProgressState }>).detail?.active ?? null
-      mount.hidden = !active
+      mount.hidden = true
+      mount.dataset.setupProgressState = JSON.stringify({ active })
       setState(active)
       setPending('')
       setError('')
@@ -41,6 +45,28 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
     }
   }, [mount])
 
+  useEffect(() => {
+    if (!state) { setSlot(null); return }
+    const normalize = (value: string) => value.toLowerCase().replace(/^(ollama:|llama\.cpp:)/, '')
+    const id = normalize(state.model_id || '')
+    const name = normalize(state.model_name || '')
+    const find = () => {
+      const slots = Array.from(mount.ownerDocument.querySelectorAll<HTMLElement>('[data-model-progress-key]'))
+      const match = slots.find(element => {
+        const key = normalize(element.dataset.modelProgressKey || '')
+        if (!key) return false
+        const repo = key.replace('/', '--')
+        return key === id || key === name || name.startsWith(key + ' · ') ||
+          Boolean(id && (id.startsWith(repo + '-') || id.startsWith('hf.co/' + key + ':')))
+      }) || null
+      setSlot(previous => previous === match ? previous : match)
+    }
+    find()
+    const observer = new MutationObserver(find)
+    observer.observe(mount.ownerDocument.body, { childList: true, subtree: true })
+    return () => observer.disconnect()
+  }, [mount, state?.model_id, state?.model_name, Boolean(state)])
+
   const shouldPoll = Boolean(state && ['queued', 'running', 'cancelling'].includes(state.status))
   useEffect(() => {
     if (!state || !shouldPoll) return
@@ -51,11 +77,12 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
         const job = await response.json()
         if (!response.ok) throw new Error(job.error || 'Could not check model setup progress.')
         const next: ProgressState = {
-          job_id: job.job_id, model_name: job.model_name, kind: job.kind, status: job.status,
+          job_id: job.job_id, model_id: job.model_id, model_name: job.model_name, kind: job.kind, status: job.status,
           phase: job.phase, progress: job.progress, progress_percent: Math.max(0, Math.min(100, Number(job.progress_percent || 0))),
           resumable: Boolean(job.resumable),
         }
         setState(next)
+        mount.dataset.setupProgressState = JSON.stringify({ active: next })
         setPending((current) => current === 'resume' ? '' : current)
         setError('')
         if (!['queued', 'running', 'cancelling'].includes(next.status) && !finished) {
@@ -95,7 +122,7 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
     }
   }
 
-  if (!state) return null
+  if (!state || !slot) return null
   const percent = Math.max(0, Math.min(100, Number(state.progress_percent || 0)))
   const currentIndex = phases.findIndex(([id]) => id === state.phase)
   const note = state.status === 'complete'
@@ -103,7 +130,7 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
     : state.status === 'interrupted'
       ? state.kind === 'ollama_uninstall' ? 'Tara restarted during removal. Check the installed model list before trying removal again.' : 'The transfer was checkpointed. Resume continues using Ollama’s retained partial files.'
       : state.progress
-  return <>
+  return createPortal(<div className="model-setup-progress" role="status" aria-live="polite">
     <strong>{state.kind === 'ollama_uninstall' ? `Removing ${state.model_name}` : `Preparing ${state.model_name}`}</strong>
     <span className="model-progress-percent">{percent}%</span>
     <progress max={100} value={percent} aria-label={`${state.model_name} setup progress`} />
@@ -114,5 +141,5 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
     {error && <p role="alert">{error}</p>}
     {['queued', 'running'].includes(state.status) && state.kind !== 'ollama_uninstall' && <button type="button" className="memory-close" disabled={Boolean(pending)} onClick={() => void request('cancel')}>{pending === 'cancel' ? 'Cancelling…' : 'Cancel download'}</button>}
     {state.resumable && ['interrupted', 'failed', 'cancelled'].includes(state.status) && <button type="button" className="memory-close" disabled={Boolean(pending)} onClick={() => void request('resume')}>{pending === 'resume' ? 'Resuming…' : 'Resume download'}</button>}
-  </>
+  </div>, slot)
 }

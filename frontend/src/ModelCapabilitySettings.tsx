@@ -58,7 +58,7 @@ export default function ModelCapabilitySettings({ mount, initialCapabilities }: 
   return <>
     {capabilities.map((capability) => {
       const choices = capability.compatible_models || []
-      return <div className="model-capability-row" key={capability.id}>
+      return <div className="model-capability-row" role="group" aria-label={capability.name} key={capability.id}>
         <div><strong>{capability.name}</strong><small>{capability.description}</small></div>
         <div>
           <select aria-label={`Model for ${capability.name}`} value={capability.selected || ''} disabled={!choices.length || saving === capability.id} onChange={(event) => void request(capability, event.currentTarget.value)}>

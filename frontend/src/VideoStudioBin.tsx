@@ -19,9 +19,55 @@ function readItems(mount: HTMLElement): BinItem[] {
   try { const parsed = JSON.parse(mount.dataset.items || '[]'); return Array.isArray(parsed) ? parsed : [] } catch { return [] }
 }
 
+async function permanentlyDeleteBinItem(doc: Document, item: BinItem) {
+  const url = item._type === 'Video conversation' ? `/api/conversations/${encodeURIComponent(item.id)}`
+    : item._type === 'Storyboard asset' ? '/api/storyboard'
+    : item._type === 'Character' ? `/api/video/characters/bin/${encodeURIComponent(item.id)}`
+    : `/api/media/${encodeURIComponent(item.id)}`
+  const body = item._type === 'Video conversation' ? { title: item.name || 'Video conversation' }
+    : item._type === 'Storyboard asset' ? { action: 'asset_delete', key: item.id } : undefined
+  const response = await fetch(url, { method: item._type === 'Storyboard asset' ? 'POST' : 'DELETE',
+    ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) })
+  const result = await response.json()
+  if (!response.ok) throw new Error(result.error || 'Could not permanently delete this item.')
+  if (item._type === 'Video conversation') {
+    writeVideoConversationBin(doc, readVideoConversationBin(doc.defaultView?.localStorage).filter(entry => entry.id !== item.id))
+    dispatchBridgeEvent(doc, 'tara:conversation-deleted', { id: item.id, wasActive: false, title: item.name || 'Video conversation' })
+  }
+}
+
 export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
-  const [items, setItems] = useState(() => [...readItems(mount), ...readVideoConversationBin(mount.ownerDocument.defaultView?.localStorage).map(item => ({ ...item, _type: 'Video conversation' as const, name: item.title }))])
+  const [items, setItems] = useState<BinItem[]>(() => [...readItems(mount), ...readVideoConversationBin(mount.ownerDocument.defaultView?.localStorage).map(item => ({ ...item, _type: 'Video conversation' as const, name: item.title }))])
   const [pending, setPending] = useState('')
+  useEffect(() => {
+    const doc = mount.ownerDocument
+    const publish = () => dispatchBridgeEvent(doc, 'tara:studio-bin-state', { count: items.length, busy: Boolean(pending) })
+    const empty = async () => {
+      if (pending || !items.length) return
+      if (!await requestConfirmation(doc, `Empty the Temporary Bin (${items.length} items)?`, 'All items will be permanently deleted. This cannot be undone.')) return
+      setPending('empty-bin')
+      const removed = new Set<string>()
+      const failures: string[] = []
+      for (const item of items) {
+        try {
+          await permanentlyDeleteBinItem(doc, item)
+          removed.add(`${item._type}-${item.id}`)
+        } catch (error) {
+          failures.push(`${item.name || item.filename || item.id}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      setItems(current => current.filter(item => !removed.has(`${item._type}-${item.id}`)))
+      setPending('')
+      dispatchBridgeEvent(doc, 'tara:studio-bin-refresh-request')
+      dispatchBridgeEvent(doc.getElementById('toast') || mount, 'tara:toast-show', { message: failures.length
+        ? `Deleted ${removed.size} items. ${failures.length} could not be deleted: ${failures.join('; ')}`
+        : `Temporary Bin emptied (${removed.size} items).` })
+    }
+    doc.addEventListener('tara:studio-bin-state-request', publish)
+    doc.addEventListener('tara:studio-bin-empty-request', empty)
+    publish()
+    return () => { doc.removeEventListener('tara:studio-bin-state-request', publish); doc.removeEventListener('tara:studio-bin-empty-request', empty) }
+  }, [mount, items, pending])
   useEffect(() => {
     const update = (event: Event) => {
       const next = (event as CustomEvent<{ items?: BinItem[] }>).detail?.items
@@ -131,7 +177,7 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
   }
 
   if (!items.length) return <p className="studio-library-empty">The Temporary Bin is empty.</p>
-  return <>{items.map((item) => <BinEntry key={`${item._type}-${item.id}`} item={item} pending={pending === `${item._type}-${item.id}`} onAction={(name) => action(name, item)} />)}</>
+  return <>{items.map((item) => <BinEntry key={`${item._type}-${item.id}`} item={item} pending={Boolean(pending)} onAction={(name) => action(name, item)} />)}</>
 }
 
 function BinEntry({ item, pending, onAction }: { item: BinItem; pending: boolean; onAction: (name: string) => void }) {

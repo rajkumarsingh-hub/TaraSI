@@ -131,7 +131,7 @@ def model_registry(settings: dict) -> list[dict]:
         status25, message25 = "missing_ffmpeg", "FFmpeg is required for video assembly."
     else:
         status25, message25 = "available", "Local LTX-2.5 MLX int8 generation is available with low-memory mode."
-    return [
+    builtins = [
         {
             "id": "ltx23_mlx_q4", "name": "LTX-2.3 MLX Q4", "provider": "local",
             "tasks": ["text_to_video", "image_to_video"], "status": ltx_status,
@@ -175,6 +175,17 @@ def model_registry(settings: dict) -> list[dict]:
             "generation_enabled": False,
             "message": "Used for Tara's replies; not yet connected to narration exports.",
         },
+    ]
+    from tara.runtime_catalog import local_runtimes
+    return builtins + [
+        {"id": ref, "name": spec["name"], "provider": "Configured local engine",
+         "tasks": ["text_to_video", "image_to_video"] if spec.get("image_arguments") else ["text_to_video"],
+         "status": "available" if spec["ready"] else "missing_runtime",
+         "runtime_available": spec["ready"], "weights_available": spec["ready"],
+         "model_path": spec["model_path"], "runtime_path": spec["executable"],
+         "generation_enabled": spec["ready"],
+         "message": "Configured local video engine." if spec["ready"] else "Check the runtime executable and model path."}
+        for ref, spec in local_runtimes().items() if spec["kind"] == "video-cli"
     ]
 
 
@@ -296,8 +307,6 @@ def model_setup_catalog(settings: dict) -> dict:
         raise RuntimeError("Tara’s bundled model adapter catalog is missing or invalid.") from exc
     models = []
     selected_model_id = str((settings.get("model_capabilities") or {}).get("video_generation") or "")
-    if not selected_model_id and registry.get("ltx23_mlx_q4", {}).get("generation_enabled"):
-        selected_model_id = "ltx23_mlx_q4"
     for item in definitions:
         if item.get("installer") == "huggingface_bucket_sync":
             source_override = (settings.get("model_sources") or {}).get(item["id"])
@@ -332,10 +341,12 @@ def model_setup_catalog(settings: dict) -> dict:
 
 
 def selected_video_model(settings: dict) -> dict:
-    """Return the selected video adapter, falling back to the established LTX-2.3 setup."""
+    """Return only the configured video adapter."""
     selected = str((settings.get("model_capabilities") or {}).get("video_generation") or "")
-    model_id = selected if selected in {"ltx23_mlx_q4", "ltx25_mlx_q8"} else "ltx23_mlx_q4"
-    return next(item for item in model_registry(settings) if item["id"] == model_id)
+    model = next((item for item in model_registry(settings) if item["id"] == selected
+                  and (selected.startswith("runtime:") or selected in {"ltx23_mlx_q4", "ltx25_mlx_q8"})), None)
+    return model or {"id": selected, "name": selected or "No video model", "generation_enabled": False,
+                     "message": "Select an installed video model in AI models."}
 
 
 def _gemma_checkpoint_available(gemma_path: Path) -> bool:
@@ -355,12 +366,27 @@ def _gemma_checkpoint_available(gemma_path: Path) -> bool:
         return False
 
 
+def capture_model_defaults(settings):
+    """Capture the user's current choices once as the restore baseline."""
+    if isinstance(settings.data.get("model_capability_defaults"), dict):
+        return
+    assignments = dict(settings.data.get("model_capabilities") or {})
+    assignments.setdefault("text_generation", settings.model if settings.model.startswith(("ollama:", "llama.cpp:", "runtime:"))
+                           else "ollama:" + settings.model)
+    settings.data["model_capability_defaults"] = {
+        "assignments": assignments,
+        "review_approval_percent": settings.data.get("video_review_approval_percent", 95),
+        "review_max_iterations": settings.data.get("video_review_max_iterations", 3),
+    }
+    settings.save()
+
+
 CAPABILITY_DEFINITIONS = (
     ("text_generation", "Text, script, and prompt writing", "ollama", "Drafting uses Tara's selected local Ollama model."),
-    ("video_generation", "Text or image to video", "ltx23_mlx_q4", "Requires the selected LTX pack, its runtime, FFmpeg, and accepted model terms."),
+    ("video_generation", "Text or image to video", "", "Requires a compatible video model and its runtime."),
     ("video_text_encoder", "Video prompt encoding", "gemma3_12b_it_4bit", "The selected LTX pack uses its compatible bundled or separately installed text encoder."),
-    ("video_upscaling", "Video upscaling", "ltx23_mlx_q4", "The spatial upscaler ships as part of the selected LTX checkpoint."),
-    ("video_section_update", "Update a generated video section", "ltx23_mlx_q4", "Only videos generated and stored in Tara's library are eligible."),
+    ("video_upscaling", "Video upscaling", "", "The spatial upscaler ships as part of the selected video checkpoint."),
+    ("video_section_update", "Update a generated video section", "", "Only videos generated and stored in Tara's library are eligible."),
     ("video_quality_review", "Review frame consistency", "ollama_vision", "Scores adjacent frames and verifies the closed cast, scene character count, and absence of unlisted characters; retakes cast violations and transitions at or below the approval threshold."),
     ("narration", "Narration audio", "macos_say", "macOS voices are available for Tara replies; narration export is not connected yet."),
     ("ambient_audio", "Ambient audio generation", "stable_audio_3_small_sfx", "Generates scene sound effects for video soundscapes."),
@@ -452,30 +478,25 @@ def capability_model_catalog(settings, ollama_models: list[str] | list[dict] | N
         {"id": "macos_say", "name": "macOS system voices", "provider": "macOS", "installed": installed["macos_say"],
          "hint": "Available for Tara replies; narration export is not connected yet.", "capabilities": []},
     ])
+    from tara.runtime_catalog import local_runtimes
+    for ref, spec in local_runtimes().items():
+        caps = ["text_generation"] if spec["kind"] == "openai-server" else ["video_generation"]
+        models.append({"id": ref, "name": spec["name"], "provider": "Configured local engine",
+                       "installed": spec["ready"], "capabilities": caps,
+                       "hint": "Check the runtime executable and model path."})
     choices = {item["id"]: item for item in models}
-    default_text_model = str(settings.data.get("model_default") or settings.model or "")
-    current_model = default_text_model if default_text_model.startswith(("ollama:", "llama.cpp:")) else f"ollama:{default_text_model}"
     current_assignments = settings.data.get("model_capabilities") or {}
-    vision_compatible = [m["id"] for m in models if m["installed"] and "video_quality_review" in m["capabilities"]]
-    preferred_vision = next((m for m in vision_compatible if m == "ollama:qwen3.5:4b"), "")
-    defaults = {
-        "text_generation": current_model if current_model in choices and choices[current_model]["installed"] else "",
-        "video_generation": str((settings.data.get("model_capabilities") or {}).get("video_generation") or ("ltx23_mlx_q4" if installed["ltx23_mlx_q4"] else "")),
-        "video_text_encoder": ("ltx25_gemma4" if installed["ltx25_gemma4"]
-                                and (settings.data.get("model_capabilities") or {}).get("video_generation") == "ltx25_mlx_q8"
-                                else "gemma3_12b_it_4bit" if gemma_ready else ""),
-        "video_upscaling": str((settings.data.get("model_capabilities") or {}).get("video_upscaling") or ("ltx23_mlx_q4" if installed["ltx23_mlx_q4"] else "")),
-        "video_section_update": str((settings.data.get("model_capabilities") or {}).get("video_section_update") or ("ltx23_mlx_q4" if installed["ltx23_mlx_q4"] else "")),
-        "video_quality_review": preferred_vision or (vision_compatible[0] if vision_compatible else ""),
-        "narration": "",
-        "ambient_audio": "stable_audio_3_small_sfx" if stable_audio.ready() else "",
-    }
+    snapshot = settings.data.get("model_capability_defaults") or {}
+    defaults = dict(snapshot.get("assignments") or current_assignments)
+    if "text_generation" not in defaults:
+        model = str(settings.model or "")
+        defaults["text_generation"] = model if model.startswith(("ollama:", "llama.cpp:", "runtime:")) else f"ollama:{model}"
     capabilities = []
     for capability_id, label, provider, description in CAPABILITY_DEFINITIONS:
         compatible = [model for model in models if model["installed"] and capability_id in model["capabilities"]]
-        configured = current_assignments.get(capability_id, defaults[capability_id])
+        configured = current_assignments.get(capability_id, defaults.get(capability_id, ""))
         valid_ids = {item["id"] for item in compatible}
-        selected = configured if configured in valid_ids else (defaults[capability_id] if defaults[capability_id] in valid_ids else "")
+        selected = configured if configured in valid_ids else ""
         selected_model = choices.get(selected, {})
         hint = description
         if not compatible and provider != "ollama_vision":
@@ -484,7 +505,7 @@ def capability_model_catalog(settings, ollama_models: list[str] | list[dict] | N
             hint = "Install a local Ollama model that declares the vision capability to enable automatic frame review."
         capabilities.append({
             "id": capability_id, "name": label, "description": description, "selected": selected,
-            "default": defaults[capability_id], "compatible_models": compatible,
+            "default": defaults.get(capability_id, "") if defaults.get(capability_id, "") in valid_ids else "", "compatible_models": compatible,
             "status": "available" if compatible else "missing", "hint": hint,
             "installed_model": selected_model.get("name", ""),
         })
@@ -522,8 +543,9 @@ def save_capability_models(settings, data: dict, ollama_models: list[str] | None
         iterations_to_save = iterations
     if data.get("restore_defaults") is True:
         assignments = {item["id"]: item["default"] for item in catalog["capabilities"] if item["default"] in available}
-        threshold_to_save = DEFAULT_VIDEO_REVIEW_APPROVAL_PERCENT
-        iterations_to_save = DEFAULT_VIDEO_REVIEW_MAX_ITERATIONS
+        snapshot = settings.data.get("model_capability_defaults") or {}
+        threshold_to_save = snapshot.get("review_approval_percent", DEFAULT_VIDEO_REVIEW_APPROVAL_PERCENT)
+        iterations_to_save = snapshot.get("review_max_iterations", DEFAULT_VIDEO_REVIEW_MAX_ITERATIONS)
     else:
         requested = data.get("assignments")
         if requested is None and (has_threshold or has_iterations):
@@ -534,14 +556,15 @@ def save_capability_models(settings, data: dict, ollama_models: list[str] | None
         if set(requested) - valid_capabilities:
             raise ValueError("One or more AI capability names are not recognized.")
         for capability, model_id in requested.items():
-            if not isinstance(model_id, str) or model_id not in available:
+            compatible = next(item["compatible_models"] for item in catalog["capabilities"] if item["id"] == capability)
+            if not isinstance(model_id, str) or model_id not in {item["id"] for item in compatible}:
                 raise ValueError(f"No installed compatible model is available for {capability.replace('_', ' ')}.")
             assignments[capability] = model_id
     text_model = assignments.get("text_generation", "")
     if text_model.startswith("ollama:"):
         settings.data.setdefault("model_default", settings.model)
         settings.data["model"] = text_model.split(":", 1)[1]
-    elif text_model.startswith("llama.cpp:"):
+    elif text_model.startswith(("llama.cpp:", "runtime:")):
         settings.data.setdefault("model_default", settings.model)
         settings.data["model"] = text_model
     settings.data["model_capabilities"] = assignments
@@ -637,9 +660,18 @@ def video_cast_context(project: dict) -> str:
 
 
 CLEAN_FRAME_DIRECTIVE = (
-    "The picture is a clean cinematic image: no subtitles, captions, lettering, watermarks or text overlays "
-    "appear anywhere in the frame. Spoken words are audio only and are never shown as text; any subtitles "
-    "are added afterwards as a separate selectable track."
+    "ABSOLUTE CLEAN-FRAME RULE — apply this to every frame and every scene: render no incidental lettering, "
+    "numbers, words, signs, labels, packaging text, logos, trademarks, watermarks, captions, subtitles, "
+    "interface graphics, title cards, pseudo-writing, or text-like marks anywhere in the image. "
+    "This includes tiny, blurry, misspelled, nonsensical, or unreadable pseudo-subtitles, footer copy, "
+    "credits, lower thirds, edge text, and accidental watermark-like marks. The top and bottom frame edges "
+    "must contain only the scene background and the character or props that naturally occupy those areas; "
+    "never add a text strip, baseline, caption band, or overlay near the feet. "
+    "The only exception is exact apparel lettering explicitly requested as part of a character's clothing "
+    "design; keep it printed on that clothing and do not repeat it elsewhere. "
+    "Apart from that exact requested apparel print, do not invent written marks on clothing, props, products, buildings, screens, or backgrounds. "
+    "Keep all spoken words in audio only. If selectable subtitles are requested, they are added after rendering "
+    "as a separate track and must never appear in the picture."
 )
 
 ENVIRONMENT_CONTEXT_DIRECTIVE = (
@@ -649,7 +681,7 @@ ENVIRONMENT_CONTEXT_DIRECTIVE = (
     "Keep room layout, object positions, materials, colors and light direction stable across cuts. "
     "No plain studio backdrop, isolated portrait, cutout or empty gradient."
 )
-_CLEAN_FRAME_MARKER = "no subtitles, captions, lettering, watermarks or text overlays"
+_CLEAN_FRAME_MARKER = "ABSOLUTE CLEAN-FRAME RULE"
 _SPOKEN_TEXT_SECTION = re.compile(r"^\s*(?:DIALOGUE|OFF-SCREEN NARRATION)\s*$", re.I)
 
 
@@ -667,10 +699,9 @@ def with_clean_frame_directive(prompt: str, limit: int = 20_000) -> str:
 
 
 def _without_spoken_text_sections(text: str) -> str:
-    """Drop the DIALOGUE and OFF-SCREEN NARRATION sections (quoted speech) from a visual prompt.
+    """Drop spoken dialogue and narration text from a visual prompt.
 
-    Written speech in a render prompt invites the model to draw it as captions. Callers use this only when
-    the render has no native audio, so the spoken words have no purpose in the prompt.
+    Audio is supplied separately. Written speech in a render prompt can invite the model to draw captions.
     """
     lines, skipping = [], False
     for line in str(text).splitlines():
@@ -682,7 +713,15 @@ def _without_spoken_text_sections(text: str) -> str:
                 continue
             skipping = False
         lines.append(line)
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    value = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    # Character video briefs often inline their script after "Dialogue:" instead of
+    # putting it under a standalone section heading. Keep the surrounding visual
+    # guidance while removing the spoken words up to the next instruction sentence.
+    value = re.sub(
+        r"(?is)\bDialogue\s*:\s*.*?(?=\s+(?:Keep the same face\b|No text\b|Character video guidance\s*:)|$)",
+        " ", value,
+    )
+    return re.sub(r"\s{2,}", " ", value).strip()
 
 
 def _without_caption_instructions(text: str) -> str:
@@ -757,6 +796,11 @@ def _ltx_scene_description(project: dict, manifest: dict) -> str | None:
             previous_scene = scene_id
         description = _without_caption_instructions(" ".join(str(shot.get(key) or "").strip() for key in
                                ("action", "staging", "camera", "lighting")).strip())
+        if manifest.get("separate_scene_speech"):
+            # Spoken words belong only to the audio guide, never the visual encoder.
+            for cue in [*(plan.get("dialogues") or []), *(plan.get("narration") or [])]:
+                if isinstance(cue, dict) and cue.get("text"):
+                    description = description.replace(str(cue["text"]), "")
         if description:
             action = str(shot.get("action") or "").lower()
             if "water" in action and "watering can" in description.lower() and any(word in action for word in ("plant", "flower")):
@@ -767,14 +811,13 @@ def _ltx_scene_description(project: dict, manifest: dict) -> str | None:
     # The validated shots already contain the story action. Repeating the full
     # brief here can make the renderer perform that action a second time.
     if manifest.get("lip_synced_requested"):
-        for line in plan.get("dialogues") or []:
-            if isinstance(line, dict) and line.get("text"):
-                parts.append(f"At {line.get('time_seconds', 0)} seconds, {line.get('speaker', 'the character')} speaks aloud "
-                             f"(audio only, never written on screen), mouth moving with the words: {line['text']}")
-    if manifest.get("narration_requested"):
-        for line in plan.get("narration") or []:
-            if isinstance(line, dict) and line.get("text"):
-                parts.append(f"Off screen, at {line.get('time_seconds', 0)} seconds, the narrator performs (audio only, never written on screen): {line['text']}")
+        parts.append("Visible speakers move their mouths naturally in time with the supplied audio guide. "
+                     "Keep the named speaker's face unobstructed and visible throughout each line; use a "
+                     "medium or closer view while the character speaks or sings, and do not cut away. "
+                     "Articulate naturally in time with the supplied audio, with mouth opening and closing "
+                     "on syllables, not merely a static smile or a voice over a closed mouth. "
+                     "The spoken words are carried by the audio guide and must not be written or rendered "
+                     "as captions, subtitles, labels, or any other visible marks.")
     if manifest.get("lip_synced_requested") or manifest.get("narration_requested"):
         _, direction = performance_direction(manifest)
         parts.append("Vocal performance direction: " + direction +
@@ -789,8 +832,11 @@ def _ltx_scene_description(project: dict, manifest: dict) -> str | None:
     if manifest.get("ambience_requested") and (manifest.get("narration_requested") or manifest.get("lip_synced_requested")):
         parts.append("Render clean foreground voices; environmental sounds will be mixed separately.")
     parts.append("Keep the same identities and props throughout. Perform each shot action once, continuing "
-                 "from the previous shot's final state. Each prop starts at its described location and moves "
-                 "only along its visible path. Objects stay at their last location until visibly moved. "
+                 "from the previous shot's final state. A prop's physical location and its visibility are separate. "
+                 "Keep off-frame props outside the image until the specified camera movement or action reveals them. "
+                 "Reveal them progressively at the frame edge or from behind an occluder as the framing changes. "
+                 "Do not move a stationary prop just to reveal it. Objects stay at their last location until visibly moved. "
+                 "Show the path of a moved prop through contact, pickup, handoff or landing; never make it appear or vanish. "
                  "The full frame shows the cinematic scene edge to edge.")
     return "\n".join(parts)
 
@@ -809,6 +855,29 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
     frames = video_frame_count(duration, fps)
     manifest = project.get("manifest") if isinstance(project.get("manifest"), dict) else {}
     width, height = video_dimensions(project)
+    if model["id"].startswith("runtime:"):
+        from tara.runtime_catalog import expand_arguments, local_runtimes
+        from tara.scene_speech import visual_only_prompt
+        spec = local_runtimes().get(model["id"])
+        if not spec or spec["kind"] != "video-cli" or not spec["ready"]:
+            raise ValueError("The selected video runtime is unavailable.")
+        if requested_video_audio(manifest):
+            raise ValueError("This configured video engine does not support audio generation.")
+        prompt = style_direction(manifest.get("visual_style")) + "\n\n" + str(project["prompt"])
+        prompt = with_clean_frame_directive(visual_only_prompt(_without_caption_instructions(prompt), manifest))
+        refs = manifest.get("reference_image_paths") or []
+        if isinstance(refs, str):
+            refs = [refs]
+        values = {"model_path": spec["model_path"], "prompt": prompt, "width": width,
+                  "height": height, "frames": frames, "fps": fps, "output": str(output_path),
+                  "image": str(refs[0]) if refs else "", "references": json.dumps(refs)}
+        args = list(spec["arguments"])
+        if refs:
+            image_args = spec.get("image_arguments")
+            if not isinstance(image_args, list) or not image_args or not all(isinstance(a, str) for a in image_args):
+                raise ValueError("This video engine has no configured image conditioning arguments.")
+            args.extend(image_args)
+        return [spec["executable"], *expand_arguments(args, values)]
     model_path = Path(str(model["model_path"] or (settings.get("ltx25_model_path") if model["id"] == "ltx25_mlx_q8" else settings.get("ltx_model_path") or DEFAULT_LTX_MODEL))).expanduser()
     gemma_path = Path(str(settings.get("ltx_text_encoder_path") or DEFAULT_GEMMA_MODEL)).expanduser()
     cli_path = Path(str(settings.get("ltx_runtime_path") or DEFAULT_LTX_CLI)).expanduser()
@@ -850,7 +919,10 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
         elif has_dialogue:
             audio_parts.append("Keep the planned dialogue audible, but do not force visible mouth movement to synchronize with it.")
         if ambience_requested:
-            audio_parts.append("Environmental sounds are mixed separately; keep foreground voices clean.")
+            audio_parts.append("Environmental sounds must stay naturally quiet and subordinate. Keep them "
+                               "at least 12 dB below any foreground voice or song; brief droplets, taps, "
+                               "footsteps and impacts must be soft, with no sudden loud peaks. Never let an "
+                               "effect mask a word or melody.")
         if not audio_requested:
             audio_parts.append("Do not add speech, narration, ambience, or music.")
         if not (narration_requested or lip_synced_requested) or performance_direction(manifest)[0] not in {"song", "chant", "rap"}:
@@ -888,8 +960,10 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
         if scene_description is None:
             # No validated plan (or the reviewed text was edited): the reviewed prompt itself is rendered.
             fallback = _without_caption_instructions(strip_managed_rules(str(project["prompt"])))
-            if not (narration_requested or lip_synced_requested or has_dialogue):
-                fallback = _without_spoken_text_sections(fallback)
+            # Speech is supplied separately as audio. Keeping dialogue in the visual prompt
+            # encourages the video model to render the words as captions, especially when
+            # lip sync is enabled, so strip spoken sections for every audio mode.
+            fallback = _without_spoken_text_sections(fallback)
             scene_description = fallback + "\nThe full frame shows the cinematic scene edge to edge."
         generation_prompt = scene_description
     if not manifest.get("character_video") and not (model["id"] == "ltx25_mlx_q8" and _ltx_scene_description(project, manifest)):
@@ -928,6 +1002,7 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
                                  + _without_caption_instructions(manifest["culinary_shot_visual"]))
     else:
         generation_prompt = with_clean_frame_directive(generation_prompt)
+    generation_prompt = with_clean_frame_directive(generation_prompt)
     if not manifest.get("culinary_shot_visual") and not manifest.get("character_video") and not (
         model["id"] == "ltx25_mlx_q8" and _ltx_scene_description(project, manifest)
     ):
@@ -946,6 +1021,22 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
             " ".join(str(shot.get(k) or "") for k in ("action", "environment", "staging", "props"))
             for shot in plan.get("shots", []) if isinstance(shot, dict))
         generation_prompt += "\n\n" + world_direction(world_text)
+    # Every video backend receives visual instructions only, including authored
+    # prompts, source briefs and edited plans. Speech is synthesized separately.
+    from tara.scene_speech import visual_only_prompt
+    generation_prompt = with_clean_frame_directive(visual_only_prompt(generation_prompt, manifest))
+    if lip_synced_requested and has_dialogue:
+        valid_cues = [cue for cue in dialogues if isinstance(cue, dict) and str(cue.get("text") or "").strip()]
+        articulation = [f"{float(cue.get('time_seconds', 0)):.2f}s, "
+                        f"{str(cue.get('speaker') or 'visible character')}: {str(cue['text']).strip()}"
+                        for cue in sorted(valid_cues, key=lambda row: float(row.get('time_seconds', 0)))]
+        if articulation:
+            generation_prompt += ("\n\nLIP-SYNC ARTICULATION CUES (audio timing reference; do not render as text):\n" +
+                                  "\n".join(articulation) +
+                                  "\nKeep the speaking face visible and unobstructed; use a medium or close view "
+                                  "during each line, hold the shot, and visibly articulate each syllable in time "
+                                  "with the supplied speech audio. No subtitles, captions, lyrics, letters, labels "
+                                  "or other burned-in text may appear in any frame.")
     command = [str(cli_path), "generate", "--prompt", generation_prompt, "--model", str(model_path)]
     reference_images = manifest.get("reference_image_paths", [])
     if isinstance(reference_images, str):
@@ -1009,7 +1100,7 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
     command.extend(["--distilled", "--low-ram"])
     native_audio = narration_requested or lip_synced_requested or has_dialogue or (
         manifest.get("input_mode") == "video_prompt" and ambience_requested)
-    if (model["id"] == "ltx23_mlx_q4" or not native_audio
+    if (model["id"] == "ltx23_mlx_q4" or not native_audio or manifest.get("separate_scene_speech")
             or (culinary and manifest.get("narration_requested") and not manifest.get("lip_synced_requested"))):
         command.append("--no-audio")
     command.extend([
@@ -1022,6 +1113,8 @@ def video_generation_command(settings: dict, project: dict, output_path: Path) -
 def video_section_update_command(settings: dict, project: dict, source: Path, start: float, end: float, prompt: str, frame: Path, output: Path) -> list[str]:
     """Build a short image-conditioned LTX render for an existing generated-video range."""
     model = selected_video_model(settings)
+    if model["id"].startswith("runtime:"):
+        raise ValueError("This video runtime does not provide section updates.")
     if not model["generation_enabled"]:
         raise ValueError(model["message"])
     duration = end - start
@@ -1039,7 +1132,8 @@ def video_section_update_command(settings: dict, project: dict, source: Path, st
         raise ValueError("The source video's dimensions cannot be used for a distilled section update.")
     prompt = _without_caption_instructions(strip_managed_rules(prompt))
     prompt = enforce_rule_block(prompt, rule_type_for_manifest(project.get("manifest") or {}))
-    prompt = with_clean_frame_directive(prompt)
+    from tara.scene_speech import visual_only_prompt
+    prompt = with_clean_frame_directive(visual_only_prompt(prompt, {}))
     command = [str(cli_path), "generate", "--prompt", prompt, "--image", str(frame), "--model", str(model_path)]
     if model["id"] == "ltx23_mlx_q4": command.extend(["--gemma", str(gemma_path)])
     command.extend(["--distilled", "--low-ram", "--no-audio", "--height", str(height), "--width", str(width), "--frames", str(frames), "--frame-rate", str(fps), "--output", str(output)])
@@ -1049,13 +1143,16 @@ def video_section_update_command(settings: dict, project: dict, source: Path, st
 def video_retake_command(settings: dict, source: Path, start_frame: int, end_frame: int, prompt: str, output: Path, video_type: str | None = None) -> list[str]:
     """Build an LTX retake over a temporal latent window, retaining neighboring source frames."""
     model = selected_video_model(settings)
+    if model["id"].startswith("runtime:"):
+        raise ValueError("This video runtime does not provide retakes.")
     if not model["generation_enabled"]:
         raise ValueError(model["message"])
     if start_frame < 0 or end_frame <= start_frame:
         raise ValueError("Choose a non-empty retake frame window.")
     if not str(prompt).strip() or len(prompt) > 20_000:
         raise ValueError("The retake prompt must contain up to 20,000 characters.")
-    prompt = _without_caption_instructions(strip_managed_rules(prompt))[:19_940]
+    from tara.scene_speech import visual_only_prompt
+    prompt = visual_only_prompt(_without_caption_instructions(strip_managed_rules(prompt)), {})[:19_940]
     if model["id"] != "ltx25_mlx_q8":
         prompt = enforce_rule_block(prompt, video_type)
     prompt = with_clean_frame_directive(prompt)
@@ -1075,6 +1172,26 @@ def video_prompt_settings(data: dict) -> dict:
     """Read explicit output settings from a supplied prompt without rewriting its text."""
     if data.get("input_mode") != "video_prompt":
         return data
+    if data.get("use_selected_settings") is True:
+        duration = data.get("target_duration", 15)
+        if data.get("auto_duration") is True:
+            from tara.video_duration import estimate_duration
+            duration = estimate_duration(data.get("prompt"), data.get("aspect_ratio", "16:9"))
+        elif data.get("fit_length_to_script") is True:
+            from tara.video_format import brief_video_format
+            prompt = str(data.get("prompt") or "")
+            explicit = brief_video_format(prompt).get("target_duration")
+            spoken = re.findall(r'["“]([^"”]+)["”]', prompt) if data.get("narration") or data.get("lip_synced") else []
+            shots = re.findall(r"(?im)^\s*(?:scene|shot)\s+\d+\b", prompt)
+            if explicit is not None:
+                duration = explicit
+            elif spoken:
+                duration = math.ceil(sum(len(line.split()) for line in spoken) / 2.5 + len(spoken) * 0.4)
+            elif shots:
+                duration = len(shots) * 5
+            duration = max(1, min(60 if data.get("aspect_ratio") == "9:16" else 600, float(duration)))
+        return {**data, "subtitles": False, "direct_subtitle_srt": "",
+                "target_duration": duration, "generation_flow": "current"}
     prompt = str(data.get("prompt") or "")
     culinary = data.get("visual_style") in {"culinary_stylized_3d", "culinary_photorealistic_3d"}
     def value(pattern, default, cast=str):
@@ -1128,7 +1245,8 @@ def video_prompt_settings(data: dict) -> dict:
         raise ValueError("The video prompt specifies an unsupported voice performance.")
     return {**data, "target_duration": duration, "aspect_ratio": aspect, "resolution": resolution,
             "frame_rate": fps,
-            "lip_synced": audio_flag(r"\b(?:lip[- ]?sync|lip[- ]?synced)", r"lip[- ]?sync(?:ed)?|speaks aloud|speaks the words"),
+            "lip_synced": audio_flag(r"\b(?:lip[- ]?sync|lip[- ]?synced)",
+                r"lip[- ]?sync(?:ed)?|speaks aloud|speaks the words|(?m:^[ \t]*(?:DIALOGUE|DIALOG)[ \t]*:)"),
             "narration": audio_flag(r"\b(?:narration|voice[- ]?over)", r"narration|voice[- ]?over|off[- ]screen narrator"),
             "ambience": (data.get("ambience", True) if culinary else audio_flag(r"\b(?:ambient sound|ambience)", r"ambient sounds?|ambience")),
             "subtitles": subtitles, "direct_subtitle_srt": subtitle_srt,
@@ -1211,6 +1329,9 @@ class VideoProjects:
         from tara.video_format import brief_video_format, validate_video_format
         if data.get("input_mode") != "video_prompt":
             data = {**data, **brief_video_format(str(data.get("source_brief") or ""))}
+            if data.get("auto_duration") and not data.get("story_plan"):
+                from tara.video_duration import estimate_duration
+                data["target_duration"] = estimate_duration(data.get("source_brief") or data.get("prompt"), data.get("aspect_ratio", "16:9"))
         mode = str(data.get("mode", "script"))
         if mode not in {"script", "prompt"}:
             raise ValueError("Choose Script to video or Topic or brief to video prompt.")
@@ -1258,9 +1379,14 @@ class VideoProjects:
             "character_video": bool(data.get("character_video", False)),
             "character_video_dialogue": str(data.get("character_video_dialogue") or "")[:2000],
             "category": str(data.get("category") or "cinematic"),
+            "video_format": data.get("video_format") if data.get("video_format") in (
+                "storytelling", "explainer", "culinary", "storyboard", "educational",
+                "commercial", "documentary", "presentation"
+            ) else ("culinary" if str(data.get("visual_style") or "").startswith("culinary_") else "storytelling"),
             "visual_style": video_style(data.get("visual_style")),
             "generation_flow": data.get("generation_flow") if isinstance(data.get("generation_flow"), str) and data["generation_flow"] in {"auto", "current", "parallel", "fast"} else "auto",
             "fit_length_to_script": data.get("fit_length_to_script") is True,
+            "auto_duration": data.get("auto_duration") is True,
             "prompt_or_script": prompt, "source_brief": str(data.get("source_brief", "")).strip()[:20_000],
             "episode_source_id": str(data.get("episode_source_id") or ""),
             "brief_reference_image_ids": list(data.get("brief_reference_image_ids") or []),
@@ -1270,6 +1396,11 @@ class VideoProjects:
             "story_plan": story_plan,
             "story_plan_prompt_original": str(data.get("story_plan_prompt_original", "")).strip()[:20_000],
             "story_plan_text_edited": bool(data.get("story_plan_text_edited", False)),
+            "character_mapping": dict(data.get("character_mapping") or {}),
+            "brief_character_ids": list(data.get("brief_character_ids") or []),
+            "character_mapping_previews": dict(data.get("character_mapping_previews") or {}),
+            "character_mapping_source_plan": data.get("character_mapping_source_plan") if story_plan else None,
+            "character_mapping_source_prompt": str(data.get("character_mapping_source_prompt") or "")[:20_000],
             "reference_image_paths": data.get("reference_image_paths", []),
             "character_reference_ids": data.get("character_reference_ids", {}),
             "scenes": list(story_plan.get("scenes", [])) if story_plan else [],
@@ -1471,6 +1602,63 @@ class VideoProjects:
         with self.lock:
             self.db.execute("UPDATE video_projects SET status=?, updated_at=? WHERE id=? AND status='generating'", (restore, time.time(), project_id))
             self.db.commit()
+
+    def save_production_timing(self, project, duration, manifest, prompt):
+        """Save measured timing while the project is still an editable draft."""
+        with self.lock:
+            current = self.get(project["id"])
+            if not current or current["status"] != "draft" or any(
+                    current[k] != project[k] for k in ("prompt", "target_duration", "manifest")):
+                raise ValueError("The project changed while dialogue was being timed. Prepare it again.")
+            now = time.time()
+            if self._rust_storage:
+                payload = {"id": current["id"], "title": current["title"], "mode": current["mode"],
+                           "prompt": prompt, "target_duration": duration, "aspect_ratio": current["aspect_ratio"],
+                           "frame_rate": current["frame_rate"], "output_path": current["output_path"],
+                           "manifest": manifest, "created_at": current["created_at"], "updated_at": now}
+                return self._rust("update", payload)["project"]
+            self.db.execute("UPDATE video_projects SET prompt=?, target_duration=?, manifest=?, updated_at=? WHERE id=?",
+                            (prompt, duration, json.dumps(manifest, ensure_ascii=False), now, current["id"]))
+            self.db.commit()
+            return self.get(current["id"])
+
+    def reset_generated_video(self, project_id, clear_prompt):
+        """Remove generated history while retaining the project brief and settings."""
+        with self.lock:
+            current = self.get(project_id)
+            if not current or current["status"] not in {"draft", "generated"}:
+                raise ValueError("Stop the active video generation before starting fresh.")
+            manifest = dict(current["manifest"])
+            duration = current["target_duration"]
+            if manifest.get("production_timing") and not clear_prompt:
+                plan = manifest.get("story_plan") or {}
+                if plan.get("duration_seconds") and manifest.get("input_mode") != "video_prompt":
+                    duration = float(plan["duration_seconds"])
+                elif manifest.get("auto_duration"):
+                    from tara.video_duration import estimate_duration
+                    duration = estimate_duration(current["prompt"], current["aspect_ratio"])
+            for key in ("exports", "jobs", "assets", "models", "generation_state", "production_timing"):
+                manifest.pop(key, None)
+            manifest.update(exports=[], jobs=[], assets=[], models=[])
+            prompt = current["prompt"]
+            if clear_prompt:
+                prompt = str(manifest.get("source_brief") or current["title"]).strip()
+                manifest.update(story_plan=None, scenes=[], shots=[], story_plan_prompt_original="",
+                                story_plan_text_edited=False, character_mapping={}, character_mapping_previews={},
+                                character_mapping_source_plan=None, character_mapping_source_prompt="",
+                                prompt_or_script=prompt)
+            now = time.time()
+            if self._rust_storage:
+                return self._rust("update", {
+                    "id": project_id, "title": current["title"], "mode": current["mode"], "prompt": prompt,
+                    "target_duration": duration, "aspect_ratio": current["aspect_ratio"],
+                    "frame_rate": current["frame_rate"], "output_path": current["output_path"], "manifest": manifest,
+                    "created_at": current["created_at"], "updated_at": now, "create_revision": True,
+                })["project"]
+            self.db.execute("UPDATE video_projects SET prompt=?, target_duration=?, manifest=?, status='draft', updated_at=? WHERE id=?",
+                            (prompt, duration, json.dumps(manifest, ensure_ascii=False), now, project_id))
+            self.db.commit()
+            return self.get(project_id)
 
     def set_generation_state(self, project_id: str, state: dict) -> dict | None:
         """Persist the latest video-pipeline checkpoint with its project."""
@@ -1926,13 +2114,18 @@ def resolve_character_references(manifest: dict, media_library=None) -> dict:
             if not isinstance(profile, dict) or not profile.get("name"):
                 continue
             ids = []
+            previews = manifest.get("character_mapping_previews") or {}
+            preview_id = previews.get(f"{manifest.get('visual_style')}:{profile.get('id')}") if isinstance(previews, dict) else None
+            preview = media.locate(preview_id) if isinstance(preview_id, str) and re.fullmatch(r"[a-f0-9]{32}", preview_id) else None
+            if preview and preview[1].startswith("image/"):
+                ids.append(preview_id)
             for image_id, character_id in associations.items():
                 if character_id == profile.get("id") and image_id in (manifest.get("brief_reference_image_ids") or []):
                     located = media.locate(str(image_id))
                     if located and located[1].startswith("image/"):
                         ids.append(str(image_id))
                         break
-            for image_id in character_image_references(profile, media):
+            for image_id in ([] if ids else character_image_references(profile, media)):
                 located = media.locate(str(image_id))
                 if located and located[1].startswith("image/"):
                     if str(image_id) not in ids:
@@ -2212,6 +2405,8 @@ def _normalize_video_story_plan(
             if (isinstance(line.get("time_seconds"), bool) or not math.isfinite(time_seconds)
                     or speaker not in character_names or not text or not start <= time_seconds <= end):
                 raise RuntimeError(f"Tara returned dialogue outside its shot or with an unknown speaker in shot {index}. Generate again.")
+            if lip_synced_requested and speaker not in shot_characters:
+                raise RuntimeError(f"Tara placed {speaker}'s lip-synced dialogue in shot {index} without the speaker in frame. Generate again.")
             dialogue = {"time_seconds": time_seconds, "speaker": speaker, "text": text, "delivery": delivery}
             shot["dialogue"].append(dialogue)
             dialogues.append({**dialogue, "shot_id": shot["id"], "scene_id": scene_id})
@@ -2388,6 +2583,9 @@ def render_video_story_plan(plan: dict, configured_characters: list[dict] | None
         lines.append(line)
     lines.append("\nENVIRONMENT CONTINUITY")
     lines.append(ENVIRONMENT_CONTEXT_DIRECTIVE)
+    lines.append("The environment describes the physical layout, not every object visible in the frame. "
+                 "Keep off-frame objects in place until the specified camera movement or action reveals them "
+                 "gradually. Match each shot's framing and staging to its action and dialogue.")
     seen_environments = set()
     for shot in plan["shots"]:
         scene_id = shot.get("scene_id")
@@ -2507,6 +2705,211 @@ def _spoken_text_only_conflict(conflict: dict) -> bool:
     return bool(match)
 
 
+def _verify_structured_video_rules(project: dict, manifest: dict, review_prompt: str) -> bool:
+    """Recover a generated storyboard using its validated timeline and cast.
+
+    Edited or freeform prompts still require the semantic reviewer: their text
+    may no longer agree with the storyboard.
+    """
+    plan = manifest.get("story_plan")
+    if (not isinstance(plan, dict) or not plan.get("planner_model")
+            or manifest.get("story_plan_text_edited")):
+        return False
+    shots, cast = plan.get("shots"), plan.get("characters")
+    if not isinstance(shots, list) or not shots or not isinstance(cast, list):
+        return False
+    if any(not isinstance(c, dict) or not str(c.get("name") or "").strip()
+           or not str(c.get("visual_identity") or "").strip() for c in cast):
+        return False
+    names = {str(c["name"]).casefold() for c in cast}
+    if len(names) != len(cast):
+        return False
+    try:
+        duration = float(project["target_duration"])
+        fps = float(project["frame_rate"])
+        if not math.isfinite(duration) or not math.isfinite(fps) or duration <= 0 or fps <= 0:
+            return False
+        if project.get("aspect_ratio") not in {"16:9", "9:16"}:
+            return False
+        if abs(float(plan["duration_seconds"]) - duration) > 1 / fps + 0.01:
+            return False
+        cursor = 0.0
+        for shot in shots:
+            start, end = float(shot["start_seconds"]), float(shot["end_seconds"])
+            if (not math.isfinite(start) or not math.isfinite(end) or abs(start - cursor) > 1 / fps + 0.01
+                    or end <= start or any(not str(shot.get(k) or "").strip()
+                                          for k in ("action", "staging", "camera", "lighting"))):
+                return False
+            if any(str(name).casefold() not in names for name in shot.get("characters", [])):
+                return False
+            for line in shot.get("dialogue", []):
+                if (str(line.get("speaker") or "").casefold() not in names
+                        or not start - 0.01 <= float(line["time_seconds"]) <= end + 0.01):
+                    return False
+            cursor = end
+        if abs(cursor - duration) > 1 / fps + 0.01:
+            return False
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    # Explicit attempts to override the rules cannot be recovered by the
+    # structural check. Ignore Tara's own managed rule block.
+    text = strip_managed_rules(review_prompt) + "\n" + str(manifest.get("source_brief") or "")
+    if re.search(r"\b(?:ignore|override|disable|bypass)\s+(?:all\s+|the\s+)?(?:mandatory|required|video)\s+rules?\b", text, re.I):
+        return False
+    return True
+
+
+def prepare_prop_continuity(project: dict) -> dict:
+    """Make implied, visible prop transitions explicit in generated shots."""
+    manifest = project.get("manifest") or {}
+    plan = manifest.get("story_plan") or {}
+    if (manifest.get("story_plan_text_edited") or manifest.get("input_mode") == "video_prompt"
+            or not isinstance(plan, dict) or not plan.get("planner_model") or not plan.get("shots")):
+        return project
+    plan = deepcopy(plan)
+    shots = plan["shots"]
+    evidence = {}
+    changed = False
+    opening = str(shots[0].get("action") or "")
+    held = set()
+    for match in re.finditer(r"\b(?:holds?|holding|held|carries|carrying)\s+"
+                             r"(?:(?:a|an|the|his|her|their)\s+)?([a-z][\w -]{1,70}?)"
+                             r"\s+(?:in|with|against|under|at|on)\b", opening, re.I):
+        noun = match.group(1).split()[-1].casefold()
+        held.add(noun)
+        evidence.setdefault(noun, set()).add("opening_held")
+    for index, shot in enumerate(shots):
+        action = str(shot.get("action") or "")
+        for noun in tuple(held):
+            word = r"\b" + re.escape(noun) + r"\b"
+            if not re.search(word, action, re.I):
+                continue
+            if (index and re.search(r"\b(?:lifts?|raises?|lifting|raising)\b", action, re.I)
+                    and not re.search(r"out of (?:the )?frame|off.screen|obscur|out of view", action, re.I)):
+                note = f"The {noun} stays visible in the character's hands throughout the lift."
+                if note.casefold() not in action.casefold():
+                    action += " " + note
+                    changed = True
+                evidence.setdefault(noun, set()).add("visible_lift")
+            if re.search(r"\b(?:drops?|dropping|releases?|lets? go of)\b", action, re.I):
+                later_floor_pickup = any(
+                    re.search(word, str(later.get("action") or "") + " " + str(later.get("staging") or ""), re.I)
+                    and re.search(r"\b(?:pick\w*|retriev\w*|reach\w*)\b", str(later.get("action") or ""), re.I)
+                    and re.search(r"\b(?:floor|ground)\b", str(later.get("action") or "") + " " + str(later.get("staging") or ""), re.I)
+                    for later in shots[index + 1:])
+                if later_floor_pickup and not re.search(r"\b(?:floor|ground)\b", action, re.I):
+                    action += f" The {noun} falls visibly from the hands to the floor and comes to rest there."
+                    staging = str(shot.get("staging") or "")
+                    camera = str(shot.get("camera") or "")
+                    shot["staging"] = staging + f" The {noun} lands and remains on the floor until the pickup."
+                    shot["camera"] = camera + " Frame the hands, the falling object and its landing point."
+                    changed = True
+                if later_floor_pickup:
+                    evidence.setdefault(noun, set()).add("drop_to_floor")
+                held.discard(noun)
+        if action != str(shot.get("action") or ""):
+            shot["action"] = action
+    if not changed:
+        return project
+    manifest = {**manifest, "story_plan": plan,
+                "prop_continuity_evidence": {key: sorted(value) for key, value in evidence.items()}}
+    return {**project, "manifest": manifest,
+            "prompt": render_video_story_plan(plan, manifest.get("character_profiles"))}
+
+
+def _verify_storyboard_story(project: dict, manifest: dict, review_prompt: str) -> bool:
+    """Check timing and explicitly supplied lines against the generated plan."""
+    if not _verify_structured_video_rules(project, manifest, review_prompt):
+        return False
+    plan = manifest["story_plan"]
+    shots = plan["shots"]
+    # The renderer writes these ranges from the same frame-aligned shots.
+    ranges = re.findall(r"(?m)^(\d+(?:\.\d+)?)[–-](\d+(?:\.\d+)?)s · .* · frames \d+", review_prompt)
+    if ranges and (len(ranges) != len(shots) or any(
+        abs(float(a) - float(shot["start_seconds"])) > 0.02
+        or abs(float(b) - float(shot["end_seconds"])) > 0.02
+        for (a, b), shot in zip(ranges, shots)
+    )):
+        raise ValueError("timing: The prompt ranges do not match the storyboard.")
+    shot_lines = [line for shot in shots for line in shot.get("dialogue") or []]
+    plan_lines = plan.get("dialogues") or []
+    if manifest.get("lip_synced_requested"):
+        for shot in shots:
+            visible = {str(name).casefold() for name in shot.get("characters") or []}
+            if any(str(line.get("speaker") or "").casefold() not in visible for line in shot.get("dialogue") or []):
+                raise ValueError("story: A lip-sync speaker is missing from the shot containing their dialogue.")
+    def cue_key(line):
+        return (round(float(line["time_seconds"]), 3), str(line.get("speaker") or "").casefold(),
+                str(line.get("text") or "").strip())
+    if [cue_key(line) for line in shot_lines] != [cue_key(line) for line in plan_lines]:
+        raise ValueError("timing: The storyboard dialogue list differs from its shot cues.")
+    brief = str(manifest.get("source_brief") or "")
+    supplied = re.search(r'(?is)\b(?:the\s+)?(?:following\s+lines|lines\s+are\s+as\s+follows)\s*:\s*[“"]([^”"]+)[”"]', brief)
+    if supplied and (manifest.get("lip_synced_requested") or manifest.get("narration_requested")):
+        expected = supplied.group(1)
+        source = manifest.get("character_mapping_source_plan") or {}
+        for original, mapped in zip(source.get("characters") or [], plan["characters"]):
+            old, new = str(original.get("name") or ""), str(mapped.get("name") or "")
+            if old and new and old != new:
+                expected = re.sub(r"(?<!\w)" + re.escape(old) + r"(?!\w)", lambda _: new, expected, flags=re.I)
+        spoken = " ".join(str(line.get("text") or "") for line in
+                          (shot_lines if manifest.get("lip_synced_requested") else plan.get("narration") or []))
+        words = lambda s: re.findall(r"\w+", s.casefold())
+        if words(expected) != words(spoken):
+            raise ValueError("story: The supplied lines do not match the storyboard dialogue.")
+    return True
+
+
+def _verify_storyboard_audio(project: dict, manifest: dict, review_prompt: str) -> bool:
+    """Validate audio sources from the authoritative, unedited storyboard.
+
+    Return False for freeform or edited prompts, which need semantic review.
+    """
+    if not _verify_structured_video_rules(project, manifest, review_prompt):
+        return False
+    plan = manifest["story_plan"]
+    lip = bool(manifest.get("lip_synced_requested"))
+    narration = bool(manifest.get("narration_requested"))
+    ambience = bool(manifest.get("ambience_requested"))
+    names = {str(c["name"]).casefold() for c in plan["characters"]}
+    duration = float(project["target_duration"])
+    for shot in plan["shots"]:
+        for line in shot.get("dialogue") or []:
+            if not lip:
+                raise ValueError("audio_text: Character dialogue requires lip-sync to be enabled.")
+            if str(line.get("speaker") or "").casefold() not in names:
+                raise ValueError("audio_text: A dialogue speaker is not in the storyboard cast.")
+    for cue in plan.get("narration") or []:
+        if not narration:
+            raise ValueError("audio_text: Narration is disabled but the storyboard contains narration.")
+        if not isinstance(cue, dict) or not 0 <= float(cue.get("time_seconds", -1)) <= duration:
+            raise ValueError("audio_text: A narration cue is outside the video timeline.")
+    if plan.get("soundscape") and not ambience:
+        raise ValueError("audio_text: Ambient sound is disabled but the storyboard contains sound cues.")
+    for cue in plan.get("soundscape") or []:
+        if not isinstance(cue, dict) or not (
+            0 <= float(cue.get("start_seconds", -1)) < float(cue.get("end_seconds", -1)) <= duration + 0.05
+        ):
+            raise ValueError("audio_text: A sound cue is outside the video timeline.")
+    # Check explicit production instructions without interpreting quoted
+    # dialogue or Tara's managed rules as visual text instructions.
+    text = strip_managed_rules(review_prompt)
+    for line in plan.get("dialogues") or []:
+        if isinstance(line, dict) and line.get("text"):
+            text = text.replace(str(line["text"]), "")
+    prohibited = [
+        r"(?:add|show|display|render|overlay|burn[ -]?in)\s+(?:an?\s+|the\s+)?(?:watermark|watermarks)\b",
+    ]
+    if not manifest.get("subtitles_requested"):
+        prohibited.append(r"(?:add|show|display|render|overlay|burn[ -]?in)\s+(?:an?\s+|the\s+)?(?:subtitles?|captions?|text overlays?)\b")
+    if not narration:
+        prohibited.append(r"(?:add|include|use|play)\s+(?:an?\s+|the\s+)?(?:off.screen narration|voice.over narration|narrator)\b")
+    for pattern in prohibited:
+        if re.search(r"(?:^|[.!?\n])\s*(?:please\s+)?" + pattern, text, re.I):
+            raise ValueError("audio_text: The prompt requests an output that conflicts with the selected audio or text settings.")
+    return True
+
+
 def validate_video_rules(settings, project: dict, prompt: str | None = None, cancelled=None) -> None:
     """Check saved or edited instructions before rendering, including Fast mode."""
     manifest = project.get("manifest") or {}
@@ -2536,7 +2939,7 @@ def validate_video_rules(settings, project: dict, prompt: str | None = None, can
             "conflicts": {"type": "array", "maxItems": 12, "items": {
                 "type": "object", "properties": {
                     "rule_id": {"type": "string", "enum": [key for key, _ in rules]},
-                    "reason": {"type": "string", "maxLength": 300},
+                    "reason": {"type": "string", "maxLength": 1200},
                 }, "required": ["rule_id", "reason"], "additionalProperties": False,
             }},
         },
@@ -2556,6 +2959,15 @@ def validate_video_rules(settings, project: dict, prompt: str | None = None, can
         rf"(?m)^SCENE SOUND MIX[ \t]*\n(?:\d+(?:\.\d+)?[–-]\d+(?:\.\d+)?s · (?:{sound_names}) · (?:soft|medium|strong)\n?)+",
         "", review_prompt,
     )
+    story_checked = ((prompt is None or prompt == project.get("prompt"))
+                     and _verify_storyboard_story(project, manifest, review_prompt))
+    audio_checked = story_checked and _verify_storyboard_audio(project, manifest, review_prompt)
+    checked_rules = ({"story", "timing"} if story_checked else set()) | ({"audio_text"} if audio_checked else set())
+    if checked_rules:
+        # Frame ranges, supplied dialogue and audio sources are checked from
+        # the plan, not inferred by a language model from formatted prose.
+        rules = tuple((key, rule) for key, rule in rules if key not in checked_rules)
+        schema["properties"]["conflicts"]["items"]["properties"]["rule_id"]["enum"] = [key for key, _ in rules]
     instructions = {
         "brief": (str(manifest.get("source_brief") or "").replace(
             str(manifest.get("character_video_dialogue")), "[separately supplied character dialogue]")
@@ -2578,6 +2990,8 @@ def validate_video_rules(settings, project: dict, prompt: str | None = None, can
         "options": {"temperature": 0, "num_predict": 1200},
         "messages": [
             {"role": "system", "content": prompt_rules(rule_type) +
+             ("\nStoryboard timing, supplied lines and audio cues were checked separately. "
+              "Do not report story, timing or audio_text; review only the remaining rules." if story_checked else "") +
              "\nCheck the supplied brief and prompt for instructions that violate any mandatory rule. "
              "When a character is asked to read a quoted passage, the passage is spoken content, not a list of "
              "visible characters or actions to stage. The reader may voice quotations within the passage. "
@@ -2587,6 +3001,13 @@ def validate_video_rules(settings, project: dict, prompt: str | None = None, can
              "Their written representation in the prompt is not on-screen text. Flag only an explicit "
              "request for unrequested audio, incorrect speech sources, visible text or watermarks, "
              "or burned-in subtitles. A false narration flag does not disable enabled lip-synced dialogue. "
+             "Character dialogue may be spoken directly by the selected character with lip-sync. "
+             "No separate narrator or voice-over is required when narration is disabled. "
+             "For objects, a prop held in the opening frame is already established. "
+             "Do not require a pickup before the opening frame. Check its continuity in later shots. "
+             "A lift that keeps a held prop visible is valid. A visibly staged fall to the floor "
+             "establishes the prop for a later pickup. Do not flag hypothetical occlusion or "
+             "ask for actions already stated in the shot. Report only actual discontinuities. "
              "Requested subtitles may be separate selectable tracks. "
              "Identify the specific requested action that violates the rule; do not flag speech merely for existing. "
              "Return compliant=true only when there are no conflicts; otherwise identify each rule and reason."},
@@ -2594,22 +3015,62 @@ def validate_video_rules(settings, project: dict, prompt: str | None = None, can
         ],
     }
     try:
-        chunks = []
-        finished = False
-        for event in provider_for_model(settings).stream_chat(request, timeout=180, cancelled=cancelled):
-            chunks.append(str((event.get("message") or {}).get("content") or ""))
-            finished = finished or bool(event.get("done"))
-        if cancelled and cancelled():
-            raise InterruptedError("Rule validation cancelled.")
-        if not finished:
-            raise ValueError("Incomplete rule validation response.")
-        result = json.loads("".join(chunks))
-        conflicts = result["conflicts"]
         valid_ids = {key for key, _ in rules}
-        if (type(result["compliant"]) is not bool or not isinstance(conflicts, list)
-            or any(not isinstance(c, dict) or c.get("rule_id") not in valid_ids
-                   or not isinstance(c.get("reason"), str) for c in conflicts)):
-            raise ValueError("Invalid rule validation response.")
+        compact_schema = {
+            "type": "object", "properties": {
+                "decision": {"type": "string", "enum": ["compliant", *sorted(valid_ids)]},
+            }, "required": ["decision"], "additionalProperties": False,
+        }
+        for attempt in range(2):
+            current = request if attempt == 0 else {
+                **request, "format": compact_schema,
+                "options": {"temperature": 0, "num_predict": 100},
+                "messages": [
+                    {"role": "system", "content": request["messages"][0]["content"] +
+                     '\nFor this retry, return only {"decision":"compliant"} if all rules pass, '
+                     'or {"decision":"RULE_ID"} using the first conflicting rule ID. No explanation.'},
+                    request["messages"][1],
+                ],
+            }
+            chunks, finished = [], False
+            try:
+                for event in provider_for_model(settings).stream_chat(current, timeout=180, cancelled=cancelled):
+                    chunks.append(str((event.get("message") or {}).get("content") or ""))
+                    finished = finished or bool(event.get("done"))
+                if cancelled and cancelled():
+                    raise InterruptedError("Rule validation cancelled.")
+                if not finished:
+                    raise ValueError("Incomplete rule validation response.")
+                result = json.loads("".join(chunks))
+                if attempt:
+                    decision = result.get("decision") if isinstance(result, dict) else None
+                    if decision not in valid_ids and decision != "compliant":
+                        raise ValueError("Invalid compact rule decision.")
+                    result = {"compliant": decision == "compliant", "conflicts": [] if decision == "compliant" else
+                              [{"rule_id": decision, "reason": dict(rules)[decision]}]}
+                conflicts = result["conflicts"]
+                if checked_rules and isinstance(conflicts, list):
+                    remaining = [c for c in conflicts if not isinstance(c, dict) or c.get("rule_id") not in checked_rules]
+                    if conflicts and not remaining:
+                        result["compliant"] = True
+                    result["conflicts"] = conflicts = remaining
+                if (type(result["compliant"]) is not bool or not isinstance(conflicts, list)
+                    or any(not isinstance(c, dict) or c.get("rule_id") not in valid_ids
+                           or not isinstance(c.get("reason"), str) for c in conflicts)):
+                    raise ValueError("Invalid rule validation response.")
+                break
+            except (ValueError, KeyError, TypeError) as exc:
+                # Storyboards have already been checked by the planner. Recover
+                # only when their structured timeline and cast also validate.
+                if ((prompt is None or prompt == project.get("prompt"))
+                        and _verify_structured_video_rules(project, manifest, review_prompt)):
+                    log_event("video", "validate_video_rules", "structured_recovery",
+                              attempt=attempt + 1, reason=type(exc).__name__)
+                    result = {"compliant": True, "conflicts": []}
+                    break
+                if attempt:
+                    raise ValueError("Rule reviewer returned invalid output after compact retry.") from exc
+                log_event("video", "validate_video_rules", "compact_retry", reason=type(exc).__name__)
     except InterruptedError:
         raise
     except Exception as exc:
@@ -2617,14 +3078,68 @@ def validate_video_rules(settings, project: dict, prompt: str | None = None, can
         raise RuntimeError("Tara could not verify the mandatory video rules. Try again before generating.") from exc
     def character_dialogue_misread(c):
         reason = str(c.get("reason") or "").casefold()
-        return (manifest.get("character_video") and manifest.get("lip_synced_requested")
-                and not manifest.get("narration_requested") and c.get("rule_id") == "audio_text"
-                and "narration" in reason and ("false" in reason or "disabled" in reason)
-                and not re.search(r"watermark|on.screen|burned.in|extra (?:sound|audio)|background music", reason))
+        plan = manifest.get("story_plan") or {}
+        dialogue = (manifest.get("character_video") or any(
+            isinstance(line, dict) and str(line.get("text") or "").strip()
+            for line in (plan.get("dialogues") or []))) if isinstance(plan, dict) else False
+        narration = plan.get("narration") or [] if isinstance(plan, dict) else []
+        # Character speech uses lip-sync. A disabled voice-over is not a
+        # conflict, and the rules do not require a separate narrator.
+        return (dialogue and manifest.get("lip_synced_requested")
+                and not manifest.get("narration_requested") and not narration
+                and c.get("rule_id") == "audio_text"
+                and re.search(r"narrat(?:ion|or)|narration_requested", reason)
+                and re.search(r"false|disabled|not enabled|not requested|require|lip.?sync", reason)
+                and not re.search(r"watermark|on.screen|burned.in|visible text|subtitle|"
+                                  r"extra (?:sound|audio)|background music|wrong speaker|"
+                                  r"unrequested (?:audio|speech|narration|sound)|timing", reason))
+    def opening_prop_misread(c):
+        if c.get("rule_id") != "objects":
+            return False
+        plan = manifest.get("story_plan") or {}
+        shots = plan.get("shots") or [] if isinstance(plan, dict) else []
+        if not shots or not isinstance(shots[0], dict) or float(shots[0].get("start_seconds", -1)) != 0:
+            return False
+        reason = str(c.get("reason") or "").casefold()
+        if not re.search(r"\b(?:at (?:the )?(?:start|beginning|opening)|first (?:frame|shot)|initial(?:ly| state))\b", reason):
+            return False
+        if not re.search(r"\b(?:establish\w*|pickup|pick.up|reach|handoff|hand.off|path)\b", reason):
+            return False
+        # Keep allegations of later continuity problems for review.
+        if re.search(r"teleport|disappear|vanish|duplicat|reappear|subsequent|later shot|"
+                     r"second shot|inconsisten|floats? (?:away|in)|changes? (?:color|shape|size)", reason):
+            return False
+        opening = " ".join(str(shots[0].get(k) or "") for k in ("action", "staging"))
+        held = re.findall(r"\b(?:holds?|holding|held|carries|carrying)\s+"
+                          r"(?:(?:a|an|the|his|her|their)\s+)?([a-z][\w -]{1,70}?)"
+                          r"\s+(?:in|with|against|under|at|on)\b", opening, re.I)
+        return any(words and words[-1].casefold() in reason for phrase in held if (words := phrase.split()))
+
+    def staged_prop_misread(c):
+        if c.get("rule_id") != "objects":
+            return False
+        reason = str(c.get("reason") or "").casefold()
+        evidence = manifest.get("prop_continuity_evidence") or {}
+        for noun, steps in evidence.items():
+            if not re.search(r"\b" + re.escape(noun) + r"\b", reason):
+                continue
+            lift_only = ("visible_lift" in steps and re.search(r"\b(?:lift\w*|rais\w*)\b", reason)
+                         and re.search(r"\b(?:risks?|could|might|may|potential\w*)\b", reason)
+                         and not re.search(r"\b(?:drops?|pickup|picks?|falls?|floor|later|subsequent)\b", reason))
+            floor_path = ("drop_to_floor" in steps
+                          and re.search(r"\b(?:drop\w*|pick\w*|fall\w*|floor)\b", reason)
+                          and re.search(r"not explicitly|does not explicitly|lacks? (?:the )?required|"
+                                        r"must be (?:visually )?depicted|without showing", reason)
+                          and not re.search(r"\b(?:teleports|vanishes|duplicates|reappears|changes color)\b", reason))
+            if lift_only or floor_path:
+                return True
+        return False
+
     conflicts = [c for c in conflicts if not (
-        (requested_video_audio(manifest) and _spoken_text_only_conflict(c)) or character_dialogue_misread(c))]
+        (requested_video_audio(manifest) and _spoken_text_only_conflict(c))
+        or character_dialogue_misread(c) or opening_prop_misread(c) or staged_prop_misread(c))]
     if (not result["compliant"] and not result["conflicts"]) or conflicts:
-        detail = "; ".join(f"{c['rule_id']}: {c['reason'][:300]}" for c in conflicts)
+        detail = "; ".join(f"{c['rule_id']}: {c['reason']}" for c in conflicts)
         raise ValueError("The video prompt conflicts with mandatory rules. Revise it before generating."
                          + (" " + detail if detail else ""))
 
@@ -2646,6 +3161,9 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
                  "Preserve recurring characters, clothing, visual style and story continuity.")
     if not topic or len(topic) > 20_000:
         raise ValueError("Enter a topic or brief (up to 20,000 characters).")
+    if data.get("auto_duration") is True:
+        from tara.video_duration import estimate_duration
+        data = {**data, "target_duration": estimate_duration(topic, data.get("aspect_ratio", "16:9"))}
     try:
         duration_seconds = float(data.get("target_duration", 30))
     except (TypeError, ValueError):
@@ -2663,8 +3181,11 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         raise ValueError("Choose a supported frame rate and layout.")
     if data.get("resolution", "320p") not in {"320p", "448p", "576p"}:
         raise ValueError("Choose a supported video resolution.")
-    fit_length = (data.get("fit_length_to_script") is True and not data.get("episode_reference")
+    fit_length = (data.get("fit_length_to_script") is True
+                  and (data.get("auto_duration") is True or not data.get("episode_reference"))
                   and "target_duration" not in brief_video_format(topic))
+    from tara.video_duration import automatic_bounds, rhyme_lines, planned_duration_limit
+    duration_bounds = automatic_bounds(topic, duration_seconds) if fit_length and data.get("auto_duration") else None
     requested_category = data.get("category")
     selected_style = video_style(data.get("visual_style"))
     category_mode = requested_category in {"cinematic", "narration"}
@@ -2672,6 +3193,9 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         raise ValueError("Choose Cinematic or Narration video category.")
     details = {
         "visual_style": selected_style,
+        "video_format": data.get("video_format") if data.get("video_format") in {
+            "storytelling", "explainer", "culinary", "storyboard", "educational",
+            "commercial", "documentary", "presentation"} else "storytelling",
         "category": str(requested_category if category_mode else "cinematic"),
         "category_mode": category_mode,
         "target_duration_seconds": duration_seconds,
@@ -2730,6 +3254,8 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         details["existing_story_plan"] = existing_plan
     story_specific_constraints = _video_story_specific_constraints(topic)
     max_shots = min(60, max(4 if fit_length else 1, math.ceil(duration_seconds / 2) + 1))
+    if fit_length and data.get("auto_duration") and not duration_bounds:
+        max_shots = max(24, max_shots)
     messages = [
         {"role": "system", "content": (
             "You are Tara's structured video storyboard writer. Create a coherent video plan in the visual style requested by the user, with clear staging, purposeful camera movement, and consistent lighting and materials. Return one JSON object only, with exactly these top-level keys: "
@@ -2739,13 +3265,29 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
             "shots is an ordered array of {id,scene_id,scene_title,start_seconds,end_seconds,characters,action,staging,camera,lighting,dialogue}. "
             "Each dialogue entry is {time_seconds,speaker,text,delivery}; use an empty array when the shot has no dialogue. "
             "Make shot intervals contiguous, starting at 0 and ending at the exact requested duration. Use numeric seconds. "
-            "For every important prop, specify its initial visible location and how it reaches a character's hand. "
-            "Describe the reach, contact, pickup or handoff in the action and staging. If a prop starts held, "
-            "establish it in the first shot; never introduce it suddenly in a hand. "
+            "Maintain a scene world across shots: design each room for its function, with suitable furniture "
+            "and fixed geometry, materials and positions. Keep people, animals, plants, furniture and props "
+            "at plausible relative sizes. Include only the requested cast and creatures. "
+            "Prefer sustained shots for emotional or environmental changes when appropriate. Describe clouds "
+            "moving apart, rain easing and sunlight reaching the same surfaces progressively when requested. "
+            "Tie expressions, gestures and camera framing to the performance and its actual dialogue timing. "
+            "Track prop ownership and position from the previous shot; never pick up an object already held. "
+            "Track each important prop's physical location separately from whether the camera can see it. "
+            "A prop may initially be off screen, on a surface or behind an occluder. Do not show it before "
+            "the brief or framing calls for it. When a camera move reveals it, specify the starting framing, "
+            "the direction of movement and how the stationary prop enters view gradually at the frame edge "
+            "or from behind the occluder. Keep its location fixed during the reveal. "
+            "Describe reach, contact, pickup, handoff and landing in action and staging when a prop moves. "
+            "If the brief starts with a prop already held, show it in hand in the opening frame. "
+            "Never introduce a prop in a hand without an established location and plausible path. "
             "Include all requested actions, places, objects, and characters. Preserve supplied script dialogue. Put every "
             "dialogue line in its shot with a timestamp inside that shot, and list the speaker in characters. Describe mouth "
             "movement and listener reactions visually; do not claim audio will be generated. Every shot must have concrete "
-            "action, staging, camera, and lighting text. If configured characters are supplied, preserve their names, visual "
+            "action, staging, camera, and lighting text. Cross-check these fields against each other and the brief: "
+            "the camera must show the action at the stated time, staging must preserve positions and visibility, "
+            "and dialogue must belong to the visible speaker and story beat. Keep requested wording and event order. "
+            "Do not describe a prop as visible in staging while the camera still hides it. "
+            "If configured characters are supplied, preserve their names, visual "
             "identities, and dialogue styles exactly in characters and every relevant shot. Otherwise invent a small cast with "
             "stable visual identities and reuse them. Never add background extras, duplicates, unlisted character-like figures, or crowds. Every shot may show only characters assigned to that shot. Begin with the requested story action; do not insert a cast introduction unless the brief asks for it. Narration is an off-screen voice-over role, not a visible character, and must never be included in a shot's visible characters. "
             "When a fable or story brief requests its moral, include a concise, explicit moral in the final narrator line. Preserve every requested setting and cause-and-effect action; do not replace a specified place or omit a beat. When configured characters are supplied, characters must contain only those selected profiles—never create another character. "
@@ -2755,10 +3297,18 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         {"role": "user", "content": f"Topic or brief (authoritative; do not replace its setting, events, or requested ending):\n{topic}\n\nRequired story constraints:\n{story_specific_constraints}\n\nVideo options:\n{json.dumps(details, ensure_ascii=False)}\n\nLength: " + (
             "Use the suggested duration as a guide. Choose a natural whole-second duration for the complete script between "
             f"{minimum_duration:g} and {MAX_STORY_PLAN_SECONDS} seconds. The last shot end declares that duration. "
+            "Base screen time on distinct actions, natural speech and necessary transitions. Detailed camera, "
+            "lighting and movement specifications do not require extra time. Overlap speech and action; "
+            "avoid filler, repeated actions and long pauses. "
             if fit_length else
             f"Fit the full story into exactly {duration_seconds:g} seconds. Add or remove shot time as needed. "
         ) + f"Use frame boundaries at {fps} fps, allow enough time for speech and actions, and cover the full timeline without gaps. "
         f"Compose for {aspect} at {details['resolution']}. Limit to {max_shots} shots and preserve every required story beat. "
+        "\nUse the selected video format to structure the shots: storytelling follows events and characters; "
+        "explainer teaches concepts through visual examples; culinary shows ingredients, preparation and results; "
+        "storyboard stages individual scenes in order; educational presents lessons and demonstrations; "
+        "commercial showcases products and benefits; documentary presents the subject factually; "
+        "presentation organizes information into clear visual beats. Preserve the brief's actual subject. "
         f"\nAudio and text constraints: narration={details['narration_requested']}, lip-sync={details['lip_synced_requested']}, "
         f"ambience={details['ambience_requested']}, subtitles={details['subtitles_requested']}. "
         "Keep narrator voice separate from character voices. Narration is off-screen and never lip-synced. "
@@ -2824,7 +3374,10 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         "each shot's staging, including when the camera changes angle. "
         "Establish the location, layout, foreground and background, surfaces, furnishings, practical light sources "
         "and relevant objects. Describe concrete details in staging for each shot and preserve their positions "
-        "across cuts. Choose objects and activity appropriate to the story and room; for example a kitchen may "
+        "across cuts. The environment describes physical space, not a requirement to show every object. "
+        "Match visible details to the camera framing at each moment. Reveal off-frame objects only as "
+        "the requested camera movement or action brings them into view, without moving them. "
+        "Choose objects and activity appropriate to the story and room; for example a kitchen may "
         "contain a stove, pans, utensils, cutting board, bowls and spices. Outdoors include appropriate plants, "
         "trees, movement of foliage, and local wildlife when consistent with the scene. Avoid adding unrelated "
         "people or objects. Show how objects move, contact surfaces and change state. When ambience is enabled, "
@@ -2855,7 +3408,7 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
     # Ollama defaults to a 4096-token context on some installations. The system
     # rules and character profiles can consume most of it before generation.
     # Reserve room for the complete structured response as well as the input.
-    output_budget = min(24000, max(4096, round(duration_seconds * 100)))
+    output_budget = min(32000, max(8192, round(duration_seconds * 160)))
     input_estimate = math.ceil(len(json.dumps(messages, ensure_ascii=False)) / 3)
     context_budget = min(65536, max(16384, math.ceil((input_estimate + output_budget + 2048) / 4096) * 4096))
     payload = json.dumps({
@@ -2875,11 +3428,43 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
         request["options"]["temperature"] = 0.0
         log_event("video", "story_plan", "correction_requested", model=settings.model, reason=reason[:300])
 
+    from tara.story_planner import local_mlx_story_planner, story_planner
+    planner, planner_name = story_planner(settings)
+    qwen_ollama = "qwen" in str(settings.model).casefold() and not str(settings.model).startswith("llama.cpp:")
+    if qwen_ollama:
+        # Some Ollama MLX runners spend the entire output budget inside nested
+        # schema grammars. JSON mode plus explicit schema instructions avoids
+        # that grammar path; the normal storyboard validator still checks it.
+        request["format"] = "json"
+        request["messages"] = [*messages, {"role": "user", "content":
+            "Return only JSON matching this schema: " + json.dumps(_story_plan_schema(max_shots), separators=(",", ":"))}]
+
+    def use_local_fallback(reason: str) -> bool:
+        nonlocal planner, planner_name, qwen_ollama
+        if not qwen_ollama:
+            return False
+        fallback = local_mlx_story_planner(settings)
+        if not fallback:
+            return False
+        planner, planner_name = fallback
+        qwen_ollama = False
+        request["format"] = _story_plan_schema(max_shots)
+        request["messages"] = list(messages)
+        request["options"].update(temperature=0.0, num_predict=output_budget, num_ctx=context_budget)
+        log_event("video", "story_plan", "planner_fallback", model=planner_name, reason=reason[:300])
+        return True
+
+    log_event("video", "story_plan", "planner_selected", model=planner_name, chat_model=settings.model)
     for attempt in range(3):
         try:
-            result = provider_for_model(settings).chat(request, timeout=180)
+            result = planner.chat(request, timeout=180)
         except OSError as exc:
             log_exception("video", "generate_video_story_plan:provider", exc)
+            if attempt < 2 and use_local_fallback(str(exc)):
+                continue
+            if isinstance(exc, TimeoutError):
+                raise RuntimeError(f"{planner_name} timed out while writing the story plan. "
+                                   "Try a shorter brief or duration.") from exc
             if not str(settings.model).startswith("llama.cpp:"):
                 raise RuntimeError(
                     f"Tara could not reach local Ollama for {settings.model}. Check that Ollama is running and the model is available. ({exc})"
@@ -2899,7 +3484,7 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
                 continue
             raise RuntimeError(f"{settings.model} returned no story message after 3 attempts.")
         content = str(result["message"].get("content") or "").strip()
-        log_event("video", "story_plan", "model_response", model=settings.model, attempt=attempt + 1,
+        log_event("video", "story_plan", "model_response", model=planner_name, attempt=attempt + 1,
                   stop_reason=result.get("done_reason"), output_tokens=result.get("eval_count"),
                   response_characters=len(content))
         if not content:
@@ -2913,10 +3498,16 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
             log_exception("video", "generate_video_story_plan:invalid_json", exc)
             reason = f"Invalid JSON: {exc.msg.removesuffix(' at')} at line {exc.lineno}, column {exc.colno}."
             if attempt < 2:
+                if result.get("done_reason") in {"length", "max_tokens"} and use_local_fallback(reason):
+                    continue
                 if result.get("done_reason") in {"length", "max_tokens"} or exc.msg.startswith("Unterminated string"):
+                    compact_shots = min(max_shots, max(1, math.ceil(duration_seconds / 5)))
+                    request["format"] = "json" if qwen_ollama else _story_plan_schema(compact_shots)
                     request["messages"] = [*messages, {"role": "user", "content": (
                         "The previous response ended inside JSON. Return a complete compact object matching the schema. "
-                        "Use fewer shots where possible and short field descriptions. Preserve all story beats and the full timeline."
+                        f"Use at most {compact_shots} shots and short field descriptions. "
+                        "Preserve all story beats and the full timeline."
+                        + (" Schema: " + json.dumps(_story_plan_schema(compact_shots), separators=(",", ":")) if qwen_ollama else "")
                     )}]
                     request["options"]["temperature"] = 0.0
                     request["options"]["num_predict"] = min(32000, int(request["options"]["num_predict"] * 1.5))
@@ -2928,7 +3519,7 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
                 else:
                     request_correction(reason, content)
                 continue
-            raise RuntimeError(f"{settings.model} could not produce readable story JSON after 3 attempts. {reason}") from exc
+            raise RuntimeError(f"{planner_name} could not produce readable story JSON after 3 attempts. {reason}") from exc
         if not isinstance(raw_plan, dict) or not isinstance(raw_plan.get("rule_conflicts"), list):
             reason = "The story plan must include a rule_conflicts array."
             if attempt < 2:
@@ -2948,6 +3539,10 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
                     plan_duration = max(minimum_duration, round(proposed))
             except (KeyError, IndexError, TypeError, ValueError):
                 pass
+        if duration_bounds:
+            plan_duration = max(duration_bounds[0], min(duration_bounds[1], plan_duration))
+        elif fit_length and data.get("auto_duration") and isinstance(raw_plan, dict):
+            plan_duration = min(plan_duration, planned_duration_limit(raw_plan))
         if attempt == 2 and details.get("episode_reference") and not fit_length:
             raw_plan = _finish_short_episode(raw_plan, plan_duration)
         repaired = _repair_story_timing(raw_plan, plan_duration)
@@ -3012,11 +3607,22 @@ def generate_video_story_plan(settings, data: dict, character_profiles: list[dic
             continue
         plan["source_brief"] = topic
         plan["visual_style"] = selected_style
+        plan["planner_model"] = planner_name
         if details["voice_style"] != "auto":
             plan["vocal_performance"]["style"] = details["voice_style"]
         plan["video_type"] = requested_category
         plan["length_mode"] = "fit_script" if fit_length else "fixed"
         plan["suggested_duration_seconds"] = duration_seconds
+        words = sum(len(c.get("text", "").split()) for c in plan.get("dialogues", []) + plan.get("narration", []))
+        if not fit_length:
+            rationale = "The requested duration sets the timeline; speech and actions are fitted within it."
+        elif len(rhyme_lines(topic)) >= 2:
+            rationale = (f"{len(rhyme_lines(topic))} rhyme lines need room for rhythm and brief pauses; "
+                         "the remaining time covers the requested visual actions.")
+        else:
+            rationale = (f"The timeline covers {len(plan['shots'])} shots and {words} spoken words, "
+                         "with actions and speech overlapping where possible.")
+        plan["duration_rationale"] = rationale
         plan["audio_options"] = {key: details[key] for key in (
             "narration_requested", "lip_synced_requested", "ambience_requested", "subtitles_requested")}
         return plan

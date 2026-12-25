@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
-import VideoGenerationPipeline, { type VideoFrameProgress, type VideoPipelineStep } from './VideoGenerationPipeline'
+import VideoGenerationPipeline, { type VideoFrameProgress, type VideoOperationEvent, type VideoPipelineStep } from './VideoGenerationPipeline'
 import MediaVideoPlayer from './MediaVideoPlayer'
 import MediaThumbnail from './MediaThumbnail'
 import { copyCharacterText, emptyIdentity, identityBrief, identityDefaults, identityLabels, resolveIdentity, type IdentityFields, type IdentityKey } from './characterIdentity'
@@ -78,7 +78,7 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
       previewUrl.current = ''
     }
   }, [character?.id, character?.voice_name, character?.voice_reference_video_id, character?.voice_profile, character?.video_guidance, character?.image_guidance])
-  const [pipeline, setPipeline] = useState<{ progress: string; percent: number; steps: VideoPipelineStep[]; elapsed?: number; remaining?: number | null; frames?: VideoFrameProgress; operation?: string; complete?: boolean; running?: boolean } | null>(null)
+  const [pipeline, setPipeline] = useState<{ progress: string; percent: number; steps: VideoPipelineStep[]; elapsed?: number; remaining?: number | null; frames?: VideoFrameProgress; operation?: string; operationLog?: VideoOperationEvent[]; complete?: boolean; running?: boolean } | null>(null)
   const pipelineTimer = useRef<number | null>(null)
   useEffect(() => () => { if (pipelineTimer.current !== null) window.clearTimeout(pipelineTimer.current) }, [])
   useEffect(() => {
@@ -132,8 +132,8 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
   const generateVideo = async () => {
     if (busy) return
     setBusy(true)
-    setFeedback('Preparing the character video…')
-    setPipeline({ progress: 'Preparing character video…', percent: 2, steps: [] })
+    setFeedback('Starting the tracked character video job…')
+    setPipeline({ progress: 'Starting the tracked character video job…', percent: 2, steps: [], operation: 'Starting the tracked character video job…', running: true })
     if (pipelineTimer.current !== null) window.clearTimeout(pipelineTimer.current)
     try {
       const startedResponse = await fetch('/api/video/characters/generate', {
@@ -149,7 +149,7 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
         if (!response.ok) throw new Error(job.error || 'Character video status is unavailable.')
         status = job.status || ''
         setFeedback(job.progress || 'Generating the character video…')
-        setPipeline({ progress: job.progress || 'Generating the character video…', percent: Number(job.progress_percent || 0), steps: Array.isArray(job.pipeline_steps) ? job.pipeline_steps : [], elapsed: typeof job.elapsed_seconds === 'number' ? job.elapsed_seconds : undefined, remaining: typeof job.estimated_remaining_seconds === 'number' ? job.estimated_remaining_seconds : null, operation: job.current_operation, frames: job.frame_progress && typeof job.frame_progress === 'object' ? job.frame_progress as VideoFrameProgress : undefined, running: !['complete', 'failed', 'cancelled'].includes(status) })
+        setPipeline({ progress: job.progress || 'Generating the character video…', percent: Number(job.progress_percent || 0), steps: Array.isArray(job.pipeline_steps) ? job.pipeline_steps : [], elapsed: typeof job.elapsed_seconds === 'number' ? job.elapsed_seconds : undefined, remaining: typeof job.estimated_remaining_seconds === 'number' ? job.estimated_remaining_seconds : null, operation: job.current_operation, operationLog: Array.isArray(job.operation_log) ? job.operation_log : [], frames: job.frame_progress && typeof job.frame_progress === 'object' ? job.frame_progress as VideoFrameProgress : undefined, running: !['complete', 'failed', 'cancelled'].includes(status) })
         if (status === 'failed' || status === 'cancelled') throw new Error(job.progress || 'Character video generation did not finish.')
       }
       setPipeline(current => current ? { ...current, percent: 100, remaining: 0, complete: true, running: false, steps: current.steps.map(step => ({ ...step, status: 'complete' })) } : current)
@@ -254,7 +254,7 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
           </div>}
         </div>
       </header>
-      {pipeline && <VideoGenerationPipeline characterVideo progress={pipeline.progress} progressPercent={pipeline.percent} steps={pipeline.steps} frameProgress={pipeline.frames} currentOperation={pipeline.operation} elapsedSeconds={pipeline.elapsed} estimatedRemainingSeconds={pipeline.remaining} complete={pipeline.complete} running={pipeline.running} />}
+      {pipeline && <VideoGenerationPipeline characterVideo progress={pipeline.progress} progressPercent={pipeline.percent} steps={pipeline.steps} frameProgress={pipeline.frames} currentOperation={pipeline.operation} elapsedSeconds={pipeline.elapsed} estimatedRemainingSeconds={pipeline.remaining} operationLog={pipeline.operationLog} itemId={character.id} activity="character_video" complete={pipeline.complete} running={pipeline.running} />}
       {imagePipeline && <ImageGenerationPipeline job={imagePipeline} />}
       <VideoCharacterEditor key={character.id + (editing ? '-edit' : '-view')} mount={mount} reviewCharacter={character}
         editing={editing} onCancel={() => setEditing(false)} onSaved={saved => {
@@ -278,7 +278,8 @@ function fieldsFor(character?: Character): CharacterFields {
   const specs = character?.video_specs || {}
   return {
     name: character?.name || '', description: character?.description || '', dialogue_style: character?.dialogue_style || '',
-    voice_name: character?.voice_name || '', voice_description: character?.voice_description || '', video_guidance: character?.video_guidance || character?.image_guidance || defaultVideoGuidance,
+    voice_name: character?.voice_name || '', voice_description: character?.voice_description || '',
+    video_guidance: character?.video_guidance || character?.image_guidance || defaultVideoGuidance,
     aspect_ratio: specs.aspect_ratio || '9:16', frame_rate: specs.frame_rate || '24', resolution: specs.resolution || '576p', style: specs.style || '',
     storyboard_style: character ? characterVisualStyle(character) : 'cinematic',
   }
@@ -558,6 +559,7 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
       {reviewTab === 'voice' && <section className="character-form-section"><strong>Voice and dialogue</strong>
       <p className="character-default-note">Age, species, gender and direction guide local voice modulation. Preview the saved result above.</p>
       {video && inference !== 'video' && <p className="character-default-note">Voice source: reference video audio. Tara uses this reference for voice preview and character dialogue.</p>}
+      {video && inference !== 'video' && <p className="character-default-note">Voice reference video is used to condition Aryan’s voice. The words spoken in a character video always come from Video → Video guidance.</p>}
       <div className="character-identity-grid">
       <label>Species<input maxLength={60} placeholder="Human, animal, robot…" value={voiceTraits.species || ''}
         onChange={e => setVoiceTraits(current => ({ ...current, species: e.target.value }))} /></label>

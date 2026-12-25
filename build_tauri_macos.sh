@@ -22,6 +22,7 @@ swiftc -O scripts/tara-skin-tone.swift -o src-tauri/binaries/tara-skin-tone
 swiftc -O scripts/tara-face-guide.swift -o src-tauri/binaries/tara-face-guide
 node scripts/update-csp.mjs
 PYTHON=${TARA_PYTHON:-.venv/bin/python}
+"$PYTHON" -m compileall -q tara scripts/tara-mlx-story-planner.py scripts/tara-worker.py
 "$PYTHON" scripts/fetch_llama_runtime.py
 "$PYTHON" scripts/fetch_speech_model.py
 "$PYTHON" -m PyInstaller --noconfirm --clean --onefile --console \
@@ -65,10 +66,18 @@ if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
     echo "Signed Tara Python worker failed its startup check." >&2
     exit 1
   }
+  worker_imports=$("$worker_binary" --check-imports)
+  printf '%s\n' "$worker_imports" | grep -Fq 'tara-worker-imports-ready' || {
+    echo "Signed Tara Python worker could not import the desktop services." >&2
+    exit 1
+  }
   codesign --force --options runtime \
     --sign "$APPLE_SIGNING_IDENTITY" "$app_bundle"
   codesign --verify --deep --strict --verbose=2 "$app_bundle"
 fi
 
 cd ..
+if [ -n "${TARA_DEPLOY_AT:-}" ]; then
+  "$PYTHON" scripts/wait_for_video_deployment.py "$TARA_DEPLOY_AT"
+fi
 ./deploy_tauri_macos.sh

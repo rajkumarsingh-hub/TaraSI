@@ -300,8 +300,15 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
     media_library = media_library or MediaLibrary(DATA_DIR / "media-library")
     service.media_library = media_library
     image_jobs = ImageStudioJobs(service.settings, media_library)
+    from tara.operation_log import OperationLog
+    operation_log = OperationLog(DATA_DIR / "operation-log.jsonl")
+    service.operation_log = operation_log
+    image_jobs.operation_log = operation_log
     from tara.storyboard import StoryboardService
     storyboards = StoryboardService(service, media_library)
+    from tara.video_production import VideoProduction
+    production = VideoProduction(service, storyboards, media_library)
+    service.video_production = production
     session_token = secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         server_version = "TaraLocal/1.0"
@@ -487,6 +494,18 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 self._json(200, {"ready": model["ready"], "name": "FLUX.2 Klein 4B · 8 bit",
                                  "downloaded_bytes": model["downloaded_bytes"], "total_bytes": model["total_bytes"]})
                 return
+            if parsed.path == "/api/operation-log":
+                result = operation_log.list()
+                query = parse_qs(parsed.query)
+                item_id = (query.get("item_id") or [""])[0]
+                activity = (query.get("activity") or [""])[0]
+                event_id = (query.get("event_id") or [""])[0]
+                result["events"] = [row for row in result["events"]
+                    if (not item_id or row.get("item_id") == item_id)
+                    and (not activity or row.get("activity") == activity)
+                    and (not event_id or row.get("id") == event_id)]
+                self._json(200, result)
+                return
             if re.fullmatch(r"/api/image-studio/jobs/[a-f0-9]{32}", parsed.path):
                 try:
                     self._json(200, image_jobs.get(parsed.path.rsplit("/", 1)[-1]))
@@ -668,6 +687,15 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     data = json.loads(self._body(10_000))
                     self._json(202, image_jobs.start(data))
                     return
+                if parsed.path == "/api/operation-log/export":
+                    data = json.loads(self._body(10_000))
+                    result = operation_log.list()
+                    rows = result["events"]
+                    if data.get("item_id"): rows = [row for row in rows if row.get("item_id") == data["item_id"]]
+                    if data.get("activity"): rows = [row for row in rows if row.get("activity") == data["activity"]]
+                    if data.get("event_id"): rows = [row for row in rows if row.get("id") == data["event_id"]]
+                    self._json(200, {"events": rows})
+                    return
                 if re.fullmatch(r"/api/image-studio/jobs/[a-f0-9]{32}/cancel", parsed.path):
                     self._json(200, image_jobs.cancel(parsed.path.split("/")[-2]))
                     return
@@ -767,6 +795,15 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     project = service.update_video_project(project_id, data)
                     self._json(200, {"project": project})
                     return
+                if parsed.path == "/api/video/projects/reset-generation":
+                    data = json.loads(self._body(10_000))
+                    self._json(200, service.reset_video_generation(
+                        str(data.get("project_id") or ""), clear_prompt=data.get("clear_prompt") is True))
+                    return
+                if parsed.path == "/api/video/projects/activity":
+                    data = json.loads(self._body(10_000))
+                    self._json(200, service.video_project_activity(str(data.get("project_id") or "")))
+                    return
                 if parsed.path == "/api/video/prompt":
                     data = json.loads(self._body(80_000))
                     self._json(200, {"prompt": service.generate_video_prompt(data)})
@@ -834,10 +871,16 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     data = json.loads(self._body(10_000))
                     self._json(200, service.acknowledge_video_model_terms(data))
                     return
+                if parsed.path == "/api/video/production":
+                    data = json.loads(self._body(500_000))
+                    self._json(200, production.action(data))
+                    return
                 if parsed.path == "/api/video/generate":
                     data = json.loads(self._body(10_000))
                     result = service.start_video_generation(str(data.get("project_id", "")), comparison=data.get("comparison") is True,
-                                                            execution_mode=data.get("execution_mode", "current"))
+                                                            execution_mode=data.get("execution_mode", "current"),
+                                                            generation_policy=data.get("generation_policy", "resume"),
+                                                            scene_production=data.get("scene_production") is True)
                     self._json(202, result)
                     return
                 if parsed.path == "/api/video/subtitles":
@@ -1195,6 +1238,12 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 return
             parsed = urlparse(self.path)
             try:
+                if parsed.path == "/api/operation-log":
+                    query = parse_qs(parsed.query)
+                    self._json(200, operation_log.delete(event_id=(query.get("event_id") or [None])[0],
+                        item_id=(query.get("item_id") or [None])[0], activity=(query.get("activity") or [None])[0],
+                        all_events=(query.get("all") or [""])[0] == "true"))
+                    return
                 parts = parsed.path.strip("/").split("/")
                 if len(parts) == 5 and parts[:2] == ["api", "conversations"] and parts[3] == "messages":
                     conversation_id = parts[2]

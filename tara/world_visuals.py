@@ -48,6 +48,11 @@ def world_direction(text, action=None):
     if re.search(r"\bwater(?:s|ing|ed)? (?:the |a |an )?(?:plants?|flowers?|garden|soil)\b", action, re.I):
         cues.append("For watering, connect the water to its specified source and show it reaching "
                     "the intended plants. Show wetting where appropriate to the surface.")
+    if re.search(r"\b(?:walk|walking|step|stepping|wade|wading|move|moving)\b", action, re.I) and re.search(
+            r"\b(?:water|puddle|pond|stream|river|shallow)\b", action, re.I):
+        cues.append("Scale water response to the subject's speed and contact: slow walking through shallow "
+                    "water makes small localized ripples and at most tiny low splashes at each footfall. "
+                    "No spray, large splash, wave or airborne droplets unless the brief explicitly asks for it.")
     if re.search(r"\b(pour(?:s|ed|ing)?|decant(?:s|ed|ing)?|spill(?:s|ed|ing)?)\b", action, re.I):
         cues.append("For liquid transfer, connect the stream to the source opening and show it reaching "
                     "the intended destination or surface. Preserve container shape and show contact.")
@@ -84,10 +89,13 @@ def conditioned_references(paths, labels=(), limit=4):
         if len(paths) <= limit:
             normalized = []
             for index, path in enumerate(paths):
-                # Renderer inputs must be RGB PNG or JPEG, including transparent cutouts.
+                # Composite transparent character portraits before passing them to RGB models.
                 dest = root / f"reference-{index}.png"
                 with Image.open(path) as im:
-                    im.convert("RGBA").save(dest)
+                    rgba = im.convert("RGBA")
+                    background = Image.new("RGB", rgba.size, "#b8b4ad")
+                    background.paste(rgba, mask=rgba.getchannel("A"))
+                    background.save(dest)
                 normalized.append(dest)
             yield normalized
             return

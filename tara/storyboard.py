@@ -199,6 +199,7 @@ class StoryboardService:
         self.service, self.settings, self.media = service, service.settings, media
         self.lock = threading.RLock()
         self.busy = set()
+        self.deleted = set()
         self.cancel_events = {}
         self.worker = threading.local()
 
@@ -222,7 +223,10 @@ class StoryboardService:
             raise ValueError("Storyboard project not found.") from None
 
     def save(self, p):
-        _atomic(self._path(p["id"]), p)
+        with self.lock:
+            if p["id"] in self.deleted:
+                raise ValueError("This storyboard was deleted.")
+            _atomic(self._path(p["id"]), p)
 
     def check_cancelled(self):
         token = getattr(self.worker, "cancel", None)
@@ -296,6 +300,8 @@ class StoryboardService:
 
     def launch(self, p, function, recover_status=None, job_kind=None):
         with self.lock:
+            if p["id"] in self.deleted or not self._path(p["id"]).is_file():
+                raise ValueError("This storyboard was deleted.")
             if p["id"] in self.busy:
                 raise ValueError("This storyboard is already running.")
             self.busy.add(p["id"])
@@ -1027,7 +1033,9 @@ class StoryboardService:
             if profile.get("voice_reference_video_id"):
                 from tara.character_references import synthesize_reference_voice
                 audio = directory / f"line-{j}.wav"
-                synthesize_reference_voice(text, profile["voice_reference_video_id"], audio, self.run_cmd)
+                synthesize_reference_voice(text, profile["voice_reference_video_id"], audio,
+                                           self.run_cmd, profile.get("name"),
+                                           character_profile=profile)
             else:
                 source, audio = directory / f"line-{j}.txt", directory / f"line-{j}.aiff"
                 source.write_text(text, encoding="utf-8")
@@ -1216,7 +1224,7 @@ class StoryboardService:
                     raise ValueError(f"Scene {i+1} image expired. Regenerate the scene first.")
                 if entry.get("asset"):
                     self.touch(entry["asset"])
-                key = _digest(["animation-world-v5", entry.get("animation_revision", 0), entry.get("asset"), shot, entry.get("staging"), STYLES[p["style"]], p["resolution"],
+                key = _digest(["animation-world-v6", entry.get("animation_revision", 0), entry.get("asset"), shot, entry.get("staging"), STYLES[p["style"]], p["resolution"],
                                p["aspect"], fps, p["language"], p["mapping"]["characters"], model["model_path"]])
                 video_key, audio_key = key + "-video", key + "-audio"
                 video = self.cached(video_key)
@@ -1255,12 +1263,17 @@ class StoryboardService:
                                    _A2V_WITH_AUDIO_CONTEXT, *command[1:], "--audio", str(padded)]
                     elif not shot.get("sound"):
                         command.append("--no-audio")
+                    from tara.scene_speech import visual_only_prompt
+                    from tara.video import with_clean_frame_directive
+                    prompt_index = command.index("--prompt") + 1
+                    command[prompt_index] = with_clean_frame_directive(visual_only_prompt(
+                        command[prompt_index], {"story_plan": {"shots": [shot]}}))
                     self.event(p, "animation", f"Animating scene {i+1}/{len(shots)}", i, len(shots))
                     slot = try_acquire_video_slot()
                     if slot is None:
                         raise ValueError("The local GPU is busy. Resume when the other generation finishes.")
                     raw = folder / "raw.mp4"
-                    for attempt in range(2):
+                    for attempt in range(3):
                         acquired = slot if attempt == 0 else try_acquire_video_slot()
                         if acquired is None:
                             raise ValueError("The local GPU is busy. Resume when it is available.")
@@ -1280,10 +1293,27 @@ class StoryboardService:
                                     f"Polished {category}. Preserve the approved frame's identity, design and setting. "
                                     f"Action: {shot['action']}. Motion: {motion}. Camera: {shot.get('camera', '')}. "
                                     + world[:900])
+                                command[command.index("--prompt") + 1] = with_clean_frame_directive(visual_only_prompt(
+                                    command[command.index("--prompt") + 1], {"story_plan": {"shots": [shot]}}))
                                 raw.unlink(missing_ok=True)
                                 acquired = try_acquire_video_slot()
                                 if acquired is None:
                                     raise ValueError("The local GPU is busy. Resume when it is available.") from exc
+                        from tara.video_text_check import inspect_video_text, VideoTextCheckError
+                        text_check = inspect_video_text(raw)
+                        entry["pixel_text_check"] = text_check
+                        if text_check["status"] != "clear":
+                            if text_check["status"] == "text_detected" and attempt < 2:
+                                self.event(p, "animation", f"Visible text in scene {i+1}; retrying with a new seed.")
+                                if "--seed" in command:
+                                    command[command.index("--seed") + 1] = str(5200 + i * 137 + attempt * 7919)
+                                else:
+                                    command += ["--seed", str(5200 + i * 137 + attempt * 7919)]
+                                raw.unlink(missing_ok=True)
+                                continue
+                            raise VideoTextCheckError(
+                                f"Scene {i+1} could not be verified free of visible text. "
+                                "The storyboard was not exported.")
                         motion_visible = self.check_scene_motion(raw, i)
                         self.event(p, "animation", f"Reviewing action in scene {i+1}")
                         assessment = self.review_scene_animation(p, i, raw, folder)
@@ -1291,12 +1321,15 @@ class StoryboardService:
                         if not motion_visible and expects_motion(shot.get("action")):
                             assessment = {**assessment, "status": "needs_review",
                                 "reason": "No visible motion detected for the requested action. " + assessment["reason"]}
-                        if assessment["status"] == "passed" or assessment.get("unavailable") or attempt:
+                        if assessment["status"] == "passed" or assessment.get("unavailable") or attempt >= 1:
                             break
                         self.event(p, "animation", f"Correcting scene {i+1} motion: {assessment['reason'][:140]}")
                         prompt_index = command.index("--prompt") + 1
                         command[prompt_index] += "\nCorrect this observed action issue: " + assessment["reason"]
-                        command += ["--seed", str(4100 + i * 137)]
+                        if "--seed" in command:
+                            command[command.index("--seed") + 1] = str(4100 + i * 137)
+                        else:
+                            command += ["--seed", str(4100 + i * 137)]
                         raw.unlink(missing_ok=True)
                     entry["animation_review"] = assessment
                     self.save(p)
@@ -1358,6 +1391,9 @@ class StoryboardService:
                 raise ValueError("Export is missing a video or audio stream.")
             if abs(float(metadata["format"]["duration"]) - expected) > 0.25:
                 raise ValueError("Export duration differs from the planned scene durations.")
+            from tara.video_text_check import require_text_free_video
+            self.event(p, "export", "Checking assembled video for visible text")
+            require_text_free_video(staged)
             self.event(p, "export", "Export streams and duration verified")
             shutil.copyfile(staged, final)
             record = self.media.add_path(final, filename=final.name, kind="video")
@@ -1368,6 +1404,18 @@ class StoryboardService:
 
     def handle(self, data):
         action = data.get("action")
+        if action in {"check_delete", "delete"}:
+            ident = data.get("id")
+            with self.lock:
+                path = self._path(ident)
+                if ident in self.busy:
+                    raise ValueError("Cancel or finish generation before deleting this storyboard.")
+                if not path.is_file():
+                    raise ValueError("Storyboard project not found.")
+                if action == "delete":
+                    path.unlink()
+                    self.deleted.add(ident)
+                return {"id": ident, "deleted": action == "delete"}
         if action == "summaries":
             projects = []
             for path in (ROOT / "projects").glob("*.json"):

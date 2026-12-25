@@ -23,12 +23,14 @@ def performance_direction(manifest):
     plan = manifest.get("story_plan") or {}
     performance = plan.get("vocal_performance") or {}
     choice = voice_choice(manifest.get("voice_style"))
+    brief = str(manifest.get("source_brief") or "").lower()
+    if choice == "auto" and re.search(r"\b(sing(?:s|ing)?|sung|sings|singing|song|lyrics)\b", brief):
+        choice = "song"
     if choice == "auto":
         choice = voice_choice(performance.get("style"))
     if choice == "auto":
         # Older saved projects have no structured performance direction.
-        brief = str(manifest.get("source_brief") or "").lower()
-        if re.search(r"\b(song|sing|singing|sung|lyrics)\b", brief):
+        if re.search(r"\b(song|sing(?:s|ing)?|sung|lyrics)\b", brief):
             choice = "song"
         elif re.search(r"\b(nursery rhyme|rhymes?|rhyming)\b", brief):
             choice = "rhyme"

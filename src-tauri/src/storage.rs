@@ -573,16 +573,44 @@ fn decrypt_all_databases() -> Result<(), String> {
     Ok(())
 }
 
+fn verify_database_readable(db: &Connection, encrypted: bool) -> Result<(), String> {
+    // Set the timeout before the first read: opening a WAL database may
+    // briefly contend with another connection's recovery or checkpoint.
+    db.busy_timeout(Duration::from_secs(10))
+        .map_err(|_| "database_configuration_failed")?;
+    for attempt in 0..3 {
+        match db.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0)) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                let code = match &error {
+                    rusqlite::Error::SqliteFailure(details, _) => Some(details.code),
+                    _ => None,
+                };
+                if matches!(code, Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+                    && attempt < 2
+                {
+                    std::thread::sleep(Duration::from_millis(100 * (attempt + 1)));
+                    continue;
+                }
+                let label = match code {
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => "database_busy",
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt) => "database_integrity_failed",
+                    Some(rusqlite::ErrorCode::NotADatabase) if encrypted => "database_key_rejected_or_corrupt",
+                    Some(rusqlite::ErrorCode::NotADatabase) => "database_format_unrecognized",
+                    _ => "database_read_failed",
+                };
+                return Err(database_error(label, error).to_owned());
+            }
+        }
+    }
+    Err("database_read_failed".to_owned())
+}
+
 fn open_keyed_database(path: &Path, key: &str) -> Result<Connection, String> {
     let db = Connection::open(path).map_err(|_| "database_open_failed")?;
     db.execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
         .map_err(|_| "database_key_rejected")?;
-    db.query_row("SELECT count(*) FROM sqlite_master", [], |row| {
-        row.get::<_, i64>(0)
-    })
-    .map_err(|_| "database_key_rejected_or_corrupt")?;
-    db.busy_timeout(Duration::from_secs(10))
-        .map_err(|_| "database_configuration_failed")?;
+    verify_database_readable(&db, true)?;
     db.execute_batch("PRAGMA cipher_memory_security = ON; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;")
         .map_err(|_| "database_configuration_failed")?;
     Ok(db)
@@ -1093,6 +1121,7 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
             | "parallel_run_get"
             | "parallel_run_cancel"
             | "parallel_recoverable_runs"
+            | "parallel_discardable_runs"
             | "parallel_run_recover"
             | "parallel_run_record_evaluation"
             | "parallel_run_gpu_latest"
@@ -1722,6 +1751,32 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
             let event = raw.map(|value| serde_json::from_str::<Value>(&value)).transpose()
                 .map_err(|_| "parallel_run_storage_invalid")?;
             Ok(json!({"event":event}))
+        }
+        "parallel_discardable_runs" => {
+            let project_id = required_string(payload, "project_id", 128)?;
+            let mut statement = db.prepare(
+                "SELECT r.run_id,r.status,p.manifest FROM parallel_video_runs r
+                 JOIN parallel_video_plans p ON p.plan_id=r.plan_id AND p.plan_version=r.plan_version"
+            ).map_err(|_| "parallel_run_read_failed")?;
+            let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+                .map_err(|_| "parallel_run_read_failed")?;
+            let mut runs = Vec::new();
+            for row in rows {
+                let (id, status, raw) = row.map_err(|_| "parallel_run_read_failed")?;
+                let plan: Value = serde_json::from_str(&raw).map_err(|_| "parallel_plan_storage_invalid")?;
+                if plan["project_id"].as_str() != Some(project_id) { continue; }
+                if !matches!(status.as_str(), "failed" | "cancelled" | "complete") {
+                    return Err("parallel_run_still_active_or_needs_recovery".into());
+                }
+                let active: i64 = db.query_row(
+                    "SELECT COUNT(*) FROM parallel_video_task_leases WHERE run_id=?1
+                     AND status IN ('active','cancel_requested','orphaned','orphaned_cancel')",
+                    [&id], |row| row.get(0)).map_err(|_| "parallel_lease_read_failed")?;
+                if active != 0 { return Err("parallel_run_still_active_or_needs_recovery".into()); }
+                runs.push(id);
+            }
+            Ok(json!({"runs":runs}))
         }
         "parallel_recoverable_runs" => {
             let project_id = required_string(payload, "project_id", 128)?;
@@ -5616,14 +5671,7 @@ pub(crate) fn open_encrypted(_path: &Path, database: Database) -> Result<Connect
             .execute_batch(&format!("PRAGMA key = \"x'{key}'\";"))
             .map_err(|_| "database_key_rejected".to_owned())?;
     }
-    connection
-        .query_row("SELECT count(*) FROM sqlite_master", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .map_err(|_| "database_key_rejected_or_corrupt".to_owned())?;
-    connection
-        .busy_timeout(Duration::from_secs(10))
-        .map_err(|_| "database_configuration_failed".to_owned())?;
+    verify_database_readable(&connection, protection == StorageProtection::Encrypted)?;
     connection
         .execute_batch(
             "PRAGMA cipher_memory_security = ON;

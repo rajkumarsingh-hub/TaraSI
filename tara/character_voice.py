@@ -51,6 +51,31 @@ def modulation_filter(character):
     return f"aresample=48000,asetrate={round(48000 * ratio)},aresample=48000,atempo={1 / ratio:.6f}"
 
 
+def installed_voice_for_character(character):
+    """Return the saved or best available local voice for profile-based fallback."""
+    try:
+        voices = installed_macos_voices()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if not voices:
+        return ""
+    saved = str(character.get("voice_name") or "")
+    names = {voice["name"] for voice in voices}
+    if saved in names:
+        return saved
+    profile = voice_profile(character)
+    language = str(character.get("voice_language") or "en").lower().replace("_", "-").split("-")[0]
+    candidates = [voice for voice in voices
+                  if voice["locale"].lower().replace("-", "_").split("_")[0] == language]
+    if not candidates:
+        candidates = voices
+    preferred = ({"male": ["Alex", "Daniel", "Rishi", "Aman"],
+                  "female": ["Samantha", "Karen", "Moira", "Tessa", "Lekha"]}
+                 .get(profile["gender"], ["Alex", "Samantha", "Daniel", "Karen", "Moira", "Tessa"]))
+    return next((voice["name"] for name in preferred for voice in candidates
+                 if voice["name"].split(" (")[0] == name), candidates[0]["name"])
+
+
 def choose_character_voice(settings, description, direction='', language='en', traits=None):
     from tara.model_providers import provider_for_model
     try:

@@ -37,14 +37,14 @@ const example = JSON.stringify({
 }, null, 2)
 const stages: [string, string][] = [['planning','Story planning'], ['characters','Characters'], ['locations','Locations and props'], ['images','Scene images'], ['review','Scene approval'], ['animation','Animation'], ['export','Final assembly']]
 
-export default function StoryboardStudio({ onBack, initialId = '', document: workspaceDocument }: { onBack: () => void; initialId?: string; document: Document }) {
+export default function StoryboardStudio({ onBack, initialId = '', initialStyle = 'cinematic', document: workspaceDocument }: { onBack: () => void; initialId?: string; initialStyle?: Style; document: Document }) {
   const [library, setLibrary] = useState<Library>({ projects: [], characters: [], assets: {} })
   const [media, setMedia] = useState<Media[]>([])
   const [project, setProject] = useState<Project | null>(null)
   const [title, setTitle] = useState('')
   const [script, setScript] = useState('')
   const [mode, setMode] = useState('brief')
-  const [style, setStyle] = useState<Style>('cinematic')
+  const [style, setStyle] = useState<Style>(initialStyle)
   const [aspect, setAspect] = useState('16:9')
   const [resolution, setResolution] = useState('576p')
   const [fps, setFps] = useState(24)

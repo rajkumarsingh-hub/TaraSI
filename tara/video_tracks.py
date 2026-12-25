@@ -157,7 +157,8 @@ def verify_export_streams(path: Path, subtitles_requested: bool) -> None:
         raise VideoTrackError("The finished MP4 has unexpected tracks. The video was not exported.")
 
 
-def verify_video_export(path: Path, subtitles_requested: bool, check_cancel=lambda: None) -> dict:
+def verify_video_export(path: Path, subtitles_requested: bool, check_cancel=lambda: None,
+                        allowed_apparel_text: tuple[str, ...] | list[str] = ()) -> dict:
     """Collect advisory checks without rejecting a rendered video."""
     from tara.video_text_check import inspect_video_text
     try:
@@ -165,7 +166,7 @@ def verify_video_export(path: Path, subtitles_requested: bool, check_cancel=lamb
         streams = {"status": "clear"}
     except (VideoTrackError, OSError, ValueError) as exc:
         streams = {"status": "attention", "reason": str(exc)[:300]}
-    result = inspect_video_text(path, check_cancel)
+    result = inspect_video_text(path, check_cancel, allowed_apparel_text)
     result["stream_check"] = streams
     return result
 
@@ -242,7 +243,9 @@ def ensure_selectable_tracks(video_path: Path, srt: str | None = None, audio_req
             command.extend(["-map", f"{subtitle_input}:s:0"])
         command.extend(["-c:v", "copy"])
         if include_audio:
-            command.extend(["-c:a", "aac", "-b:a", "192k"])
+            # Put exports on a consistent dialogue-friendly loudness and cap
+            # true peaks so speech/music/effects do not jump in playback.
+            command.extend(["-af", "loudnorm=I=-18:TP=-2:LRA=8", "-c:a", "aac", "-b:a", "192k"])
         if include_subtitles:
             # MP4 uses timed text for selectable SRT cues; video pixels are copied.
             command.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=eng", "-disposition:s:0", "0"])
@@ -285,7 +288,8 @@ def score_video_audio(path: Path, requested: bool) -> tuple[int | None, dict]:
         video_duration = float(metadata.get("format", {}).get("duration") or 0)
         audio_stream = next((stream for stream in metadata.get("streams", []) if stream.get("codec_type") == "audio"), None)
         if audio_stream is None:
-            return 0, {"status": "missing", "method": "Requested audio stream was not present in the exported video."}
+            return 0, {"status": "missing", "present": False,
+                       "method": "Requested audio stream was not present in the exported video."}
         audio_duration = float(audio_stream.get("duration") or video_duration)
         analysis = subprocess.run([ffmpeg, "-nostdin", "-v", "info", "-i", str(path), "-map", "0:a:0", "-vn", "-af", "volumedetect", "-f", "null", os.devnull], capture_output=True, text=True, timeout=60)
         mean_match = re.search(r"mean_volume:\s*(-?\d+(?:\.\d+)?) dB", analysis.stderr)
@@ -298,7 +302,9 @@ def score_video_audio(path: Path, requested: bool) -> tuple[int | None, dict]:
         if peak < -50: score -= 20
         if peak >= 0: score -= 15
         if delta > 0.25: score -= min(30, round(delta * 10))
-        return max(0, min(100, score)), {"status": "reviewed", "method": "Audio presence, loudness, peak clipping, and duration alignment; speech meaning is not transcribed.", "mean_volume_db": mean, "peak_volume_db": peak, "duration_delta_seconds": round(delta, 3)}
+        return max(0, min(100, score)), {"status": "reviewed", "present": True,
+                "method": "Audio presence, loudness, peak clipping, and duration alignment; speech meaning is not transcribed.",
+                "mean_volume_db": mean, "peak_volume_db": peak, "duration_delta_seconds": round(delta, 3)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
         log_exception("video_tracks", "score_video_audio:except:122")
         return None, {"status": "unavailable", "method": f"Audio analysis failed: {str(exc)[:300]}"}

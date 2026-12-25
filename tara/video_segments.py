@@ -18,8 +18,6 @@ def culinary_visual_prompt(text: str, manifest: dict) -> str:
     visual = re.sub(r"(?im)^[ \t]*(?:ACTION|LOCATION|CAMERA|ENVIRONMENT|LIGHTING|PROP CONTINUITY|TOOLS AND PROPS|ENDING STATE)[ \t]*:[ \t]*", "", visual)
     visual = re.sub(r"(?im)^[ \t]*SCENE\s+\d+[^\n]*\n?", "", visual)
     visual = re.sub(r"(?im)^Depict only this scene:.*?\. Show the chef", "Show the chef", visual)
-    if speech and manifest.get("lip_synced_requested") and not manifest.get("culinary_audio_driven"):
-        visual += "\nThe chef speaks aloud in a natural voice: " + " ".join(speech)
     return visual.strip()
 
 
@@ -116,7 +114,9 @@ def needs_scene_render(project):
     if is_culinary_direct(manifest):
         return bool(culinary_scenes(project["prompt"], float(project["target_duration"]), int(project["frame_rate"])))
     if manifest.get("input_mode") == "video_prompt":
-        return False
+        from tara.video_prompt_structure import parse_prompt_scenes
+        scenes, _ = parse_prompt_scenes(project.get("prompt", ""), float(project["target_duration"]), int(project["frame_rate"]))
+        return len(scenes) > 1
     plan = manifest.get("story_plan") or {}
     shots = plan.get("shots") or []
     return bool(shots and not manifest.get("story_plan_text_edited") and
@@ -128,7 +128,11 @@ def scene_at_frame(project, frame):
     """Identify a planned location for continuity without carrying it into a new scene."""
     fps = int(project["frame_rate"])
     manifest = project.get("manifest") or {}
-    if manifest.get("input_mode") == "video_prompt" or manifest.get("story_plan_text_edited"):
+    if manifest.get("input_mode") == "video_prompt":
+        from tara.video_prompt_structure import parse_prompt_scenes
+        scenes, _ = parse_prompt_scenes(project.get("prompt", ""), float(project["target_duration"]), fps)
+        return next((scene["shot"].get("scene_id") for scene in scenes if scene["start"] <= frame < scene["end"]), None)
+    if manifest.get("story_plan_text_edited"):
         return None
     plan = manifest.get("story_plan") or {}
     for shot in plan.get("shots") or []:
@@ -323,6 +327,33 @@ def video_segments(project: dict, max_culinary_seconds=20):
                                       "culinary_shot_visual": culinary_visual_prompt(
                                           context + "\n\n" + part_body, {**manifest, "culinary_audio_driven": True}),
                                       "culinary_scene_index": scene_index, "culinary_scene_part": part}}
+            return
+    if manifest.get("input_mode") == "video_prompt":
+        from tara.video_prompt_structure import parse_prompt_scenes
+        from tara.scene_speech import visual_only_prompt
+        scenes, cues = parse_prompt_scenes(project.get("prompt", ""), float(project["target_duration"]), fps)
+        if len(scenes) > 1:
+            original_plan = manifest.get("story_plan") or {}
+            for index, scene in enumerate(scenes):
+                start, end = int(scene["start"]), int(scene["end"])
+                start_seconds, end_seconds = start / fps, end / fps
+                duration = (end - start) / fps
+                shot = {**scene["shot"], "start_seconds": 0, "end_seconds": duration}
+                action = re.sub(r"(?im)^\s*GLOBAL\s+TIME\s*:[^\n]*\n?", "", str(shot.get("action") or "")).strip()
+                subplan = {**original_plan, "shots": [shot], "scenes": [], "duration_seconds": duration,
+                           "dialogues": [{**cue, "time_seconds": float(cue["time_seconds"]) - start_seconds}
+                                         for cue in (original_plan.get("dialogues") or cues)
+                                         if start_seconds <= float(cue.get("time_seconds", -1)) < end_seconds],
+                           "narration": [{**cue, "time_seconds": float(cue["time_seconds"]) - start_seconds}
+                                         for cue in (original_plan.get("narration") or [])
+                                         if start_seconds <= float(cue.get("time_seconds", -1)) < end_seconds]}
+                local_manifest = {**manifest, "story_plan": subplan}
+                visual = visual_only_prompt(action, local_manifest)
+                prompt = (f"Render scene {index + 1} of {len(scenes)}: {shot.get('scene_title') or f'Scene {index + 1}'}. "
+                          "Show only this scene's planned action. Keep the same cast, appearance, and visual style as adjacent scenes.\n\n"
+                          + visual)
+                yield start, end, {**project, "target_duration": duration, "prompt": prompt,
+                                   "manifest": local_manifest}
             return
     plan = manifest.get("story_plan") or {}
     shots = plan.get("shots") or []

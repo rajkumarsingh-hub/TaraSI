@@ -1397,7 +1397,7 @@ export function startWorkspaceController() {
       else {
       grid.replaceChildren();
       const progress=document.getElementById('modelSetupProgress');
-      const progressState=active?{job_id:active.job_id,model_name:active.model_name,kind:active.kind,status:active.status,phase:active.phase,progress:active.progress,progress_percent:Math.max(0,Math.min(100,Number(active.progress_percent||0))),resumable:Boolean(active.resumable)}:null;
+      const progressState=active?{job_id:active.job_id,model_id:active.model_id,model_name:active.model_name,kind:active.kind,status:active.status,phase:active.phase,progress:active.progress,progress_percent:Math.max(0,Math.min(100,Number(active.progress_percent||0))),resumable:Boolean(active.resumable)}:null;
       progress.dataset.setupProgressState=JSON.stringify({active:progressState});
       if(progress.dataset.reactModelSetupProgress==='true')progress.dispatchEvent(new CustomEvent('tara:model-setup-progress-state',{detail:{active:progressState}}));
       else {
@@ -1421,7 +1421,7 @@ export function startWorkspaceController() {
       if(modelSetupPoll){clearInterval(modelSetupPoll);modelSetupPoll=null;}
       if((active?.status==='queued'||active?.status==='running')&&progress.dataset.reactModelSetupProgress!=='true') modelSetupPoll=setInterval(async()=>{
         try { const response=await fetch(`/api/models/install/${encodeURIComponent(active.job_id)}`,{cache:'no-store'});const job=await response.json();if(!response.ok)throw new Error(job.error||'Could not check download progress.');
-          const nextProgress={job_id:job.job_id,model_name:job.model_name,kind:job.kind,status:job.status,phase:job.phase,progress:job.progress,progress_percent:Math.max(0,Math.min(100,Number(job.progress_percent||0))),resumable:Boolean(job.resumable)};
+          const nextProgress={job_id:job.job_id,model_id:job.model_id,model_name:job.model_name,kind:job.kind,status:job.status,phase:job.phase,progress:job.progress,progress_percent:Math.max(0,Math.min(100,Number(job.progress_percent||0))),resumable:Boolean(job.resumable)};
           if(progress.dataset.reactModelSetupProgress==='true')progress.dispatchEvent(new CustomEvent('tara:model-setup-progress-state',{detail:{active:nextProgress}}));
           else progressText.textContent=`${job.model_name}: ${job.progress} · ${job.progress_percent||0}%`;
           if(!['queued','running'].includes(job.status)){clearInterval(modelSetupPoll);modelSetupPoll=null;await loadSettings();if(job.status==='complete')toast(job.kind==='ollama_uninstall'?`${job.model_name} removed.`:`${job.model_name} is ready to use in Tara now.`);else if(job.status==='failed')toast(`${job.model_name} operation could not be completed. ${job.progress}`);}
@@ -1470,10 +1470,11 @@ export function startWorkspaceController() {
           if(['ltx23_mlx_q4','ltx25_mlx_q8'].includes(model.id)&&!model.license_acknowledged&&!terms?.checked){toast('Review the linked license and confirm before downloading.');return;}
           const confirmed=await confirmAction(`Tara checked this machine: ${specs.architecture}, ${specs.memory_gb} GB memory, ${specs.free_disk_gb} GB free. ${model.name} needs about ${model.size_gb} GB to download and at least ${model.min_memory_gb} GB memory${model.limited?' (low-memory mode; below recommended memory)':''}. Continue?`);
           if(!confirmed)return;action.disabled=true;
-          try{await postJSON('/api/models/install',{model_id:model.id,accepted_terms:true,...(bucketInput?{bucket_id:bucketInput.value.trim()}:{})});await loadSettings();}
+          try{const result=await postJSON('/api/models/install',{model_id:model.id,accepted_terms:true,...(bucketInput?{bucket_id:bucketInput.value.trim()}:{})});const progress=document.getElementById('modelSetupProgress');progress?.dispatchEvent(new CustomEvent('tara:model-setup-progress-state',{detail:{active:{...result,model_id:result.model_id||model.id,model_name:result.model_name||model.name}}}));await loadSettings();}
           catch(error){toast(error.message);action.disabled=false;}
         });}
         if(action)card.append(action);
+        const progressSlot=document.createElement('div');progressSlot.dataset.modelProgressKey=model.id;card.append(progressSlot);
         videoGrid.append(card);
       }
     }
@@ -1498,6 +1499,7 @@ export function startWorkspaceController() {
       if(!document.getElementById('settingsDialog').classList.contains('hidden')){showChatWorkspace();return;}
       openSettingsSection('overview');
     });
+    listen(document, 'tara:open-operation-log', () => openSettingsSection('operations'));
     async function openSettingsSection(tab) {
       selectSettingsTab(tab);
       document.dispatchEvent(new CustomEvent('tara:workspace-show-settings'));

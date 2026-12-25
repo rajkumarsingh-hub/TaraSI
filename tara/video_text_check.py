@@ -1,15 +1,53 @@
-"""Advisory inspection of rendered pixels, independent of subtitle streams."""
+"""Inspect rendered pixels independently of subtitle streams."""
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from tara.config import DATA_DIR
 
-def inspect_video_text(path: Path, check_cancel=lambda: None) -> dict:
-    """Report OCR evidence without preventing export of a rendered video."""
+
+def requested_apparel_text(manifest: dict | None) -> tuple[str, ...]:
+    """Extract exact, explicitly requested print from character clothing descriptions."""
+    values = []
+    for profile in (manifest or {}).get("character_profiles") or []:
+        if not isinstance(profile, dict):
+            continue
+        fields = profile.get("identity_fields") if isinstance(profile.get("identity_fields"), dict) else {}
+        clothing = str(fields.get("clothing") or "")
+        for match in re.finditer(r"[\"'“”‘’]([^\"'“”‘’\n]{1,40})[\"'“”‘’]", clothing):
+            value = re.sub(r"\s+", " ", match.group(1)).strip()
+            if value and value not in values:
+                values.append(value)
+    return tuple(values)
+
+
+def _allowed_apparel_detection(result: dict, allowed_text: tuple[str, ...] | list[str]) -> str | None:
+    text = re.sub(r"[^A-Z0-9]", "", str(result.get("text") or "").upper())
+    allowed = {re.sub(r"[^A-Z0-9]", "", value.upper()) for value in allowed_text}
+    box = result.get("box")
+    if text not in allowed or not isinstance(box, dict):
+        return None
+    try:
+        x, y = float(box["x"]), float(box["y"])
+        width, height = float(box["width"]), float(box["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    # Explicit clothing print belongs around the character's body. This keeps
+    # a matching word in the usual lower subtitle band from using the exception.
+    if x < 0.12 or x + width > 0.88 or y < 0.32 or y + height > 0.78:
+        return None
+    return str(result.get("text") or "")
+
+
+def inspect_video_text(path: Path, check_cancel=lambda: None,
+                       allowed_apparel_text: tuple[str, ...] | list[str] = ()) -> dict:
+    """Report text and caption layout evidence from decoded video frames."""
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
     binary = root / "tara_tools" / "tara-text-check"
     if not binary.is_file():
@@ -17,10 +55,13 @@ def inspect_video_text(path: Path, check_cancel=lambda: None) -> dict:
     if not binary.is_file():
         return {"status": "unavailable", "reason": "Text checker is unavailable."}
     try:
-        process = subprocess.Popen([str(binary), str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        command = [str(binary), str(path)]
+        if allowed_apparel_text:
+            command.append(json.dumps(list(allowed_apparel_text), ensure_ascii=False))
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
         return {"status": "unavailable", "reason": str(exc)[:300]}
-    deadline = time.monotonic() + 120
+    deadline = time.monotonic() + 900
     try:
         while process.poll() is None:
             check_cancel()
@@ -36,8 +77,69 @@ def inspect_video_text(path: Path, check_cancel=lambda: None) -> dict:
             return {"status": "unavailable", "reason": "Text inspection returned an invalid result."}
         if not isinstance(result, dict) or result.get("status") not in {"clear", "text_detected"}:
             return {"status": "unavailable", "reason": "Text inspection was incomplete."}
+        if result.get("status") == "text_detected":
+            allowed = _allowed_apparel_detection(result, allowed_apparel_text)
+            if allowed:
+                return {**result, "status": "clear", "reason": "explicit_apparel_text",
+                        "allowed_apparel_text": allowed}
         return result
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+def save_video_text_evidence(path: Path, result: dict, project_id: str, job_id: str) -> Path | None:
+    """Keep the flagged frame and detector response outside the video library for diagnosis."""
+    if (not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", str(project_id))
+            or not re.fullmatch(r"(?:[0-9a-fA-F]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", str(job_id))):
+        return None
+    folder = DATA_DIR / "video-check-evidence" / project_id / job_id
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "detector-result.json").write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return folder
+        seconds = max(0.0, float(result.get("seconds") or 0))
+        frame = folder / "detected-frame.png"
+        try:
+            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-ss", f"{seconds:.3f}",
+                            "-i", str(Path(path)), "-frames:v", "1", str(frame)],
+                           capture_output=True, timeout=60, check=True)
+        except (OSError, subprocess.SubprocessError):
+            return folder
+        return folder
+    except (OSError, TypeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def discard_video_text_evidence(project_id: str) -> None:
+    """Remove private text-check evidence after a fresh run or successful export."""
+    if not re.fullmatch(r"[0-9a-fA-F-]{36}", str(project_id)):
+        raise ValueError("A saved project is required to clear video check evidence.")
+    parent = DATA_DIR / "video-check-evidence"
+    root = parent / str(project_id)
+    if root.is_symlink() or not root.resolve().is_relative_to(parent.resolve()):
+        raise ValueError("Video check evidence could not be verified for cleanup.")
+    if root.exists():
+        shutil.rmtree(root)
+
+
+class VideoTextCheckError(RuntimeError):
+    """A video cannot be exported safely with respect to visible text."""
+
+
+def require_text_free_video(path: Path, check_cancel=lambda: None) -> dict:
+    result = inspect_video_text(path, check_cancel)
+    if result["status"] == "text_detected":
+        seconds = result.get("seconds", 0)
+        raise VideoTextCheckError(
+            f"Visible text detected near {seconds:.1f}s. The video was not saved. "
+            "Generate again to obtain a clean frame.")
+    if result["status"] != "clear":
+        raise VideoTextCheckError(
+            "Tara could not verify that the video is free of visible text. "
+            "The video was not saved. Restore the local text checker and try again.")
+    return result

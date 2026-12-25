@@ -20,6 +20,7 @@ import MicButtonContent from './MicButtonContent'
 import HandsFreeButtonContent from './HandsFreeButtonContent'
 import SendButtonContent from './SendButtonContent'
 import SettingsTabs from './SettingsTabs'
+import OperationLogManager from './OperationLogManager'
 import OverviewSettingsTabs from './OverviewSettingsTabs'
 import AdminPasswordChange from './AdminPasswordChange'
 import AppearanceSettings from './AppearanceSettings'
@@ -146,6 +147,7 @@ function App() {
     let sendButtonRoot: Root | undefined
     let jumpLatestButtonRoot: Root | undefined
     let settingsTabsRoot: Root | undefined
+    let operationLogManagerRoot: Root | undefined
     let overviewSettingsTabsRoot: Root | undefined
     let adminPasswordChangeRoot: Root | undefined
     let appearanceSettingsRoot: Root | undefined
@@ -324,10 +326,16 @@ function App() {
       if (settingsTabs) {
         settingsTabsRoot?.unmount()
         const selectedTab = settingsTabs.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.dataset.tab
-        const validTabs = ['overview', 'models', 'skills', 'tools', 'storage']
+        const validTabs = ['overview', 'models', 'skills', 'tools', 'storage', 'operations']
         const initialTab = validTabs.includes(selectedTab || '') ? selectedTab as 'overview' | 'models' | 'skills' | 'tools' | 'storage' : 'overview'
         settingsTabsRoot = createRoot(settingsTabs)
         settingsTabsRoot.render(<SettingsTabs nav={settingsTabs} initialTab={initialTab} />)
+      }
+      const operationLogManager = workspaceDocument.getElementById('operationLogManagerMount')
+      if (operationLogManager) {
+        operationLogManagerRoot?.unmount()
+        operationLogManagerRoot = createRoot(operationLogManager)
+        operationLogManagerRoot.render(<OperationLogManager />)
       }
       const overviewSettingsNav = workspaceDocument.getElementById('overviewSettingsNav')
       if (overviewSettingsNav) {

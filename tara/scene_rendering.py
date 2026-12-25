@@ -170,18 +170,19 @@ def render_qualified_scenes(project, settings, policy, output, check_cancel, sto
                 notify("render_audio")
                 audio_source = root / "continuous-audio.mp4"
                 cues = story.get("narration") or []
-                import json
-                audio_prompt = ("Generate one continuous audio performance for the full story. "
-                    "The video track will be discarded. Preserve the requested audio style. ")
-                if audio_plan["mode"] == "continuous_narration":
-                    audio_prompt += ("Speak exactly these off-screen narrator lines once, in order, at the specified times: "
-                                     + json.dumps(cues, ensure_ascii=False) + ". ")
-                else:
-                    audio_prompt += "Produce only the requested ambience, with no speech or music. "
-                audio_prompt += "Story and voice direction: " + str(project.get("prompt") or "")[:12000]
-                audio_project = {**project, "prompt": audio_prompt}
                 try:
-                    run_command(video_generation_command(settings, audio_project, audio_source))
+                    if audio_plan["mode"] == "continuous_narration":
+                        from types import SimpleNamespace
+                        from tara.scene_speech import scene_speech
+                        _, speech = scene_speech(manifest, float(project["target_duration"]),
+                            root / "narration", run_command, SimpleNamespace(**settings))
+                        if speech is None:
+                            raise ValueError("The narration script is empty.")
+                        audio_source = speech
+                    else:
+                        audio_project = {**project, "prompt":
+                            "Natural environmental ambience for the described scene. No speech or music."}
+                        run_command(video_generation_command(settings, audio_project, audio_source))
                     verification = verify_continuous_audio(audio_source, audio_plan, cues, check_cancel)
                     if not verification["technical_pass"]:
                         audio_source = None

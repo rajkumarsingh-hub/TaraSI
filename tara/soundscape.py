@@ -337,8 +337,10 @@ def render_soundscape(path, cues, duration, check_cancel=lambda: None):
                 signal[:fade] *= np.linspace(0, 1, fade)
                 signal[-fade:] *= np.linspace(1, 0, fade)
             rms = float(np.sqrt(np.mean(signal * signal)))
-            target = 0.045 * LEVELS[cue["level"]]
-            signal *= min(target / max(rms, 1e-8), 0.55 / peak)
+            # Keep environmental effects behind dialogue and music. Short
+            # transients were too prominent at the previous 0.045 RMS target.
+            target = 0.022 * LEVELS[cue["level"]]
+            signal *= min(target / max(rms, 1e-8), 0.40 / peak)
             mix[start:end, channel] += signal
         rendered.append(cue)
     peak = float(np.max(np.abs(mix)))
@@ -356,7 +358,7 @@ _SFX_PROMPTS = {
     "rain": "steady natural rainfall, individual droplets on outdoor surfaces",
     "wind": "gentle outdoor wind and rustling leaves",
     "birds": "natural small birds chirping outdoors",
-    "water": "flowing water with gentle splashes",
+    "water": "quiet, natural water at low intensity; soft ripples and tiny contact sounds only, no dramatic splashes, spray or loud drops",
     "footsteps": "distinct human footsteps on a hard surface",
     "thunder": "a distant rolling thunderclap",
     "fire": "a softly crackling wood fire",
@@ -434,7 +436,7 @@ def render_stable_soundscape(path, cues, duration, check_cancel=lambda: None):
         if peak < 1e-8:
             continue
         rms = float(np.sqrt(np.mean(signal * signal)))
-        signal *= min(0.045 * LEVELS[cue["level"]] / max(rms, 1e-8), 0.55 / peak)
+        signal *= min(0.022 * LEVELS[cue["level"]] / max(rms, 1e-8), 0.40 / peak)
         mix[start:end] += signal
         rendered.append(cue)
     peak = float(np.max(np.abs(mix)))
@@ -480,11 +482,11 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
         has_voice = "audio" in info.stdout
         command = [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(video_path), "-i", str(bed)]
         if has_voice:
-            # Duck the bed when the voice is active. Keep the original track
-            # at unity gain and limit peaks after summing.
-            filters = ("[0:a:0]asplit=2[voice][side];[1:a:0][side]sidechaincompress="
-                       "threshold=0.035:ratio=4:attack=20:release=350[bed];"
-                       "[voice][bed]amix=inputs=2:normalize=0,alimiter=limit=0.95:latency=1[mix]")
+            # Effects remain subordinate to the performance, duck more
+            # decisively under speech/music, and receive a safe output ceiling.
+            filters = ("[0:a:0]asplit=2[voice][side];[1:a:0]volume=0.70[quietbed];"
+                       "[quietbed][side]sidechaincompress=threshold=0.025:ratio=6:attack=12:release=420[bed];"
+                       "[voice][bed]amix=inputs=2:normalize=0,alimiter=limit=0.79:latency=1[mix]")
             command.extend(["-filter_complex", filters, "-map", "0:v:0", "-map", "[mix]"])
         else:
             command.extend(["-map", "0:v:0", "-map", "1:a:0"])

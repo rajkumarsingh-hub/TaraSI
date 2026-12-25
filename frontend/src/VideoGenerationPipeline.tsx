@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useRef, useState } from 'react'
 
 export type VideoPipelineStep = { id: string; label: string; status: 'waiting' | 'active' | 'complete' | 'failed' | 'cancelled' | 'skipped' }
 export type VideoFrameProgress = {
@@ -91,6 +91,13 @@ export default function VideoGenerationPipeline({
   runMetrics,
   processing,
   characterVideo = false,
+  itemId = '',
+  activity = 'video',
+  sceneProduction = false,
+  narrationRequested = false,
+  subtitlesRequested = false,
+  audioRequested = false,
+  assemblyNeeded = false,
 }: {
   progress: string
   progressPercent: number
@@ -109,9 +116,27 @@ export default function VideoGenerationPipeline({
   runMetrics?: VideoRunMetrics | null
   processing?: VideoProcessingState | null
   characterVideo?: boolean
+  itemId?: string
+  activity?: string
+  sceneProduction?: boolean
+  narrationRequested?: boolean
+  subtitlesRequested?: boolean
+  audioRequested?: boolean
+  assemblyNeeded?: boolean
 }) {
   const percent = Math.max(0, Math.min(100, Number(progressPercent) || 0))
   const active = running && !complete
+  const pipelineRef = useRef<HTMLDivElement | null>(null)
+  const [pipelineColumns, setPipelineColumns] = useState(5)
+  useEffect(() => {
+    const element = pipelineRef.current
+    if (!element) return
+    const update = () => setPipelineColumns(Math.min(5, Math.max(1, Math.floor(element.clientWidth / 145))))
+    update()
+    const observer = new ResizeObserver(update)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
   const visibleLog = operationLog.filter(entry => entry.event !== 'resource_sample')
   const started = operationLog.find(entry => entry.event === 'generation_started')?.timestamp
   const ended = [...operationLog].reverse().find(entry => entry.event === 'generation_complete')?.timestamp
@@ -127,10 +152,17 @@ export default function VideoGenerationPipeline({
     ? progress.replace(/^Video generated in [^.]+\./i,
       finalElapsed == null ? 'Video generation completed.' : `Video generated in ${formatTime(finalElapsed)}.`)
     : progress
+  const failure = !active && /^Generation failed\b/i.test(displayProgress || '')
   const [clock, setClock] = useState({ elapsed: elapsedSeconds || 0, remaining: remainingEstimate(elapsedSeconds || 0, percent, estimatedRemainingSeconds) })
+  const runIdentity = String(operationLog.find(entry => entry.event === 'generation_started')?.timestamp || phase)
+  const previousRun = useRef<string | null>(null)
   useEffect(() => {
-    setClock({ elapsed: elapsedSeconds || 0, remaining: remainingEstimate(elapsedSeconds || 0, percent, estimatedRemainingSeconds) })
-  }, [elapsedSeconds, estimatedRemainingSeconds, percent])
+    const reported = remainingEstimate(elapsedSeconds || 0, percent, estimatedRemainingSeconds)
+    setClock(previous => previousRun.current === runIdentity
+      ? { elapsed: Math.max(previous.elapsed, elapsedSeconds || 0), remaining: active ? Math.min(previous.remaining, reported) : reported }
+      : { elapsed: elapsedSeconds || 0, remaining: reported })
+    previousRun.current = runIdentity
+  }, [active, elapsedSeconds, estimatedRemainingSeconds, percent, runIdentity])
   useEffect(() => {
     if (!active) return
     const startedAt = Date.now()
@@ -155,13 +187,102 @@ export default function VideoGenerationPipeline({
   const processingMode = active ? processing?.mode || 'idle' : 'idle'
   const processingScope = retaking ? (processingMode === 'parallel' ? 'Retakes and review' : 'Retakes') : ({ prepare: 'Preparation', load_model: 'Model loading', render: 'Video generation', review: 'Review', export: 'Export' } as Record<string, string>)[phase] || 'Pipeline'
   const simpleFlow = characterVideo || steps.some(step => step.id === 'review' && step.status === 'skipped')
-  const visibleSteps = simpleFlow ? steps.filter(step => step.id !== 'review') : steps
-  return <div className="video-generation-pipeline" aria-live="polite">
+  const activePhase = phase || steps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.id || ''
+  const statusOf = (ids: string[]): VideoPipelineStep['status'] => {
+    const states = ids.map(id => steps.find(step => step.id === id)?.status).filter((state): state is VideoPipelineStep['status'] => Boolean(state))
+    if (states.includes('failed')) return 'failed'
+    if (states.includes('cancelled')) return 'cancelled'
+    if (states.some(state => state === 'active')) return 'active'
+    if (states.length && states.every(state => state === 'complete' || state === 'skipped')) return 'complete'
+    return 'waiting'
+  }
+  const visibleSteps: VideoPipelineStep[] = characterVideo
+    ? (() => {
+        const operation = currentOperation.toLowerCase()
+        const activeIndex = operation.includes('prepare project') ? 0
+          : operation.includes('prepare character') ? 1
+            : operation.includes('synchron') ? 6
+              : /voice|speech|synthesi|dialogue/.test(operation) ? 2
+                : operation.includes('load video model') || activePhase === 'load_model' ? 3
+              : operation.includes('animation stage') || activePhase === 'render' && !operation.includes('assemble') && !operation.includes('synchron') ? 4
+                : operation.includes('assemble video') ? 5
+                    : operation.includes('review video') || operation.includes('ready for review') || operation.includes('visual review') || activePhase === 'review' ? 7
+                      : operation.includes('checking finished video') ? 7
+                        : operation.includes('finaliz') || operation.includes('saving') || activePhase === 'export' ? 8 : 0
+        const failedIndex = failure ? activeIndex : -1
+        const cancelled = !running && !complete && !failure
+        const labels = ['Prepare Project', 'Prepare Character', "Prepare Character’s Voice", 'Load Video Model', 'Animate Scenes', 'Assemble Video', 'Synchronize Voice', 'Review Video/Audio', 'Finalize Export']
+        return labels.map((label, index) => ({ id: `character_stage_${index + 1}`, label,
+          status: complete ? 'complete' : index < activeIndex ? 'complete' : index === activeIndex && failedIndex >= 0 ? 'failed' : index === activeIndex && cancelled ? 'cancelled' : index === activeIndex ? 'active' : 'waiting' }))
+      })()
+    : (() => {
+        const op = currentOperation.toLowerCase()
+        const phaseRank: Record<string, number> = { prepare: 0, load_model: 1, render: 2, review: 3, export: 4, complete: 5, failed: 5, cancelled: 5 }
+        const rank = phaseRank[activePhase] ?? 0
+        const reached = (minimum: number) => complete || rank > minimum
+        const raw = (ids: string[]) => statusOf(ids)
+        const stage = (id: string): VideoPipelineStep['status'] => {
+          if (complete) return 'complete'
+          if (failure && ((id === 'verify_export' && rank >= 4) || (id === 'update_library' && op.includes('saving')))) return 'failed'
+          if (!running && !failure && id === (rank >= 4 ? 'finalize_export' : 'review_repair')) return 'cancelled'
+          if (id === 'planning') return 'complete'
+          if (id === 'prepare_character') return activePhase === 'prepare' && percent < 5 ? 'active' : reached(0) ? 'complete' : 'waiting'
+          if (id === 'review_references' || id === 'generate_scene_images' || id === 'review_scenes') return 'complete'
+          if (id === 'load_model') return raw(['load_model'])
+          const animationOperation = /\banimat(?:e|ing|ion)\b|animation stage/.test(op)
+          if (id === 'generate_scenes') return activePhase === 'render' && !animationOperation && percent < 24 ? 'active' : reached(2) ? 'complete' : 'waiting'
+          if (id === 'animate_scenes') return activePhase === 'render' && (animationOperation || percent >= 24) ? 'active' : reached(2) ? 'complete' : 'waiting'
+          if (id === 'assemble_video') return !assemblyNeeded ? 'skipped' : op.includes('assembl') ? 'active' : reached(2) ? 'complete' : 'waiting'
+          if (id === 'prepare_narration') return !narrationRequested ? 'skipped' : op.includes('narrat') || op.includes('speech') ? 'active' : reached(2) ? 'complete' : 'waiting'
+          if (id === 'review_repair') return raw(['review'])
+          if (id === 'prepare_subtitles') return !subtitlesRequested ? 'skipped' : op.includes('subtitle') ? 'active' : reached(3) ? 'complete' : 'waiting'
+          if (id === 'prepare_audio') return !audioRequested ? 'skipped' : op.includes('audio') || op.includes('track') ? 'active' : reached(3) ? 'complete' : 'waiting'
+          if (id === 'verify_export') return op.includes('checking finished') || op.includes('verify') ? 'active' : reached(4) ? 'complete' : 'waiting'
+          if (id === 'update_library') return op.includes('saving') && op.includes('library') ? 'active' : reached(4) ? 'complete' : 'waiting'
+          return 'waiting'
+        }
+        const all: VideoPipelineStep[] = [
+          { id: 'planning', label: 'Planning', status: stage('planning') },
+          { id: 'prepare_character', label: 'Prepare Character', status: stage('prepare_character') },
+          ...(sceneProduction ? [
+            { id: 'review_references', label: 'Review References', status: stage('review_references') },
+            { id: 'generate_scene_images', label: 'Generate Scenes', status: stage('generate_scene_images') },
+            { id: 'review_scenes', label: 'Review Scenes', status: stage('review_scenes') },
+          ] : []),
+          { id: 'load_model', label: 'Load Video Model', status: stage('load_model') },
+          { id: 'generate_scenes', label: 'Generate Scenes', status: stage('generate_scenes') },
+          { id: 'animate_scenes', label: 'Animate Scenes', status: stage('animate_scenes') },
+          { id: 'assemble_video', label: 'Assemble Video', status: stage('assemble_video') },
+          { id: 'prepare_narration', label: 'Prepare Narration', status: stage('prepare_narration') },
+          { id: 'review_repair', label: 'Review/Repair Scenes', status: stage('review_repair') },
+          { id: 'prepare_subtitles', label: 'Prepare Subtitles', status: stage('prepare_subtitles') },
+          { id: 'prepare_audio', label: 'Prepare Audio Tracks', status: stage('prepare_audio') },
+          { id: 'verify_export', label: 'Verify Export', status: stage('verify_export') },
+          { id: 'update_library', label: 'Update Library', status: stage('update_library') },
+        ]
+        return all
+      })()
+  const animationSubstage = currentOperation.match(/Animation stage \d+ of \d+/i)?.[0]
+  const stageRows = Array.from({ length: Math.ceil(visibleSteps.length / pipelineColumns) }, (_, index) =>
+    visibleSteps.slice(index * pipelineColumns, (index + 1) * pipelineColumns))
+  const stageProgress = (step: VideoPipelineStep) => {
+    if (step.status === 'complete' || step.status === 'skipped') return 100
+    if (step.status !== 'active') return 0
+    if (step.id === 'animate_scenes' && frameProgress?.total) {
+      return Math.max(0, Math.min(100, frameProgress.completed / frameProgress.total * 100))
+    }
+    const index = visibleSteps.findIndex(candidate => candidate.id === step.id)
+    const stageSpan = 100 / Math.max(1, visibleSteps.length)
+    return Math.max(0, Math.min(100, (percent - index * stageSpan) / stageSpan * 100))
+  }
+  const openCentralLog = () => document.dispatchEvent(new CustomEvent('tara:open-operation-log', { detail: { itemId, activity } }))
+  return <div ref={pipelineRef} className="video-generation-pipeline" aria-live="polite">
     <div className="video-generation-current-operation">
       <span className={`video-generation-led ${active ? 'is-on' : complete ? 'is-complete' : 'is-off'}`} aria-hidden="true" />
       <span className="video-generation-current-label">Current operation</span>
       <strong>{currentOperation || progress || 'Waiting to start'}</strong>
     </div>
+    {itemId && <button type="button" className="video-generation-log-link" onClick={openCentralLog}>View {characterVideo ? 'character video' : 'video'} activity log</button>}
     {!simpleFlow && <><div className="video-generation-worker-status">
       <span><i className={`video-generation-led ${generationActive ? 'is-on' : 'is-off'}`} /> Generation <b>{generationState}</b></span>
       <span><i className={`video-generation-led ${reviewActive ? 'is-on' : 'is-off'}`} /> Review <b>{reviewState}</b></span>
@@ -173,9 +294,12 @@ export default function VideoGenerationPipeline({
       <span>{processingMode === 'idle' ? 'Idle' : `${processingScope}${processing?.measuring ? ' · Measuring' : ''}`}</span>
     </div></>}
     <div className="video-generation-progress-heading">
-      <span><b>Overall progress{active ? ' (estimated)' : ''}</b> · {displayProgress || 'Preparing video generation…'}</span>
+      <span><b>Overall progress{active ? ' (estimated)' : ''}</b> · {failure ? 'Generation failed' : displayProgress || 'Preparing video generation…'}</span>
       <strong>{percent.toFixed(1)}%</strong>
     </div>
+    {failure && <details className="video-generation-error-details" open>
+      <summary>Full error details</summary><div>{displayProgress}</div>
+    </details>}
     <div className="video-generation-progress-track" role="progressbar" aria-label="Video generation progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(percent.toFixed(1))}>
       <span style={{ width: `${percent}%` }} />
     </div>
@@ -214,6 +338,7 @@ export default function VideoGenerationPipeline({
     {(elapsedSeconds !== undefined || active || (complete && runMetrics?.final)) && <div className="video-generation-timing">
       <span>{complete ? 'Completed in' : 'Elapsed'} <strong>{complete ? (finalElapsed == null ? 'Unavailable' : formatTime(finalElapsed)) : formatTime(clock.elapsed)}</strong></span>
       {!complete && <span>Estimated remaining <strong>~{formatTime(clock.remaining)}</strong></span>}
+      {!complete && <small>Estimate adjusts as Tara observes progress and stage delays.</small>}
     </div>}
     {frameProgress && (frameProgress.total > 0 || frameProgress.version) && <div className="video-generation-frame-progress">
       {frameProgress.version && <>Version {frameProgress.version} · </>}
@@ -235,16 +360,32 @@ export default function VideoGenerationPipeline({
       {resourceSnapshot.processes?.renderer && <span>Renderer: {resourceSnapshot.processes.renderer.rss_mb ?? '—'} MB RSS{resourceSnapshot.processes.renderer.cpu_percent_interval !== null && resourceSnapshot.processes.renderer.cpu_percent_interval !== undefined ? ` · ${resourceSnapshot.processes.renderer.cpu_percent_interval}% CPU` : ''}</span>}
       <small>{resourceSnapshot.gpu_memory_mb == null ? 'GPU renderer telemetry unavailable' : `Tara GPU allocator: ${(resourceSnapshot.gpu_memory_mb / 1024).toFixed(1)} GB${resourceSnapshot.gpu_recommended_mb != null ? ` / ${(resourceSnapshot.gpu_recommended_mb / 1024).toFixed(1)} GB recommended` : ''}${resourceSnapshot.gpu_active_mb != null && resourceSnapshot.gpu_cache_mb != null ? ` · ${(resourceSnapshot.gpu_active_mb / 1024).toFixed(1)} GB active, ${(resourceSnapshot.gpu_cache_mb / 1024).toFixed(1)} GB cached` : ''}`}{resourceSnapshot.sampled_at ? ` · ${new Date(resourceSnapshot.sampled_at).toLocaleTimeString()}` : ''}</small>
     </div>}
-    <ol className="video-generation-steps" aria-label="Video generation flow">
-      {visibleSteps.map((step, index) => <li className={`video-generation-step is-${step.status}`} key={step.id}>
-        <span className="video-generation-flow-node">
-          <i className="video-generation-led" aria-hidden="true" />
-          <span className="video-generation-flow-switch" aria-hidden="true"><i /></span>
-        </span>
-        <span className="video-generation-step-label">{step.label}{step.status === 'skipped' ? ' · Skipped' : ''}</span>
-        {index < visibleSteps.length - 1 && <span className={`video-generation-flow-wire ${step.status === 'complete' ? 'is-complete' : step.status === 'active' && running ? 'is-running' : ''}`} aria-hidden="true"><i /></span>}
-      </li>)}
-    </ol>
+    <div className="video-generation-serpentine" style={{ '--pipeline-columns': pipelineColumns } as React.CSSProperties} aria-label="Video generation flow">
+      {stageRows.map((row, rowIndex) => <Fragment key={`stage-row-${rowIndex}`}>
+        <ol className={`video-generation-steps ${rowIndex % 2 ? 'is-reverse' : ''}`} style={{ '--pipeline-columns': pipelineColumns } as React.CSSProperties} aria-label={`Video generation flow, line ${rowIndex + 1}`}>
+          {row.map((step, index) => <li className={`video-generation-step is-${step.status}`} key={step.id}>
+            <span className="video-generation-flow-node">
+              <i className="video-generation-led" aria-hidden="true" />
+              <span className="video-generation-flow-switch" aria-hidden="true"><i /></span>
+            </span>
+            {rowIndex === 0 && index === 0 && <span className={`video-generation-flow-wire video-generation-flow-start ${step.status === 'complete' || step.status === 'skipped' ? 'is-complete' : step.status === 'active' && running ? 'is-running' : ''}`} role="progressbar" aria-label={`${step.label} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(stageProgress(step))}><i style={{ width: `${stageProgress(step)}%` }} /></span>}
+            <span className="video-generation-step-label">{step.label}{step.status === 'skipped' ? ' · Skipped' : ''}{step.status === 'active' && <small className="video-generation-stage-percent">{Math.round(stageProgress(step))}%</small>}{step.id === 'animate_scenes' && animationSubstage && <small className="video-generation-substage">{animationSubstage}</small>}</span>
+            {index < row.length - 1 && (() => {
+              const target = row[index + 1]
+              const targetPercent = stageProgress(target)
+              return <span className={`video-generation-flow-wire ${target.status === 'complete' || target.status === 'skipped' ? 'is-complete' : target.status === 'active' && running ? 'is-running' : ''}`} role="progressbar" aria-label={`${target.label} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(targetPercent)}>
+                <i style={{ width: `${targetPercent}%` }} />
+              </span>
+            })()}
+          </li>)}
+        </ol>
+        {rowIndex < stageRows.length - 1 && (() => {
+          const target = stageRows[rowIndex + 1][0]
+          const targetPercent = stageProgress(target)
+          return <span className={`video-generation-row-turn ${rowIndex % 2 ? 'turn-left' : 'turn-right'} ${target.status === 'complete' || target.status === 'skipped' ? 'is-complete' : target.status === 'active' && running ? 'is-running' : ''}`} style={{ '--turn-progress': `${targetPercent}%` } as React.CSSProperties} role="progressbar" aria-label={`${target.label} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(targetPercent)} />
+        })()}
+      </Fragment>)}
+    </div>
     <details className="video-generation-operation-log">
       <summary>Operation log <span>{visibleLog.length}</span></summary>
       {visibleLog.length ? <ol>{visibleLog.map((entry, index) => <li key={`${entry.timestamp || index}-${entry.event}`}>

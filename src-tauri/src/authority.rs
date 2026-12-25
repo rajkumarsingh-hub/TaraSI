@@ -41,7 +41,7 @@ fn validate_preference(key: &str, value: &Value) -> bool {
         "model_discovery_status" | "model_discovery_error" | "model_discovery_last_checked_at" |
         "model" | "model_default" | "active_language" | "video_default_language" |
         "web_search_provider" | "web_search_country" | "web_search_google_cx" => value.as_str().is_some_and(|s| s.len() <= 1024 && !s.contains('\0')),
-        "voice" | "model_capabilities" | "model_sources" | "model_discovery_report" => value.is_object(),
+        "voice" | "model_capabilities" | "model_capability_defaults" | "model_sources" | "model_discovery_report" => value.is_object(),
         "video_characters" | "video_characters_bin" | "video_supported_languages" | "llama_cpp_models" => value.is_array(),
         "ltx_terms_acknowledged" | "ltx25_terms_acknowledged" => value.as_f64().is_some_and(|n| n > 0.0),
         "ltx_model_path" | "ltx25_model_path" => {

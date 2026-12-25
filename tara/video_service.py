@@ -1,6 +1,8 @@
 """Methods for video service, shared by the desktop and legacy service."""
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import tara.service_dependencies as svc
 from tara import host_jobs
 from tara.video import MAX_VIDEO_GENERATION_SECONDS
@@ -118,6 +120,8 @@ class VideoServiceMixin:
     def update_video_project(self, project_id: str, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("Provide video project details.")
+        if self.video_project_activity(project_id)["active"]:
+            raise ValueError("Wait for the current generation to finish before editing this project.")
         output_path = str(self.settings.output_path("videos", "") or "")
         prepared = svc._attach_video_character_profiles(self.settings, data)
         current = self.video_projects.get(project_id)
@@ -208,6 +212,9 @@ class VideoServiceMixin:
                     media_to_delete.append(resolved)
 
         self.video_projects.delete(project_id)
+        production = getattr(self, "video_production", None)
+        if production:
+            production.discard(project_id)
         deleted_media: list[str] = []
         failed_media: list[str] = []
         for path in media_to_delete:
@@ -219,10 +226,156 @@ class VideoServiceMixin:
                 failed_media.append(str(path))
         return {"deleted": True, "id": project_id, "deleted_media_files": deleted_media, "kept_media_files": skipped_media, "failed_media_files": failed_media}
 
+    def video_project_activity(self, project_id: str) -> dict:
+        from tara.video_production import root_for
+        root = str(root_for(project_id))
+        production = getattr(self, "video_production", None)
+        with (production.lock if production else nullcontext()):
+            with self.lock:
+                kinds = []
+                if project_id in self._planning_video_projects:
+                    kinds.append("prompt")
+                if production and root in production.jobs:
+                    kinds.append("scenes")
+                if any(j.get("project_id") == project_id and (
+                       j.get("status") in {"queued", "running", "cancelling", "finalizing"} or
+                       (key in self._video_job_finished and not self._video_job_finished[key].is_set()))
+                       for key, j in self.video_jobs.items()):
+                    kinds.append("video")
+                if project_id in self._resetting_video_projects:
+                    kinds.append("cleanup")
+                # Review is a pause between jobs, not an active generation.
+                phase = "running" if kinds else "idle"
+                pipeline = None
+                if production:
+                    from tara.video_production import read_state, scene_pipeline
+                    state = read_state(svc.Path(root)) or {}
+                    active_job = next((j for j in reversed(list(self.video_jobs.values()))
+                        if j.get("project_id") == project_id and j.get("status") in
+                        {"queued", "running", "cancelling", "finalizing"}), None)
+                    if "prompt" in kinds:
+                        state = {"pipeline_stage": "planning", "status": "working",
+                                 "message": "Generating the story and prompt…"}
+                    elif active_job and active_job.get("kind", "generation") == "generation" and state:
+                        job_phase = active_job.get("phase")
+                        percent = float(active_job.get("progress_percent") or 0)
+                        stage = ("export" if percent >= 98 else "quality" if job_phase == "review" or percent >= 94
+                                 else "sound" if job_phase == "export" else "assembly")
+                        state = {**state, "pipeline_stage": stage, "status": "working",
+                                 "message": active_job.get("progress") or "Assembling the final video…"}
+                    elif not state and not kinds:
+                        project = self.video_projects.get(project_id)
+                        manifest = (project or {}).get("manifest") or {}
+                        timing = manifest.get("production_timing") or {}
+                        if project and project.get("status") == "generated" and timing.get("scenes"):
+                            state = {"pipeline_stage": "complete", "status": "complete",
+                                     "message": "Final video exported.", "scenes": [
+                                         {"image_status": "approved", "video_status": "approved"}
+                                         for _ in timing["scenes"]]}
+                    if state:
+                        pipeline = scene_pipeline(state)
+                    if not kinds and state.get("status") in {"reference_review", "image_review", "video_review", "ready"}:
+                        phase = "review"
+                return {"active": bool(kinds), "operations": kinds, "phase": phase, "scene_pipeline": pipeline}
+
+    def reset_video_generation(self, project_id: str, clear_prompt: bool = False) -> dict:
+        """Delete this project's generated outputs and scratch work before a fresh run."""
+        with self._video_reset_lock:
+            production = getattr(self, "video_production", None)
+            with (production.lock if production else nullcontext()):
+                with self.lock:
+                    if self.video_project_activity(project_id)["active"]:
+                        raise ValueError("Wait for the current generation to finish before starting again.")
+                    self._resetting_video_projects.add(project_id)
+            try:
+                return self._reset_video_generation(project_id, clear_prompt)
+            finally:
+                with self.lock:
+                    self._resetting_video_projects.discard(project_id)
+
+    def _reset_video_generation(self, project_id: str, clear_prompt: bool) -> dict:
+        import filecmp
+        from pathlib import Path
+        from tara.video_workspace import discard_prepared_speech, discard_video_workspaces
+        from tara.video_text_check import discard_video_text_evidence
+        project = self.video_projects.get(project_id)
+        if not project:
+            raise ValueError("That saved video project was not found.")
+        if project["status"] not in {"draft", "generated"}:
+            raise ValueError("Stop the active video generation before starting fresh.")
+        roots = [Path(p).expanduser().resolve() for p in
+                 (self.settings.output_directories.get("videos"), project.get("output_path")) if p]
+        paths = []
+        for export in project["manifest"].get("exports", []):
+            if not isinstance(export, dict) or export.get("created_by", "tara") != "tara" or not export.get("path"):
+                continue
+            path = Path(export["path"]).expanduser()
+            if (not path.is_absolute() or path.is_symlink() or path.suffix.lower() not in svc.VIDEO_MEDIA_SUFFIXES
+                    or not any(svc._path_is_within(path.resolve(), root) for root in roots)):
+                raise ValueError("A generated export is outside the configured video folders. Move it back before starting fresh.")
+            paths.append(path)
+        production = getattr(self, "video_production", None)
+        if production:
+            production.discard_and_wait(project_id)
+        discard_video_workspaces(project_id)
+        discard_prepared_speech(project_id)
+        discard_video_text_evidence(project_id)
+        library = getattr(self, "media_library", None)
+        if library and paths:
+            generated = library.list("video").get("generated", [])
+            binned = [m for m in library.list("bin").get("items", [])
+                      if m.get("kind") == "video" and m.get("source") == "generated"]
+            for item in generated + binned:
+                matching = [p for p in paths if p.name == item["filename"]]
+                if not matching:
+                    continue
+                located = library.locate(item["id"])
+                if not located:
+                    continue
+                copy = located[0]
+                original = matching[0]
+                # Match bytes when available, so an unrelated library item is never removed by name alone.
+                if original.is_file() and not filecmp.cmp(original, copy, shallow=False):
+                    continue
+                if item in generated:
+                    library.move_to_bin(item["id"])
+                library.delete_permanently(item["id"])
+        for path in dict.fromkeys(paths):
+            path.unlink(missing_ok=True)
+        updated = self.video_projects.reset_generated_video(project_id, clear_prompt)
+        with self.lock:
+            for job_id, job in list(self.video_jobs.items()):
+                if job.get("project_id") == project_id and job.get("status") not in {"queued", "running", "cancelling", "finalizing"}:
+                    self.video_jobs.pop(job_id, None)
+                    self._video_job_finished.pop(job_id, None)
+        return {"project": updated}
+
     def generate_video_prompt(self, data: dict) -> str:
-        return svc.generate_video_prompt(self.settings, data)
+        project_id = str(data.get("project_id") or "") if isinstance(data, dict) else ""
+        return self._run_video_planner(project_id, lambda request: svc.generate_video_prompt(self.settings, request), data)
 
     def generate_video_story_plan(self, data: dict) -> dict:
+        project_id = str(data.get("project_id") or "") if isinstance(data, dict) else ""
+        return self._run_video_planner(project_id, self._generate_video_story_plan, data)
+
+    def _run_video_planner(self, project_id, operation, data):
+        if not project_id:
+            return operation(data)
+        production = getattr(self, "video_production", None)
+        with (production.lock if production else nullcontext()):
+            with self.lock:
+                if not self.video_projects.get(project_id):
+                    raise ValueError("That saved video project was not found.")
+                if self.video_project_activity(project_id)["active"]:
+                    raise ValueError("Wait for the current generation to finish before generating a prompt.")
+                self._planning_video_projects.add(project_id)
+        try:
+            return operation(data)
+        finally:
+            with self.lock:
+                self._planning_video_projects.discard(project_id)
+
+    def _generate_video_story_plan(self, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("Provide a video brief.")
         from tara.video_episodes import analyze_brief_images, analyze_episode_source, brief_video_ids
@@ -253,6 +406,10 @@ class VideoServiceMixin:
         return {"story_plan": plan, "prompt": svc.render_video_story_plan(plan, profiles)}
 
     def generate_video_section_prompt(self, data: dict) -> dict:
+        project_id = str(data.get("project_id") or "") if isinstance(data, dict) else ""
+        return self._run_video_planner(project_id, self._generate_video_section_prompt, data)
+
+    def _generate_video_section_prompt(self, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("Provide a generated project and section brief.")
         project = self.video_projects.get(str(data.get("project_id", "")))
@@ -413,7 +570,21 @@ class VideoServiceMixin:
     def acknowledge_video_model_terms(self, data: dict) -> dict:
         return svc.acknowledge_model_terms(self.settings, data)
 
-    def start_video_generation(self, project_id: str, character_id: str = "", comparison: bool = False, execution_mode: str = "current") -> dict:
+    def start_video_generation(self, project_id: str, character_id: str = "", comparison: bool = False, execution_mode: str = "current", generation_policy: str = "resume", scene_production: bool = False) -> dict:
+        if not self._video_reset_lock.acquire(blocking=False):
+            raise ValueError("A video reset is in progress. Wait for cleanup to finish.")
+        try:
+            production = getattr(self, "video_production", None)
+            with (production.lock if production else nullcontext()):
+                if self.video_project_activity(project_id)["active"]:
+                    raise ValueError("Wait for the current generation to finish before generating another video.")
+                return self._start_video_generation(project_id, character_id, comparison, execution_mode, generation_policy, scene_production)
+        finally:
+            self._video_reset_lock.release()
+
+    def _start_video_generation(self, project_id: str, character_id: str = "", comparison: bool = False, execution_mode: str = "current", generation_policy: str = "resume", scene_production: bool = False) -> dict:
+        if generation_policy not in {"resume", "fresh"}:
+            raise ValueError("Choose resume or fresh generation.")
         if execution_mode == "auto":
             execution_mode = "current"
         if not isinstance(execution_mode, str) or execution_mode not in {"current", "fast"}:
@@ -422,6 +593,8 @@ class VideoServiceMixin:
         project = self.video_projects.get(project_id)
         if project is None:
             raise ValueError("That saved project was not found.")
+        if scene_production and not (getattr(self, "video_production", None) and self.video_production.approved(project)):
+            raise ValueError("The scene review is out of date. Prepare and approve the scenes again.")
         if project["manifest"].get("visual_style") in {"culinary_stylized_3d", "culinary_photorealistic_3d"}:
             manifest = project["manifest"]
             if manifest.get("input_mode") == "video_prompt":
@@ -442,6 +615,11 @@ class VideoServiceMixin:
         if project["manifest"].get("character_video"):
             fast = True
             execution_mode = "fast"
+        selected_runtime = svc.selected_video_model(self.settings.data)["id"].startswith("runtime:")
+        if selected_runtime:
+            from tara.video_segments import needs_scene_render
+            if fast or comparison or float(project["target_duration"]) > MAX_VIDEO_GENERATION_SECONDS or needs_scene_render(project):
+                raise ValueError("This configured video runtime supports single clips only. Select LTX for scene assembly, Fast mode or comparisons.")
         if comparison and (project["status"] != "generated" or float(project["target_duration"]) > 15):
             raise ValueError("Comparison runs require a generated project of at most 15 seconds.")
         if project["status"] != "draft" and not comparison:
@@ -454,6 +632,21 @@ class VideoServiceMixin:
         render_manifest = svc.resolve_character_references(project["manifest"], getattr(self, "media_library", None))
         render_manifest = svc.resolve_episode_reference(self.settings, render_manifest, getattr(self, "media_library", None))
         render_project = {**project, "status": "draft", "manifest": render_manifest}
+        from tara.scene_speech import prepare_scene_speech
+        production = getattr(self, "video_production", None)
+        scene_approved = bool(production and production.approved(render_project)) and not comparison
+        from tara.video_segments import needs_scene_render
+        needs_assembly = bool(scene_approved or float(render_project["target_duration"]) > MAX_VIDEO_GENERATION_SECONDS
+                             or needs_scene_render(render_project))
+        if (not scene_approved and not comparison and
+                render_manifest.get("input_mode") == "video_prompt" and
+                render_manifest.get("voice_style") == "song" and
+                render_manifest.get("lip_synced_requested")):
+            raise ValueError("Sung video prompts need reviewed scene images and animations so Tara can prepare and verify one continuous lyric performance. Prepare and approve the scenes, then export the video.")
+        if scene_approved and execution_mode == "fast":
+            raise ValueError("Use the standard generation flow to export approved scenes.")
+        if svc.selected_video_model(self.settings.data)["id"] == "ltx25_mlx_q8" and not scene_approved:
+            render_project = prepare_scene_speech(render_project)
         if fast:
             manifest = dict(render_project["manifest"])
             plan = dict(manifest.get("story_plan") or {})
@@ -509,14 +702,25 @@ class VideoServiceMixin:
             baseline = (render_estimate, max(30.0, render_estimate * 0.12))
         if fast and baseline:
             baseline = (baseline[0], min(baseline[1], 5.0))
-        job = {"job_id": job_id, "project_id": project_id, "kind": "generation", "execution_mode": execution_mode, "character_id": character_id, "model_name": selected_model["name"], "cancel_requested": False, "status": "queued", "phase": "prepare", "current_operation": "Preparing project", "progress_percent": 2, "pipeline_steps": svc._video_pipeline_state("prepare", 2, fast), "operation_log": [], "progress": f"Queued local {selected_model['name']} generation.", "output_path": str(output_path), "started_at": started_at, "elapsed_seconds": 0.0, "estimated_remaining_seconds": baseline[0] + baseline[1] if baseline else None, "frame_count": frame_count}
+        job = {"job_id": job_id, "project_id": project_id, "kind": "generation", "execution_mode": execution_mode, "character_id": character_id, "character_video": bool(project["manifest"].get("character_video")), "scene_production": bool(scene_approved), "needs_assembly": needs_assembly, "model_name": selected_model["name"], "cancel_requested": False, "status": "queued", "phase": "prepare", "current_operation": "Preparing project", "progress_percent": 2, "pipeline_steps": svc._video_pipeline_state("prepare", 2, fast), "operation_log": [], "progress": f"Queued local {selected_model['name']} generation.", "output_path": str(output_path), "started_at": started_at, "elapsed_seconds": 0.0, "estimated_remaining_seconds": baseline[0] + baseline[1] if baseline else None, "frame_count": frame_count}
         with self.lock:
             if any(item["project_id"] == project_id and item["status"] in {"queued", "running", "cancelling", "finalizing"} for item in self.video_jobs.values()):
                 raise ValueError("This project already has a video generation job in progress.")
+            if generation_policy == "fresh":
+                from tara.video_workspace import discard_prepared_speech, discard_video_workspaces
+                from tara.video_text_check import discard_video_text_evidence
+                discard_video_workspaces(project_id)
+                discard_prepared_speech(project_id)
+                discard_video_text_evidence(project_id)
             self.video_projects.mark_video_generating(project_id)
             self.video_jobs[job_id] = job
             self._video_run_metrics[job_id] = {
                 "project_id": project_id,
+                "item_id": character_id or project_id,
+                "item_name": str(project.get("name") or project.get("title") or
+                    ((project["manifest"].get("character_profiles") or [{}])[0].get("name") or "Character video")
+                     if project["manifest"].get("character_video") else "Video project"),
+                "activity": "character_video" if project["manifest"].get("character_video") else "video",
                 "execution_mode": execution_mode,
                 "story_fingerprint": svc.hashlib.sha256(" ".join(project["prompt"].split()).encode("utf-8")).hexdigest(),
                 "approach": "prompt_only" if fast else "post_generation_review",
@@ -556,16 +760,32 @@ class VideoServiceMixin:
             with self.lock:
                 job.update(status="failed", phase="failed", current_operation="Generation failed to start", progress=f"Could not start local generation after {svc._format_elapsed(elapsed_seconds)}: {exc}", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=0)
             self.video_projects.mark_video_generation_failed(project_id)
-            self._video_run_event(job_id, "generation_failed", error_type=type(exc).__name__)
+            self._video_run_event(job_id, "generation_failed", error_type=type(exc).__name__, failure_detail=str(exc))
             self._persist_video_pipeline_state(job_id, force=True)
             raise
         return {"job_id": job_id, "status": job["status"], "execution_mode": execution_mode, "started_at": started_at, "elapsed_seconds": 0, "estimated_remaining_seconds": job["estimated_remaining_seconds"], "frame_count": frame_count, "frame_rate": int(project["frame_rate"])}
 
     def start_video_section_update(self, data: dict) -> dict:
+        return self._submit_video_update(data, self._start_video_section_update)
+
+    def _submit_video_update(self, data, operation):
+        project_id = str(data.get("project_id") or "") if isinstance(data, dict) else ""
+        if not self._video_reset_lock.acquire(blocking=False):
+            raise ValueError("A video reset is in progress. Wait for cleanup to finish.")
+        try:
+            production = getattr(self, "video_production", None)
+            with (production.lock if production else nullcontext()):
+                if self.video_project_activity(project_id)["active"]:
+                    raise ValueError("Wait for the current generation to finish.")
+                return operation(data)
+        finally:
+            self._video_reset_lock.release()
+
+    def _start_video_section_update(self, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("Provide a generated project and section details.")
         if data.get("review_only") is True:
-            return self.start_video_reanalysis(data)
+            return self._start_video_reanalysis(data)
         project_id = str(data.get("project_id", ""))
         project = self.video_projects.get(project_id)
         if project is None or project["status"] != "generated":
@@ -651,6 +871,9 @@ class VideoServiceMixin:
         return {"job_id": job_id, "status": "queued"}
 
     def start_video_reanalysis(self, data: dict) -> dict:
+        return self._submit_video_update(data, self._start_video_reanalysis)
+
+    def _start_video_reanalysis(self, data: dict) -> dict:
         """Review a saved export against its frozen prompt and settings."""
         project = self.video_projects.get(str(data.get("project_id", "")))
         if not project or project["status"] != "generated":
@@ -693,8 +916,10 @@ class VideoServiceMixin:
                          if svc._project_subtitles_enabled(context) else "")
                 from tara.video_rules import requested_video_audio
                 tracks = svc.ensure_selectable_tracks(output, track or None, requested_video_audio(context.get("manifest") or {}))
-                from tara.video_tracks import verify_video_export
-                verify_video_export(output, svc._project_subtitles_enabled(context), lambda: self._check_video_cancelled(job_id))
+                from tara.video_tracks import verify_export_streams
+                from tara.video_text_check import require_text_free_video
+                verify_export_streams(output, svc._project_subtitles_enabled(context))
+                require_text_free_video(output, lambda: self._check_video_cancelled(job_id))
                 review["single_file_export"] = str(output)
                 review["audio_track_source"] = tracks["audio_source"]
                 self._begin_video_commit(job_id)
@@ -717,11 +942,13 @@ class VideoServiceMixin:
         """Serialize local generation and review work in submission order."""
         from tara.video_slot import try_acquire_video_slot
         with self._video_queue_condition:
+            self._video_job_finished[job_id] = svc.threading.Event()
             self._video_job_store.save(self.video_jobs[job_id])
             completed = [key for key, job in self.video_jobs.items()
                          if job.get("status") in {"complete", "failed", "cancelled"}]
             for key in completed[:-100]:
                 self.video_jobs.pop(key, None)
+                self._video_job_finished.pop(key, None)
             self._video_queue.append(job_id)
 
         def run():
@@ -777,12 +1004,14 @@ class VideoServiceMixin:
                             self._video_job_store.save(self.video_jobs[job_id])
                         except Exception:
                             svc.log_exception("service", "_start_queued_video_job:save")
+                    self._video_job_finished[job_id].set()
 
         try:
             svc.threading.Thread(target=run, args=(), daemon=True).start()
         except Exception:
             with self._video_queue_condition:
                 self._video_queue.remove(job_id)
+                self._video_job_finished[job_id].set()
                 self._video_queue_condition.notify_all()
             raise
 
@@ -840,8 +1069,10 @@ class VideoServiceMixin:
             from tara.video_rules import requested_video_audio
             track_result = svc.ensure_selectable_tracks(output_path, saved_track if svc._project_subtitles_enabled(project) else None,
                                                     requested_video_audio(project.get("manifest") or {}))
-            from tara.video_tracks import verify_video_export
-            verify_video_export(output_path, svc._project_subtitles_enabled(project), lambda: self._check_video_cancelled(job_id))
+            from tara.video_tracks import verify_export_streams
+            from tara.video_text_check import require_text_free_video
+            verify_export_streams(output_path, svc._project_subtitles_enabled(project))
+            require_text_free_video(output_path, lambda: self._check_video_cancelled(job_id))
             quality_review["embedded_tracks"] = ["video"] + (["audio"] if track_result["audio_source"] in {"rendered", "silent_fallback"} else []) + (["subtitle"] if track_result["subtitle_source"] == "embedded" else [])
             quality_review["single_file_export"] = str(output_path)
             quality_review["burned_subtitles_detected"] = False
@@ -945,9 +1176,11 @@ class VideoServiceMixin:
             )
             from tara.video_rules import rule_type_for_manifest
             from tara.video import _ltx_scene_description
+            from tara.scene_speech import visual_only_prompt
             scene = _ltx_scene_description(project, project.get("manifest") or {})
             command = svc.video_retake_command(self.settings.data, base, int(window["start_frame"]),
-                                           int(window["end_frame"]), directive + (scene or prompt)[:20000 - len(directive)], dest,
+                                           int(window["end_frame"]), directive + visual_only_prompt(
+                                               scene or prompt, project.get("manifest") or {})[:20000 - len(directive)], dest,
                                            svc.rule_type_for_manifest(project.get("manifest") or {}))
             command.extend(["--seed", str(4100 + version)])
             progress(f"Generating version {version} of the flagged video section…")
@@ -1040,6 +1273,11 @@ class VideoServiceMixin:
         return score_video_audio(path, requested)
 
     def _render_long_video(self, job_id, project, output_path):
+        production = getattr(self, "video_production", None)
+        if production and production.approved(project):
+            self._set_video_progress(job_id, "render", 20, "Assembling approved scene animations…")
+            production.assemble(project, output_path, lambda: self._check_video_cancelled(job_id), self.settings)
+            return None
         from tara.video_tracks import conform_video_length
 
         fps = int(project["frame_rate"])
@@ -1052,7 +1290,7 @@ class VideoServiceMixin:
             paths = []
             def run(command):
                 self._check_video_cancelled(job_id)
-                if "--model" in command and session.try_render(command, lambda: self._check_video_cancelled(job_id)):
+                if "--model" in command and command[1] != "-c" and session.try_render(command, lambda: self._check_video_cancelled(job_id)):
                     return
                 code, tail = self._run_video_process_with_progress(job_id, command)
                 self._check_video_cancelled(job_id)
@@ -1080,6 +1318,15 @@ class VideoServiceMixin:
                            if culinary and relay_enabled else 20)
             segments = list(relay_video_segments(project, relay_enabled and len(scene_ids) <= 1,
                                                  max_culinary_seconds=scene_limit))
+            early_reviewer = ""
+            early_review_threshold = 95
+            try:
+                catalog = svc.capability_model_catalog(self.settings, svc.available_ollama_model_info(self.settings))
+                capability = next((item for item in catalog["capabilities"] if item["id"] == "video_quality_review"), {})
+                early_reviewer = str(capability.get("selected") or "")
+                early_review_threshold = int(catalog.get("review_approval_percent", 95))
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+                early_reviewer = ""
             prefetched = set()
             # Independent locations can overlap only after a serial measurement.
             # Never overlap clips that need the previous frame, speech, or a
@@ -1104,6 +1351,19 @@ class VideoServiceMixin:
                             5 + 70 * done / total, f"Rendering independent scenes · {done}/{total} complete · {active} active…"))
             audio_driven = culinary and relay_enabled and bool(project["manifest"].get("lip_synced_requested"))
             voices = {}
+            from tara.scene_speech import uses_scene_speech, scene_speech
+            separate_speech = relay_enabled and not culinary and uses_scene_speech(project["manifest"])
+            speech_guides = {}
+            if separate_speech:
+                for index, (start, end, clip) in enumerate(segments):
+                    guide, mixed = scene_speech(clip["manifest"], (end - start) / fps,
+                                                root / f"speech-{index:03d}", run, self.settings)
+                    speech_guides[index] = guide
+                    if mixed is None:
+                        mixed = root / f"speech-{index:03d}" / "mix.wav"
+                        run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                             "anullsrc=r=48000:cl=mono", "-t", str((end - start) / fps), str(mixed)])
+                    voices[index] = mixed
             if audio_driven:
                 from tara.culinary_narration import make_scene_voice
                 if not any(culinary_dialogue_text(clip["prompt"]) for _, _, clip in segments):
@@ -1120,6 +1380,8 @@ class VideoServiceMixin:
                     self.video_jobs[job_id]["culinary_spoken_cues"] = spoken
             for index, (start, end, clip) in enumerate(segments):
                 path = root / f"section-{index:03d}.mp4"
+                if separate_speech:
+                    clip = {**clip, "manifest": {**clip["manifest"], "separate_scene_speech": True}}
                 self._set_video_progress(job_id, "render", 5 + 70 * start / (float(project["target_duration"]) * fps),
                                          f"Rendering section {index + 1}…")
                 if culinary:
@@ -1152,7 +1414,17 @@ class VideoServiceMixin:
                             "continuity_location_path": str(location_frames[location])}}
                 def scene_command(render_clip, seed):
                     command = svc.video_generation_command(self.settings.data, render_clip, path)
-                    if audio_driven:
+                    if separate_speech:
+                        command = [arg for arg in command if arg != "--no-audio"]
+                        if speech_guides[index]:
+                            from tara.character_video import _A2V_WITH_AUDIO_CONTEXT
+                            from pathlib import Path
+                            command[1] = "a2v"
+                            command = [str(Path(command[0]).with_name("python")), "-c",
+                                       _A2V_WITH_AUDIO_CONTEXT, *command[1:], "--audio", str(speech_guides[index])]
+                        else:
+                            command.append("--no-audio")
+                    elif audio_driven:
                         command[1] = "a2v"
                         command = [arg for arg in command if arg != "--no-audio"]
                         command.extend(["--audio", str(voices[index])])
@@ -1162,8 +1434,10 @@ class VideoServiceMixin:
                         command.extend(["--seed", str(seed)])
                         if previous_frame is not None and not scene_id:
                             command.extend(["--image", str(previous_frame), "0", "1.0", "replace"])
-                    elif previous_frame is not None:
-                        command.extend(["--image", str(previous_frame), "0", "1.0", "replace"])
+                    else:
+                        command.extend(["--seed", str(seed)])
+                        if previous_frame is not None:
+                            command.extend(["--image", str(previous_frame), "0", "1.0", "replace"])
                     return command
                 ready = path.with_suffix(".ready")
                 if not (ready.is_file() and path.is_file() and path.stat().st_size):
@@ -1195,19 +1469,79 @@ class VideoServiceMixin:
                         if not path.is_file() or not path.stat().st_size:
                             raise RuntimeError(f"Video section {index + 1} was not created.")
                         conform_video_length(path, end - start, fps, run_command=run, width=width, height=height)
-                        if culinary:
-                            from tara.video_text_check import inspect_video_text
-                            text_check = inspect_video_text(path, lambda: self._check_video_cancelled(job_id))
-                            if text_check["status"] == "unavailable":
-                                raise RuntimeError("Culinary scene text inspection is unavailable. Restore Tara's text checker before exporting.")
-                            if text_check["status"] == "text_detected":
-                                if attempt == 2:
-                                    raise RuntimeError(f"Visible text remains in culinary section {index + 1} after three attempts.")
-                                self._set_video_progress(job_id, "render", None,
-                                    f"Visible text detected in section {index + 1}; rendering a clean version…")
-                                continue
+                        from tara.video_text_check import inspect_video_text, requested_apparel_text
+                        text_check = inspect_video_text(
+                            path, lambda: self._check_video_cancelled(job_id),
+                            requested_apparel_text(project))
+                        if text_check["status"] == "unavailable":
+                            raise RuntimeError("Scene text inspection is unavailable. Restore Tara's text checker before exporting.")
+                        if text_check["status"] == "text_detected":
+                            if attempt == 2:
+                                from tara.video_text_check import save_video_text_evidence
+                                evidence = save_video_text_evidence(path, text_check, project["id"], job_id)
+                                detail = f" Detector: {text_check.get('reason', 'unknown')}"
+                                if text_check.get("text"):
+                                    detail += f"; recognized {text_check['text']!r} at confidence {text_check.get('confidence', 'unknown')}."
+                                raise RuntimeError(
+                                    f"Visible text remains in section {index + 1} after three attempts.{detail} "
+                                    + (f"Frame and detector evidence: {evidence}." if evidence else ""))
+                            self._set_video_progress(job_id, "render", None,
+                                f"Visible text detected in section {index + 1}; rendering a clean version…")
+                            continue
                         ready.touch()
                         break
+                if (index == 0 and job.get("execution_mode") != "fast"
+                        and early_reviewer.startswith(("ollama:", "llama.cpp:"))):
+                    review_path = root / "section-000.review.json"
+                    try:
+                        cached_review = (svc.json.loads(review_path.read_text(encoding="utf-8"))
+                                         if review_path.is_file() else None)
+                        early_review = (cached_review.get("result") if isinstance(cached_review, dict)
+                                        and cached_review.get("reviewer") == early_reviewer
+                                        and cached_review.get("threshold") == early_review_threshold else None)
+                    except (OSError, ValueError):
+                        early_review = None
+                    if not isinstance(early_review, dict):
+                        review_model = (early_reviewer.split(":", 1)[1]
+                                        if early_reviewer.startswith("ollama:") else early_reviewer)
+                        with self.lock:
+                            if job_id in self.video_jobs:
+                                self.video_jobs[job_id]["current_operation"] = "Reviewing the first generated scene"
+                        self._video_run_event(job_id, "first_scene_review_started", operation="Reviewing the first generated scene")
+                        try:
+                            early_review = svc.review_video_file(
+                                path, clip["prompt"], review_model, self._model_provider_host(review_model),
+                                lambda message: self._set_video_operation(job_id, "Reviewing first scene · " + message),
+                                early_review_threshold, svc.video_cast_context(clip),
+                                check_cancel=lambda: self._check_video_cancelled(job_id),
+                                video_type=svc.rule_type_for_manifest(clip.get("manifest") or {}),
+                                visual_style=(clip.get("manifest") or {}).get("visual_style"),
+                                story_plan=(clip.get("manifest") or {}).get("story_plan"),
+                                review_mode="targeted")
+                            review_path.write_text(svc.json.dumps({"reviewer": early_reviewer,
+                                "threshold": early_review_threshold, "result": early_review},
+                                ensure_ascii=False, indent=2), encoding="utf-8")
+                        except (svc.VideoReviewError, OSError, ValueError, svc.subprocess.SubprocessError) as exc:
+                            self._video_run_event(job_id, "first_scene_review_unavailable", error_type=type(exc).__name__)
+                            early_review = None
+                        if early_review is not None:
+                            flagged = bool(early_review.get("anomalies")) or (
+                                isinstance(early_review.get("score"), int)
+                                and early_review["score"] < early_review_threshold)
+                            if flagged:
+                                details = "; ".join(str(item.get("reason") or item.get("description") or item)
+                                                     for item in early_review.get("anomalies", [])[:3]
+                                                     if isinstance(item, dict)) or "visual quality fell below the review threshold"
+                                self._video_run_event(job_id, "first_scene_review_failed", score=early_review.get("score"),
+                                                      prompt_match_score=early_review.get("prompt_match_score"),
+                                                      anomalies=len(early_review.get("anomalies", [])))
+                                raise RuntimeError(
+                                    f"Tara stopped after reviewing the first scene, before rendering later scenes. "
+                                    f"Review score {early_review.get('score', 'unavailable')}% "
+                                    f"(required {early_review_threshold}%). {details[:500]} "
+                                    f"The first scene and review details are available in {root}.")
+                            self._video_run_event(job_id, "first_scene_review_passed", score=early_review.get("score"),
+                                                  prompt_match_score=early_review.get("prompt_match_score"))
                 paths.append(path)
                 if not culinary and identity_frame is None and has_cast and not anchors:
                     shots = (project["manifest"].get("story_plan") or {}).get("shots") or []
@@ -1240,13 +1574,19 @@ class VideoServiceMixin:
                 for path, (start, end, _) in zip(paths, segments)), encoding="utf-8")
 
             def attach_scene_voices(video):
-                if not audio_driven:
+                if not (audio_driven or separate_speech):
                     return
                 # AAC scene files can contain encoder padding. Concatenate the
                 # exact length PCM inputs to prevent speech drifting at cuts.
                 voice_list = root / "voices.txt"
-                voice_list.write_text("".join(f"file '{voices[i].name}'\n"
-                                              for i in range(len(segments))), encoding="utf-8")
+                entries = []
+                for i in range(len(segments)):
+                    voice = voices[i]
+                    if not voice.is_file():
+                        raise RuntimeError(f"Speech audio for section {i + 1} is missing.")
+                    # FFmpeg resolves concat paths relative to the list file.
+                    entries.append(f"file '{voice.relative_to(root).as_posix()}'\n")
+                voice_list.write_text("".join(entries), encoding="utf-8")
                 staged = root / "voice-aligned.mp4"
                 run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(video),
                      "-f", "concat", "-safe", "1", "-i", str(voice_list),
@@ -1259,6 +1599,7 @@ class VideoServiceMixin:
             from fractions import Fraction
             import json
             copied = root / "assembled-copy.mp4"
+            copy_valid = False
             try:
                 def streams(path):
                     result = svc.subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
@@ -1278,17 +1619,20 @@ class VideoServiceMixin:
                     if (int(video.get("nb_frames", 0)) == round(float(project["target_duration"]) * fps)
                             and Fraction(video["avg_frame_rate"]) == fps
                             and video.get("width") == width and video.get("height") == height):
-                        svc.os.replace(copied, output_path)
-                        attach_scene_voices(output_path)
-                        return
+                        copy_valid = True
             except (OSError, ValueError, KeyError, StopIteration, svc.subprocess.SubprocessError, RuntimeError):
                 self._check_video_cancelled(job_id)
+            if copy_valid:
+                svc.os.replace(copied, output_path)
+                attach_scene_voices(output_path)
+                return root
             run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "concat", "-safe", "1",
                  "-i", str(listing), "-map", "0:v:0", "-map", "0:a?", "-vf", f"fps={fps}",
                  "-frames:v", str(round(float(project["target_duration"]) * fps)), "-c:v", "libx264",
                  "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-b:a", "192k",
                  "-movflags", "+faststart", str(output_path)])
             attach_scene_voices(output_path)
+            return root
 
     def _run_video_generation(self, job_id: str, command: list[str], output_path: svc.Path, project: dict) -> None:
         with self.lock:
@@ -1296,18 +1640,73 @@ class VideoServiceMixin:
             if not job:
                 return
         render_succeeded = False
+        export_verified = False
+        speech_workspace = None
+        render_root = None
         try:
             self._check_video_cancelled(job_id)
-            self._set_video_progress(job_id, "prepare", 3, "Checking mandatory video rules…")
-            svc.validate_video_rules(self.settings, project,
-                                 cancelled=lambda: bool(self.video_jobs.get(job_id, {}).get("cancel_requested")))
+            from tara.scene_speech import prepare_speech_timeline, uses_scene_speech
+            production = getattr(self, "video_production", None)
+            scene_approved = bool(production and production.approved(project))
+            if (not scene_approved and svc.selected_video_model(self.settings.data)["id"] == "ltx25_mlx_q8"
+                    and uses_scene_speech(project["manifest"])):
+                from tara.video_workspace import prepared_speech_workspace
+                speech_workspace = prepared_speech_workspace(project, svc.selected_video_model(self.settings.data))
+                self._set_video_progress(job_id, "prepare", 3, "Preparing and timing character speech…")
+                def run_speech(args):
+                    self._check_video_cancelled(job_id)
+                    with svc.tempfile.TemporaryFile() as errors:
+                        process = svc.subprocess.Popen(args, stdin=svc.subprocess.DEVNULL,
+                            stdout=svc.subprocess.DEVNULL, stderr=errors, start_new_session=True)
+                        self._register_video_process(job_id, process)
+                        try:
+                            while process.poll() is None:
+                                self._check_video_cancelled(job_id)
+                                svc.time.sleep(0.2)
+                            self._check_video_cancelled(job_id)
+                            if process.returncode:
+                                errors.seek(0)
+                                raise RuntimeError(errors.read()[-600:].decode(errors="replace") or "Speech preparation failed.")
+                        finally:
+                            if process.poll() is None:
+                                self._terminate_video_process(job_id, process)
+                            self._clear_video_process(job_id, process)
+                project = prepare_speech_timeline(project, speech_workspace, run_speech, self.settings)
+            before_props = project
+            if not scene_approved:
+                project = svc.prepare_prop_continuity(project)
+            if (speech_workspace or project is not before_props) and float(project["target_duration"]) <= MAX_VIDEO_GENERATION_SECONDS and "--prompt" in command:
+                updated = svc.video_generation_command(self.settings.data, project, output_path)
+                if "--prompt" in updated:
+                    prefix = ""
+                    if job.get("execution_mode") == "fast":
+                        m = project["manifest"]
+                        options = (("synchronized character dialogue", m.get("lip_synced_requested")),
+                                   ("off screen narration", m.get("narration_requested")),
+                                   ("ambient sound", m.get("ambience_requested")))
+                        enabled = ", ".join(k for k, v in options if v) or "none"
+                        disabled = ", ".join(k for k, v in options if not v) or "none"
+                        prefix = (f"Fast mode audio constraints. Enabled: {enabled}. Disabled: {disabled}. "
+                                  "Use only enabled audio types. No subtitles, captions or on screen text.\n\n")
+                    command[command.index("--prompt") + 1] = prefix + updated[updated.index("--prompt") + 1]
+            self._set_video_progress(job_id, "prepare", 3, "Checking video preparation…")
+            if not scene_approved:
+                svc.validate_video_rules(self.settings, project,
+                                     cancelled=lambda: bool(self.video_jobs.get(job_id, {}).get("cancel_requested")))
             self._check_video_cancelled(job_id)
             self._video_run_stage(job_id, "prepare", "finish")
-            self._video_run_stage(job_id, "load_model", "start")
-            self._set_video_progress(job_id, "load_model", 5, f"Loading local {job.get('model_name', 'LTX')} model weights…")
+            character_video = bool(project["manifest"].get("character_video"))
+            if character_video:
+                self._set_video_progress(job_id, "prepare", 5, "Prepare character image for animation…")
+            else:
+                self._video_run_stage(job_id, "load_model", "start")
+                self._set_video_progress(job_id, "load_model", 5, f"Loading local {job.get('model_name', 'LTX')} model weights…")
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            self._video_run_stage(job_id, "ltx_render", "start")
+            render_stage_started = not character_video
+            if render_stage_started:
+                self._video_run_stage(job_id, "ltx_render", "start")
             from tara.video_segments import needs_scene_render
+            from tara.scene_speech import uses_scene_speech
             if project["manifest"].get("character_video"):
                 import subprocess
                 import tempfile
@@ -1334,15 +1733,50 @@ class VideoServiceMixin:
                             if process.poll() is None:
                                 self._terminate_video_process(job_id, process)
                             self._clear_video_process(job_id, process)
+                def character_duration_ready(seconds):
+                    with self.lock:
+                        stored = self.video_projects.get(job["project_id"])
+                        if stored:
+                            stored["target_duration"] = seconds
+                        current = self.video_jobs.get(job_id)
+                        metrics = self._video_run_metrics.get(job_id)
+                        if current:
+                            current["frame_count"] = svc.video_output_frame_count(seconds, int(project["frame_rate"]))
+                        if metrics:
+                            metrics["frame_count"] = svc.video_output_frame_count(seconds, int(project["frame_rate"]))
+                            metrics["project_duration_seconds"] = float(seconds)
+                def character_progress(message, fraction):
+                    nonlocal render_stage_started
+                    lowered = message.casefold()
+                    if "load video model" in lowered:
+                        self._video_run_stage(job_id, "load_model", "start")
+                        self._set_video_progress(job_id, "load_model", 18, message)
+                    elif "animation stage" in lowered:
+                        metrics = self._video_run_metrics.get(job_id, {})
+                        if metrics.get("stage_started", {}).get("load_model") is not None:
+                            self._video_run_stage(job_id, "load_model", "finish")
+                        if not render_stage_started:
+                            self._video_run_stage(job_id, "ltx_render", "start")
+                            render_stage_started = True
+                        self._set_video_progress(job_id, "render", 10 + 65 * fraction, message)
+                    else:
+                        self._set_video_progress(job_id, "prepare" if not ("assemble video" in lowered or "synchronize voice" in lowered or "ready for review" in lowered) else "render",
+                                                 5 + 65 * fraction, message)
                 render_character_video(project, svc.selected_video_model(self.settings.data), output_path,
-                    run_character_command, lambda message, fraction: self._set_video_progress(job_id, "render", 10 + 65 * fraction, message))
+                    run_character_command, character_progress, duration_ready=character_duration_ready,
+                    cancel_check=lambda: self._check_video_cancelled(job_id), job_id=job_id)
                 return_code, tail = 0, []
-            elif float(project["target_duration"]) > MAX_VIDEO_GENERATION_SECONDS or needs_scene_render(project):
-                self._render_long_video(job_id, project, output_path)
+            elif (scene_approved or float(project["target_duration"]) > MAX_VIDEO_GENERATION_SECONDS or needs_scene_render(project)
+                  or (svc.selected_video_model(self.settings.data)["id"] == "ltx25_mlx_q8"
+                      and uses_scene_speech(project["manifest"]))):
+                render_root = self._render_long_video(job_id, project, output_path)
                 return_code, tail = 0, []
             else:
                 return_code, tail = self._run_video_process_with_progress(job_id, command)
-            self._video_run_stage(job_id, "ltx_render", "finish", exit_code=return_code)
+            if render_stage_started:
+                self._video_run_stage(job_id, "ltx_render", "finish", exit_code=return_code)
+            if character_video and self._video_run_metrics.get(job_id, {}).get("stage_started", {}).get("load_model") is not None:
+                self._video_run_stage(job_id, "load_model", "finish")
             self._check_video_cancelled(job_id)
             if return_code != 0 or not output_path.is_file() or output_path.stat().st_size == 0:
                 raise RuntimeError("\n".join(tail[-4:]) or f"LTX-2.3 exited with status {return_code}.")
@@ -1393,11 +1827,7 @@ class VideoServiceMixin:
             project_id = self.video_jobs[job_id]["project_id"]
             project = self.video_projects.get(project_id)
             include_subtitles = self.video_jobs[job_id].get("execution_mode") != "fast" and svc._project_subtitles_enabled(project)
-            self._video_run_stage(job_id, "subtitle_track", "start", requested=include_subtitles)
-            subtitle_track = svc.build_subtitle_track(project) if include_subtitles else ""
-            if not svc._subtitle_track_has_cues(subtitle_track):
-                subtitle_track = ""
-            self._video_run_stage(job_id, "subtitle_track", "finish", cues=len(subtitle_track.splitlines()) if subtitle_track else 0, requested=include_subtitles)
+            subtitle_track = ""
             subtitle_path = ""
             fast = self.video_jobs[job_id].get("execution_mode") == "fast"
             if fast:
@@ -1405,6 +1835,23 @@ class VideoServiceMixin:
                 quality_review = {"status": "not_requested", "frames_checked": 0, "transitions_checked": 0,
                                   "anomalies": [], "repair_attempts": 0}
                 self._video_run_event(job_id, "review_skipped", operation="Fast mode: visual review and retakes skipped")
+            elif scene_approved:
+                _, production_state = production.approved(project)
+                reviews = [s.get("video_review", "") for s in production_state["scenes"]]
+                image_reviews = [s.get("image_review", "") for s in production_state["scenes"]]
+                speech_reviews = [s.get("audio_review", {}).get("status", "unavailable") for s in production_state["scenes"]]
+                sound_reviews = [s.get("soundscape", {}).get("status", "not_requested") for s in production_state["scenes"]]
+                passed = (all(r.startswith("Passed:") for r in reviews + image_reviews)
+                          and all(r in {"verified", "not_requested"} for r in speech_reviews)
+                          and all(r in {"mixed", "not_requested"} for r in sound_reviews))
+                quality_review = {"status": "passed" if passed else "attention",
+                                  "frames_checked": len(reviews) * 5, "transitions_checked": 0,
+                                  "anomalies": [], "repair_attempts": 0, "scene_reviews": reviews,
+                                  "scene_image_reviews": image_reviews, "scene_speech_reviews": speech_reviews,
+                                  "scene_soundscape_reviews": sound_reviews,
+                                  "approval_percent": 0, "user_approved_scenes": True}
+                approval_percent = 0
+                self._video_run_event(job_id, "review_complete", operation="Using approved scene animations")
             else:
                 catalog = svc.capability_model_catalog(self.settings, svc.available_ollama_model_info(self.settings))
                 review_capability = next((item for item in catalog["capabilities"] if item["id"] == "video_quality_review"), {})
@@ -1500,21 +1947,36 @@ class VideoServiceMixin:
                         svc._record_subtitle_review(quality_review)
             from tara.video_rules import requested_video_audio
             audio_requested = requested_video_audio(project["manifest"])
+            if scene_approved:
+                approved_scenes = production.approved(project)[1]["scenes"]
+                audio_requested = audio_requested or any(r.get("use_audio") for s in approved_scenes for r in s.get("references", []))
             from tara.video_speech_review import aligned_subtitles, repair_duplicate_speech, review_video_speech
             from tara.video_segments import culinary_speech_manifest, is_culinary_direct
-            speech_manifest = culinary_speech_manifest(project)
+            if scene_approved:
+                from tara.video_production import speech_manifest as production_speech_manifest
+                speech_manifest = production_speech_manifest(project)
+            else:
+                speech_manifest = culinary_speech_manifest(project)
             spoken = self.video_jobs[job_id].get("culinary_spoken_cues")
             if spoken:
                 speech_manifest = {**speech_manifest, "story_plan": {
                     **(speech_manifest.get("story_plan") or {}), "dialogues": spoken}}
-            if (not fast and is_culinary_direct(project["manifest"])
+            if (not scene_approved and not fast and is_culinary_direct(project["manifest"])
                     and project["manifest"].get("narration_requested")
                     and not project["manifest"].get("lip_synced_requested")):
                 from tara.culinary_narration import mix_culinary_narration
                 mix_culinary_narration(output_path, speech_manifest, float(project["target_duration"]), run_conform, self.settings)
             speech_review = ({"status": "not_requested"} if fast else review_video_speech(
                 output_path, speech_manifest, float(project["target_duration"])))
-            speech_review = repair_duplicate_speech(output_path, speech_manifest, float(project["target_duration"]), speech_review)
+            if not scene_approved:
+                speech_review = repair_duplicate_speech(output_path, speech_manifest, float(project["target_duration"]), speech_review)
+            self._video_run_stage(job_id, "subtitle_track", "start", requested=include_subtitles)
+            if include_subtitles:
+                self._set_video_progress(job_id, "export", 90, "Preparing subtitles…")
+                subtitle_track = svc.build_subtitle_track(project)
+            if not svc._subtitle_track_has_cues(subtitle_track):
+                subtitle_track = ""
+            self._video_run_stage(job_id, "subtitle_track", "finish", cues=len(subtitle_track.splitlines()) if subtitle_track else 0, requested=include_subtitles)
             if subtitle_track and speech_review["status"] != "not_requested":
                 subtitle_track = aligned_subtitles(speech_manifest, speech_review, float(project["target_duration"]))
             from tara.soundscape import mix_soundscape
@@ -1523,9 +1985,19 @@ class VideoServiceMixin:
                 "ambient_audio", "stable_audio_3_small_sfx" if stable_audio.ready() else "")
             self._set_video_progress(job_id, "export", 91, "Mixing scene sounds…")
             try:
-                soundscape = mix_soundscape(output_path, speech_manifest, float(project["target_duration"]),
-                                            run_command=run_conform, check_cancel=lambda: self._check_video_cancelled(job_id),
-                                            use_stable_audio=ambient_model == "stable_audio_3_small_sfx")
+                if scene_approved:
+                    reports = [s.get("soundscape") or {"status": "unverified"} for s in approved_scenes]
+                    if not project["manifest"].get("ambience_requested"):
+                        soundscape = {"status": "not_requested"}
+                    elif any(r.get("status") in {"unverified", "unavailable"} for r in reports):
+                        soundscape = {"status": "unverified", "reason": "Some scene sound mixes need attention."}
+                    else:
+                        soundscape = {"status": "mixed", "sounds": sorted({s for r in reports for s in r.get("sounds", [])}),
+                                      "method": "Approved scene audio"}
+                else:
+                    soundscape = mix_soundscape(output_path, speech_manifest, float(project["target_duration"]),
+                                                run_command=run_conform, check_cancel=lambda: self._check_video_cancelled(job_id),
+                                                use_stable_audio=ambient_model == "stable_audio_3_small_sfx")
             except (svc.VideoJobCancelled, InterruptedError):
                 raise
             except (OSError, ValueError, RuntimeError, svc.subprocess.SubprocessError):
@@ -1540,11 +2012,33 @@ class VideoServiceMixin:
             else:
                 track_result = svc.ensure_selectable_tracks(output_path, subtitle_track or None, audio_requested)
             from tara.video_tracks import verify_video_export
-            if fast:
-                text_check = {"status": "not_requested", "reason": "Fast mode skips pixel inspection."}
-            else:
-                self._set_video_progress(job_id, "export", 94, "Checking finished video frames for visible text…")
-                text_check = verify_video_export(output_path, bool(include_subtitles), lambda: self._check_video_cancelled(job_id))
+            if self.video_jobs.get(job_id, {}).get("character_video"):
+                self._set_video_progress(job_id, "export", 93, "Reviewing video and audio tracks…")
+            self._set_video_progress(job_id, "export", 94, "Checking finished video frames for visible text…")
+            from tara.video_text_check import requested_apparel_text
+            text_check = verify_video_export(output_path, bool(include_subtitles),
+                lambda: self._check_video_cancelled(job_id),
+                requested_apparel_text(project.get("manifest") or {}))
+            from tara.video_text_check import VideoTextCheckError
+            if text_check.get("stream_check", {}).get("status") != "clear":
+                raise VideoTextCheckError("The finished video has unexpected tracks and was not saved.")
+            if text_check.get("status") == "text_detected":
+                from tara.video_text_check import save_video_text_evidence
+                evidence = save_video_text_evidence(output_path, text_check, project["id"], job_id)
+                detail = f" Detector: {text_check.get('reason', 'unknown')}"
+                if text_check.get("text"):
+                    detail += f"; recognized {text_check['text']!r} at confidence {text_check.get('confidence', 'unknown')}."
+                raise VideoTextCheckError(
+                    f"Visible text detected near {text_check.get('seconds', 0):.1f}s. "
+                    "The video was not saved." + detail + " "
+                    + (f"Frame and detector evidence: {evidence}." if evidence else ""))
+            if text_check.get("status") != "clear":
+                raise VideoTextCheckError(
+                    "Tara could not verify that the video is free of visible text. "
+                    "The video was not saved. Restore the local text checker and try again.")
+            export_verified = True
+            if self.video_jobs.get(job_id, {}).get("character_video"):
+                self._set_video_progress(job_id, "export", 95, "Finalizing export…")
             self._video_run_stage(job_id, "mux_tracks", "finish", audio_source=track_result.get("audio_source"), subtitle_source=track_result.get("subtitle_source"))
             if not fast:
                 self._video_run_stage(job_id, "audio_review", "start", audio_requested=audio_requested)
@@ -1624,12 +2118,23 @@ class VideoServiceMixin:
                 self.video_jobs[job_id].update(status="complete", phase="complete", current_operation="Generation complete", progress_percent=100, pipeline_steps=svc._video_pipeline_state("complete", 100, fast), progress=f"Video generated in {svc._format_elapsed(elapsed_seconds)}. {status_text}", output_path=str(output_path), quality_review=quality_review, elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=0, frame_progress={"kind": "rendered", "completed": total_frames, "total": total_frames})
                 self._video_run_event(job_id, "generation_complete", quality_status=quality_review.get("status"), score=quality_review.get("score"), prompt_match_score=quality_review.get("prompt_match_score"), audio_score=quality_review.get("audio_score"), subtitle_score=quality_review.get("subtitle_score"), subtitle_free_review_status=quality_review.get("subtitle_free_review_status"), prompt_match_threshold=approval_percent, transitions_checked=quality_review.get("transitions_checked", 0), repair_attempts=quality_review.get("repair_attempts", 0))
             self._persist_video_pipeline_state(job_id, force=True)
+            if scene_approved:
+                production.discard(project_id)
+            from tara.video_workspace import discard_prepared_speech
+            discard_prepared_speech(project_id)
+            from tara.video_workspace import discard_video_workspaces
+            from tara.video_text_check import discard_video_text_evidence
+            try:
+                discard_video_workspaces(project_id)
+                discard_video_text_evidence(project_id)
+            except Exception:
+                svc.log_exception("service", "completed_video_workspace_cleanup")
         except (svc.VideoJobCancelled, InterruptedError):
             svc.log_exception("service", "_run_video_generation:except:2344")
             self._finish_video_cancel(job_id)
         except Exception as exc:
             svc.log_exception("service", "_run_video_generation:except:2346")
-            if (render_succeeded and job.get("execution_mode") == "fast"
+            if (render_succeeded and export_verified and job.get("execution_mode") == "fast"
                     and output_path.is_file() and output_path.stat().st_size > 0):
                 # A completed Fast render is valuable even when optional
                 # postprocessing, review, or bookkeeping fails.
@@ -1663,6 +2168,17 @@ class VideoServiceMixin:
                                pipeline_steps=svc._video_pipeline_state("complete", 100, True))
                 self._video_run_event(job_id, "generation_complete", quality_status="attention")
                 self._persist_video_pipeline_state(job_id, force=True)
+                if scene_approved:
+                    production.discard(project_id)
+                from tara.video_workspace import discard_prepared_speech
+                discard_prepared_speech(job["project_id"])
+                from tara.video_workspace import discard_video_workspaces
+                from tara.video_text_check import discard_video_text_evidence
+                try:
+                    discard_video_workspaces(job["project_id"])
+                    discard_video_text_evidence(job["project_id"])
+                except Exception:
+                    svc.log_exception("service", "completed_video_workspace_cleanup")
                 return
             process = self._video_processes.get(job_id)
             if process is not None:
@@ -1678,10 +2194,16 @@ class VideoServiceMixin:
                 if job_id in self.video_jobs:
                     metrics = self._video_run_metrics.get(job_id, {})
                     elapsed_seconds = round(max(0, svc.time.time() - metrics["started_wall"]), 3) if metrics.get("started_wall") else float(self.video_jobs[job_id].get("elapsed_seconds", 0))
-                    self.video_jobs[job_id].update(status="failed", phase="failed", current_operation="Generation failed", pipeline_steps=svc._video_pipeline_state("failed", float(self.video_jobs[job_id].get("progress_percent", 0)), self.video_jobs[job_id].get("execution_mode") == "fast"), progress=f"Generation failed after {svc._format_elapsed(elapsed_seconds)}. {str(exc)[-1400:]}", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
+                    self.video_jobs[job_id].update(status="failed", phase="failed", current_operation="Generation failed", pipeline_steps=svc._video_pipeline_state("failed", float(self.video_jobs[job_id].get("progress_percent", 0)), self.video_jobs[job_id].get("execution_mode") == "fast"), progress=f"Generation failed after {svc._format_elapsed(elapsed_seconds)}. {exc}", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
             self._video_run_close_open_stages(job_id)
-            self._video_run_event(job_id, "generation_failed", error_type=type(exc).__name__)
+            self._video_run_event(job_id, "generation_failed", error_type=type(exc).__name__, failure_detail=str(exc))
             self._persist_video_pipeline_state(job_id, force=True)
+    def _set_video_operation(self, job_id: str, operation: str) -> None:
+        """Update the visible operation without changing render progress or stage."""
+        with self.lock:
+            job = self.video_jobs.get(job_id)
+            if job is not None:
+                job["current_operation"] = str(operation)[:160]
 
     def _set_video_progress(self, job_id: str, phase: str, percent: float | None, message: str) -> None:
         with self.lock:
@@ -1708,8 +2230,15 @@ class VideoServiceMixin:
             elif metrics and phase == "export":
                 metrics.setdefault("export_started_clock", svc.time.monotonic())
             lowered = message.casefold()
-            if phase == "render":
-                operation = next((label for needle, label in (("denois", "Denoising video latents"), ("upscal", "Upscaling video latents"), ("decod", "Decoding generated media"), ("encod", "Encoding prompt or media"), ("prompt", "Encoding prompt"), ("load", "Loading model components"), ("writ", "Writing candidate video")) if needle in lowered), "Generating video frames")
+            if job.get("character_video"):
+                operation = message[:160]
+            elif phase == "render":
+                if job.get("character_id") and "animate scenes" in lowered:
+                    operation = message[:160]
+                elif job.get("character_id") and any(term in lowered for term in ("voice", "speech", "dialogue", "recognition", "synthesiz")):
+                    operation = message[:160]
+                else:
+                    operation = next((label for needle, label in (("denois", "Denoising video latents"), ("upscal", "Upscaling video latents"), ("decod", "Decoding generated media"), ("encod", "Encoding prompt or media"), ("prompt", "Encoding prompt"), ("load", "Loading model components"), ("writ", "Writing candidate video")) if needle in lowered), "Generating video frames")
             elif phase == "load_model":
                 operation = "Loading video model"
             elif phase == "review":
@@ -1733,6 +2262,7 @@ class VideoServiceMixin:
             else:
                 operation = message[:160]
             job.update(phase=phase, current_operation=operation, progress_percent=percent, pipeline_steps=svc._video_pipeline_state(phase, int(percent), job.get("execution_mode") == "fast"), progress=message[:500])
+        self._video_run_event(job_id, "progress", operation=operation, progress_percent=percent, stage=phase)
         self._persist_video_pipeline_state(job_id)
 
     def _persist_video_pipeline_state(self, job_id: str, *, force: bool = False) -> None:
@@ -2047,6 +2577,16 @@ class VideoServiceMixin:
                 operation_log = job.setdefault("operation_log", [])
                 operation_log.append({key: row[key] for key in ("event", "timestamp") if key in row} | safe_fields)
                 del operation_log[:-500]
+            store = getattr(self, "operation_log", None)
+            if store:
+                details = dict(safe_fields)
+                stage_status = ("complete" if event.endswith(("_finish", "_complete")) else
+                                "running" if event.endswith(("_start", "_started")) else fields.get("status", "running"))
+                details.update(job_id=job_id, project_id=metrics["project_id"], stage=fields.get("stage"),
+                    status=("complete" if event == "generation_complete" else "failed" if event == "generation_failed" else "cancelled" if event == "generation_cancelled" else stage_status),
+                    failure_detail=fields.get("failure_detail"))
+                store.record(metrics.get("activity", "video"), metrics.get("item_id", metrics["project_id"]),
+                    metrics.get("item_name", "Video generation"), event, **details)
             if event in {"generation_complete", "generation_failed", "generation_cancelled"}:
                 stop_event = metrics.get("resource_stop_event")
                 if isinstance(stop_event, svc.threading.Event):
@@ -2067,6 +2607,8 @@ class VideoServiceMixin:
                     elapsed = round(svc.time.monotonic() - started, 3)
                     metrics["stage_seconds"][stage] = round(metrics["stage_seconds"].get(stage, 0.0) + elapsed, 3)
                     fields["elapsed_seconds"] = elapsed
+        fields.setdefault("stage", stage)
+        fields.setdefault("stage_action", action)
         self._video_run_event(job_id, f"{stage}_{action}", **fields)
 
     def _video_run_close_open_stages(self, job_id: str) -> None:

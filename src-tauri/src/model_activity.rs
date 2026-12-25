@@ -2,6 +2,33 @@
 use serde_json::{json, Value};
 use std::{fs, path::Path};
 
+/// Read the configured local Ollama inventory so old interrupted jobs cannot
+/// override the actual installed state. An unavailable server is unknown.
+pub fn installed_ollama_models() -> Option<std::collections::HashSet<String>> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+    let settings = crate::authority::read_settings().ok()?;
+    let host = settings["ollama_host"].as_str().unwrap_or("http://127.0.0.1:11434");
+    let authority = host.strip_prefix("http://")?.trim_end_matches('/');
+    let authority = authority.strip_prefix("localhost:").map(|port| format!("127.0.0.1:{port}"))
+        .unwrap_or_else(|| authority.to_owned());
+    let address: SocketAddr = authority.parse().ok()?;
+    if !address.ip().is_loopback() { return None; }
+    let timeout = Duration::from_millis(700);
+    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    stream.write_all(b"GET /api/tags HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").ok()?;
+    let mut response = Vec::new();
+    stream.take(4 * 1024 * 1024).read_to_end(&mut response).ok()?;
+    let split = response.windows(4).position(|part| part == b"\r\n\r\n")?;
+    if !response.starts_with(b"HTTP/1.0 200") && !response.starts_with(b"HTTP/1.1 200") { return None; }
+    let body: Value = serde_json::from_slice(&response[split + 4..]).ok()?;
+    Some(body["models"].as_array()?.iter().filter_map(|item|
+        item["name"].as_str().or_else(|| item["model"].as_str()).map(str::to_owned)).collect())
+}
+
 fn allocated_bytes(path: &Path) -> u64 {
     let Ok(metadata) = fs::metadata(path) else { return 0 };
     #[cfg(unix)]

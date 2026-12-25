@@ -66,18 +66,24 @@ def evaluate_speech(manifest, segments, duration):
 
 @lru_cache(maxsize=1)
 def _english_model():
-    root = DATA_DIR / "models" / "whisper-base-en"
-    if not all((root / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")):
-        return None
     try:
         from faster_whisper import WhisperModel
-        return WhisperModel(str(root), device="cpu", compute_type="int8", cpu_threads=2,
-                            num_workers=1, local_files_only=True)
-    except (ImportError, OSError, RuntimeError, ValueError):
+        for model_name in ("whisper-small-en", "whisper-base-en"):
+            root = DATA_DIR / "models" / model_name
+            if not all((root / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")):
+                continue
+            try:
+                model = WhisperModel(str(root), device="cpu", compute_type="int8", cpu_threads=2,
+                                     num_workers=1, local_files_only=True)
+                return model
+            except (OSError, RuntimeError, ValueError):
+                continue
+    except ImportError:
         return None
+    return None
 
 
-def _english_segments(wav):
+def _english_segments(wav, include_low_confidence=False):
     model = _english_model()
     if model is None:
         return None
@@ -86,11 +92,15 @@ def _english_segments(wav):
         if audio.getframerate() != 16000 or audio.getnchannels() != 1 or audio.getsampwidth() != 2:
             return None
         samples = np.frombuffer(audio.readframes(audio.getnframes()), dtype="<i2").astype("float32") / 32768
-    segments, _ = model.transcribe(samples, language="en", word_timestamps=True, beam_size=3,
-                                   condition_on_previous_text=False)
+    segments, _ = model.transcribe(samples, language="en", word_timestamps=True, beam_size=5,
+                                   temperature=0, condition_on_previous_text=False, vad_filter=False)
     words = []
     for segment in segments:
-        if segment.no_speech_prob > 0.6 or segment.avg_logprob < -1:
+        # Singing has lower speech confidence than conversation. Keep every
+        # Whisper word for exact song verification; the lyric equality check
+        # rejects hallucinations and additions instead of silently dropping
+        # uncertain but correctly sung words here.
+        if not include_low_confidence and (segment.no_speech_prob > 0.6 or segment.avg_logprob < -1):
             continue
         words.extend({"text": word.word, "start": word.start, "duration": word.end - word.start}
                      for word in segment.words or [])

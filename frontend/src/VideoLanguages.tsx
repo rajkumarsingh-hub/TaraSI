@@ -45,7 +45,7 @@ export default function VideoLanguages({ mount }: Props) {
       <div className="video-language-tiles" aria-label="Languages added for videos">
         {settings.supported_languages.map(code => <div className={`video-language-tile${settings.default_language === code ? ' primary' : ''}`} key={code}>
           <button type="button" className="video-language-tile-select" aria-pressed={settings.default_language === code} disabled={Boolean(pending)} onClick={() => void save(code, true, true)}>
-            <strong>{label(code)}</strong><small>{settings.default_language === code ? 'Primary language' : 'Set as primary'}</small>
+            <strong>{label(code)} - {code.toUpperCase()}</strong><small>{settings.default_language === code ? 'Primary language' : 'Set as primary'}</small>
           </button>
           <button type="button" className="video-language-tile-remove" aria-label={`Remove ${label(code)} from video languages`} disabled={Boolean(pending)} onClick={() => void save(code, false)}>×</button>
         </div>)}
@@ -56,7 +56,7 @@ export default function VideoLanguages({ mount }: Props) {
       {languages.map(code => {
         const enabled = settings.supported_languages.includes(code)
         return <li className="settings-item" key={code}>
-          <div className="settings-item-main"><strong className="settings-item-title">{label(code)}</strong><span className="settings-item-desc">{code.toUpperCase()}</span></div>
+          <div className="settings-item-main"><strong className="settings-item-title">{label(code)} - {code.toUpperCase()}</strong></div>
           <div className="video-language-actions">
             <button type="button" className={enabled ? 'selected' : ''} aria-pressed={enabled} disabled={Boolean(pending)} onClick={() => void save(code, !enabled)}>{pending === code ? 'Saving…' : enabled ? 'Added for videos' : 'Add for videos'}</button>
           </div>

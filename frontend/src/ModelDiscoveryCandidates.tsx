@@ -60,7 +60,7 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
       if (!response.ok) throw new Error(result.error || 'Could not start the model download.')
       if (provider === 'llama.cpp') {
         const progress = mount.ownerDocument.getElementById('modelSetupProgress')
-        const active = { job_id: result.job_id, model_name: result.model_name, kind: 'llama_cpp_pull', status: result.status || 'queued', phase: result.phase || 'preflight', progress: result.progress || 'Preparing download…', progress_percent: Number(result.progress_percent || 0), resumable: Boolean(result.resumable) }
+        const active = { job_id: result.job_id, model_id: result.model_id, model_name: result.model_name, kind: 'llama_cpp_pull', status: result.status || 'queued', phase: result.phase || 'preflight', progress: result.progress || 'Preparing download…', progress_percent: Number(result.progress_percent || 0), resumable: Boolean(result.resumable) }
         if (progress) {
           progress.dataset.setupProgressState = JSON.stringify({ active })
           dispatchBridgeEvent(progress, 'tara:model-setup-progress-state', { active })
@@ -71,7 +71,7 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
       }
       const progress = mount.ownerDocument.getElementById('modelSetupProgress')
       if (progress) {
-        const active = { job_id: result.job_id, model_name: result.model_name, kind: result.kind || 'ollama_pull', status: result.status || 'queued', phase: result.phase || 'preflight', progress: result.progress || 'Preparing download…', progress_percent: Number(result.progress_percent || 0), resumable: Boolean(result.resumable) }
+        const active = { job_id: result.job_id, model_id: result.model_id, model_name: result.model_name, kind: result.kind || 'ollama_pull', status: result.status || 'queued', phase: result.phase || 'preflight', progress: result.progress || 'Preparing download…', progress_percent: Number(result.progress_percent || 0), resumable: Boolean(result.resumable) }
         progress.dataset.setupProgressState = JSON.stringify({ active })
         dispatchBridgeEvent(progress, 'tara:model-setup-progress-state', { active })
       }
@@ -154,6 +154,7 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
             }}>Remove llama.cpp model</button>}
           </>}
         </div>
+        <div data-model-progress-key={candidate.id} />
       </article>
     })}
     {!candidates.length && <div className="model-catalog-empty" role="status" aria-live="polite">{state.empty_message}</div>}

@@ -48,6 +48,16 @@ export default function RecommendedChatModels({ mount, initialState }: Props) {
       const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
       const result = await response.json()
       if (!response.ok) throw new Error(result.error || `Could not ${action} this chat model.`)
+      if (action === 'download' && result.job_id) {
+        const progress = mount.ownerDocument.getElementById('modelSetupProgress')
+        const active = { ...result, model_id: result.model_id || (choice.gguf
+          ? `${choice.gguf.repo.replace('/', '--')}-${choice.gguf.quant.toLowerCase()}` : `ollama:${choice.id}`),
+          model_name: result.model_name || choice.name }
+        if (progress) {
+          progress.dataset.setupProgressState = JSON.stringify({ active })
+          dispatchBridgeEvent(progress, 'tara:model-setup-progress-state', { active })
+        }
+      }
       dispatchBridgeEvent(mount.ownerDocument, 'tara:settings-refresh-request')
       dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', {
         message: action === 'select' ? `${choice.name} selected for chat.` : `${result.model_name || choice.display_name || choice.name} download started.`,
@@ -91,6 +101,7 @@ export default function RecommendedChatModels({ mount, initialState }: Props) {
           ? <button type="button" className={`model-install-button${ready ? ' is-selected' : ''}`} disabled={ready || pending === choice.id} onClick={() => request('select', choice)}>{ready ? 'Selected for chat' : pending === choice.id ? 'Selecting…' : 'Use this model'}</button>
           : <button type="button" className="model-install-button" disabled={!compatible || state.operation_active || pending === choice.id} onClick={() => request('download', choice)}>{pending === choice.id ? 'Preparing…' : `Download ${choice.size_gb} GB`}</button>}
         {!choice.gguf && !textModel.runner_installed && <p>Ollama is not installed. Download the official app from ollama.com, install it, then reopen Tara. <a href="https://ollama.com/download/mac" rel="noreferrer">Get Ollama for macOS</a></p>}
+        <div data-model-progress-key={choice.gguf ? `${choice.gguf.repo.replace('/', '--')}-${choice.gguf.quant.toLowerCase()}` : choice.id} />
       </article>
     })}
   </>

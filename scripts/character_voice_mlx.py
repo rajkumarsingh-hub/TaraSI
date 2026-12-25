@@ -25,7 +25,9 @@ def main():
     chunks, rate = [], None
     for sentence in sentences:
         for result in model.generate(text=sentence, ref_audio=args.reference, ref_text=args.transcript,
-                                     lang_code="auto", max_tokens=1024):
+                                     lang_code="english", max_tokens=1024,
+                                     temperature=0.65, top_k=40, top_p=0.9,
+                                     repetition_penalty=1.1):
             samples = np.asarray(result.audio, dtype=np.float32).reshape(-1)
             rate = int(result.sample_rate)
             if chunks:

@@ -63,6 +63,7 @@ from tara.video import (
     video_character_bin,
     generate_video_prompt,
     generate_video_story_plan,
+    prepare_prop_continuity,
     validate_video_rules,
     model_registry,
     model_setup_catalog,
@@ -381,6 +382,8 @@ from tara.model_service import ModelServiceMixin
 class ChatService(VideoServiceMixin, ModelServiceMixin):
     def __init__(self, settings: Settings, *, speaker_provider: SpeakerEmbeddingProvider | None = None):
         self.settings = settings
+        from tara.video import capture_model_defaults
+        capture_model_defaults(settings)
         self.speaker_provider = speaker_provider or SherpaOnnxSpeakerEmbeddingProvider()
         self.model_provider = provider_for_model(settings)
         self.video_projects = VideoProjects(DATA_DIR / "video-projects.sqlite")
@@ -395,6 +398,10 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
         self.video_jobs: dict[str, dict] = {}
         self._video_queue = []
         self._video_queue_condition = threading.Condition(self.lock)
+        self._video_reset_lock = threading.Lock()
+        self._video_job_finished = {}
+        self._resetting_video_projects = set()
+        self._planning_video_projects = set()
         self._video_slot_busy = False
         from tara.video_job_store import VideoJobStore
         self._video_job_store = VideoJobStore(DATA_DIR / "video-jobs.sqlite")
@@ -459,7 +466,7 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
     def _model_context_limit(self, model_name: str | None = None) -> int | None:
         name = model_name or self.settings.model
         limit = (provider_for_model(self.settings, name).context_limit(name)
-                 if str(name).startswith("llama.cpp:")
+                 if str(name).startswith(("llama.cpp:", "runtime:"))
                  else ollama_model_context_limit(self.settings.ollama_host, name))
         try:
             curated = next((item for item in model_setup_catalog(self.settings.data).get("text_models", []) if item.get("name") == name), None)
@@ -604,7 +611,7 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
                 "model_setup": model_setup,
                 "software_readiness": {
                     "local_model_provider": {
-                        "ready": bool(runtime_health.get("ollama_ready") or runtime_health.get("llama_cpp_ready")),
+                        "ready": bool(runtime_health.get("ollama_ready") or runtime_health.get("llama_cpp_ready") or runtime_health.get("configured_ready")),
                         "provider": runtime_health.get("model_provider", ""),
                         "model": runtime_health.get("model", ""),
                         "ollama_installed": bool(runtime_health.get("ollama_installed")),
@@ -839,12 +846,8 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
         if "vision" in record["capabilities"]:
             self.settings.data["model_capabilities"]["video_quality_review"] = f"llama.cpp:{record['id']}"
         self.settings.save()
-        # Registration can change the active provider while this ChatService
-        # instance is already alive. Refresh the provider used by health and
-        # runtime checks so the UI moves from Loading to Ready when the server
-        # has loaded the newly selected GGUF.
-        self.model_provider = provider_for_model(self.settings)
-        return {"registered": True, "model_id": record["id"], "model": record}
+        runtime = self.activate_model_runtime()
+        return {"registered": True, "model_id": record["id"], "model": record, "runtime": runtime}
 
     def llama_gguf_removal_plan(self, data: dict) -> dict:
         model_id = str((data or {}).get("model_id") or "")
@@ -937,7 +940,14 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
         self.model_provider = provider_for_model(self.settings)
         if data.get("restore_defaults") is True or (isinstance(data.get("assignments"), dict) and "text_generation" in data["assignments"]):
             self._adapt_context_window_to_active_model()
+            self.activate_model_runtime()
         return assignments
+
+    def activate_model_runtime(self):
+        """Refresh the service adapter and activate the selected engine live."""
+        from tara.runtime import activate_selected_model
+        self.model_provider = provider_for_model(self.settings)
+        return activate_selected_model(self.settings)
 
 
 
@@ -1624,8 +1634,14 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
             memory.close()
 
     def health(self) -> dict:
+        from tara.runtime import runtime_for
         llama_cpp_ready = False
-        if self.settings.model.startswith("llama.cpp:"):
+        configured_ready = False
+        if self.settings.model.startswith("runtime:"):
+            configured_ready = self.settings.model in (self.model_provider.running_models() or set())
+            model_provider = "configured local engine"
+            ollama_ready = False
+        elif self.settings.model.startswith("llama.cpp:"):
             running = self.model_provider.running_models()
             llama_cpp_ready = bool(running and self.settings.model.removeprefix("llama.cpp:") in running)
             model_provider = "llama.cpp"
@@ -1640,6 +1656,8 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
             "ollama_ready": ollama_ready,
             "ollama_installed": bool(ollama_for(self.settings).executable),
             "llama_cpp_ready": llama_cpp_ready,
+            "configured_ready": configured_ready,
+            "runtime_state": runtime_for(self.settings).model_state(self.settings.model),
             "llama_cpp_installed": _llama_server_executable(self.settings) is not None,
             "model_provider": model_provider,
         }

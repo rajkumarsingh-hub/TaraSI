@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from tara.model_providers import LlamaCppProvider, OllamaProvider
+from tara.model_providers import provider_for_endpoint
 
 
 def key_pairs(story, fps, count, seams=()):
@@ -62,7 +62,7 @@ def _extract(source, indices, directory, prefix):
 
 def _confirm(host, model, prompt, pair, indices, images, threshold, seam):
     """Ask a separate contextual question before scheduling a retake."""
-    provider = LlamaCppProvider(host, model) if model.startswith("llama.cpp:") else OllamaProvider(host)
+    provider = provider_for_endpoint(host, model)
     body = {"model": model, "stream": False, "think": False, "format": "json",
             "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 600},
             "messages": [{"role": "user", "content": (
@@ -100,7 +100,7 @@ def _confirm(host, model, prompt, pair, indices, images, threshold, seam):
 
 def _story_check(host, model, prompt, shot, indices, images, target):
     """Compare the beginning, middle and end of a shot against its intended action."""
-    provider = LlamaCppProvider(host, model) if model.startswith("llama.cpp:") else OllamaProvider(host)
+    provider = provider_for_endpoint(host, model)
     body = {"model": model, "stream": False, "think": False, "format": "json",
             "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 400},
             "messages": [{"role": "user", "content": (

@@ -18,14 +18,18 @@ class ModelServiceMixin:
         curated_gguf_ids = {f"ollama:{item['id']}" for item in result.get("text_models", []) if item.get("gguf")}
         visible_jobs = [job for job in self.model_install_jobs.values()
                         if not (job.get("kind") == "ollama_pull" and job.get("model_id") in curated_gguf_ids)]
-        latest_job = next((job for job in visible_jobs if job.get("status") in {"queued", "running", "cancelling"}),
-                          visible_jobs[-1] if visible_jobs else None)
+        # Host job IDs are random, so their map order is not chronological.
+        # Only show a live operation here; historical attempts belong in Activity.
+        latest_job = next((job for job in visible_jobs if job.get("status") in {"queued", "running", "cancelling"}), None)
         result["active_install"] = ({key: value for key, value in latest_job.items() if key not in {"target", "retry_payload"}} if latest_job else None)
         if result["active_install"] is not None:
             result["active_install"]["resumable"] = bool(latest_job.get("retry_payload"))
         result["installer_runtime"] = str(svc.Path(self.settings.data.get("ltx_runtime_path") or svc.DEFAULT_LTX_CLI).expanduser().parent)
         text_models = svc.available_ollama_model_info(self.settings)
         selected_is_llama = self.settings.model.startswith("llama.cpp:")
+        selected_is_configured = self.settings.model.startswith("runtime:")
+        from tara.runtime_catalog import local_runtimes
+        configured = local_runtimes().get(self.settings.model, {}) if selected_is_configured else {}
         selected_llama_id = self.settings.model.removeprefix("llama.cpp:") if selected_is_llama else ""
         registered_llama_models = svc.llama_cpp_models(self.settings)
         running_models = self._running_ollama_models() if check_usage else None
@@ -36,7 +40,8 @@ class ModelServiceMixin:
         result["text_model"] = {
             "runner_installed": bool(svc.shutil.which("ollama") or svc.Path("/opt/homebrew/bin/ollama").is_file() or svc.Path("/Applications/Ollama.app/Contents/Resources/ollama").is_file()),
             "selected": self.settings.model,
-            "available": (any(item["id"] == selected_llama_id for item in registered_llama_models)
+            "available": bool(configured.get("ready")) if selected_is_configured else
+                         (any(item["id"] == selected_llama_id for item in registered_llama_models)
                           if selected_is_llama else any(item["name"] == self.settings.model for item in text_models)),
             "installed_models": [item["name"] for item in text_models],
             "model_refs": {item["name"]: f"llama.cpp:{item['id']}" for item in registered_llama_models},
@@ -44,7 +49,7 @@ class ModelServiceMixin:
             "running_models": sorted(running_models) if running_models is not None else None,
             "usage_status_verified": running_models is not None,
             "suggested": result.get("text_models", []),
-            "provider": "llama.cpp" if selected_is_llama else "ollama",
+            "provider": "configured local engine" if selected_is_configured else "llama.cpp" if selected_is_llama else "ollama",
         }
         result["llama_cpp"] = {
             "runtime_installed": bool(self.settings.data.get("llama_server_path") or svc.shutil.which("llama-server")),
@@ -341,6 +346,7 @@ class ModelServiceMixin:
             self.settings.data.setdefault("model_capabilities", {})["text_generation"] = f"ollama:{model_name}"
             self._adapt_context_window_to_active_model()
             self.settings.save()
+            self.activate_model_runtime()
             with self.lock:
                 self.model_install_jobs[job_id].update(status="complete", phase="ready", progress_percent=100, progress=f"{model_name} is installed, configured, and ready for Tara chat without restarting.")
                 self._persist_model_install_jobs()
@@ -458,6 +464,7 @@ class ModelServiceMixin:
             self.settings.data.setdefault("model_capabilities", {})["text_generation"] = f"ollama:{model_name}"
             self._adapt_context_window_to_active_model()
             self.settings.save()
+            self.activate_model_runtime()
             with self.lock:
                 job = {**job, "job_id": resumed_id, "status": "complete", "phase": "ready", "progress_percent": 100, "progress": "Model was already complete; Tara configured it for chat without restarting."}
                 self.model_install_jobs[resumed_id] = job

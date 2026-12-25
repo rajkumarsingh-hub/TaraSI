@@ -175,7 +175,6 @@ export default memo(function WorkspaceMarkup() {
 <span id={"connectionText"}>{"Connecting…"}</span>
 </div>
 <div className={"mode-control"}>
-<span>{"Reply style"}</span>
 <div className={"mode-picker"} id={"responseModePicker"}>
 <button className={"mode-select mode-trigger"} id={"responseModeTrigger"} type={"button"} aria-label={"Tara reply style"} aria-haspopup={"listbox"} aria-expanded={"false"}>{"Casual"}</button>
 <div className={"mode-options"} id={"responseModeOptions"} role={"listbox"} aria-label={"Tara reply style options"} hidden={true}>
@@ -601,8 +600,7 @@ export default memo(function WorkspaceMarkup() {
 <section className={"settings-panel hidden"} id={"tab-models"} role={"tabpanel"}>
 <div data-react-settings-heading={"true"} data-heading-tag={"h2"} data-title={"Model library"} data-description={"Choose what Tara can do. Tara checks this machine before allowing a model download and keeps model runtimes separate from the app."}>
 </div>
-<div id={"modelActivity"}></div>
-<div className={"model-setup-progress"} id={"modelSetupProgress"} role={"status"} aria-live={"polite"} hidden={true}>
+<div id={"modelSetupProgress"} hidden={true}>
 </div>
 <div data-react-settings-heading={"true"} data-title-id={"recommendedChatModelsHeading"} data-title={"Recommended chat models"} data-description={"Curated chat models, including Qwen4 when it is available for this device. These recommendations are separate from the searchable, popularity-ranked catalog below."}>
 </div>
@@ -622,6 +620,7 @@ export default memo(function WorkspaceMarkup() {
 </div>
 <div id={"installedChatModels"} aria-live={"polite"}>
 </div>
+<div id={"modelActivity"}></div>
 <div data-react-settings-heading={"true"} data-title={"AI models by capability"} data-description={"Choose a compatible installed model for each capability. A video workflow may use the video model, its text encoder, and its upscaler together. Models that need an adapter Tara does not have are listed with that status."}>
 </div>
 <div id={"modelCapabilityList"} aria-live={"polite"}>
@@ -669,6 +668,9 @@ export default memo(function WorkspaceMarkup() {
 </div>
 <form id={"outputDirectoriesForm"}>
 </form>
+</section>
+<section className={"settings-panel hidden"} id={"tab-operations"} role={"tabpanel"}>
+<div id={"operationLogManagerMount"}></div>
 </section>
 <section className={"settings-panel hidden"} id={"tab-tools"} role={"tabpanel"}>
 <div data-react-settings-heading={"true"} data-title={"Connected MCP tools"} data-description={"Tara can choose tools from connected public HTTPS MCP servers. Each call shows its destination and exact arguments for approval. Server responses are treated as untrusted data."}>

@@ -38,6 +38,7 @@ export default function VideoSidebarContent({ mount }: Props) {
   const [libraryError, setLibraryError] = useState('')
   const [storyboards, setStoryboards] = useState<StoryboardSummary[]>([])
   const [activeStoryboard, setActiveStoryboard] = useState('')
+  const [deletingStoryboard, setDeletingStoryboard] = useState('')
 
   useEffect(() => {
     const doc = mount.ownerDocument
@@ -72,6 +73,46 @@ export default function VideoSidebarContent({ mount }: Props) {
     if (conversation) dispatchBridgeEvent(doc, 'tara:conversation-row-open', { id, conversation, preserveVideoForm: true })
     dispatchBridgeEvent(doc, 'tara:open-video-studio', { view: 'new-video', storyboard: true, storyboardId: id,
       conversationTitle: storyboards.find(item => item.id === id)?.title })
+  }
+
+  const deleteStoryboard = async (item: StoryboardSummary) => {
+    if (deletingStoryboard) return
+    const doc = mount.ownerDocument
+    if (!await requestConfirmation(doc, `Delete “${item.title}”?`,
+      'This removes the storyboard and its conversation. Generated media stays in the library.')) return
+    setDeletingStoryboard(item.id)
+    setLibraryError('')
+    const storyboardAction = async (action: string) => {
+      const response = await fetch('/api/storyboard', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, id: item.id }) })
+      const data = await response.json()
+      if (!response.ok) throw new Error(data.error || 'Could not delete the storyboard.')
+    }
+    try {
+      await storyboardAction('check_delete')
+      const list = await fetch('/api/conversations', { cache: 'no-store' })
+      const data = await list.json()
+      if (!list.ok) throw new Error(data.error || 'Could not load conversations.')
+      if ((data.conversations || []).some((c: { id: string }) => c.id === item.id)) {
+        const response = await fetch(`/api/conversations/${encodeURIComponent(item.id)}`, {
+          method: 'DELETE', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: item.title }),
+        })
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Could not delete the storyboard conversation.')
+      }
+      await storyboardAction('delete')
+      setStoryboards(current => current.filter(p => p.id !== item.id))
+      setMemberships(current => { const next = { ...current }; delete next[item.id]; return next })
+      dispatchBridgeEvent(doc, 'tara:conversation-deleted', { id: item.id, wasActive: false, title: item.title })
+      dispatchBridgeEvent(doc, 'tara:conversation-list-load-request', {})
+      if (activeStoryboard === item.id) {
+        setActiveStoryboard('')
+        dispatchBridgeEvent(doc, 'tara:open-video-studio', { view: 'new-video', newProject: true })
+      }
+    } catch (error) {
+      setLibraryError(error instanceof Error ? error.message : String(error))
+      dispatchBridgeEvent(doc, 'tara:conversation-list-load-request', {})
+    } finally { setDeletingStoryboard('') }
   }
 
   useEffect(() => {
@@ -207,7 +248,15 @@ export default function VideoSidebarContent({ mount }: Props) {
             <button type="button" className="video-library-add-conversation" aria-label="Add storyboard" title="Add storyboard" onClick={() => openStoryboard()}><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v12M2 8h12"/></svg></button>
           </div>
           {expandedLibraries.storyboards && <div className="conversation-list" role="list" aria-label="Storyboard conversations">
-            {storyboards.map(item => <div className="conversation-row" role="listitem" key={item.id}><button type="button" className="conversation-link" title={item.title} aria-current={activeStoryboard === item.id || undefined} onClick={() => openStoryboard(item.id)}>{item.title}</button></div>)}
+            {storyboards.map(item => <div className="conversation-row" role="listitem" key={item.id}>
+              <button type="button" className="conversation-link" title={item.title} aria-current={activeStoryboard === item.id || undefined} onClick={() => openStoryboard(item.id)}>{item.title}</button>
+              <button type="button" className="video-library-delete storyboard-delete" aria-label={`Delete storyboard ${item.title}`}
+                title="Delete storyboard" disabled={!!deletingStoryboard} onClick={() => void deleteStoryboard(item)}>
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 4.5h10M6 4.5V3h4v1.5M4.5 4.5l.6 9h5.8l.6-9M6.8 7v4M9.2 7v4"/>
+                </svg>
+              </button>
+            </div>)}
           </div>}
         </div>
         {libraryButtons.slice(1)}

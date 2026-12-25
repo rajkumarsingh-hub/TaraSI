@@ -136,7 +136,7 @@ export default function WorkspaceTopbar({ legacySelect, title, subtitle, shell, 
       <div ref={captureConnection} className="connection" id="connection">
         {connection && <ConnectionStatus mount={connection} />}
       </div>
-      <div className="mode-control"><span>Reply style</span>
+      <div className="mode-control">
         <div ref={capturePicker} className="mode-picker" id="responseModePicker">
           {picker && <ReplyStyleControl
             legacySelect={legacySelect}

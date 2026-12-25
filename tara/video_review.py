@@ -15,7 +15,7 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Callable
-from tara.model_providers import LlamaCppProvider, OllamaProvider
+from tara.model_providers import provider_for_endpoint
 from tara.video_rules import strip_managed_rules, type_visual_review_rules, visual_review_rules
 
 
@@ -368,7 +368,7 @@ def _request_pairwise_review(host: str, model: str, prompt: str, frame_indices: 
         "messages": [{"role": "user", "content": indexed_prompt, "images": images}],
     }
     try:
-        provider = LlamaCppProvider(host, model) if model.startswith("llama.cpp:") else OllamaProvider(host)
+        provider = provider_for_endpoint(host, model)
         result = provider.chat(body, timeout=90)
     except urllib.error.HTTPError as exc:
         if exc.code == 400 and not model.startswith("llama.cpp:"):

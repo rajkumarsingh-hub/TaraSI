@@ -1,0 +1,1558 @@
+"""Reviewable scene production for New Video. All working assets are project scoped."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+
+from tara.config import DATA_DIR
+from tara.video import (resolve_character_references, selected_video_model, video_dimensions,
+                        video_frame_count, video_output_frame_count)
+from tara.video_styles import style_direction
+
+ROOT = DATA_DIR / "video-production"
+
+
+def scene_pipeline(state):
+    """Report the production checkpoints shared by all three studio pages."""
+    message = str(state.get("message") or "")
+    stage = state.get("pipeline_stage")
+    if not stage:
+        stage = ("animations" if "animating" in message.lower() else
+                 "images" if "scene image" in message.lower() else
+                 "references" if "reference" in message.lower() else "timing")
+    scenes = state.get("scenes") or []
+    status = state.get("status")
+    total = len(scenes)
+    images = sum(s.get("image_status") in {"ready", "approved"} for s in scenes)
+    animations = sum(s.get("video_status") in {"ready", "approved"} for s in scenes)
+    approved_images = sum(s.get("image_status") == "approved" for s in scenes)
+    approved_animations = sum(s.get("video_status") == "approved" for s in scenes)
+    steps = [
+        ("planning", "Plan story and prompt"), ("timing", "Measure dialogue and timing"),
+        ("references", "Prepare character, location and prop references"),
+        ("reference_review", "Approve reference sheets"), ("images", "Generate and check scene images"),
+        ("image_review", "Approve scene images"), ("animations", "Animate and check scenes"),
+        ("video_review", "Approve scene animations"), ("assembly", "Join approved scenes"),
+        ("sound", "Mix audio and finalize tracks"), ("quality", "Verify final video and audio"),
+        ("export", "Save video to library"),
+        ("complete", "Video ready"),
+    ]
+    active = {"planning": 0, "timing": 1, "references": 2, "reference_review": 3,
+              "images": 4, "image_review": 5, "animations": 6, "video_review": 7,
+              "ready": 8, "assembly": 8, "sound": 9, "quality": 10,
+              "export": 11, "complete": 12}.get(stage, 1)
+    if status in {"reference_review", "image_review", "video_review", "ready"}:
+        active = {"reference_review": 3, "image_review": 5, "video_review": 7, "ready": 8}[status]
+    if status == "complete":
+        active = len(steps)
+    counts = {"images": images, "image_review": approved_images,
+              "animations": animations, "video_review": approved_animations}
+    result = []
+    for i, (key, label) in enumerate(steps):
+        mode = "complete" if i < active else "waiting"
+        if i == active:
+            mode = ("failed" if status == "error" else "paused" if status in {"interrupted", "cancelling"}
+                    else "ready" if status == "ready"
+                    else "review" if status in {"reference_review", "image_review", "video_review"}
+                    else "active")
+        result.append({"id": key, "label": label, "status": mode,
+                       "count": counts.get(key), "total": total if key in counts else None})
+    return {"stage": stage, "status": status, "message": message, "total": total,
+            "images": images, "animations": animations, "steps": result}
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v"}
+AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aiff", ".aif", ".flac", ".ogg"}
+CHECKS = ("style", "identity", "location", "props", "interaction", "no_duplicates", "no_text")
+
+
+def root_for(project_id):
+    try:
+        value = str(uuid.UUID(str(project_id)))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Choose a saved video project.") from None
+    return ROOT / value
+
+
+def fingerprint(project):
+    manifest = project.get("manifest") or {}
+    keys = ("visual_style", "video_format", "story_plan", "story_plan_text_edited", "input_mode", "video_languages",
+            "source_brief", "character_profiles", "character_mapping_previews", "reference_characters",
+            "brief_reference_image_ids", "brief_reference_video_ids", "lip_synced_requested",
+            "narration_requested", "ambience_requested", "voice_style", "resolution", "production_timing")
+    value = [project.get(k) for k in ("prompt", "target_duration", "aspect_ratio", "frame_rate")]
+    value.append({k: manifest.get(k) for k in keys})
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def write_state(root, state):
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = root / "state.tmp"
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, root / "state.json")
+
+
+def read_state(root):
+    path = root / "state.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def asset_stamp(path):
+    stat = path.stat()
+    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+
+def asset_valid(path, stamp):
+    try:
+        return bool(stamp) and asset_stamp(path) == stamp
+    except OSError:
+        return False
+
+
+def schedule(project):
+    fps = int(project["frame_rate"])
+    total = video_output_frame_count(float(project["target_duration"]), fps)
+    manifest = project.get("manifest") or {}
+    if manifest.get("input_mode") == "video_prompt":
+        profiles = manifest.get("character_profiles") or []
+        speaker = next((str(p.get("name")) for p in profiles if isinstance(p, dict) and p.get("name")), "Character")
+        from tara.video_prompt_structure import parse_prompt_scenes
+        authored_scenes, _ = parse_prompt_scenes(project.get("prompt", ""),
+                                                  float(project["target_duration"]), fps, speaker)
+        if authored_scenes:
+            ranges = [(s["start"], s["end"], s["shot"]) for s in authored_scenes]
+            result = []
+            for a, b, shot in ranges:
+                count = max(1, math.ceil((b - a) / (12 * fps)))
+                for part in range(count):
+                    start = a + round((b - a) * part / count)
+                    end = a + round((b - a) * (part + 1) / count)
+                    result.append({"start": start, "end": end, "shot": shot, "part": part, "parts": count,
+                                   "image_status": "pending", "video_status": "pending",
+                                   "image_note": "", "video_note": "", "image_review": "", "video_review": ""})
+            return result
+    saved = (manifest.get("production_timing") or {}).get("scenes")
+    if saved and saved[0]["start"] == 0 and saved[-1]["end"] == total:
+        return [{**s, "image_status": "pending", "video_status": "pending", "image_note": "",
+                 "video_note": "", "image_review": "", "video_review": ""} for s in saved]
+    plan = manifest.get("story_plan") or {}
+    shots = plan.get("shots") or []
+    use_plan = bool(shots) and manifest.get("input_mode") != "video_prompt" and not manifest.get("story_plan_text_edited")
+    ranges = []
+    if use_plan:
+        for shot in shots:
+            try:
+                a, b = round(float(shot["start_seconds"]) * fps), round(float(shot["end_seconds"]) * fps)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                ranges = []
+                break
+            if not 0 <= a < b <= total or (ranges and a != ranges[-1][1]) or (not ranges and a != 0):
+                ranges = []
+                break
+            ranges.append((a, b, shot))
+        if not ranges or ranges[-1][1] != total:
+            ranges = []
+    if manifest.get("story_plan_text_edited"):
+        text = str(project.get("prompt") or "")
+        headers = list(re.finditer(r"(?im)^\s*(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)s\s*·\s*([^\n]+)", text))
+        edited = []
+        for i, header in enumerate(headers):
+            a, b = round(float(header.group(1))*fps), round(float(header.group(2))*fps)
+            if not 0 <= a < b <= total or a != (edited[-1][1] if edited else 0):
+                edited = []
+                break
+            body = text[header.end():headers[i+1].start() if i+1 < len(headers) else len(text)]
+            fields = dict(re.findall(r"(?im)^\s*(Action|Staging|Camera|Lighting):\s*([^\n]+)", body))
+            parts = header.group(3).split(" · ")
+            shot = {k.lower(): v.strip() for k, v in fields.items()}
+            shot["scene_title"] = parts[0].strip()
+            if len(parts) > 1 and parts[1] != "No characters visible":
+                shot["characters"] = [name.strip() for name in parts[1].split(",")]
+            if not shot.get("action"):
+                shot["action"] = body[:1500].strip()
+            edited.append((a, b, shot))
+        if edited and edited[-1][1] == total:
+            ranges = edited
+    if not ranges:
+        prompt = str(project.get("prompt") or "")
+        from tara.video_segments import culinary_scenes
+        authored = culinary_scenes(re.sub(r"(?im)^(\s*)SHOT(?=\s+\d+\b)", r"\1SCENE", prompt), total/fps, fps)
+        if authored:
+            ranges = [(a, b, {"action": "\n".join((context, body)), "scene_title": heading})
+                      for a, b, context, heading, body in authored if b > a]
+        else:
+            count = max(1, math.ceil(total/(12*fps)))
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+|\n{2,}", prompt) if s.strip()]
+            for i in range(count):
+                a, b = round(total*i/count), round(total*(i+1)/count)
+                portion = sentences[round(len(sentences)*i/count):round(len(sentences)*(i+1)/count)]
+                action = ("Focus on this part of the brief: " + " ".join(portion) +
+                          "\nOverall context, preserve event order without repeating earlier actions: " + prompt
+                          if count > 1 else prompt)
+                ranges.append((a, b, {"action": action, "scene_title": f"Scene {i+1}"}))
+    result = []
+    for a, b, shot in ranges:
+        count = max(1, math.ceil((b-a)/(12*fps)))
+        for part in range(count):
+            start, end = a + round((b-a)*part/count), a + round((b-a)*(part+1)/count)
+            if end <= start:
+                continue
+            result.append({"start": start, "end": end, "shot": shot, "part": part, "parts": count,
+                           "image_status": "pending", "video_status": "pending",
+                           "image_note": "", "video_note": "", "image_review": "", "video_review": ""})
+    return result
+
+
+def speech_manifest(project):
+    """Keep authored scene dialogue in its own time range."""
+    from tara.scene_speech import _SPEECH_HEADER, _QUOTED_SPEECH
+    from tara.video_segments import culinary_scenes
+    manifest = project["manifest"]
+    timing = manifest.get("production_timing")
+    if timing:
+        return {**manifest, "story_plan": {**(manifest.get("story_plan") or {}),
+                    "dialogues": timing["dialogues"], "narration": timing["narration"]}}
+    if manifest.get("input_mode") != "video_prompt" and not manifest.get("story_plan_text_edited"):
+        return manifest
+    fps = int(project["frame_rate"])
+    duration = float(project["target_duration"])
+    if manifest.get("story_plan_text_edited"):
+        text = str(project.get("prompt") or "")
+        spoken, narration = [], []
+        mode = ""
+        for line in text.splitlines():
+            heading = line.strip().upper()
+            if heading in {"DIALOGUE", "OFF-SCREEN NARRATION"}:
+                mode = heading
+                continue
+            if heading.startswith(("VOICE PERFORMANCE", "SCENE SOUND MIX", "GENERATION PROMPT", "AUTHORITATIVE CONFIGURED")):
+                mode = ""
+            match = re.match(r'^\s*(\d+(?:\.\d+)?)s\s*·\s*([^:]+):\s*["“](.+?)["”]', line)
+            if match and mode:
+                at = float(match.group(1))
+                if 0 <= at < duration:
+                    (spoken if mode == "DIALOGUE" else narration).append({
+                        "time_seconds": at, "speaker": match.group(2).strip(), "text": match.group(3)})
+        if spoken or narration:
+            return {**manifest, "story_plan": {**(manifest.get("story_plan") or {}),
+                                               "dialogues": spoken, "narration": narration}}
+    text = re.sub(r"(?im)^(\s*)SHOT(?=\s+\d+\b)", r"\1SCENE", str(project.get("prompt") or ""))
+    if manifest.get("input_mode") == "video_prompt":
+        profiles = manifest.get("character_profiles") or []
+        speaker = next((str(p.get("name")) for p in profiles if isinstance(p, dict) and p.get("name")), "Character")
+        from tara.video_prompt_structure import parse_prompt_scenes
+        _, lyrics = parse_prompt_scenes(text, duration, fps, speaker)
+        if lyrics:
+            return {**manifest, "story_plan": {**(manifest.get("story_plan") or {}),
+                                                 "dialogues": lyrics, "narration": []}}
+    authored = culinary_scenes(text, duration, fps)
+    dialogues, narration = [], []
+    profiles = [p for p in manifest.get("character_profiles", []) if isinstance(p, dict) and p.get("name")]
+    default_speaker = profiles[0]["name"] if len(profiles) == 1 else "Character"
+    sections = [(a/fps, b/fps, body) for a, b, _, _, body in authored] if authored else [
+        (0, duration, str(project.get("prompt") or ""))]
+    for start, end, body in sections:
+        found = []
+        for match in _SPEECH_HEADER.finditer(body):
+            visible = match.group(1).upper() in {"DIALOGUE", "DIALOG"}
+            for line in match.group(2).strip().splitlines():
+                named = re.match(r"^([\w][\w .'-]{0,60}):\s*(.+)$", line.strip())
+                speaker, text = (named.group(1), named.group(2)) if named else (default_speaker, line.strip())
+                if text:
+                    found.append((visible, {"speaker": speaker, "text": text.strip(' "“”')}))
+        if not found:
+            found = [(True, {"speaker": default_speaker, "text": m.group(1)}) for m in _QUOTED_SPEECH.finditer(body)]
+        for i, (visible, cue) in enumerate(found):
+            cue["time_seconds"] = start + (end-start)*i/max(1, len(found))
+            (dialogues if visible else narration).append(cue)
+    if manifest.get("narration_requested") and not narration:
+        raise ValueError("Add NARRATION lines to the video prompt for narration.")
+    return {**manifest, "story_plan": {**(manifest.get("story_plan") or {}),
+                                      "dialogues": dialogues, "narration": narration}}
+
+
+def run(command, stop=None, env=None):
+    import tempfile
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen([str(x) for x in command], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True, env=env)
+        try:
+            while process.poll() is None:
+                if stop and stop.is_set():
+                    raise InterruptedError("Production stopped.")
+                time.sleep(.2)
+            if process.returncode:
+                errors.seek(0)
+                raise RuntimeError(errors.read()[-900:].decode(errors="replace") or "Local media operation failed.")
+        finally:
+            if process.poll() is None:
+                import signal
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+
+
+def check_stop(stop):
+    if stop.is_set():
+        raise InterruptedError("Production stopped.")
+
+
+def sample_frames(path, folder, stop=None, count=5):
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("frame-*.jpg"):
+        old.unlink()
+    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "default=nw=1:nk=1", str(path)], capture_output=True, text=True,
+                           check=True, timeout=30)
+    duration = float(probe.stdout.strip())
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("The reference video has no usable duration.")
+    for i in range(count):
+        run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(max(0, (duration-.08)*i/max(1,count-1))),
+             "-i", path, "-frames:v", "1", "-vf", "scale=640:640:force_original_aspect_ratio=decrease",
+             folder / f"frame-{i}.jpg"], stop)
+    return sorted(folder.glob("frame-*.jpg"))
+
+
+def encoded_image(path, size=768):
+    from PIL import Image, ImageOps
+    import io
+    with Image.open(path) as source:
+        rgba = source.convert("RGBA")
+        im = Image.new("RGB", rgba.size, "#b8b4ad")
+        im.paste(rgba, mask=rgba.getchannel("A"))
+        im.thumbnail((size, size))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=85)
+        return base64.b64encode(buf.getvalue()).decode()
+
+
+def visual_review(storyboards, images, instruction, checks):
+    from tara.storyboard import review_schema, review_verdict
+    payload = {"model": storyboards.settings.model, "stream": False, "think": False,
+               "format": review_schema(checks), "options": {"temperature": 0},
+               "messages": [{"role": "user", "content": instruction + " Return each required boolean and concrete "
+                             "visible evidence in reason. Mark uncertain checks false.",
+                             "images": [encoded_image(p, 512) for p in images]}]}
+    value = json.loads(storyboards.vision_chat(payload, timeout=180)["message"]["content"])
+    return review_verdict(value, checks)
+
+
+def plan_staging(storyboards, project, scene, paths, labels, stop):
+    """Use the same spatial planning principles as Storyboard before drawing a frame."""
+    shot = scene["shot"]
+    fallback = {"start": str(shot.get("staging") or shot.get("action") or ""),
+                "motion": str(shot.get("action") or ""), "source": "planned_text"}
+    if stop.is_set():
+        raise InterruptedError()
+    payload = {"model": storyboards.settings.model, "stream": False, "think": False,
+               "format": "json", "options": {"temperature": 0.1}, "messages": [{"role": "user",
+               "content": "Plan the opening composition and subsequent motion for one shot. "
+               "The references are designs, not separate panels. Describe spatial positions, scale, "
+               "grounding, lighting, contact and what is actually in frame at the start. Track props "
+               "off screen until the camera reveals them; describe their physical paths when moved. "
+               "Preserve the brief, timing and dialogue; do not invent actions. Return JSON with "
+               "start and motion strings, each describing only this shot, and props: an array of up to "
+               "four explicitly mentioned important objects with name and description. Also return characters "
+               "as name and description pairs for visible subjects explicitly named in the shot, and "
+               "location as name and description for the setting. Include placements "
+               "keyed by character or prop name with normalized x (center), y (bottom), h (height). "
+               "Design the room for its actual function, with suitable furniture and stable positions. "
+               "Use real relative dimensions for people, animals, furnishings and props. Do not "
+               "invent background people or creatures. Describe weather, light and expressions "
+               "as a progression across the same setting, following the dialogue. "
+               "Reference order: " + ", ".join(labels[:4]) +
+               "\nVisual style: " + style_direction(project["manifest"].get("visual_style")) +
+               "\nShot: " + json.dumps(shot, ensure_ascii=False) +
+               "\nPart: " + str(scene.get("part", 0)+1) + " of " + str(scene.get("parts", 1)) +
+               "\nRequested changes: " + scene.get("image_note", ""),
+               "images": [encoded_image(p, 512) for p in paths[:4]]}]}
+    try:
+        value = json.loads(storyboards.vision_chat(payload, timeout=180)["message"]["content"])
+        if stop.is_set():
+            raise InterruptedError()
+        if not all(isinstance(value.get(k), str) and value[k].strip() for k in ("start", "motion")):
+            return fallback
+        raw_props = value.get("props") if isinstance(value.get("props"), list) else []
+        props = [{"name": p["name"].strip()[:100], "description": str(p.get("description") or "")[:500]}
+                 for p in raw_props[:4] if isinstance(p, dict)
+                 and isinstance(p.get("name"), str) and p["name"].strip()]
+        shot_text = json.dumps(shot, ensure_ascii=False).casefold()
+        props = [p for p in props if p["name"].casefold() in shot_text]
+        placements = value.get("placements") if isinstance(value.get("placements"), dict) else {}
+        cast = value.get("characters") if isinstance(value.get("characters"), list) else []
+        cast = [{"name": c["name"].strip()[:80], "description": str(c.get("description") or "")[:800]}
+                for c in cast[:8] if isinstance(c, dict) and isinstance(c.get("name"), str)
+                and c["name"].strip() and c["name"].strip().casefold() in shot_text]
+        location = value.get("location") if isinstance(value.get("location"), dict) else {}
+        location = {"name": str(location.get("name") or "")[:100],
+                    "description": str(location.get("description") or "")[:900]}
+        return {"start": value["start"].strip()[:4000], "motion": value["motion"].strip()[:4000],
+                "props": props, "placements": placements, "characters": cast, "location": location, "source": "vision"}
+    except InterruptedError:
+        raise
+    except Exception:
+        if stop.is_set():
+            raise InterruptedError() from None
+        return fallback
+
+
+class VideoProduction:
+    def __init__(self, service, storyboards, media):
+        self.service, self.storyboards, self.media = service, storyboards, media
+        self.lock = threading.RLock()
+        self.jobs = {}
+
+    def _project(self, project_id):
+        project = self.service.video_projects.get(project_id)
+        if not project:
+            raise ValueError("That saved video project was not found.")
+        return project
+
+    def _public(self, state):
+        if not state:
+            return {"status": "empty", "scenes": []}
+        return {**{k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration")},
+                "pipeline": scene_pipeline(state)}
+
+    def _save(self, root, state):
+        with self.lock:
+            write_state(root, state)
+
+    def _reconcile(self, root, state):
+        """Never reuse approval after a scene artifact was removed or replaced."""
+        changed = False
+        for i, scene in enumerate(state.get("scenes", [])):
+            if scene.get("image_status") in {"ready", "approved"} and not asset_valid(
+                    root / f"scene-{i}.png", scene.get("image_asset")):
+                scene.update(image_status="pending", video_status="pending", image_review="", video_review="")
+                changed = True
+            if scene.get("video_status") in {"ready", "approved"} and not asset_valid(
+                    root / f"clip-{i}.mp4", scene.get("video_asset")):
+                scene.update(video_status="pending", video_review="")
+                changed = True
+        if changed:
+            state.update(status="interrupted", message="Some scene files changed or are missing. Resume to prepare them again.")
+            self._save(root, state)
+
+    def _start(self, root, state, operation):
+        if str(root) in self.jobs:
+            raise ValueError("Wait for the current scene operation to finish.")
+        stop = threading.Event()
+        stop.finished = threading.Event()
+        self.jobs[str(root)] = stop
+        state.update(status="working", message="Preparing scenes…")
+        self._save(root, state)
+
+        def worker():
+            self.storyboards.worker.cancel = stop
+            try:
+                operation(stop)
+                if stop.is_set():
+                    raise InterruptedError()
+            except InterruptedError:
+                state.update(status="interrupted", message="Scene work stopped. Resume or start fresh.")
+            except Exception as exc:
+                if stop.is_set():
+                    state.update(status="interrupted", message="Scene work stopped.")
+                else:
+                    state.update(status="error", message=str(exc)[:1200])
+            finally:
+                self.storyboards.worker.__dict__.pop("cancel", None)
+                with self.lock:
+                    self.jobs.pop(str(root), None)
+                    try:
+                        if stop.is_set() and getattr(stop, "discard", False):
+                            if root.exists():
+                                shutil.rmtree(root)
+                        else:
+                            self._save(root, state)
+                    except OSError as exc:
+                        stop.cleanup_error = str(exc)
+                    finally:
+                        stop.finished.set()
+        threading.Thread(target=worker, daemon=True, name="tara-video-production").start()
+
+    def discard(self, project_id, strict=False):
+        root = root_for(project_id)
+        with self.lock:
+            stop = self.jobs.get(str(root))
+            if stop:
+                state = read_state(root) or {}
+                state["discard"] = True
+                write_state(root, state)
+                # The worker owns its state; mark it through the shared event.
+                stop.discard = True
+                stop.set()
+                return {"status": "cancelling", "scenes": []}
+            if root.exists():
+                shutil.rmtree(root, ignore_errors=not strict)
+        return {"status": "empty", "scenes": []}
+
+    def discard_and_wait(self, project_id):
+        root = root_for(project_id)
+        with self.lock:
+            stop = self.jobs.get(str(root))
+            self.discard(project_id, strict=True)
+        if stop:
+            if not stop.finished.wait(240):
+                raise ValueError("Scene cleanup is still running. Try again when it finishes.")
+            if getattr(stop, "cleanup_error", None):
+                raise ValueError("Scene cleanup failed: " + stop.cleanup_error)
+
+    def _references(self, project, shot, root, scene, stop):
+        manifest = resolve_character_references(project.get("manifest") or {}, self.media)
+        visible = ({str(n).casefold() for n in shot.get("characters", []) if isinstance(n, str)}
+                   if "characters" in shot else None)
+        anchors = manifest.get("character_reference_ids") or {}
+        all_ids = {str(v) for ids in anchors.values() for v in ids}
+        visible_ids = {str(v) for name, ids in anchors.items() if visible is None or str(name).casefold() in visible for v in ids}
+        paths = [Path(p) for p in manifest.get("reference_image_paths") or []
+                 if Path(p).is_file() and (Path(p).stem not in all_ids or Path(p).stem in visible_ids)]
+        for ident in manifest.get("brief_reference_image_ids") or []:
+            if str(ident) in all_ids:
+                continue
+            located = self.media.locate(str(ident))
+            if located and located[1].startswith("image/") and Path(located[0]) not in paths:
+                paths.append(Path(located[0]))
+        names = {str(v): name for name, ids in anchors.items() for v in ids}
+        labels = [names.get(p.stem, p.name) for p in paths]
+        # Uploaded review references are analyzed and used as conditioning images.
+        for ref in (scene.get("references") or []) + (scene.get("continuity_references") or []):
+            if ref.get("stage") != "image":
+                continue
+            path = root / "inputs" / ref["id"] / ("source" + ref["suffix"])
+            if not path.is_file():
+                raise ValueError("A temporary review reference is missing.")
+            if ref["kind"] == "image":
+                frames = [path]
+            elif ref["kind"] == "video":
+                frames = sample_frames(path, path.parent / "frames", stop, 4)
+            else:
+                continue
+            paths.extend(frames)
+            labels.extend([ref["name"]] * len(frames))
+        return paths, labels
+
+    def _reference_notes(self, root, scene, stop, manifest):
+        notes = []
+        for ref in scene.get("references") or []:
+            if stop.is_set():
+                raise InterruptedError()
+            path = root / "inputs" / ref["id"] / ("source" + ref["suffix"])
+            if not path.is_file():
+                raise ValueError("A temporary review reference is missing.")
+            if ref["kind"] == "audio":
+                from tara.voice import Voice
+                import tempfile
+                with tempfile.TemporaryDirectory(prefix="tara-review-audio-") as tmp:
+                    wav = Path(tmp) / "reference.wav"
+                    probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                            "-of", "default=nw=1:nk=1", str(path)], capture_output=True,
+                                           text=True, check=True, timeout=30)
+                    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, "-t", "30", "-vn", "-ac", "1", "-ar", "16000", wav], stop)
+                    from tara.languages import LANGUAGES
+                    languages = manifest.get("video_languages") or []
+                    code = str(languages[0].get("code", "")).lower() if languages else "en"
+                    locale = (LANGUAGES.get(code) or {}).get("locale", "en-US")
+                    try:
+                        transcript = Voice("", 0).transcribe(wav, locale)
+                    except Exception:
+                        transcript = ""
+                    notes.append("Audio reference duration: " + probe.stdout.strip() + " seconds. " +
+                                 ("Transcript of first 30 seconds: " + transcript[:2500] if transcript else
+                                  "No recognizable speech; use the accompanying description for sound direction."))
+            else:
+                frames = [path] if ref["kind"] == "image" else sample_frames(path, path.parent / "frames", stop, 4)
+                payload = {"model": self.storyboards.settings.model, "stream": False, "think": False,
+                           "format": "json", "options": {"temperature": 0},
+                           "messages": [{"role": "user", "content": "Describe the visible reference design, "
+                           "composition, colors and, for ordered video frames, motion. Return JSON with a concise "
+                           "description. Do not invent unseen details.", "images": [encoded_image(p, 512) for p in frames]}]}
+                # The image is also supplied directly as a conditioning guide. A
+                # missing caption must not prevent using that visual reference.
+                try:
+                    data = json.loads(self.storyboards.vision_chat(payload, timeout=180)["message"]["content"])
+                    description = str(data.get("description") or "").strip()
+                except (ValueError, KeyError, TypeError, OSError, RuntimeError):
+                    description = ""
+                notes.append(ref["name"] + ": " + (description[:2500] if description else
+                             "Use the attached visual reference for visible design and composition."))
+        return "\n".join(notes)
+
+    def _world_anchors(self, project, root, shot, paths, labels, props, stop):
+        """Generate reusable design references for recurring cast, settings and props."""
+        from tara.image_model import render_local_image
+        from tara.video_slot import try_acquire_video_slot
+        from PIL import Image
+        manifest = project["manifest"]
+        plan = manifest.get("story_plan") or {}
+        characters = {str(c.get("name", "")).casefold(): c for c in plan.get("characters", []) if c.get("name")}
+        characters.update({str(c.get("name", "")).casefold(): c for c in manifest.get("character_profiles", []) if c.get("name")})
+        for character in shot.get("design_characters", []):
+            characters.setdefault(character["name"].casefold(), character)
+        designs = []
+        visible = (shot.get("characters", []) if "characters" in shot else
+                   [c["name"] for c in characters.values()
+                    if re.search(r"\b" + re.escape(c["name"]) + r"\b", str(shot.get("action") or ""), re.I)])
+        for name in visible:
+            character = characters.get(str(name).casefold())
+            if character:
+                designs.append(("character", character["name"], character.get("visual_identity") or character.get("description") or ""))
+        environment = shot.get("environment") or shot.get("location")
+        if environment:
+            designs.append(("location", shot.get("location") or shot.get("scene_id") or shot.get("scene_title") or "Setting", environment))
+        designs.extend(("prop", p["name"], p.get("description", "")) for p in props if p.get("name"))
+        folder = root / "anchors"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        style = style_direction(manifest.get("visual_style"))
+        for kind, name, description in designs:
+            check_stop(stop)
+            label = name if kind == "character" else ("Location: " if kind == "location" else "Object: ") + name
+            if label.casefold() in {str(s).casefold() for s in labels}:
+                continue
+            key = hashlib.sha256((style + "\0" + kind + "\0" + str(name).casefold()).encode()).hexdigest()
+            target = folder / (key + ".png")
+            try:
+                with Image.open(target) as image:
+                    image.verify()
+            except (OSError, ValueError):
+                target.unlink(missing_ok=True)
+                partial = folder / (key + ".partial.png")
+                partial.unlink(missing_ok=True)
+                direction = {"character": "One full body character design, clear face and outfit, centered on a plain neutral background.",
+                             "location": "An unoccupied wide view of the location, consistent architecture and layout, no people.",
+                             "prop": "One clearly visible isolated object on a plain neutral background, show its shape and materials."}[kind]
+                prompt = f"{style}\n{direction} Design: {name}. {description}. No lettering, borders or panels."
+                slot = try_acquire_video_slot()
+                if slot is None:
+                    raise ValueError("The local GPU is busy. Resume when it is available.")
+                try:
+                    with slot:
+                        result = render_local_image(prompt, [], partial, 1024 if kind == "location" else 576,
+                                                    576 if kind == "location" else 1024, stop, lambda *a: None)
+                    check_stop(stop)
+                    if result.returncode or not partial.is_file():
+                        raise RuntimeError(f"Could not create the {kind} reference for {name}.")
+                    with Image.open(partial) as image:
+                        image.verify()
+                    partial.replace(target)
+                finally:
+                    partial.unlink(missing_ok=True)
+            paths.append(target)
+            labels.append(label)
+
+    def _prepare(self, project, root, state, stop):
+        from tara.production_timing import prepare_timing
+        if not state.get("timing_ready"):
+            state["pipeline_stage"] = "timing"
+            state["message"] = "Measuring dialogue and allocating scene time…"
+            self._save(root, state)
+            prepared, timeline, measured = prepare_timing(project, root, self.service.settings, stop)
+            check_stop(stop)
+            if measured:
+                project = self.service.video_projects.save_production_timing(
+                    project, prepared["target_duration"], prepared["manifest"], prepared["prompt"])
+            state.update(fingerprint=fingerprint(project), scenes=timeline, timing_ready=True,
+                         duration=project["target_duration"])
+            self._save(root, state)
+        else:
+            project = self._project(project["id"])
+        self._designs(project, root, state, stop)
+
+    def _designs(self, project, root, state, stop):
+        """Create review sheets and retain a single canonical image per design."""
+        state["pipeline_stage"] = "references"
+        from PIL import Image
+        folder = root / "designs"
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        designs, staging_cache = {}, {}
+        for i, scene in enumerate(state["scenes"]):
+            check_stop(stop)
+            shot = scene["shot"]
+            state["message"] = f"Planning reference designs for scene {i+1}/{len(state['scenes'])}…"
+            self._save(root, state)
+            paths, labels = self._references(project, shot, root, scene, stop)
+            if not scene.get("staging"):
+                key = json.dumps(shot, sort_keys=True, ensure_ascii=False)
+                if key not in staging_cache:
+                    staging_cache[key] = plan_staging(self.storyboards, project, scene, paths, labels, stop)
+                scene["staging"] = staging_cache[key]
+            initial = len(paths)
+            staging = scene["staging"]
+            from tara.scene_world import world_spec
+            world = world_spec(shot, project["manifest"])
+            scene["world"] = world
+            inferred = staging.get("characters") or []
+            location = staging.get("location") or {}
+            design_shot = {**shot, "design_characters": inferred}
+            if world["room"]:
+                # A shared location reference keeps furniture and geometry stable.
+                design_shot["location"] = f"{world['room']} · {world['scene_id'] or 'setting'}"
+                design_shot["environment"] = (world["setting"] + ". Functional furnishings: " +
+                                              world["furnishings"] + ". Preserve relative scale and layout.")
+            if "characters" not in shot:
+                design_shot["characters"] = [c["name"] for c in inferred]
+                design_shot["characters"] += [c["name"] for c in project["manifest"].get("character_profiles", [])
+                    if re.search(r"\b"+re.escape(c["name"])+r"\b", str(shot.get("action") or ""), re.I)]
+            if not shot.get("environment") and location.get("description"):
+                design_shot["environment"] = location["description"]
+                design_shot["location"] = location.get("name") or shot.get("scene_title") or "Setting"
+            self._world_anchors(project, root, design_shot, paths, labels, [], stop)
+            self._world_anchors(project, root, design_shot, paths, labels, staging.get("props") or [], stop)
+            names = {str(n).casefold() for n in shot.get("characters", [])}
+            names.update(str(c["name"]).casefold() for c in
+                         list((project["manifest"].get("story_plan") or {}).get("characters", [])) +
+                         list(project["manifest"].get("character_profiles", [])) + inferred
+                         if re.search(r"\b"+re.escape(c["name"])+r"\b", str(shot.get("action") or ""), re.I))
+            ids = []
+            for n, (path, label) in enumerate(zip(paths, labels)):
+                if n < initial and label.casefold() not in names:
+                    continue
+                kind = "location" if label.startswith("Location: ") else "prop" if label.startswith("Object: ") else "character"
+                ident = hashlib.sha256(label.casefold().encode()).hexdigest()[:24]
+                ids.append(ident)
+                if ident in designs:
+                    continue
+                target = folder / (ident + ".png")
+                if not target.is_file():
+                    with Image.open(path) as im:
+                        im.convert("RGB").save(target)
+                designs[ident] = {"id": ident, "name": label.split(": ", 1)[-1], "kind": kind,
+                                  "label": label, "status": "ready"}
+                state["message"] = f"Rendering {kind} reference sheet: {designs[ident]['name']}…"
+                self._save(root, state)
+                self._render_design_sheet(project, root, designs[ident], stop)
+                state["designs"] = list(designs.values())
+                self._save(root, state)
+            scene["design_ids"] = ids
+        state.update(designs=list(designs.values()), designs_ready=True, status="reference_review" if designs else "image_review",
+                     message="Review character, location and object reference sheets." if designs else "Preparing scene images.")
+        if not designs:
+            self._images(project, root, state, list(range(len(state["scenes"]))), stop)
+
+    def _render_design_sheet(self, project, root, design, stop):
+        from tara.image_model import render_local_image
+        from tara.video_slot import try_acquire_video_slot
+        target = root / "designs" / (design["id"] + ".png")
+        sheet = target.with_suffix(".sheet.png")
+        if sheet.is_file():
+            return
+        prompt = (style_direction(project["manifest"].get("visual_style")) +
+                  "\nCreate a clean reference sheet of the exact same " + design["kind"] +
+                  " shown in the reference. Show consistent front, side and three quarter views, "
+                  "with matching shapes, colors, materials and proportions. Neutral background, "
+                  "clear separation between views, no text or labels. " + design.get("note", ""))
+        slot = try_acquire_video_slot()
+        if slot is None:
+            raise ValueError("The local GPU is busy. Resume when it is available.")
+        import base64
+        partial = sheet.with_name(sheet.stem + ".partial.png")
+        try:
+            with slot:
+                result = render_local_image(prompt, [base64.b64encode(target.read_bytes()).decode()],
+                                            partial, 1024, 576, stop, lambda *a: None)
+            check_stop(stop)
+            if result.returncode or not partial.is_file():
+                raise RuntimeError("Could not render the reference sheet.")
+            partial.replace(sheet)
+        finally:
+            partial.unlink(missing_ok=True)
+
+    def _images(self, project, root, state, indices, stop, retry=True):
+        state["pipeline_stage"] = "images"
+        from tara.image_model import render_local_image
+        from tara.world_visuals import conditioned_references, world_direction
+        from tara.scene_world import world_constraints, continuity_direction, WORLD_CHECKS
+        from tara.scene_speech import visual_only_prompt
+        width, height = video_dimensions(project)
+        # FLUX works best at a full scene resolution, independent of preview size.
+        iw, ih = (576, 1024) if height > width else (1024, 576)
+        for i in indices:
+            if stop.is_set():
+                raise InterruptedError()
+            scene = state["scenes"][i]
+            state["message"] = f"Creating scene image {i+1}/{len(state['scenes'])}"
+            self._save(root, state)
+            shot = scene["shot"]
+            scene["reference_notes"] = self._reference_notes(root, {
+                "references": [r for r in scene.get("references", []) + scene.get("continuity_references", [])
+                               if r.get("stage") == "image"]}, stop, project["manifest"])
+            paths, labels = self._references(project, shot, root, scene, stop)
+            designs = {d["id"]: d for d in state.get("designs", [])}
+            guides = [(root / "designs" / (ident + ".png"), designs[ident]["label"])
+                      for ident in scene.get("design_ids", []) if ident in designs]
+            if guides:
+                existing = {label.casefold() for _, label in guides}
+                extras = [(p, label) for p, label in zip(paths, labels) if label.casefold() not in existing]
+                paths, labels = zip(*(guides + extras))
+                paths, labels = list(paths), list(labels)
+            if i and state["scenes"][i-1].get("image_status") in {"ready", "approved"}:
+                prev = root / f"scene-{i-1}.png"
+                location = shot.get("scene_id") or shot.get("location")
+                previous = state["scenes"][i-1]["shot"]
+                if prev.is_file() and location and location == (previous.get("scene_id") or previous.get("location")):
+                    paths.append(prev)
+                    labels.append("Previous scene: continuity only")
+            instruction = "\n".join(str(shot.get(k) or "") for k in
+                                    ("scene_title", "location", "environment", "action", "staging", "camera", "lighting", "props", "characters"))
+            plan = project["manifest"].get("story_plan") or {}
+            visible = {str(n).casefold() for n in shot.get("characters", []) if isinstance(n, str)}
+            identities = [str(c.get("name")) + ": " + str(c.get("visual_identity") or "")
+                          for c in plan.get("characters", []) if str(c.get("name", "")).casefold() in visible]
+            if "characters" not in shot:
+                identities.extend(str(c.get("name")) + ": " + str(c.get("description") or "")
+                                  for c in project["manifest"].get("character_profiles", []))
+            environments = [str(e.get("description") or "") for e in plan.get("environments", [])
+                            if e.get("scene_id") == shot.get("scene_id")]
+            instruction += "\nCharacter designs: " + "; ".join(identities) + "\nSetting: " + "; ".join(environments)
+            if not scene.get("staging"):
+                scene["staging"] = plan_staging(self.storyboards, project, scene, paths, labels, stop)
+                self._save(root, state)
+            prompt = (style_direction(project["manifest"].get("visual_style")) +
+                      "\nCreate one complete full frame scene, with coherent perspective, contact shadows, "
+                      "physically grounded subjects and props. Show the opening pose for this shot. Objects enter "
+                      "only from a plausible location or frame edge; do not add objects prematurely. "
+                      "No panels, cutouts, text or watermarks.\n" + instruction +
+                      "\nOpening composition: " + scene["staging"]["start"] + "\n" + world_direction(instruction) +
+                      "\n" + world_constraints(shot, project["manifest"]) +
+                      "\n" + continuity_direction(state["scenes"], i) +
+                      "\nPlanned relative positions (x center, y bottom, h height): " +
+                      json.dumps(scene["staging"].get("placements") or {}, ensure_ascii=False)[:2000] +
+                      "\nApproved design changes: " + "; ".join(
+                          d["label"] + ": " + d["note"] for d in state.get("designs", [])
+                          if d["id"] in scene.get("design_ids", []) and d.get("note")) +
+                      f"\nPart {scene['part']+1} of {scene['parts']}. " +
+                      scene.get("image_note", "") + "\n" + scene.get("continuity_note", "") + "\n" + scene.get("image_correction", "") +
+                      "\nReference observations: " + scene["reference_notes"] +
+                      "\nReference designs: " + ", ".join(labels[:4]))
+            prompt = visual_only_prompt(prompt, project["manifest"])
+            prompt += ("\nFINAL IMAGE RULE: Do not draw subtitles, captions, lyrics, dialogue, labels, signs, "
+                       "watermarks or other added text anywhere in the image. Character clothing graphics "
+                       "may remain only when explicitly part of that character's saved design.")
+            target = root / f"scene-{i}.png"
+            with conditioned_references(paths, labels) as guides:
+                encoded = [base64.b64encode(p.read_bytes()).decode() for p in guides]
+                from tara.video_slot import try_acquire_video_slot
+                slot = try_acquire_video_slot()
+                if slot is None:
+                    raise ValueError("The local GPU is busy. Resume when it is available.")
+                with slot:
+                    result = render_local_image(prompt, encoded, target, iw, ih, stop, lambda *a: None)
+                if stop.is_set():
+                    raise InterruptedError()
+                if result.returncode or not target.is_file():
+                    raise RuntimeError("FLUX could not create the scene image: " + str(result.stderr or "")[-500:])
+            scene["image_status"] = "ready"
+            scene["image_asset"] = asset_stamp(target)
+            state["message"] = f"Checking scene image {i+1}/{len(state['scenes'])}…"
+            self._save(root, state)
+            try:
+                previous = root / f"scene-{i-1}.png" if i else None
+                review_refs = ([previous] if previous and previous.is_file() else []) + paths[:4]
+                passed, reason = visual_review(self.storyboards, [target, *review_refs],
+                    "First image is the proposed scene; remaining images are design references. Check the "
+                    "whole scene for the requested style, identity, location, props, physical interaction, "
+                    "and absence of added text. Reject subtitles, captions, lyrics, labels, signs or watermarks; "
+                    "allow only explicitly specified graphics that belong to clothing. "
+                    "duplicates. Reject unrequested background figures, implausible relative sizes, "
+                    "furniture unsuitable for the room, changes to fixed layout and ungrounded objects. "
+                    "The previous shot is included when available; compare persistent layout, scale and "
+                    "prop state, allowing intentional cuts. " + continuity_direction(state["scenes"], i) +
+                    " Compare the scene with the intended world: " + world_constraints(shot, project["manifest"]) +
+                    " A still need not show motion. " + style_direction(project["manifest"].get("visual_style")) +
+                    " Shot: " + instruction, (*CHECKS, *WORLD_CHECKS))
+                scene["image_review"] = ("Passed: " if passed else "Review suggested: ") + reason
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                scene["image_review"] = "Manual review needed: " + str(exc)[:250]
+                passed = True
+            if not passed and retry:
+                scene["image_correction"] = "Correct these visible issues: " + reason
+                self._images(project, root, state, [i], stop, retry=False)
+                state["status"] = "working"
+            self._save(root, state)
+        state.update(status="image_review", message="Review the scene images before animation.")
+
+    def _videos(self, project, root, state, indices, stop, retry=True):
+        state["pipeline_stage"] = "animations"
+        from tara.scene_speech import scene_speech
+        from tara.character_video import _A2V_WITH_AUDIO_CONTEXT
+        from tara.scene_speech import visual_only_prompt
+        from tara.scene_world import world_constraints, continuity_direction, WORLD_CHECKS
+        from tara.video_slot import try_acquire_video_slot
+        from tara.ltx_speed import render_environment
+        import tempfile
+        model = selected_video_model(self.service.settings.data)
+        if model["id"] != "ltx25_mlx_q8" or not model["generation_enabled"]:
+            raise ValueError("Select the installed LTX 2.5 MLX video model for scene production.")
+        speech = project
+        manifest = project["manifest"]
+        if manifest.get("input_mode") == "video_prompt" or manifest.get("story_plan_text_edited") or manifest.get("production_timing"):
+            speech = {**project, "manifest": speech_manifest(project)}
+        width, height = video_dimensions(project)
+        fps = int(project["frame_rate"])
+        from tara.soundscape import planned_cues
+        sounds = planned_cues(speech["manifest"], float(project["target_duration"])) if manifest.get("ambience_requested") else []
+        for i in indices:
+            if stop.is_set():
+                raise InterruptedError()
+            scene = state["scenes"][i]
+            if scene.get("image_status") != "approved":
+                raise ValueError("Approve the scene image before animating it.")
+            state["message"] = f"Animating scene {i+1}/{len(state['scenes'])}"
+            self._save(root, state)
+            start, end = scene["start"]/fps, scene["end"]/fps
+            duration = end-start
+            shot = scene["shot"]
+            local_manifest = dict(speech["manifest"])
+            plan = dict(local_manifest.get("story_plan") or {})
+            for key in ("dialogues", "narration"):
+                plan[key] = [{**c, "time_seconds": float(c["time_seconds"])-start}
+                             for c in plan.get(key, []) if start <= float(c["time_seconds"]) < end]
+            local_manifest["story_plan"] = plan
+            scene["video_reference_notes"] = self._reference_notes(root, {
+                "references": [r for r in scene.get("references", []) if r.get("stage") == "video"]}, stop, manifest)
+            motion = "\n".join(str(shot.get(k) or "") for k in
+                               ("action", "staging", "camera", "lighting", "location", "props"))
+            motion += "\nPlanned motion: " + str((scene.get("staging") or {}).get("motion") or "")
+            prompt = (style_direction(manifest.get("visual_style")) +
+                      "\nAnimate the approved full scene image from its opening pose. Preserve its design, "
+                      "identity, environment, scale and lighting. Show the requested action progressing with "
+                      "physically plausible contact, object paths and occlusion. Never make props appear or vanish. "
+                      "Use camera movement to reveal offscreen objects naturally. No panels or watermarks.\n"
+                        + motion + "\n" + world_constraints(shot, manifest) +
+                      "\nNo subtitles, captions, lyrics, labels, signs, watermarks or other added visible text. "
+                      "Keep the frame free of burned-in text." +
+                      "\n" + continuity_direction(state["scenes"], i) +
+                      f"\nPart {scene['part']+1} of {scene['parts']}; progress without restarting.\n"
+                      + scene.get("video_note", "") + "\n" + scene.get("video_correction", "") + "\n"
+                      + scene["video_reference_notes"])
+            prompt = visual_only_prompt(prompt, local_manifest)
+            if local_manifest.get("lip_synced_requested") and plan.get("dialogues"):
+                cues = sorted((c for c in plan["dialogues"] if isinstance(c, dict) and c.get("text")),
+                              key=lambda c: float(c.get("time_seconds", 0)))
+                if cues:
+                    prompt += ("\nLIP-SYNC PERFORMANCE: Keep the named speaking character's face visible, "
+                               "unobstructed and large enough to read. Use a medium or close view during the "
+                               "line; hold the shot instead of cutting away. Match clear mouth opening and "
+                               "closing to the supplied audio syllables, with expressive singing shapes when "
+                               "the delivery is sung. A voice over a static or closed mouth is incorrect. "
+                               "The following exact, time-coded words are articulation cues only; never render "
+                               "them as on-screen text.\n" + "\n".join(
+                                   f"{float(c.get('time_seconds', 0)):.2f}s — "
+                                   f"{str(c.get('speaker') or 'visible character')}: {str(c['text']).strip()}"
+                                   for c in cues) +
+                               "\nNever render these cues as visible text.")
+            prompt += ("\nFINAL FRAME RULE: No subtitles, captions, lyrics, labels, signs, watermarks or other "
+                       "added visible text. Keep every frame free of burned-in text.")
+            target = root / f"clip-{i}.mp4"
+            from tara.production_review import boundary, identity_score, mouth_score, frame_at, assess
+            previous_frame, scene["boundary_review"] = boundary(self.storyboards, root, state["scenes"], i, fps, stop)
+            scene["boundary_source"] = bool(previous_frame)
+            opening_image = previous_frame or root / f"scene-{i}.png"
+            with tempfile.TemporaryDirectory(prefix="speech-", dir=root) as tmp:
+                tmp = Path(tmp)
+                speech_root = root / "speech"
+                if (speech_root / "mix.wav").is_file():
+                    mixed, guide = tmp / "mix.wav", None
+                    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start), "-i",
+                         speech_root / "mix.wav", "-t", str(duration), mixed], stop)
+                    intervals = (manifest.get("production_timing") or {}).get("dialogue_intervals", [])
+                    if (speech_root / "dialogue.wav").is_file() and any(a < end and b > start for a, b in intervals):
+                        guide = tmp / "dialogue.wav"
+                        run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-ss", str(start), "-i",
+                             speech_root / "dialogue.wav", "-t", str(duration), guide], stop)
+                else:
+                    guide, mixed = scene_speech(local_manifest, duration, tmp,
+                                            lambda cmd: run(cmd, stop), self.service.settings)
+                mixed = self.mix_reference_audio(root, state["scenes"], mixed, tmp / "review-mix.wav",
+                                                 fps, scene["end"]-scene["start"], stop, only=i)
+                raw = tmp / "raw.mp4"
+                frames = video_frame_count(duration, fps)
+                command = [model["runtime_path"], "a2v" if guide else "generate",
+                           "--model", model["model_path"], "--distilled", "--low-ram",
+                           "--height", str(height), "--width", str(width), "--frames", str(frames),
+                           "--frame-rate", str(fps), "--output", str(raw),
+                           "--image", str(opening_image), "0", "1.0", "replace",
+                           "--prompt", prompt, "--seed", str(4100+i*137+scene.get("revision", 0)*7919)]
+                if guide:
+                    padded = tmp / "context.wav"
+                    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", guide, "-af", "apad",
+                         "-t", str(frames/fps+.5), padded], stop)
+                    command = [str(Path(model["runtime_path"]).with_name("python")), "-c",
+                               _A2V_WITH_AUDIO_CONTEXT, *command[1:], "--audio", str(padded)]
+                else:
+                    command.append("--no-audio")
+                slot = try_acquire_video_slot()
+                if slot is None:
+                    raise ValueError("The local GPU is busy. Resume when it is available.")
+                with slot:
+                    env = render_environment(command, DATA_DIR)
+                    # Use the same local MLX environment as the main renderer.
+                    run(command, stop, {**os.environ, **env})
+                run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", raw, "-an", "-vf",
+                     f"fps={fps},scale={width}:{height},setsar=1", "-frames:v", str(scene["end"]-scene["start"]),
+                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                     "-movflags", "+faststart", target], stop)
+                if mixed:
+                    muxed = tmp / "review.mp4"
+                    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", target, "-i", mixed,
+                         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+                         "-t", str(duration), "-movflags", "+faststart", muxed], stop)
+                    shutil.copyfile(muxed, target)
+                if guide:
+                    from tara.lip_sync import diagnose_lip_sync
+                    lip_video = tmp / "lip-check.mp4"
+                    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", target, "-i", guide,
+                         "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
+                         "-t", str(duration), lip_video], stop)
+                    scene["lip_diagnostic"] = diagnose_lip_sync(lip_video, lambda: check_stop(stop))
+            if manifest.get("ambience_requested"):
+                from tara.soundscape import mix_soundscape
+                from tara import stable_audio
+                local_sounds = [{**c, "start_seconds": max(start, c["start_seconds"])-start,
+                                 "end_seconds": min(end, c["end_seconds"])-start}
+                                for c in sounds if c["end_seconds"] > start and c["start_seconds"] < end]
+                sound_plan = {"soundscape": local_sounds, "shots": [{**shot, "start_seconds": 0,
+                              "end_seconds": duration}]}
+                sound_manifest = {**local_manifest, "story_plan": sound_plan, "source_brief": ""}
+                choice = (self.service.settings.data.get("model_capabilities") or {}).get("ambient_audio", "")
+                try:
+                    scene["soundscape"] = mix_soundscape(target, sound_manifest, duration,
+                        run_command=lambda cmd: run(cmd, stop), check_cancel=lambda: check_stop(stop),
+                        use_stable_audio=choice == "stable_audio_3_small_sfx" and stable_audio.ready())
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    scene["soundscape"] = {"status": "unavailable", "reason": str(exc)[:250]}
+            from tara.video_speech_review import review_video_speech
+            check_stop(stop)
+            state["message"] = f"Checking speech and visual continuity for scene {i+1}/{len(state['scenes'])}…"
+            self._save(root, state)
+            has_speech = ((local_manifest.get("lip_synced_requested") and plan.get("dialogues")) or
+                          (local_manifest.get("narration_requested") and plan.get("narration")))
+            scene["audio_review"] = (review_video_speech(target, local_manifest, duration)
+                                     if has_speech else {"status": "not_requested"})
+            intervals = (manifest.get("production_timing") or {}).get("dialogue_intervals", [])
+            if any(a < start < b or a < end < b for a, b in intervals):
+                scene["audio_review"] = {"status": "crosses_scene_boundary"}
+            check_stop(stop)
+            scene["video_status"] = "ready"
+            scene["video_asset"] = asset_stamp(target)
+            try:
+                with tempfile.TemporaryDirectory(prefix="review-", dir=root) as tmp:
+                    samples = sample_frames(target, Path(tmp), stop)
+                    scene["identity_score"] = identity_score(self.storyboards, root, scene, i, samples)
+                    passed, reason = visual_review(self.storyboards, [root / f"scene-{i}.png", *samples],
+                        "First image is the approved scene. Remaining images are ordered animation samples. "
+                        "Check style, identity, continuity, intended action, physical motion and absence of "
+                        "burned-in text, including subtitles, captions, lyrics, signs or labels. "
+                        "Check "
+                        "object paths and contact. Allow natural occlusion. Camera movement alone does not "
+                        "prove action. " + style_direction(manifest.get("visual_style")) +
+                        " Reject unexpected figures, size changes, furniture drift and abrupt weather or "
+                        "lighting changes. Check expression against the intended performance. " +
+                        world_constraints(shot, manifest) + " Shot: " + json.dumps(shot, ensure_ascii=False),
+                        ("style", "identity", "continuity", "action", "physical_motion", "no_text", *WORLD_CHECKS))
+                    from tara.world_visuals import expects_motion
+                    if expects_motion(shot.get("action")) and not self.storyboards.check_scene_motion(target, i):
+                        passed = False
+                        reason = "Little frame change detected for the requested movement. " + reason
+                    identity = scene.get("identity_score") or {}
+                    if identity.get("status") == "estimated" and (
+                            not identity.get("compatible") or
+                            min(identity.get("identity", 100), identity.get("physical_continuity", 100)) < 75):
+                        passed = False
+                        reason = "Identity or physical continuity needs attention: " + identity.get("reason", "") + ". " + reason
+                    scene["video_review"] = ("Passed: " if passed else "Review suggested: ") + reason
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                scene["video_review"] = "Manual review needed: " + str(exc)[:250]
+                passed = True
+            intervals = (manifest.get("production_timing") or {}).get("dialogue_intervals", [])
+            scene["lip_review"] = mouth_score(self.storyboards, root, i, scene, intervals, fps, stop)
+            lip = scene["lip_review"]
+            if lip.get("status") == "visual_proxy" and not lip.get("compatible", True) and (
+                    min(lip.get("mouth_motion", 100), lip.get("speaker_visibility", 100)) < 75):
+                passed = False
+                reason = "Check the visible speaker and mouth motion: " + lip.get("reason", "")
+                scene["video_review"] = "Review suggested: " + reason
+            if i and scene.get("boundary_review", {}).get("status") in {"reused", "separate_opening"}:
+                try:
+                    last = root / "boundaries" / f"end-{i-1}.png"
+                    first = frame_at(target, 0, root / "boundaries" / f"start-{i}.png", stop)
+                    score = assess(self.storyboards, [last, first],
+                        "Compare the previous final frame and next first frame of a continuous scene. "
+                        "Check identity, framing, lighting, object positions and physical motion continuity.",
+                        ["identity", "physical_continuity", "framing"])
+                    scene["boundary_review"]["output_score"] = score
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    scene["boundary_review"]["output_note"] = str(exc)[:250]
+            if not passed and retry:
+                scene["video_correction"] = "Correct these visible issues: " + reason
+                self._videos(project, root, state, [i], stop, retry=False)
+                state["status"] = "working"
+            self._save(root, state)
+        state.update(status="video_review", message="Review the scene animations before export.")
+
+    def action(self, data):
+        project_id = str(data.get("project_id") or "")
+        root = root_for(project_id)
+        action = data.get("action")
+        with self.lock:
+            project = self._project(project_id)
+            state = read_state(root)
+            active = str(root) in self.jobs
+            with self.service.lock:
+                if project_id in self.service._resetting_video_projects and action != "status":
+                    raise ValueError("This project is being cleared. Wait for cleanup to finish.")
+                if project_id in self.service._planning_video_projects and action not in {"status", "preview", "design_preview"}:
+                    raise ValueError("Wait for prompt generation to finish.")
+            if action == "status":
+                if active and getattr(self.jobs[str(root)], "discard", False):
+                    return {"status": "cancelling", "message": "Removing unfinished scene files…", "scenes": []}
+                if state and not active and state.get("status") == "working":
+                    state.update(status="interrupted", message="Scene work was interrupted. Resume to continue.")
+                    self._save(root, state)
+                if state and not active:
+                    if state.get("fingerprint") != fingerprint(project):
+                        return {"status": "stale", "message": "The project changed. Prepare the scene images again.", "scenes": []}
+                    self._reconcile(root, state)
+                return self._public(state)
+            if action == "cancel":
+                if active:
+                    self.jobs[str(root)].set()
+                return {"status": "cancelling" if active else (state or {}).get("status", "empty")}
+            activity = self.service.video_project_activity(project_id)
+            if action not in {"preview", "design_preview"} and any(
+                    kind in activity["operations"] for kind in ("prompt", "video", "cleanup")):
+                raise ValueError("Wait for the current generation to finish.")
+            with self.service.lock:
+                exporting = any(j.get("project_id") == project_id and j.get("status") in
+                                {"queued", "running", "cancelling", "finalizing"}
+                                for j in self.service.video_jobs.values())
+            if exporting and action != "preview":
+                raise ValueError("Wait for the current export to finish before changing scenes.")
+            if action == "discard":
+                return self.discard(project_id)
+            if active:
+                raise ValueError("Wait for the current scene operation to finish.")
+            if action == "prepare":
+                if not state or state.get("fingerprint") != fingerprint(project):
+                    new_scenes = schedule(project)
+                    # Keep temporary uploads until export or an explicit fresh start. Reattach
+                    # only to identical shots so a changed script cannot inherit the wrong edit.
+                    old_scenes = (state or {}).get("scenes", [])
+                    for scene in new_scenes:
+                        prior = next((s for s in old_scenes if s.get("shot") == scene["shot"]
+                                      and s.get("part") == scene["part"]), None)
+                        if prior:
+                            for key in ("references", "continuity_references", "image_note", "video_note", "continuity_note"):
+                                if key in prior:
+                                    scene[key] = prior[key]
+                    if root.is_dir():
+                        for pattern in ("scene-*.png", "clip-*.mp4", "preview-*.mp4"):
+                            for path in root.glob(pattern):
+                                path.unlink(missing_ok=True)
+                        for folder in ("anchors", "designs", "speech"):
+                            shutil.rmtree(root / folder, ignore_errors=True)
+                    state = {"fingerprint": fingerprint(project), "scenes": new_scenes, "status": "new"}
+                    self._start(root, state, lambda stop: self._prepare(project, root, state, stop))
+                    return self._public(state)
+                else:
+                    self._reconcile(root, state)
+                if not state.get("designs_ready"):
+                    self._start(root, state, lambda stop: self._prepare(project, root, state, stop))
+                    return self._public(state)
+                if any(not (root / "designs" / (d["id"] + ".sheet.png")).is_file()
+                       for d in state.get("designs", [])):
+                    self._start(root, state, lambda stop: self._designs(project, root, state, stop))
+                    return self._public(state)
+                if state.get("status") == "reference_review":
+                    return self._public(state)
+                indices = [i for i, s in enumerate(state["scenes"]) if s["image_status"] not in {"ready", "approved"}]
+                if indices:
+                    self._start(root, state, lambda stop: self._images(project, root, state, indices, stop))
+                else:
+                    state["status"] = ("ready" if all(s["video_status"] == "approved" for s in state["scenes"])
+                                       else "video_review" if all(s["video_status"] in {"ready", "approved"} for s in state["scenes"])
+                                       else "image_review")
+                    self._save(root, state)
+                return self._public(state)
+            if not state or state.get("fingerprint") != fingerprint(project):
+                raise ValueError("The project changed. Prepare the scene images again.")
+            if action in {"upload_begin", "upload_chunk", "upload_finish"}:
+                return self._upload(root, data)
+            if action in {"design_preview", "revise_design"}:
+                ident = str(data.get("design_id") or "")
+                design = next((d for d in state.get("designs", []) if d["id"] == ident), None)
+                if not design:
+                    raise ValueError("Choose a reference design.")
+                target = root / "designs" / (ident + ".png")
+                sheet = target.with_suffix(".sheet.png")
+                if action == "design_preview":
+                    path = sheet if data.get("sheet") else target
+                    return {"mime": "image/jpeg", "data": encoded_image(path, 1000)}
+                note = str(data.get("note") or "").strip()[:4000]
+                if not note:
+                    raise ValueError("Describe the design change.")
+                def revise(stop):
+                    from tara.image_model import render_local_image
+                    from tara.video_slot import try_acquire_video_slot
+                    import base64
+                    slot = try_acquire_video_slot()
+                    if slot is None:
+                        raise ValueError("The local GPU is busy. Resume when it is available.")
+                    partial = target.with_name(ident + ".partial.png")
+                    try:
+                        with slot:
+                            result = render_local_image(style_direction(project["manifest"].get("visual_style")) +
+                                "\nUpdate this canonical " + design["kind"] + " design: " + note +
+                                "\nPreserve all other features. Single subject, neutral background, no text.",
+                                [base64.b64encode(target.read_bytes()).decode()], partial, 576, 1024, stop, lambda *a: None)
+                        check_stop(stop)
+                        if result.returncode or not partial.is_file():
+                            raise RuntimeError("Could not update the reference design.")
+                        partial.replace(target)
+                    finally:
+                        partial.unlink(missing_ok=True)
+                    design["note"] = note
+                    sheet.unlink(missing_ok=True)
+                    for i, scene in enumerate(state["scenes"]):
+                        scene.update(image_status="pending", video_status="pending", image_review="", video_review="")
+                        for key in ("image_asset", "video_asset", "audio_review", "soundscape"):
+                            scene.pop(key, None)
+                        for pattern in (f"scene-{i}.png", f"clip-{i}.mp4", f"preview-{i}.mp4"):
+                            (root / pattern).unlink(missing_ok=True)
+                    self._render_design_sheet(project, root, design, stop)
+                    state.update(status="reference_review", message="Review the updated reference sheets.")
+                self._start(root, state, revise)
+                return self._public(state)
+            if action == "approve_designs":
+                if state.get("status") != "reference_review":
+                    raise ValueError("Prepare the reference sheets first.")
+                if not all((root / "designs" / (d["id"] + ".png")).is_file() and
+                           (root / "designs" / (d["id"] + ".sheet.png")).is_file() for d in state.get("designs", [])):
+                    raise ValueError("A reference sheet is missing. Resume preparation.")
+                if all(s["image_status"] == "approved" for s in state["scenes"]):
+                    state["status"] = ("ready" if all(s["video_status"] == "approved" for s in state["scenes"])
+                                       else "video_review" if all(s["video_status"] == "ready" for s in state["scenes"])
+                                       else "image_review")
+                    self._save(root, state)
+                    return self._public(state)
+                self._start(root, state, lambda stop: self._images(project, root, state,
+                    [i for i, s in enumerate(state["scenes"]) if s["image_status"] not in {"ready", "approved"}], stop))
+                return self._public(state)
+            if action == "review_designs":
+                if not state.get("designs_ready") or not state.get("designs"):
+                    raise ValueError("No reference sheets are available.")
+                state.update(status="reference_review", message="Review character, location and object reference sheets.")
+                self._save(root, state)
+                return self._public(state)
+            if action == "preview":
+                i = self._index(state, data)
+                kind = data.get("kind")
+                if kind == "image":
+                    path = root / f"scene-{i}.png"
+                    if not path.is_file():
+                        raise ValueError("Scene image is unavailable.")
+                    return {"mime": "image/jpeg", "data": encoded_image(path, 900)}
+                if kind == "video":
+                    source = root / f"clip-{i}.mp4"
+                    if not source.is_file():
+                        raise ValueError("Scene animation is unavailable.")
+                    preview = root / f"preview-{i}.mp4"
+                    if not preview.exists():
+                        run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", source, "-vf",
+                             "scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=12",
+                             "-c:v", "libx264", "-crf", "30", "-preset", "fast", "-c:a", "aac", "-b:a", "64k",
+                             "-movflags", "+faststart", preview])
+                    return {"mime": "video/mp4", "data": base64.b64encode(preview.read_bytes()).decode()}
+                raise ValueError("Choose an image or video preview.")
+            if action in {"revise_image", "revise_video"}:
+                i = self._index(state, data)
+                stage = "image" if action == "revise_image" else "video"
+                note = str(data.get("note") or "").strip()[:4000]
+                refs = data.get("references") or []
+                if not isinstance(refs, list) or len(refs) > 4:
+                    raise ValueError("Choose up to four reference files.")
+                validated = [self._reference(root, ref, stage) for ref in refs]
+                if not note and not validated:
+                    raise ValueError("Describe the improvement or attach a reference.")
+                indices = list(range(len(state["scenes"]))) if data.get("all_scenes") else [i]
+                propagated = []
+                if stage == "image" and not data.get("all_scenes") and data.get("carry_continuity", True):
+                    scene_id = state["scenes"][i]["shot"].get("scene_id")
+                    if scene_id:
+                        for n in range(i+1, len(state["scenes"])):
+                            if state["scenes"][n]["shot"].get("scene_id") != scene_id:
+                                break
+                            propagated.append(n)
+                    indices += propagated
+                if stage == "video" and any(state["scenes"][n]["image_status"] != "approved" for n in indices):
+                    raise ValueError("Approve the scene images first.")
+                dependents = []
+                for n in sorted(indices):
+                    next_index = n + 1
+                    while (next_index < len(state["scenes"]) and next_index not in indices
+                           and state["scenes"][next_index].get("boundary_source")):
+                        if next_index not in dependents:
+                            dependents.append(next_index)
+                        next_index += 1
+                for n in indices:
+                    scene = state["scenes"][n]
+                    if n in propagated:
+                        scene["continuity_note"] = ("Carry forward only lasting design and layout changes from the previous shot. "
+                                                    "Preserve this shot's own action. Requested change: " + note)
+                        scene["continuity_references"] = validated
+                    else:
+                        scene[stage+"_note"] = note
+                        scene["references"] = [r for r in scene.get("references", []) if r.get("stage") != stage] + validated
+                        if stage == "image":
+                            scene.pop("continuity_note", None)
+                            scene.pop("continuity_references", None)
+                    scene["revision"] = scene.get("revision", 0)+1
+                    scene.pop(stage+"_correction", None)
+                    scene["video_status"] = "pending"
+                    for key in ("video_asset", "video_review", "audio_review", "soundscape"):
+                        scene.pop(key, None)
+                    (root / f"clip-{n}.mp4").unlink(missing_ok=True)
+                    (root / f"preview-{n}.mp4").unlink(missing_ok=True)
+                    if stage == "image":
+                        scene["image_status"] = "pending"
+                        scene.pop("staging", None)
+                        scene.pop("image_asset", None)
+                        scene.pop("image_review", None)
+                        (root / f"scene-{n}.png").unlink(missing_ok=True)
+                for n in dependents:
+                    scene = state["scenes"][n]
+                    scene.update(video_status="pending", video_review="")
+                    for key in ("video_asset", "audio_review", "soundscape", "boundary_review",
+                                "boundary_source", "identity_score", "lip_review", "lip_diagnostic"):
+                        scene.pop(key, None)
+                    (root / f"clip-{n}.mp4").unlink(missing_ok=True)
+                    (root / f"preview-{n}.mp4").unlink(missing_ok=True)
+                if stage == "image":
+                    self._start(root, state, lambda stop: self._images(project, root, state, indices, stop))
+                else:
+                    self._start(root, state, lambda stop: self._videos(project, root, state, sorted(set(indices+dependents)), stop))
+                return self._public(state)
+            if action == "approve_images":
+                self._reconcile(root, state)
+                if not all(s["image_status"] in {"ready", "approved"} for s in state["scenes"]):
+                    raise ValueError("Prepare all scene images first.")
+                for scene in state["scenes"]:
+                    scene["image_status"] = "approved"
+                indices = [i for i, s in enumerate(state["scenes"]) if s["video_status"] not in {"ready", "approved"}]
+                self._start(root, state, lambda stop: self._videos(project, root, state, indices, stop))
+                return self._public(state)
+            if action == "approve_videos":
+                self._reconcile(root, state)
+                if not all(s["image_status"] == "approved" and s["video_status"] in {"ready", "approved"}
+                           for s in state["scenes"]):
+                    raise ValueError("Prepare all scene animations first.")
+                for scene in state["scenes"]:
+                    scene["video_status"] = "approved"
+                state.update(status="ready", message="Scenes approved and ready to export.")
+                self._save(root, state)
+                return self._public(state)
+            raise ValueError("Unknown scene production action.")
+
+    @staticmethod
+    def _index(state, data):
+        i = int(data.get("scene", -1))
+        if not 0 <= i < len(state["scenes"]):
+            raise ValueError("Choose a scene.")
+        return i
+
+    def _upload(self, root, data):
+        action = data["action"]
+        if action == "upload_begin":
+            name = Path(str(data.get("name") or "")).name[:160]
+            suffix = Path(name).suffix.lower()
+            kind = ("image" if suffix in IMAGE_SUFFIXES else "video" if suffix in VIDEO_SUFFIXES
+                    else "audio" if suffix in AUDIO_SUFFIXES else "")
+            size = int(data.get("size") or 0)
+            if not kind or not 0 < size <= 100*1024*1024:
+                raise ValueError("Choose a supported image, audio or video under 100 MB.")
+            ident = uuid.uuid4().hex
+            folder = root / "inputs" / ident
+            folder.mkdir(parents=True, mode=0o700)
+            (folder / "meta.json").write_text(json.dumps({"id": ident, "name": name, "suffix": suffix,
+                                                         "kind": kind, "size": size}))
+            (folder / "partial").touch()
+            return {"upload_id": ident, "kind": kind}
+        ident = str(data.get("upload_id") or "")
+        if not re.fullmatch(r"[a-f0-9]{32}", ident):
+            raise ValueError("Invalid reference upload.")
+        folder = root / "inputs" / ident
+        meta = json.loads((folder / "meta.json").read_text())
+        partial = folder / "partial"
+        if action == "upload_chunk":
+            chunk = base64.b64decode(str(data.get("data") or ""), validate=True)
+            if len(chunk) > 350000 or not partial.is_file() or partial.stat().st_size != int(data.get("offset", -1)):
+                raise ValueError("Invalid reference upload chunk.")
+            if partial.stat().st_size + len(chunk) > meta["size"]:
+                raise ValueError("Reference upload is too large.")
+            with partial.open("ab") as out:
+                out.write(chunk)
+            return {"received": partial.stat().st_size}
+        if not partial.is_file() or partial.stat().st_size != meta["size"]:
+            raise ValueError("Reference upload is incomplete.")
+        target = folder / ("source" + meta["suffix"])
+        partial.replace(target)
+        try:
+            if meta["kind"] == "image":
+                from PIL import Image
+                with Image.open(target) as im:
+                    im.verify()
+            else:
+                result = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(target)],
+                                        capture_output=True, text=True, check=True, timeout=30)
+                streams = json.loads(result.stdout)["streams"]
+                if not any(s.get("codec_type") == meta["kind"] for s in streams):
+                    raise ValueError("The reference has no supported media stream.")
+        except Exception:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise ValueError("The reference file could not be read.") from None
+        return {"reference": {k: meta[k] for k in ("id", "name", "suffix", "kind")}}
+
+    @staticmethod
+    def _reference(root, value, stage):
+        ident = str((value or {}).get("id") or "")
+        if not re.fullmatch(r"[a-f0-9]{32}", ident):
+            raise ValueError("Invalid reference.")
+        folder = root / "inputs" / ident
+        meta = json.loads((folder / "meta.json").read_text())
+        if stage == "image" and meta["kind"] != "image":
+            raise ValueError("Image review accepts image files only.")
+        if not (folder / ("source" + meta["suffix"])).is_file():
+            raise ValueError("The reference upload is incomplete.")
+        return {**{k: meta[k] for k in ("id", "name", "suffix", "kind")}, "stage": stage,
+                "use_audio": stage == "video" and meta["kind"] == "audio" and value.get("use_audio") is True}
+
+    @staticmethod
+    def mix_reference_audio(root, scenes, speech, output, fps, frames, stop=None, only=None):
+        refs = []
+        for i, scene in enumerate(scenes):
+            if only is not None and i != only:
+                continue
+            for ref in scene.get("references", []):
+                if ref.get("use_audio"):
+                    path = root / "inputs" / ref["id"] / ("source" + ref["suffix"])
+                    if not path.is_file():
+                        raise ValueError("A temporary audio reference is missing.")
+                    refs.append((path, 0 if only is not None else scene["start"], scene["end"]-scene["start"]))
+        if not refs:
+            return speech
+        duration = frames / fps
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
+        filters, labels = [], []
+        if speech:
+            command.extend(["-i", str(speech)])
+            filters.append("[0:a]aresample=48000,apad[base]")
+            labels.append("[base]")
+        for path, start, length in refs:
+            index = len(labels)
+            command.extend(["-i", str(path)])
+            filters.append(f"[{index}:a]aresample=48000,atrim=duration={length/fps:.9f},"
+                           f"volume=0.65,adelay={round(start/fps*1000)}:all=1,apad[a{index}]")
+            labels.append(f"[a{index}]")
+        filters.append("".join(labels) + f"amix=inputs={len(labels)}:normalize=0,alimiter,"
+                       f"atrim=duration={duration:.9f}[out]")
+        command.extend(["-filter_complex", ";".join(filters), "-map", "[out]", "-t", str(duration), str(output)])
+        run(command, stop)
+        return output
+
+    def approved(self, project):
+        root = root_for(project["id"])
+        state = read_state(root)
+        if not state or state.get("fingerprint") != fingerprint(project) or state.get("status") != "ready":
+            return None
+        if not all(s.get("image_status") == "approved" and s.get("video_status") == "approved"
+                   and asset_valid(root / f"scene-{i}.png", s.get("image_asset"))
+                   and asset_valid(root / f"clip-{i}.mp4", s.get("video_asset"))
+                   for i, s in enumerate(state["scenes"])):
+            return None
+        return root, state
+
+    @staticmethod
+    def reviewed_audio(root, scenes, fps, output, checked):
+        """Join the exact audio heard in the approved previews, including silent gaps."""
+        from tara.video_tracks import probe_tracks
+        paths = [root / f"clip-{i}.mp4" for i in range(len(scenes))]
+        has_audio = [any(s.get("codec_type") == "audio" for s in probe_tracks(path)) for path in paths]
+        if not any(has_audio):
+            return None
+        command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-filter_complex_threads", "1"]
+        for path in paths:
+            command.extend(["-threads", "1", "-i", str(path)])
+        silence_index = len(paths)
+        if not all(has_audio):
+            command.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+        filters, labels = [], []
+        for i, scene in enumerate(scenes):
+            source = i if has_audio[i] else silence_index
+            samples = round((scene["end"]-scene["start"]) * 48000 / fps)
+            filters.append(f"[{source}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
+                           f"apad=whole_len={samples},atrim=end_sample={samples},asetpts=N/SR/TB[a{i}]")
+            labels.append(f"[a{i}]")
+        filters.append("".join(labels) + f"concat=n={len(labels)}:v=0:a=1[out]")
+        command.extend(["-filter_complex", ";".join(filters), "-map", "[out]", "-c:a", "aac",
+                        "-b:a", "192k", "-movflags", "+faststart", str(output)])
+        checked(command)
+        return output
+
+    def assemble(self, project, output, check_cancel, settings):
+        from tara.scene_assembly import assemble_scene_clips
+        approved = self.approved(project)
+        if not approved:
+            raise ValueError("The approved scene files changed or were removed. Review them again.")
+        root, state = approved
+        fps = int(project["frame_rate"])
+        width, height = video_dimensions(project)
+        frames = video_output_frame_count(float(project["target_duration"]), fps)
+        def checked(command):
+            check_cancel()
+            # run() also checks cancellation while ffmpeg is active.
+            stop = threading.Event()
+            watcher = threading.Event()
+            def monitor():
+                while not watcher.wait(.25):
+                    try:
+                        check_cancel()
+                    except Exception:
+                        stop.set()
+                        return
+            thread = threading.Thread(target=monitor, daemon=True)
+            thread.start()
+            try:
+                run(command, stop)
+            finally:
+                watcher.set()
+                thread.join(timeout=1)
+            check_cancel()
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="assembly-", dir=root) as tmp:
+            audio = self.reviewed_audio(root, state["scenes"], fps, Path(tmp) / "approved-audio.m4a", checked)
+            ranges = [{"path": root / f"clip-{i}.mp4", "start_frame": s["start"],
+                       "end_frame_exclusive": s["end"]} for i, s in enumerate(state["scenes"])]
+            assemble_scene_clips(ranges, output, frames, fps, width, height, audio_source=audio,
+                                 run_command=checked)

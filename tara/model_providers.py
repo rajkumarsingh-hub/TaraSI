@@ -362,11 +362,76 @@ def llama_cpp_models(settings: Any) -> list[dict]:
 
 
 def provider_for_model(settings: Any, model: str | None = None) -> ModelProvider:
-    """Resolve an explicit provider-qualified model ID, keeping legacy names Ollama-backed."""
+    """Resolve a model through the live runtime supervisor on every inference."""
     model_ref = str(model or getattr(settings, "model", "") or "")
-    if model_ref.startswith("llama.cpp:"):
-        return provider_for(
-            "llama.cpp", getattr(settings, "data", {}).get("llama_cpp_host", "http://127.0.0.1:11435"),
-            model_id=model_ref, models=llama_cpp_models(settings),
-        )
-    return ollama_for(settings)
+    return ManagedModelProvider(settings, model_ref)
+
+
+def provider_for_endpoint(host: str, model: str):
+    """Resolve review requests that carry a model reference and legacy host."""
+    if model.startswith("llama.cpp:"):
+        from tara.runtime import runtime_settings
+        return provider_for_model(runtime_settings(), model)
+    return OllamaProvider(host)
+
+
+class ManagedModelProvider:
+    """Keep metadata cheap; acquire the correct engine for each inference."""
+
+    def __init__(self, settings, model):
+        self.settings = settings
+        self.model = model
+        self.provider_id = ("openai-server" if model.startswith("runtime:") else
+                            "llama.cpp" if model.startswith("llama.cpp:") else "ollama")
+        self.spec = {}
+        if self.provider_id == "openai-server":
+            from tara.runtime_catalog import local_runtimes
+            self.spec = local_runtimes().get(model, {})
+            self.metadata = None
+            return
+        self.metadata = provider_for(
+            self.provider_id,
+            settings.data.get("llama_cpp_host", "http://127.0.0.1:11435")
+            if self.provider_id == "llama.cpp" else settings.ollama_host,
+            model_id=model, models=llama_cpp_models(settings))
+
+    def _payload(self, payload):
+        if self.provider_id == "ollama":
+            return {**payload, "model": self.model.removeprefix("ollama:")}
+        return payload
+
+    def chat(self, payload, timeout=90):
+        from tara.runtime import runtime_for
+        with runtime_for(self.settings).lease(self.model) as provider:
+            return provider.chat(self._payload(payload), timeout)
+
+    def generate(self, payload, timeout=180):
+        from tara.runtime import runtime_for
+        with runtime_for(self.settings).lease(self.model) as provider:
+            return provider.generate(self._payload(payload), timeout)
+
+    def stream_chat(self, payload, timeout=180, cancelled=None):
+        from tara.runtime import runtime_for
+        with runtime_for(self.settings).lease(self.model, cancelled=cancelled or (lambda: False)) as provider:
+            yield from provider.stream_chat(self._payload(payload), timeout, cancelled)
+
+    def running_models(self):
+        if self.provider_id in {"llama.cpp", "openai-server"}:
+            from tara.runtime import runtime_for
+            return runtime_for(self.settings).running_models()
+        return self.metadata.running_models()
+
+    def context_limit(self, model, timeout=2):
+        if self.provider_id == "openai-server":
+            value = self.spec.get("context_length")
+            return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+        return self.metadata.context_limit(model, timeout)
+
+    def show(self, model, timeout=2):
+        if self.provider_id == "openai-server":
+            return {"capabilities": self.spec.get("capabilities", []),
+                    "model_info": {"general.context_length": self.context_limit(model)}}
+        return self.metadata.show(model, timeout)
+
+    def __getattr__(self, name):
+        return getattr(self.metadata, name)

@@ -78,7 +78,7 @@ def _gpu_reporter(scope):
 @trace_operation
 def prepare_parallel(project: dict, settings, cancelled=None) -> dict:
     """Preflight the same LTX command and freeze the installed review policy."""
-    from tara.video import available_ollama_model_info, capability_model_catalog, resolve_character_references, validate_video_rules
+    from tara.video import available_ollama_model_info, capability_model_catalog, prepare_prop_continuity, resolve_character_references, validate_video_rules
     from tara.scene_audio import scene_audio_plan
     from tara.video_comparison import comparison_fingerprint
 
@@ -87,7 +87,7 @@ def prepare_parallel(project: dict, settings, cancelled=None) -> dict:
     local = dict(settings.data)
     local["model_capabilities"] = {**(local.get("model_capabilities") or {}), "video_generation": "ltx25_mlx_q8"}
     manifest = resolve_character_references(project.get("manifest") or {})
-    snapshot = {**project, "status": "draft", "manifest": manifest}
+    snapshot = prepare_prop_continuity({**project, "status": "draft", "manifest": manifest})
     command = video_generation_command(local, snapshot, Path("candidate.mp4"))
     validate_video_rules(settings, snapshot, cancelled=cancelled)
     catalog = capability_model_catalog(settings, available_ollama_model_info(settings))
@@ -198,6 +198,7 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
     threading.Thread(target=heartbeat, daemon=True, name="tara-parallel-heartbeat").start()
     process = None
     output = None
+    speech_temp = None
     from tara.mlx_telemetry import MlxTelemetry
     telemetry = MlxTelemetry()
     gpu_report = _gpu_reporter(scope)
@@ -234,6 +235,11 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
             raise ValueError("Reference images must be included as scoped media assets.")
         manifest["reference_image_paths"] = image_paths
         project.update(manifest=manifest, status="draft")
+        from tara.scene_speech import prepare_scene_speech
+        project = prepare_scene_speech(project)
+        from tara.video import prepare_prop_continuity
+        project = prepare_prop_continuity(project)
+        manifest = project["manifest"]
         expected_frames = task["target"]["end_frame_exclusive"]
         if video_output_frame_count(float(project["target_duration"]), int(project["frame_rate"])) != expected_frames:
             raise ValueError("The project frame count does not match the frozen task.")
@@ -246,6 +252,28 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
             if cancelled.is_set() or lost.is_set() or time.monotonic() - heartbeat_state[0] > 20:
                 raise InterruptedError
 
+        def run_conform(command):
+            with tempfile.TemporaryFile() as errors:
+                worker = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                          stderr=errors, start_new_session=True)
+                try:
+                    while worker.poll() is None:
+                        check_cancel()
+                        cancelled.wait(0.2)
+                    check_cancel()
+                    if worker.returncode:
+                        errors.seek(0)
+                        raise subprocess.CalledProcessError(worker.returncode, command, stderr=errors.read()[-1000:])
+                finally:
+                    _stop_process(worker)
+
+        from tara.scene_speech import prepare_speech_timeline, uses_scene_speech
+        if uses_scene_speech(manifest):
+            from types import SimpleNamespace
+            speech_temp = tempfile.TemporaryDirectory(prefix="tara-parallel-speech-")
+            project = prepare_speech_timeline(project, Path(speech_temp.name) / "timed", run_conform,
+                                              SimpleNamespace(**local_settings))
+            manifest = project["manifest"]
         scene_policy = (policy or {}).get("scene_execution")
         if isinstance(scene_policy, dict) and scene_policy.get("mode") == "qualified_scenes":
             from tara.scene_rendering import render_qualified_scenes
@@ -255,7 +283,25 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
             render_qualified_scenes(project, local_settings, scene_policy, output,
                                     check_cancel, _stop_process, scene_progress, profile, telemetry, gpu_report)
         else:
+            from tara.scene_speech import uses_scene_speech, scene_speech
+            speech_mix = None
+            if uses_scene_speech(manifest):
+                from types import SimpleNamespace
+                from tara.character_video import _A2V_WITH_AUDIO_CONTEXT
+                if speech_temp is None:
+                    speech_temp = tempfile.TemporaryDirectory(prefix="tara-parallel-speech-")
+                guide, speech_mix = scene_speech(manifest, float(project["target_duration"]),
+                    Path(speech_temp.name), run_conform, SimpleNamespace(**local_settings))
+                project = {**project, "manifest": {**manifest, "separate_scene_speech": True}}
             command = video_generation_command(local_settings, project, output)
+            if speech_mix:
+                command = [arg for arg in command if arg != "--no-audio"]
+                if guide:
+                    command[1] = "a2v"
+                    command = [str(Path(command[0]).with_name("python")), "-c",
+                               _A2V_WITH_AUDIO_CONTEXT, *command[1:], "--audio", str(guide)]
+                else:
+                    command.append("--no-audio")
             command, gpu_path = telemetry.wrap(command)
             check_cancel()
             process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -303,23 +349,16 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
             if process.returncode != 0:
                 raise RuntimeError("LTX-2.5 did not produce a candidate.")
             from tara.video_tracks import conform_video_length
-            def run_conform(command):
-                with tempfile.TemporaryFile() as errors:
-                    worker = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                              stderr=errors, start_new_session=True)
-                    try:
-                        while worker.poll() is None:
-                            check_cancel()
-                            cancelled.wait(0.2)
-                        check_cancel()
-                        if worker.returncode:
-                            errors.seek(0)
-                            raise subprocess.CalledProcessError(worker.returncode, command, stderr=errors.read()[-1000:])
-                    finally:
-                        _stop_process(worker)
             conform_video_length(output, expected_frames, int(project["frame_rate"]), run_command=run_conform,
                                  width=int(command[command.index("--width") + 1]),
                                  height=int(command[command.index("--height") + 1]))
+            if speech_mix:
+                staged = Path(speech_temp.name) / "speech-video.mp4"
+                run_conform(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(output),
+                             "-i", str(speech_mix), "-map", "0:v:0", "-map", "1:a:0",
+                             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                             "-movflags", "+faststart", str(staged)])
+                shutil.copyfile(staged, output)
         if not output.is_file() or output.stat().st_size == 0:
             raise RuntimeError("LTX-2.5 did not produce a candidate.")
         if cancelled.is_set() or lost.is_set():
@@ -360,6 +399,8 @@ def execute_render(payload: dict, settings: dict, cancelled: threading.Event) ->
         finished.set()
         _stop_process(process)
         telemetry.close()
+        if speech_temp:
+            speech_temp.cleanup()
         if output is not None:
             output.unlink(missing_ok=True)
 
@@ -595,9 +636,11 @@ def _repair_reviewed_clip(source, review, project, settings, model, host, thresh
             "Repair only this temporal window. Review evidence: " + evidence + "\n\n"
         )
         from tara.video_rules import rule_type_for_manifest
+        from tara.scene_speech import visual_only_prompt
         scene = _ltx_scene_description(project, project.get("manifest") or {})
         command = video_retake_command(local, base, int(window["start_frame"]), int(window["end_frame"]),
-                                       directive + (scene or project["prompt"])[:20000 - len(directive)], output,
+                                       directive + visual_only_prompt(scene or project["prompt"],
+                                           project.get("manifest") or {})[:20000 - len(directive)], output,
                                        rule_type_for_manifest(project.get("manifest") or {}))
         command.extend(["--seed", str(4100 + version)])
         stage("retake", version - 1, 65, {"frame_detail": {
@@ -737,6 +780,11 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
             track = ""
         from tara.video_tracks import verify_video_export
         text_check = verify_video_export(output, subtitles, check_cancel)
+        if (text_check.get("status") != "clear"
+                or text_check.get("stream_check", {}).get("status") != "clear"):
+            from tara.video_text_check import VideoTextCheckError
+            raise VideoTextCheckError(
+                "The export could not be verified free of visible text and was not published.")
         check_cancel()
         report(75)
         audio_score, audio_review = score_video_audio(output, audio_requested or tracks["audio_source"] == "rendered")

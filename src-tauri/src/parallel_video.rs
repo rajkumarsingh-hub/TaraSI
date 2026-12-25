@@ -887,6 +887,24 @@ pub(crate) fn cancel_run(run_id: &str) -> Result<Value, String> {
     crate::storage::video_operation("parallel_run_cancel", &json!({"run_id":run_id}))
 }
 
+pub(crate) fn discard_run_files(runs: &[Value]) -> Result<(), String> {
+    let base = crate::storage::data_root()?.join("parallel-video/runs");
+    for run in runs {
+        let id = run.as_str().ok_or("parallel_run_read_failed")?;
+        validate_id(id)?;
+        let path = base.join(id);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                std::fs::remove_dir_all(&path).map_err(|_| "parallel_workspace_cleanup_failed")?;
+            }
+            Ok(_) => return Err("parallel_workspace_cleanup_failed".into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("parallel_workspace_cleanup_failed".into()),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn recoverable_runs(project_id: &str) -> Result<Value, String> {
     crate::storage::video_operation("parallel_recoverable_runs", &json!({"project_id":project_id}))
 }

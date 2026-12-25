@@ -6,6 +6,7 @@ const tabs = [
   { id: 'skills', label: 'Skills' },
   { id: 'tools', label: 'MCP tools' },
   { id: 'storage', label: 'Save locations' },
+  { id: 'operations', label: 'Operation log' },
 ] as const
 
 type TabId = typeof tabs[number]['id']
@@ -65,13 +66,14 @@ export default function SettingsTabs({ nav, initialTab }: Props) {
 
   useEffect(() => {
     if (!mounted.current) { mounted.current = true; return }
-    const labels: Record<TabId, string> = { overview: 'Overview', models: 'AI models', skills: 'Skills', storage: 'Save locations', tools: 'MCP tools' }
+    const labels: Record<TabId, string> = { overview: 'Overview', models: 'AI models', skills: 'Skills', storage: 'Save locations', tools: 'MCP tools', operations: 'Operation log' }
     const subtitles: Record<TabId, string> = {
       overview: 'Adjust Tara’s local settings',
       models: 'Browse local AI models and capabilities',
       skills: 'Manage Tara’s skills and connected tools',
       storage: 'Adjust Tara’s local settings',
       tools: 'Manage Tara’s skills and connected tools',
+      operations: 'Review and manage generation activity',
     }
     const title = nav.ownerDocument.getElementById('workspaceTitle')
     const subtitle = nav.ownerDocument.getElementById('workspaceSubtitle')

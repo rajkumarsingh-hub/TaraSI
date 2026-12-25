@@ -39,7 +39,7 @@ MAX_HTTP_BODY_BYTES = 540_000_000
 MAX_ACTIVE_LOCAL_REQUESTS = 16
 MAX_PENDING_API_REQUESTS = 128
 WORKER_VERSION = "0.1.0"
-OPERATIONS = ["worker.ping", "conversation.list", "conversation.history", "legacy.api_request", "runtime.start", "model.discovery.store", "model.gguf.plan", "model.gguf.register", "model.gguf.remove_plan", "model.gguf.unregister", "parallel.prepare", "parallel.render", "parallel.review", "parallel.export", "parallel.qualify", "parallel.profile"]
+OPERATIONS = ["worker.ping", "conversation.list", "conversation.history", "legacy.api_request", "runtime.start", "model.discovery.store", "model.gguf.plan", "model.gguf.register", "model.gguf.remove_plan", "model.gguf.unregister", "video.discard_workspaces", "parallel.prepare", "parallel.render", "parallel.review", "parallel.export", "parallel.qualify", "parallel.profile"]
 _service: Any = None
 _handler_type: Any = None
 _settings: Any = None
@@ -135,9 +135,9 @@ def _start_runtime() -> dict:
     global _runtime, _runtime_thread
     if _runtime_thread is not None and _runtime_thread.is_alive():
         return {"status": "starting"}
-    from tara.runtime import RuntimeManager
+    from tara.runtime import runtime_for
 
-    _runtime = RuntimeManager(_get_settings())
+    _runtime = runtime_for(_get_settings())
 
     def start() -> None:
         try:
@@ -149,42 +149,6 @@ def _start_runtime() -> dict:
 
     _runtime_thread = threading.Thread(target=start, name="tara-runtime-startup", daemon=True)
     _runtime_thread.start()
-    return {"status": "starting"}
-
-
-def _restart_runtime_for_selected_model() -> dict:
-    """Recreate the supervisor after installation changes the selected provider."""
-    global _runtime, _runtime_thread
-    previous_runtime = _runtime
-    previous_thread = _runtime_thread
-
-    def restart() -> None:
-        global _runtime, _runtime_thread
-        try:
-            from tara.runtime import RuntimeManager
-
-            if previous_thread is not None and previous_thread.is_alive():
-                previous_thread.join()
-            if previous_runtime is not None:
-                previous_runtime.stop()
-            runtime = RuntimeManager(_get_settings())
-            _runtime = runtime
-
-            def start() -> None:
-                try:
-                    runtime.start(_RuntimeStatus())
-                except Exception as exc:
-                    log_exception("tara-worker", "_restart_runtime_for_selected_model.restart.start:except:160")
-                    print(f"Tara runtime startup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
-
-            thread = threading.Thread(target=start, name="tara-runtime-restart", daemon=True)
-            _runtime_thread = thread
-            thread.start()
-        except Exception as exc:
-            log_exception("tara-worker", "_restart_runtime_for_selected_model.restart:except:166")
-            print(f"Tara runtime restart failed: {type(exc).__name__}", file=sys.stderr, flush=True)
-
-    threading.Thread(target=restart, name="tara-runtime-handoff", daemon=True).start()
     return {"status": "starting"}
 
 
@@ -423,7 +387,11 @@ def _run_parallel_task(request_id: str, operation: str, payload: dict, cancelled
     try:
         from tara.parallel_video import execute_export, execute_render, execute_review, prepare_parallel
         settings = _get_settings()
-        if operation == "parallel.profile":
+        if operation == "video.discard_workspaces":
+            from tara.video_workspace import discard_video_workspaces
+            discard_video_workspaces(payload.get("project_id"))
+            result = {"status": "discarded"}
+        elif operation == "parallel.profile":
             from tara.scene_profiles import scene_profile
             result = scene_profile(settings, payload.get("project"), bool(payload.get("force_hardware_refresh")))
         elif operation == "parallel.prepare":
@@ -533,7 +501,6 @@ def _run_control_request(request_id: str, operation: str, request: dict) -> None
                 payload = _service.model_gguf_install_plan(data)
             elif operation == "model.gguf.register":
                 payload = _service.register_llama_gguf_model(data)
-                payload["runtime"] = _restart_runtime_for_selected_model()
             elif operation == "model.gguf.remove_plan":
                 payload = _service.llama_gguf_removal_plan(data)
             else:
@@ -546,6 +513,15 @@ def _run_control_request(request_id: str, operation: str, request: dict) -> None
 
 
 def main() -> int:
+    if "--check-imports" in sys.argv:
+        # Exercise the imports used by the desktop API in the packaged worker.
+        # The protocol hello alone does not initialize the service.
+        import tara.video
+        import tara.story_planner
+        import tara.storyboard
+        import tara.webapp
+        print("tara-worker-imports-ready", flush=True)
+        return 0
     def thread_exception(args):
         log_exception("tara-worker", "uncaught_thread", args.exc_value,
                       thread_name=args.thread.name if args.thread else "unknown")
@@ -604,7 +580,7 @@ def main() -> int:
                 continue
             if operation == "worker.ping":
                 send({"version": PROTOCOL_VERSION, "request_id": request_id, "type": "result", "payload": {"status": "ready", "worker_version": WORKER_VERSION}})
-            elif operation in {"parallel.prepare", "parallel.render", "parallel.review", "parallel.export", "parallel.qualify", "parallel.profile"}:
+            elif operation in {"video.discard_workspaces", "parallel.prepare", "parallel.render", "parallel.review", "parallel.export", "parallel.qualify", "parallel.profile"}:
                 payload = request.get("payload")
                 if not isinstance(payload, dict):
                     raise ValueError("Invalid parallel render request.")

@@ -14,8 +14,10 @@
       {
         "label": "main",
         "title": "Tara",
-        "width": 1180,
-        "height": 850,
+        "x": 0,
+        "y": 33,
+        "width": 876,
+        "height": 946,
         "minWidth": 760,
         "minHeight": 600,
         "resizable": true

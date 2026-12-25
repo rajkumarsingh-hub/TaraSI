@@ -246,10 +246,25 @@ def qualify_scene_generation(project, settings, cancelled, on_progress=None, ben
             local = {**settings.data, "model_capabilities": {
                 **(settings.data.get("model_capabilities") or {}), "video_generation": "ltx25_mlx_q8"}}
             sample_project = {**project, "status": "draft", "target_duration": 4, "manifest": sample_manifest,
-                "prompt": f"Show only {line['speaker']} speaking clearly on camera. Speak exactly: {line['text']}. "
-                          "Keep the face visible and mouth motion synchronized with the voice. No on-screen text."}
+                "prompt": f"Show {line['speaker']} speaking clearly on camera. "
+                          "Keep the face visible and mouth motion synchronized with the audio guide."}
+            from tara.scene_speech import scene_speech
+            from tara.character_video import _A2V_WITH_AUDIO_CONTEXT
+            def run_speech(command):
+                _, _, ok = run([command])
+                if not ok:
+                    raise RuntimeError("Speech preparation failed.")
+            guide, _ = scene_speech(sample_manifest, 4, Path(tmp) / "speech", run_speech, settings)
+            if guide is None:
+                report["status"] = "lip_sync_probe_unavailable"
+                return report
+            command = video_generation_command(local, sample_project, output)
+            command = [arg for arg in command if arg != "--no-audio"]
+            command[1] = "a2v"
+            command = [str(Path(command[0]).with_name("python")), "-c", _A2V_WITH_AUDIO_CONTEXT,
+                       *command[1:], "--audio", str(guide)]
             begin(0, "Rendering lip sync diagnostic")
-            _, _, ok = run([video_generation_command(local, sample_project, output)], track_render=True)
+            _, _, ok = run([command], track_render=True)
             if not ok or not output.is_file():
                 report["status"] = "lip_sync_probe_unavailable"
                 return report
@@ -337,20 +352,21 @@ def qualify_scene_generation(project, settings, cancelled, on_progress=None, ben
             audio_manifest = {**probe_manifest, **{
                 key: manifest.get(key, False) for key in ("narration_requested", "lip_synced_requested", "ambience_requested")
             }, "story_plan": {**shared_story, "narration": sample_cues, "dialogues": []}}
-            audio_prompt = (
-                "Produce one continuous audio performance for these two scenes. Preserve the requested voices and ambience. "
-                "Use only the following scene actions in order. No on-screen text.\n"
-                + "\n".join(descriptions) + "\nOriginal audio and story direction:\n" + str(project.get("prompt") or "")[:12000]
-            )
             if sample_cues:
-                audio_prompt = ("Create a continuous off-screen narrator voice. Speak exactly this line once, "
-                    "with no other speech: " + sample_cues[0]["text"] + ". Keep the requested narrator style. "
-                    "Story context for voice style only: " + str(project.get("prompt") or "")[:2000])
-            audio_project = {**project, "status": "draft", "target_duration": duration * 2,
-                             "manifest": audio_manifest, "prompt": audio_prompt}
-            audio_command = video_generation_command(local, audio_project, audio_source)
-            audio_command.extend(["--seed", "4200"])
-            _, _, ok = run([audio_command], track_render=True)
+                from tara.scene_speech import scene_speech
+                def run_speech(command):
+                    _, _, ok = run([command])
+                    if not ok:
+                        raise RuntimeError("Speech preparation failed.")
+                _, audio_source = scene_speech(audio_manifest, duration * 2, root / "speech",
+                                                run_speech, settings)
+                ok = audio_source is not None
+            else:
+                audio_project = {**project, "status": "draft", "target_duration": duration * 2,
+                    "manifest": audio_manifest, "prompt": "Natural environmental ambience. No speech."}
+                audio_command = video_generation_command(local, audio_project, audio_source)
+                audio_command.extend(["--seed", "4200"])
+                _, _, ok = run([audio_command], track_render=True)
             if not ok or not audio_source.is_file():
                 report.update(status="audio_probe_failed", audio_metrics_pass=False)
                 return report

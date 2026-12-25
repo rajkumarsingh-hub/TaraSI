@@ -5,7 +5,7 @@ type StoryPlan = Record<string, unknown>
 type VersionOption = { index: number; label: string }
 type SectionExport = { created_by?: string; quality_review?: { unapproved_timestamps?: Array<{ start_seconds: number; end_seconds: number }>; adjusted_timestamps?: Array<{ start_seconds: number; end_seconds: number }> } }
 
-export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsData }: { mount: HTMLElement; onUpdated?: () => void; exportsData?: SectionExport[] }) {
+export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsData, locked = false }: { mount: HTMLElement; onUpdated?: () => void; exportsData?: SectionExport[]; locked?: boolean }) {
   let exports: SectionExport[] = []
   try {
     const parsed = JSON.parse(mount.dataset.exports || '[]')
@@ -62,7 +62,7 @@ export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsDat
   }
   const invalidatePlan = () => { setStoryPlan(null); setPlanPrompt(''); setStatus('Generate a new section plan for the selected version and time range.') }
   const plan = async () => {
-    if (planning) return
+    if (planning || locked) return
     setPlanning(true)
     setStatus('Tara is creating a timed section plan with dialogue and the saved character designs…')
     try {
@@ -73,7 +73,7 @@ export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsDat
     finally { setPlanning(false) }
   }
   const update = async () => {
-    if (!storyPlan || updating) return
+    if (!storyPlan || updating || locked) return
     setUpdating(true)
     setStatus('Preparing the selected section…')
     try {
@@ -83,7 +83,7 @@ export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsDat
     } catch (error) { setStatus(`Section update could not start. ${error instanceof Error ? error.message : String(error)}`); setUpdating(false) }
   }
   const reviewSaved = async () => {
-    if (updating || planning) return
+    if (updating || planning || locked) return
     setUpdating(true)
     setStatus('Reviewing the saved video against its finalized prompt and settings…')
     try {
@@ -116,7 +116,7 @@ export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsDat
     <select aria-label="Tara-generated video version" value={version} onChange={(event) => { setVersion(event.target.value); invalidatePlan() }}>
       {versions.map((item) => <option key={item.index} value={item.index}>{item.label}</option>)}
     </select>
-    <button type="button" className="video-secondary" disabled={planning || updating || cancelling} onClick={reviewSaved}>Review and repair version</button>
+    <button type="button" className="video-secondary" disabled={locked || planning || updating || cancelling} onClick={reviewSaved}>Review and repair version</button>
     <input type="number" min="0" step="0.1" value={start} aria-label="Section start in seconds" onChange={(event) => { setStart(event.target.value); invalidatePlan() }} />
     <input type="number" min="0.1" step="0.1" value={end} aria-label="Section end in seconds" onChange={(event) => { setEnd(event.target.value); invalidatePlan() }} />
     {(flagged.length > 0 || adjusted.length > 0) && <details style={{ gridColumn: '1 / -1' }}>
@@ -127,10 +127,10 @@ export default function VideoProjectSectionUpdate({ mount, onUpdated, exportsDat
       </div>
     </details>}
     <textarea maxLength={4000} placeholder="Describe the change; Tara will write a timed shot and dialogue plan" aria-label="Replacement section brief and generated story plan" value={prompt} onChange={(event) => setPrompt(event.target.value)} />
-    <button type="button" className="video-secondary" disabled={planning || updating || cancelling} onClick={plan}>
+    <button type="button" className="video-secondary" disabled={locked || planning || updating || cancelling} onClick={plan}>
       {planning ? 'Generating section plan…' : 'Generate section timeline and dialogue with Tara'}
     </button>
-    <button type="button" className="video-project-update-section" disabled={!storyPlan || updating || planning} onClick={update}>
+    <button type="button" className="video-project-update-section" disabled={locked || !storyPlan || updating || planning} onClick={update}>
       {updating ? 'Preparing section update…' : 'Update selected section'}
     </button>
     {cancelVisible && <button type="button" className="video-project-cancel" disabled={cancelling} onClick={cancel}>

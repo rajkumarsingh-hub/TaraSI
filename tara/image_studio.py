@@ -25,6 +25,7 @@ class ImageStudioJobs:
 
     def start(self, data):
         character_id = str(data.get("character_id") or "")
+        mapping_preview = bool(character_id and data.get("mapping_preview_style"))
         analysis_id = ""
         video_reference = None
         scene_character_id = str(data.get("scene_character_id") or "")
@@ -66,15 +67,24 @@ class ImageStudioJobs:
                 from tara.character_references import prepare_video_reference, reference_path
                 prepare_video_reference(self.media, profile["reference_video"], "video")
                 video_reference = reference_path(profile["reference_video"], "frame.png")
+            preview_style = None
+            if mapping_preview:
+                from tara.video_styles import video_style
+                preview_style = video_style(data["mapping_preview_style"])
             data = {**data, "prompt": "Create an original full body character design portrait. "
                     "Use the first uploaded image as the primary identity reference. Preserve apparent age, "
                     "face shape, eyes, hair silhouette, skin complexion, clothing cut, exact garment colors, "
                     "graphics and accessories. Reinterpret only the rendering style when requested. "
                     "Design a natural standing pose suited to the character's features, with a distinct "
                     "three-quarter view and both feet visible. Do not copy the source pose, camera, "
+                    "Keep paired sandals or clogs identical in shape, strap count, strap width, colors, "
+                    "and decoration. Mirror their construction for the left and right foot: place each "
+                    "button or ornament at the same anatomical side of each sandal, or centered on both; "
+                    "never flip the detail to opposite sides. Keep all straps evenly spaced and attached "
+                    "symmetrically on both shoes. "
                     "background or decorations. Use a simple contrasting studio backdrop, polished materials "
                     "and soft dimensional lighting. Approved identity and outfit: " + appearance[:3000],
-                    "name": profile['name'], "style": profile.get('storyboard_style') or 'cinematic',
+                    "name": profile['name'], "style": preview_style or profile.get('storyboard_style') or 'cinematic',
                     "subject": "character", "aspect": "9:16",
                     "reference_id": reference_id}
         prompt = str(data.get("prompt") or "").strip()
@@ -82,7 +92,7 @@ class ImageStudioJobs:
             raise ValueError("Enter an image prompt of up to 4,000 characters.")
         style = data.get("style", "cinematic")
         from tara.video_styles import STYLE_CATEGORIES, style_direction
-        if style not in STYLE_CATEGORIES:
+        if style not in STYLE_CATEGORIES and not mapping_preview:
             raise ValueError("Choose a valid image style.")
         dimensions = {"1:1": (768, 768), "16:9": (1024, 576), "9:16": (576, 1024)}
         # The local generator supports dimensions in multiples of 64.
@@ -123,6 +133,7 @@ class ImageStudioJobs:
         subject_prompt = " Isolated fully visible subject on a plain contrasting studio background." if subject != "scene" else ""
         arguments = {"prompt": style_direction(style) + " " + prompt + subject_prompt, "path": name,
                      "width": width, "height": height, "reference_images": refs,
+                     "mapping_preview": mapping_preview,
                      "transparent": subject != "scene", "character_id": character_id, "character_style": style,
                      "scene_character": scene_character, "analysis_id": analysis_id,
                      "video_reference_id": profile.get("reference_video") if video_reference else "",
@@ -139,7 +150,14 @@ class ImageStudioJobs:
             job_id = uuid.uuid4().hex
             cancel = threading.Event()
             self.jobs[job_id] = {"id": job_id, "status": "running", "started_at": time.time(), "cancel": cancel,
-                                 "stage": "prepare", "progress_percent": 2, "pipeline_steps": self._steps("prepare", **steps)}
+                                 "item_id": character_id or job_id, "item_name": name.removesuffix(".png"),
+                                 "activity": "character_image" if character_id else "image",
+                                 "stage": "prepare", "current_operation": "Preparing image request and references",
+                                 "progress_percent": 2, "pipeline_steps": self._steps("prepare", **steps),
+                                 "stage_started_at": time.time(), "stage_timings": {},
+                                 "operation_log": [], "unit_progress": None}
+            self._event(job_id, "generation_started", "Image generation started", status="running")
+            self._event(job_id, "stage_started", "Preparing image request and references", stage="prepare")
         threading.Thread(target=self._run, args=(job_id, arguments, cancel, steps), daemon=True).start()
         return self.get(job_id)
 
@@ -164,12 +182,32 @@ class ImageStudioJobs:
                 percent = 20 + 55 * max(0, min(1, fraction))
             with self.lock:
                 job = self.jobs[job_id]
+                old_stage = job.get("stage")
+                now = time.time()
+                if stage != old_stage:
+                    if old_stage and job.get("stage_started_at"):
+                        elapsed = max(0.0, now - float(job["stage_started_at"]))
+                        job.setdefault("stage_timings", {})[old_stage] = round(elapsed, 1)
+                        self._event(job_id, "stage_completed", f"{self._stage_label(old_stage)} completed", stage=old_stage,
+                                    elapsed_seconds=round(elapsed, 1))
+                    job["stage_started_at"] = now
+                    self._event(job_id, "stage_started", self._stage_label(stage), stage=stage)
+                operation = self._stage_label(stage)
+                if stage == "render" and fraction is not None:
+                    operation = f"Rendering image · {round(max(0, min(1, fraction)) * 100)}% of render"
                 job.update(stage=stage, progress_percent=max(job.get("progress_percent", 0), round(percent, 1)),
-                           pipeline_steps=self._steps(stage, **steps))
+                           pipeline_steps=self._steps(stage, **steps), current_operation=operation,
+                           updated_at=now)
+                if stage == "render" and fraction is not None:
+                    job["render_fraction"] = max(0.0, min(1.0, float(fraction)))
                 if units:
                     job["unit_progress"] = units
                 elif stage != "render":
                     job.pop("unit_progress", None)
+                self._update_estimate(job, now)
+                self._event(job_id, "progress", operation=operation, stage=stage,
+                            progress_percent=job.get("progress_percent"), status=job.get("status"),
+                            unit_progress=units or job.get("unit_progress"))
         try:
             slot = try_acquire_video_slot()
             if slot is None:
@@ -239,7 +277,7 @@ class ImageStudioJobs:
                 job = self.jobs[job_id]
                 if result.startswith("TARA_STUDIO_IMAGE:"):
                     media = json.loads(result.split(":", 1)[1])
-                    if arguments.get('character_id'):
+                    if arguments.get('character_id') and not arguments.get('mapping_preview'):
                         from tara.video import video_characters
                         profile = next((c for c in video_characters(self.settings)
                                         if c['id'] == arguments['character_id']), None)
@@ -252,9 +290,14 @@ class ImageStudioJobs:
                         profile.setdefault('storyboard_style', arguments['character_style'])
                         self.settings.save()
                     job.update(status="complete", media=media, stage="complete", progress_percent=100,
-                               pipeline_steps=self._steps("complete", **steps))
+                               current_operation="Image saved to the media library", pipeline_steps=self._steps("complete", **steps))
+                    self._event(job_id, "stage_completed", "Image saved to the media library", stage="save")
+                    self._event(job_id, "generation_complete", "Image generation completed successfully", status="complete")
                 else:
                     job.update(status="cancelled" if cancel.is_set() else "failed", error=result)
+                    job["current_operation"] = "Image generation cancelled" if cancel.is_set() else "Image generation failed"
+                    self._event(job_id, "generation_cancelled" if cancel.is_set() else "generation_failed",
+                                job["current_operation"], status=job["status"], error=str(result)[:400])
                     job["pipeline_steps"] = [{**step, "status": job["status"] if step["status"] == "active" else step["status"]}
                                              for step in job.get("pipeline_steps", [])]
                 job["finished_at"] = time.time()
@@ -263,6 +306,9 @@ class ImageStudioJobs:
                 job = self.jobs[job_id]
                 status = "cancelled" if cancel.is_set() else "failed"
                 job.update(status=status, error=str(exc)[:400], finished_at=time.time())
+                job["current_operation"] = "Image generation cancelled" if status == "cancelled" else "Image generation failed"
+                self._event(job_id, "generation_cancelled" if status == "cancelled" else "generation_failed",
+                            job["current_operation"], status=status, error=str(exc)[:400])
                 job["pipeline_steps"] = [{**step, "status": status if step["status"] == "active" else step["status"]}
                                          for step in job.get("pipeline_steps", [])]
 
@@ -271,7 +317,70 @@ class ImageStudioJobs:
             job = self.jobs.get(job_id)
             if not job:
                 raise ValueError("Image generation job not found.")
-            return {key: value for key, value in job.items() if key != "cancel"}
+            now = time.time()
+            if job.get("status") in {"running", "cancelling"}:
+                self._update_estimate(job, now)
+            result = {key: value for key, value in job.items() if key != "cancel"}
+            result["elapsed_seconds"] = round(max(0, now - float(job.get("started_at", now))), 1)
+            return result
+
+    @staticmethod
+    def _stage_label(stage):
+        return {"prepare": "Preparing image request and references", "analyze": "Analyzing character references",
+                "render": "Rendering image with the selected model", "extract": "Extracting the final still frame",
+                "cutout": "Removing the background", "save": "Saving image to the media library",
+                "complete": "Image generation completed"}.get(stage, str(stage).replace("_", " ").title())
+
+    def _event(self, job_id, event, operation, **fields):
+        job = self.jobs.get(job_id)
+        if job is None:
+            return
+        row = {"event": event, "timestamp": time.time(), "operation": operation, **fields}
+        log = job.setdefault("operation_log", [])
+        log.append(row)
+        del log[:-200]
+        store = getattr(self, "operation_log", None)
+        if store:
+            store.record(job.get("activity", "image"), job.get("item_id", job_id),
+                         job.get("item_name", "Image generation"), event, job_id=job_id,
+                         operation=operation, stage=fields.get("stage", job.get("stage")),
+                         status=fields.get("status", job.get("status")),
+                         progress_percent=job.get("progress_percent"),
+                         error=fields.get("error") or job.get("error"), **{k:v for k,v in fields.items() if k not in {"error", "stage", "status", "progress_percent"}})
+
+    def _update_estimate(self, job, now):
+        if job.get("status") not in {"running", "cancelling"}:
+            job["estimated_remaining_seconds"] = 0 if job.get("status") == "complete" else None
+            return
+        stage = str(job.get("stage") or "prepare")
+        stages = job.get("pipeline_steps", [])
+        weights = {"prepare": 5, "analyze": 12, "render": 58, "extract": 10, "cutout": 9, "save": 6}
+        known = dict(job.get("stage_timings") or {})
+        current_elapsed = max(0, now - float(job.get("stage_started_at") or now))
+        current_fraction = 0.0
+        if stage == "render" and job.get("unit_progress"):
+            units = job["unit_progress"]
+            total = max(1, int(units.get("total") or 0))
+            current_fraction = max(0, min(0.98, int(units.get("completed") or 0) / total))
+        elif stage == "render" and "render_fraction" in job:
+            current_fraction = max(0, min(0.98, float(job["render_fraction"])))
+        estimates = []
+        for step in stages:
+            key = step["id"]
+            if step["status"] in {"complete", "skipped"}:
+                continue
+            weight = weights.get(key, 8)
+            if key == stage:
+                if key == "render":
+                    fraction = max(current_fraction, max(0, min(0.95, (float(job.get("progress_percent") or 20) - 20) / 55)))
+                    measured = current_elapsed / fraction if fraction > 0.03 else max(120, current_elapsed * 2.5)
+                    estimates.append(max(2, measured * (1 - fraction)))
+                else:
+                    measured = known.get(key)
+                    estimates.append(max(2, current_elapsed * 0.6 if measured is None else measured * 0.55))
+            else:
+                estimates.append(known.get(key, {"prepare": 5, "analyze": 25, "extract": 18, "cutout": 15, "save": 5}.get(key, 10)))
+        job["estimated_remaining_seconds"] = max(2, round(sum(estimates))) if estimates else 2
 
     def cancel(self, job_id):
         with self.lock:

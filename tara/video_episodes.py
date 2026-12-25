@@ -13,7 +13,7 @@ from pathlib import Path
 
 from tara.config import DATA_DIR
 from tara.media_library import MediaLibrary
-from tara.model_providers import LlamaCppProvider, OllamaProvider
+from tara.model_providers import provider_for_model
 
 _VISUAL_FIELDS = ("visual_style", "cast", "setting", "camera_and_pacing", "story_so_far")
 
@@ -141,8 +141,7 @@ def analyze_brief_images(settings, ids: list[str], media_library=None, instructi
     if not selected.startswith(("ollama:", "llama.cpp:")):
         raise ValueError("Select a local vision model for video quality review to analyze reference images.")
     model = selected.removeprefix("ollama:") if selected.startswith("ollama:") else selected
-    host = (settings.data.get("llama_cpp_host") or "http://127.0.0.1:11435") if selected.startswith("llama.cpp:") else settings.ollama_host
-    provider = LlamaCppProvider(host, model) if selected.startswith("llama.cpp:") else OllamaProvider(host)
+    provider = provider_for_model(settings, selected)
     schema = {"type": "object", "properties": {"description": {"type": "string"}},
               "required": ["description"], "additionalProperties": False}
     descriptions = []
@@ -197,8 +196,7 @@ def analyze_episode_source(settings, source_id: str, media_library=None) -> dict
     if not selected.startswith(("ollama:", "llama.cpp:")):
         raise ValueError("Select a local vision model for video quality review in Settings to analyze this video.")
     model = selected.removeprefix("ollama:") if selected.startswith("ollama:") else selected
-    host = (settings.data.get("llama_cpp_host") or "http://127.0.0.1:11435") if selected.startswith("llama.cpp:") else settings.ollama_host
-    provider = LlamaCppProvider(host, model) if selected.startswith("llama.cpp:") else OllamaProvider(host)
+    provider = provider_for_model(settings, selected)
     try:
         probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
                                 "-show_entries", "stream=duration,avg_frame_rate:format=duration", "-of", "json", str(source)],
