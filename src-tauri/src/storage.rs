@@ -1105,6 +1105,7 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
             | "get"
             | "list"
             | "set_status"
+            | "set_target_duration"
             | "update_manifest"
             | "job_put"
             | "job_get"
@@ -1509,6 +1510,22 @@ pub(crate) fn video_operation(operation: &str, payload: &Value) -> Result<Value,
                 return Err("invalid_request".to_owned());
             }
             let changed = db.execute("UPDATE video_projects SET status=?1,updated_at=?2 WHERE id=?3 AND ((status IN ('draft','generated') AND ?1='generating') OR (status='generating' AND ?1 IN ('draft','generated')))",params![status,payload.get("updated_at").and_then(Value::as_f64).ok_or("invalid_request")?,id]).map_err(|_|"video_project_write_failed")?;
+            if changed != 1 {
+                return Err("video_project_state_conflict".to_owned());
+            }
+            Ok(json!({"ok":true,"project":video_row(&db,&id)?}))
+        }
+        "set_target_duration" => {
+            // Measured character-speech duration, persisted mid-generation
+            // so export conforms to the speech instead of re-padding the
+            // trimmed clip to the planned estimate.
+            let id = video_id(payload)?;
+            let seconds = payload
+                .get("target_duration")
+                .and_then(Value::as_f64)
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or("invalid_request")?;
+            let changed = db.execute("UPDATE video_projects SET target_duration=?1,updated_at=?2 WHERE id=?3 AND status='generating'",params![seconds,payload.get("updated_at").and_then(Value::as_f64).ok_or("invalid_request")?,id]).map_err(|_|"video_project_write_failed")?;
             if changed != 1 {
                 return Err("video_project_state_conflict".to_owned());
             }
@@ -3788,6 +3805,7 @@ fn memory_operation_with_mode_lock(operation: &str, payload: &Value) -> Result<V
                 .collect::<String>();
             let base = if base.is_empty() { "New Chat" } else { &base };
             let exclude = payload.get("exclude_id").and_then(Value::as_str);
+            let binned_ids = payload_binned_ids(payload);
             let mut statement = db
                 .prepare("SELECT id,title_key FROM conversations WHERE user_id=?1")
                 .map_err(|_| "memory_read_failed")?;
@@ -3799,7 +3817,7 @@ fn memory_operation_with_mode_lock(operation: &str, payload: &Value) -> Result<V
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| "memory_read_failed")?
                 .into_iter()
-                .filter(|(id, _)| Some(id.as_str()) != exclude)
+                .filter(|(id, _)| Some(id.as_str()) != exclude && !binned_ids.contains(id))
                 .map(|(_, key)| key)
                 .collect::<std::collections::HashSet<_>>();
             let mut candidate = base.to_owned();
@@ -3950,10 +3968,10 @@ fn memory_operation_with_mode_lock(operation: &str, payload: &Value) -> Result<V
             if !exists {
                 return Ok(json!({"ok":true,"changed":false}));
             }
-            let conflict: Option<(String,String)> = db.query_row("SELECT id,title FROM conversations WHERE user_id=?1 AND title_key=?2 AND id<>?3 LIMIT 1",params![user,title_key,id],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|_|"memory_read_failed")?;
-            if let Some((existing_id, existing_title)) = conflict {
+            let conflict = find_title_conflict(&db, user, title_key, id, &payload_binned_ids(payload))?;
+            if let Some((existing_id, existing_title, existing_kind)) = conflict {
                 return Ok(
-                    json!({"ok":false,"code":"title_conflict","existing_id":existing_id,"existing_title":existing_title}),
+                    json!({"ok":false,"code":"title_conflict","existing_id":existing_id,"existing_title":existing_title,"existing_kind":existing_kind}),
                 );
             }
             let now = payload
@@ -4403,6 +4421,52 @@ fn migrate_memory_backups(data_root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Binned conversation ids sent by the frontend, which owns the Bin
+/// (localStorage). Binned projects never block title reuse and several of
+/// them may share one name; each keeps its unique id.
+fn payload_binned_ids(payload: &Value) -> std::collections::HashSet<String> {
+    payload
+        .get("binned_ids")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.trim().chars().take(80).collect::<String>())
+                .filter(|item| !item.is_empty())
+                .take(1000)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The non-binned conversation, if any, already using `title_key`.
+fn find_title_conflict(
+    db: &Connection,
+    user: &str,
+    title_key: &str,
+    exclude_id: &str,
+    binned_ids: &std::collections::HashSet<String>,
+) -> Result<Option<(String, String, String)>, String> {
+    let mut statement = db
+        .prepare("SELECT id,title,kind FROM conversations WHERE user_id=?1 AND title_key=?2 AND id<>?3")
+        .map_err(|_| "memory_read_failed")?;
+    let rows = statement
+        .query_map(params![user, title_key, exclude_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|_| "memory_read_failed")?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "memory_read_failed")?;
+    Ok(rows
+        .into_iter()
+        .find(|(existing_id, _, _)| !binned_ids.contains(existing_id)))
+}
+
 fn ensure_memory_schema(db: &Connection, payload: &Value) -> Result<(), String> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS teachings(id INTEGER PRIMARY KEY AUTOINCREMENT,text TEXT NOT NULL,created_at REAL NOT NULL,user_id TEXT NOT NULL DEFAULT 'default');
@@ -4446,7 +4510,10 @@ fn ensure_memory_schema(db: &Connection, payload: &Value) -> Result<(), String> 
         [],
     )
     .map_err(|_| "memory_database_schema_failed")?;
-    let _ = db.execute_batch("CREATE UNIQUE INDEX IF NOT EXISTS conversations_user_title_unique ON conversations(user_id,title_key)");
+    // Title uniqueness applies only outside the Bin (see payload_binned_ids),
+    // which a database-wide unique index cannot express. Drop the legacy
+    // index; rename/create enforce uniqueness in code, excluding binned ids.
+    let _ = db.execute_batch("DROP INDEX IF EXISTS conversations_user_title_unique");
     let now = payload
         .get("created_at")
         .and_then(Value::as_f64)
@@ -6551,6 +6618,32 @@ mod storage_tests {
             .unwrap();
         assert_eq!(retained, 2);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn binned_titles_do_not_block_reuse_and_bin_may_hold_duplicates() {
+        let db = Connection::open_in_memory().unwrap();
+        ensure_memory_schema(&db, &json!({})).unwrap();
+        // Legacy unique index is gone, so the Bin can hold same-name projects.
+        for id in ["binned-1", "binned-2", "active-1"] {
+            db.execute(
+                "INSERT INTO conversations(id,title,created_at,updated_at,user_id,title_key,kind) VALUES(?1,'Rain',1,1,'default','rain','video')",
+                [id],
+            )
+            .unwrap();
+        }
+        let binned = payload_binned_ids(&json!({"binned_ids": ["binned-1", "binned-2"]}));
+        // Only the non-binned project conflicts; binned ones are ignored.
+        let conflict = find_title_conflict(&db, "default", "rain", "renaming", &binned)
+            .unwrap()
+            .unwrap();
+        assert_eq!(conflict.0, "active-1");
+        // A title that exists only in the Bin has no conflict.
+        db.execute("DELETE FROM conversations WHERE id='active-1'", [])
+            .unwrap();
+        assert!(find_title_conflict(&db, "default", "rain", "renaming", &binned)
+            .unwrap()
+            .is_none());
     }
 
     #[cfg(target_os = "macos")]

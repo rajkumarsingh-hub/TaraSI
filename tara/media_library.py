@@ -92,7 +92,9 @@ class MediaLibrary:
         from tara.storage_lock import acquire_legacy_database_lock
 
         self._storage_lock = acquire_legacy_database_lock(database_path)
-        self.db = sqlite3.connect(database_path, check_same_thread=False)
+        self.db = sqlite3.connect(database_path, timeout=10, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
         self.db.row_factory = sqlite3.Row
         self.db.execute("""CREATE TABLE IF NOT EXISTS media (
             id TEXT PRIMARY KEY, kind TEXT NOT NULL, source TEXT NOT NULL,

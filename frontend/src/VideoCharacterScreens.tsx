@@ -8,7 +8,7 @@ import CharacterVisualStylePicker, { characterVisualStyle } from './CharacterVis
 import ImageGenerationPipeline, { type ImagePipelineState } from './ImageGenerationPipeline'
 import './character-review.css'
 
-type VoiceProfile = { age_years?: number | null; species?: string; gender?: string; direction?: string }
+type VoiceProfile = { age_years?: number | null; species?: string; gender?: string; direction?: string; language?: string }
 type Character = {
   id: string; name: string; description: string; dialogue_style?: string; voice_name?: string
   voice_description?: string; video_guidance?: string; image_guidance?: string
@@ -17,10 +17,11 @@ type Character = {
   generated_media_id?: string
   character_image_id?: string
   storyboard_style?: string
-  voice_profile?: VoiceProfile
+  voice_profile?: VoiceProfile; voice_language?: string
   identity_fields?: IdentityFields
 }
 type Voice = { name: string; engine_voice?: string; installed?: boolean; locale?: string }
+type CharacterVideoPipeline = { progress: string; percent: number; steps: VideoPipelineStep[]; elapsed?: number; remaining?: number | null; frames?: VideoFrameProgress; operation?: string; operationLog?: VideoOperationEvent[]; complete?: boolean; running?: boolean }
 
 const mediaUrl = (id: string) => `/api/media/${encodeURIComponent(id)}/content`
 function errorMessage(error: unknown): string {
@@ -57,7 +58,12 @@ function useCharacter(mount: HTMLElement) {
 
 export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
   const { character, feedback, setCharacter, setFeedback } = useCharacter(mount)
-  const [busy, setBusy] = useState(false)
+  const [busyCharacters, setBusyCharacters] = useState<string[]>([])
+  const busy = Boolean(character && busyCharacters.includes(character.id))
+  const setCharacterBusy = (id: string, running: boolean) => setBusyCharacters(current =>
+    running ? (current.includes(id) ? current : [...current, id]) : current.filter(item => item !== id))
+  const [videoJobs, setVideoJobs] = useState<Record<string, string>>({})
+  const [cancelingVideoIds, setCancelingVideoIds] = useState<string[]>([])
   const [editing, setEditing] = useState(false)
   const [imageJob, setImageJob] = useState('')
   const [imagePipeline, setImagePipeline] = useState<ImagePipelineState | null>(null)
@@ -78,15 +84,22 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
       previewUrl.current = ''
     }
   }, [character?.id, character?.voice_name, character?.voice_reference_video_id, character?.voice_profile, character?.video_guidance, character?.image_guidance])
-  const [pipeline, setPipeline] = useState<{ progress: string; percent: number; steps: VideoPipelineStep[]; elapsed?: number; remaining?: number | null; frames?: VideoFrameProgress; operation?: string; operationLog?: VideoOperationEvent[]; complete?: boolean; running?: boolean } | null>(null)
-  const pipelineTimer = useRef<number | null>(null)
-  useEffect(() => () => { if (pipelineTimer.current !== null) window.clearTimeout(pipelineTimer.current) }, [])
+  const [pipelines, setPipelines] = useState<Record<string, CharacterVideoPipeline>>({})
+  const setPipeline = (id: string, value: CharacterVideoPipeline | null | ((current: CharacterVideoPipeline | undefined) => CharacterVideoPipeline | null)) =>
+    setPipelines(current => {
+      const next = typeof value === 'function' ? value(current[id]) : value
+      if (!next) { const copy = { ...current }; delete copy[id]; return copy }
+      return { ...current, [id]: next }
+    })
+  const pipelineTimers = useRef(new Map<string, number>())
+  useEffect(() => () => { for (const timer of pipelineTimers.current.values()) window.clearTimeout(timer) }, [])
   useEffect(() => {
     const generate = () => { if (character) void generateImage() }
     mount.addEventListener('tara:character-generate-image', generate)
     return () => mount.removeEventListener('tara:character-generate-image', generate)
   })
   if (!character) return null
+  const pipeline = pipelines[character.id]
   const previewVoice = async () => {
     if (voicePreview === 'loading') {
       previewRequest.current?.abort()
@@ -131,16 +144,18 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
   const edit = () => setEditing(true)
   const generateVideo = async () => {
     if (busy) return
-    setBusy(true)
+    setCharacterBusy(character.id, true)
     setFeedback('Starting the tracked character video job…')
-    setPipeline({ progress: 'Starting the tracked character video job…', percent: 2, steps: [], operation: 'Starting the tracked character video job…', running: true })
-    if (pipelineTimer.current !== null) window.clearTimeout(pipelineTimer.current)
+    setPipeline(character.id, { progress: 'Starting the tracked character video job…', percent: 2, steps: [], operation: 'Starting the tracked character video job…', running: true })
+    const oldTimer = pipelineTimers.current.get(character.id)
+    if (oldTimer !== undefined) window.clearTimeout(oldTimer)
     try {
       const startedResponse = await fetch('/api/video/characters/generate', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: character.id }),
       })
       const started = await startedResponse.json()
       if (!startedResponse.ok) throw new Error(started.error || 'Character video generation could not start.')
+      setVideoJobs(current => ({ ...current, [character.id]: started.job_id }))
       let status = ''
       while (status !== 'complete' && status !== 'failed' && status !== 'cancelled') {
         await new Promise(resolve => window.setTimeout(resolve, 750))
@@ -149,10 +164,11 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
         if (!response.ok) throw new Error(job.error || 'Character video status is unavailable.')
         status = job.status || ''
         setFeedback(job.progress || 'Generating the character video…')
-        setPipeline({ progress: job.progress || 'Generating the character video…', percent: Number(job.progress_percent || 0), steps: Array.isArray(job.pipeline_steps) ? job.pipeline_steps : [], elapsed: typeof job.elapsed_seconds === 'number' ? job.elapsed_seconds : undefined, remaining: typeof job.estimated_remaining_seconds === 'number' ? job.estimated_remaining_seconds : null, operation: job.current_operation, operationLog: Array.isArray(job.operation_log) ? job.operation_log : [], frames: job.frame_progress && typeof job.frame_progress === 'object' ? job.frame_progress as VideoFrameProgress : undefined, running: !['complete', 'failed', 'cancelled'].includes(status) })
-        if (status === 'failed' || status === 'cancelled') throw new Error(job.progress || 'Character video generation did not finish.')
+        setPipeline(character.id, { progress: job.progress || 'Generating the character video…', percent: Number(job.progress_percent || 0), steps: Array.isArray(job.pipeline_steps) ? job.pipeline_steps : [], elapsed: typeof job.elapsed_seconds === 'number' ? job.elapsed_seconds : undefined, remaining: typeof job.estimated_remaining_seconds === 'number' ? job.estimated_remaining_seconds : null, operation: job.current_operation, operationLog: Array.isArray(job.operation_log) ? job.operation_log : [], frames: job.frame_progress && typeof job.frame_progress === 'object' ? job.frame_progress as VideoFrameProgress : undefined, running: !['complete', 'failed', 'cancelled'].includes(status) })
+        if (status === 'cancelled') throw new Error('Character video generation cancelled.')
+        if (status === 'failed') throw new Error(job.progress || 'Character video generation did not finish.')
       }
-      setPipeline(current => current ? { ...current, percent: 100, remaining: 0, complete: true, running: false, steps: current.steps.map(step => ({ ...step, status: 'complete' })) } : current)
+      setPipeline(character.id, current => current ? { ...current, percent: 100, remaining: 0, complete: true, running: false, steps: current.steps.map(step => ({ ...step, status: 'complete' })) } : null)
       const response = await fetch('/api/video/characters', { cache: 'no-store' })
       const result = await response.json()
       const updated = (result.characters || []).find((item: Character) => item.id === character.id) as Character | undefined
@@ -160,15 +176,34 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
       mount.dispatchEvent(new (mount.ownerDocument.defaultView?.CustomEvent || CustomEvent)('tara:video-character-display', { detail: { character: updated || character } }))
       dispatchBridgeEvent(mount.ownerDocument, 'tara:video-character-list-refresh-request')
       setFeedback('Character video generated.')
-      pipelineTimer.current = window.setTimeout(() => setPipeline(null), 5000)
+      pipelineTimers.current.set(character.id, window.setTimeout(() => setPipeline(character.id, null), 5000))
     } catch (error) {
+      const message = errorMessage(error)
+      setFeedback(message)
+      setPipeline(character.id, current => current ? { ...current, progress: message, running: false, steps: current.steps.map(step => step.status === 'active' ? { ...step, status: message.includes('cancelled') ? 'cancelled' : 'failed' } : step) } : null)
+      pipelineTimers.current.set(character.id, window.setTimeout(() => setPipeline(character.id, null), 5000))
+    } finally {
+      setCharacterBusy(character.id, false)
+      setVideoJobs(current => { const next = { ...current }; delete next[character.id]; return next })
+      setCancelingVideoIds(current => current.filter(id => id !== character.id))
+    }
+  }
+  const cancelVideoGeneration = async () => {
+    const jobId = videoJobs[character.id]
+    if (!jobId || cancelingVideoIds.includes(character.id)) return
+    setCancelingVideoIds(current => [...current, character.id])
+    try {
+      const response = await fetch(`/api/video/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.error || 'Could not cancel character video generation.')
+      setFeedback(result.progress || 'Cancelling character video generation…')
+    } catch (error) {
+      setCancelingVideoIds(current => current.filter(id => id !== character.id))
       setFeedback(errorMessage(error))
-      setPipeline(current => current ? { ...current, progress: errorMessage(error), running: false, steps: current.steps.map(step => step.status === 'active' ? { ...step, status: 'failed' } : step) } : current)
-      pipelineTimer.current = window.setTimeout(() => setPipeline(null), 5000)
-    } finally { setBusy(false) }
+    }
   }
   const generateImage = async () => {
-    setBusy(true)
+    setCharacterBusy(character.id, true)
     setImagePipeline({ status: 'running', stage: 'prepare', progress_percent: 2,
       pipeline_steps: [{ id: 'prepare', label: 'Prepare character and settings', status: 'active' }] })
     setFeedback('Generating character reference image…')
@@ -207,7 +242,7 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
       setImagePipeline(current => current && ['running', 'cancelling'].includes(current.status)
         ? { ...current, status: 'failed', error: errorMessage(error) } : current)
     }
-    finally { setBusy(false); setImageJob('') }
+    finally { setCharacterBusy(character.id, false); setImageJob('') }
   }
   const cancelImage = async () => {
     try {
@@ -223,6 +258,12 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
   const specs = character.video_specs || {}
   const images = character.character_image_id ? [character.character_image_id] : []
   const style = characterVisualStyle(character)
+  const profile = character.voice_profile || {}
+  const age = typeof profile.age_years === 'number' ? `${profile.age_years} years` : ''
+  const language = character.voice_language || profile.language || ''
+  const referenceReady = Boolean(character.voice_reference_video_id || character.reference_video || character.reference_images?.length)
+  const generatingVideo = Boolean(videoJobs[character.id])
+  const scriptPreview = (character.video_guidance || character.image_guidance || '').trim()
   return <>
     <button type="button" className="studio-character-back" onClick={() => { setEditing(false); setCharacterScreen(mount.ownerDocument, 'gallery') }}>← Characters</button>
     <div className="character-review">
@@ -243,16 +284,44 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
         <div className="character-profile-summary">
           <div className="character-editor-eyebrow">CHARACTER STUDIO / PROFILE</div>
           <h2>{character.name}</h2>
-          <div className="character-review-tags"><span>{style}</span><span>{specs.aspect_ratio || '9:16'}</span>
-            <span>{specs.resolution || '576p'}</span><span>{editing ? 'Editing' : 'Read only'}</span></div>
+          <div className="character-review-tags" aria-label="Character summary">
+            {age && <span>{age}</span>}{profile.gender && <span>{profile.gender}</span>}
+            {language && <span>{language}</span>}<span>{style}</span>
+            <span>{specs.aspect_ratio || '9:16'} · {specs.resolution || '576p'}</span>
+            <span>{editing ? 'Editing' : 'Read only'}</span></div>
+          <div className="character-profile-status" aria-label="Character readiness">
+            <span className={referenceReady ? 'is-ready' : 'is-missing'}>{referenceReady ? 'Reference ready' : 'Reference missing'}</span>
+            <span className={character.generated_media_id ? 'is-ready' : 'is-missing'}>{generatingVideo ? 'Video generating' : character.generated_media_id ? 'Video ready' : 'No video yet'}</span>
+            <span className={character.voice_name || character.voice_reference_video_id ? 'is-ready' : 'is-missing'}>{character.voice_reference_video_id ? 'Cloned voice' : character.voice_name ? `Voice: ${character.voice_name}` : 'Voice not selected'}</span>
+          </div>
+          {character.voice_description && <p className="character-profile-voice-note">{character.voice_description}</p>}
           {voiceDialogue && <details className="character-preview-dialogue"><summary>Preview dialogue</summary><p>{voiceDialogue}</p></details>}
-          {!editing && <div className="studio-character-actions">
-            <button type="button" className="video-submit" disabled={busy} onClick={() => void generateImage()}>Generate character image</button>
-            {imageJob && <button type="button" className="video-secondary" onClick={() => void cancelImage()}>Cancel image generation</button>}
-            <button type="button" className="video-secondary" disabled={busy} onClick={edit}>Edit Configuration</button>
-            <button type="button" className="video-secondary" disabled={busy} onClick={() => void generateVideo()}>Generate character video (optional)</button>
-          </div>}
+          {scriptPreview && <details className="character-preview-dialogue"><summary>Video script / guidance</summary><p>{scriptPreview}</p></details>}
+          <div className="studio-character-actions">
+            {(!character.character_image_id || editing) && <button type="button" className="video-secondary" disabled={busy} onClick={() => void generateImage()}>{character.character_image_id ? 'Regenerate image' : 'Generate image'}</button>}
+            {!editing && <>
+              {imageJob && <button type="button" className="video-secondary" onClick={() => void cancelImage()}>Cancel image generation</button>}
+              <button type="button" className="video-secondary" disabled={busy} onClick={edit}>Edit Configuration</button>
+            </>}
+          </div>
         </div>
+        <section className="character-profile-video-panel" aria-label="Character video">
+          {character.generated_media_id
+            ? <MediaVideoPlayer className="character-profile-video" source={mediaUrl(character.generated_media_id)} label={`${character.name} generated video`} />
+            : <div className="character-profile-video-empty" role="status"><span aria-hidden="true">▶</span>
+              <strong>{generatingVideo ? 'Generating character video' : 'No character video yet'}</strong>
+              <small>{generatingVideo ? (pipeline?.progress || 'Tara is generating this video.') : 'Generate a video to preview voice, movement and lip-sync here.'}</small></div>}
+          {generatingVideo && pipeline && <div className="character-profile-progress" role="progressbar" aria-label="Video generation progress"
+            aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pipeline.percent)}>
+            <span style={{ width: `${Math.max(0, Math.min(100, pipeline.percent))}%` }} /></div>}
+          {!editing && <div className="character-profile-video-actions">
+            <button type="button" className="video-submit" disabled={(busy && !generatingVideo) || cancelingVideoIds.includes(character.id)}
+              onClick={() => generatingVideo ? void cancelVideoGeneration() : void generateVideo()}>
+              {cancelingVideoIds.includes(character.id) ? 'Cancelling…' : generatingVideo ? 'Cancel generation' : character.generated_media_id ? 'Regenerate video' : 'Generate video'}</button>
+            {character.generated_media_id && <a className="video-secondary character-download" href={mediaUrl(character.generated_media_id)}
+              download={`${character.name}-character-video.mp4`}>Download</a>}
+          </div>}
+        </section>
       </header>
       {pipeline && <VideoGenerationPipeline characterVideo progress={pipeline.progress} progressPercent={pipeline.percent} steps={pipeline.steps} frameProgress={pipeline.frames} currentOperation={pipeline.operation} elapsedSeconds={pipeline.elapsed} estimatedRemainingSeconds={pipeline.remaining} operationLog={pipeline.operationLog} itemId={character.id} activity="character_video" complete={pipeline.complete} running={pipeline.running} />}
       {imagePipeline && <ImageGenerationPipeline job={imagePipeline} />}
@@ -267,18 +336,19 @@ export function VideoCharacterDetails({ mount }: { mount: HTMLElement }) {
 }
 
 type CharacterFields = {
-  name: string; description: string; dialogue_style: string; voice_name: string; voice_description: string
+  name: string; description: string; dialogue_style: string; voice_name: string; voice_description: string; voice_language: string
   video_guidance: string; aspect_ratio: string; frame_rate: string; resolution: string; style: string; storyboard_style: string
 }
 type UploadItem = { id: string; filename: string; kind: 'image' | 'video' }
 const defaultVideoGuidance = 'Already mid-stride at the first frame, walk continuously at a steady natural pace without stopping, full body visible, facing slightly toward the camera. Keep the same face, skin complexion, outfit and proportions throughout. Dialogue: Hi friends, hope you are doing well! Please let me know how can I help you in creating your animated videos using AI. I will be happy to play the role.'
-const emptyFields: CharacterFields = { name: '', description: '', dialogue_style: '', voice_name: '', voice_description: '', video_guidance: defaultVideoGuidance, aspect_ratio: '9:16', frame_rate: '24', resolution: '576p', style: '', storyboard_style: 'cinematic' }
+const emptyFields: CharacterFields = { name: '', description: '', dialogue_style: '', voice_name: '', voice_description: '', voice_language: 'en', video_guidance: defaultVideoGuidance, aspect_ratio: '9:16', frame_rate: '24', resolution: '576p', style: '', storyboard_style: 'cinematic' }
 
 function fieldsFor(character?: Character): CharacterFields {
   const specs = character?.video_specs || {}
   return {
     name: character?.name || '', description: character?.description || '', dialogue_style: character?.dialogue_style || '',
     voice_name: character?.voice_name || '', voice_description: character?.voice_description || '',
+    voice_language: character?.voice_language || character?.voice_profile?.language || 'en',
     video_guidance: character?.video_guidance || character?.image_guidance || defaultVideoGuidance,
     aspect_ratio: specs.aspect_ratio || '9:16', frame_rate: specs.frame_rate || '24', resolution: specs.resolution || '576p', style: specs.style || '',
     storyboard_style: character ? characterVisualStyle(character) : 'cinematic',
@@ -414,9 +484,13 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
           id: replaceId || character?.id || '', name: structured ? resolveIdentity(identity).name : fields.name,
           description: structured ? identityBrief(identity) : fields.description,
           ...(structured ? { identity_fields: resolveIdentity(identity) } : {}),
-          dialogue_style: fields.dialogue_style, voice_name: fields.voice_name,
+          dialogue_style: fields.dialogue_style,
+          voice_name: (voiceTraits.age_years != null && voiceTraits.age_years <= 12 &&
+            ['Alex', 'Daniel', 'Rishi', 'Aman', 'Samantha', 'Karen', 'Moira', 'Tessa', 'Lekha', 'Kathy', 'Fred', 'Ralph']
+              .includes(fields.voice_name.split(' (')[0])) ? '' : fields.voice_name,
           voice_description: fields.voice_description, video_guidance: fields.video_guidance,
-          voice_profile: voiceTraits,
+          voice_language: fields.voice_language,
+          voice_profile: { ...voiceTraits, language: fields.voice_language },
           storyboard_style: fields.storyboard_style,
           character_image_id: character?.character_image_id || '',
           video_specs: { aspect_ratio: fields.aspect_ratio, frame_rate: fields.frame_rate, resolution: fields.resolution, style: fields.style },
@@ -480,10 +554,6 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
       <section className="character-form-section character-form-style-picker"><strong>Visual style</strong>
         <CharacterVisualStylePicker value={characterVisualStyle({ storyboard_style: fields.storyboard_style })}
           onChange={style => update('storyboard_style', style)} /></section>
-      {(reviewCharacter || character)?.generated_media_id && <section className="character-generated-video">
-        <strong>Generated video</strong>
-        <MediaVideoPlayer source={mediaUrl((reviewCharacter || character)!.generated_media_id!)} label={`${(reviewCharacter || character)!.name} generated video`} />
-      </section>}
       <section className="character-form-section studio-character-upload-section" aria-label="Character references">
         <strong>References</strong><p>First image guides identity. Add up to five images and one video.</p><div className="studio-character-upload-grid">
           {Array.from({ length: 5 }, (_, index) => {
@@ -557,7 +627,7 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
       </div></section>
       </> : <section className="character-form-section"><p>This profile uses a single visual description. Edit it under Appearance.</p></section>)}
       {reviewTab === 'voice' && <section className="character-form-section"><strong>Voice and dialogue</strong>
-      <p className="character-default-note">Age, species, gender and direction guide local voice modulation. Preview the saved result above.</p>
+      <p className="character-default-note">Age, species, gender, language and direction guide the local voice. A child (12 or under) automatically gets a young voice (Junior/Princess) instead of an adult voice; Hindi has no child voice on macOS, so a reference recording is needed for a true Hindi child voice. Preview the saved result above.</p>
       {video && inference !== 'video' && <p className="character-default-note">Voice source: reference video audio. Tara uses this reference for voice preview and character dialogue.</p>}
       {video && inference !== 'video' && <p className="character-default-note">Voice reference video is used to condition Aryan’s voice. The words spoken in a character video always come from Video → Video guidance.</p>}
       <div className="character-identity-grid">
@@ -567,6 +637,8 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
         value={voiceTraits.age_years ?? ''} onChange={e => setVoiceTraits(current => ({ ...current, age_years: e.target.value === '' ? null : Number(e.target.value) }))} /></label>
       <label>Gender<select value={voiceTraits.gender || 'unspecified'} onChange={e => setVoiceTraits(current => ({ ...current, gender: e.target.value }))}>
         {['unspecified', 'male', 'female', 'nonbinary'].map(value => <option key={value} value={value}>{value}</option>)}</select></label>
+      <label>Voice language<select value={fields.voice_language} onChange={e => update('voice_language', e.target.value)}>
+        <option value="en">English</option><option value="en-in">English (India)</option><option value="hi">Hindi</option></select></label>
       <label>Dialogue style<input maxLength={250} placeholder="Warm, curious, short sentences" value={fields.dialogue_style} onChange={event => update('dialogue_style', event.target.value)} /></label>
       <label>{video && inference !== 'video' ? 'Fallback system voice' : 'Character voice'}<select value={fields.voice_name} onChange={event => update('voice_name', event.target.value)}>
         <option value="">Tara chooses on save</option>{voices.map(voice => <option key={voice.engine_voice || voice.name} value={voice.engine_voice || voice.name}>{voice.name}{voice.locale ? ` · ${voice.locale}` : ''}</option>)}

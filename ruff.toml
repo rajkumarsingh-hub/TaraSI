@@ -1,0 +1,8 @@
+# Conservative lint baseline: syntax/runtime errors (E9) and pyflakes (F)
+# only. No formatter or import-sorting rules yet, so enabling this does not
+# require a mass reformat of the existing codebase. Widen `select`
+# incrementally (e.g. add "I", then "E501") in separate, reviewed changes.
+line-length = 120
+
+[lint]
+select = ["E9", "F"]

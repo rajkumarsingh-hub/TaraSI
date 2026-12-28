@@ -311,7 +311,7 @@ def stitch_best_regions(base_video: Path, regions: list[dict], output_path: Path
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "copy",
         "-movflags", "+faststart", str(output_path),
     ])
-    subprocess.run(command, capture_output=True, check=True)
+    subprocess.run(command, capture_output=True, check=True, timeout=1800)
 
 
 def _request_pairwise_review(host: str, model: str, prompt: str, frame_indices: list[int], image_paths: list[Path], strict_cast: bool = False, max_cast_count: int | None = None, approval_percent: int = 95, _pair_retry: int = 0, _http_retry: int = 0, _context_window: int = 8192) -> list[dict]:
@@ -594,6 +594,7 @@ def review_video_file(
         capture_output=True,
         text=True,
         check=True,
+        timeout=30,
     )
     metadata = json.loads(probe.stdout)
     streams = [s for s in metadata.get("streams", []) if s.get("width") and s.get("height")]
@@ -626,6 +627,7 @@ def review_video_file(
             capture_output=True,
             text=True,
             check=False,
+            timeout=600,
         )
         if frame_decode.returncode != 0:
             detail = (frame_decode.stderr or "").strip()[-500:]
@@ -659,7 +661,7 @@ def review_video_file(
                     pattern = str(Path(temp_dir) / "original-%06d.jpg")
                     subprocess.run(["ffmpeg", "-v", "error", "-i", str(original_video), "-map", "0:v:0",
                                     "-vf", f"select={selection},scale=384:-2", "-fps_mode", "vfr",
-                                    "-q:v", "3", pattern], capture_output=True, check=True)
+                                    "-q:v", "3", pattern], capture_output=True, check=True, timeout=600)
                     extracted = sorted(Path(temp_dir).glob("original-*.jpg"))
                     if len(extracted) != len(boundary_indices):
                         raise VideoReviewError("Could not extract original frames for retake joins.")

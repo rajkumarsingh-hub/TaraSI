@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import WorkspaceMarkup from './WorkspaceMarkup'
 import { startWorkspaceController } from './workspaceController'
 import './workspace.css'
@@ -65,7 +65,6 @@ import VideoSetupContent from './VideoSetupContent'
 import VideoMediaGroup from './VideoMediaGroup'
 import VideoStudioBin from './VideoStudioBin'
 import VideoCharacterGallery from './VideoCharacterGallery'
-import { VideoCharacterDetails, VideoCharacterEditor } from './VideoCharacterScreens'
 import VideoStudioSectionHeading from './VideoStudioSectionHeading'
 import SettingsSectionHeading from './SettingsSectionHeading'
 import { SpeakerEnrollmentHint, SpeakerEnrollmentPrompt } from './SpeakerEnrollmentCopy'
@@ -75,14 +74,12 @@ import SpeakerEnrollmentSelectors, { type EnrollmentSelectorState } from './Spea
 import ProfileNameAfter, { type ProfileNameAfterState } from './ProfileNameAfter'
 import SpeakerRecordingLabel from './SpeakerRecordingLabel'
 import VideoModeSelector from './VideoModeSelector'
-import NewVideoPage from './NewVideoPage'
 import VideoModeCopy from './VideoModeCopy'
 import VideoDestination from './VideoDestination'
 import VideoOutputControls from './VideoOutputControls'
 import VideoAudioOptions from './VideoAudioOptions'
 import BrandHeading from './BrandHeading'
 import VideoSidebarContent from './VideoSidebarContent'
-import ImageStudio from './ImageStudio'
 import UtilityNavigationIcon from './UtilityNavigationIcon'
 import SettingsRailIcon from './SettingsRailIcon'
 import JumpLatestIcon from './JumpLatestIcon'
@@ -117,6 +114,19 @@ import ChatJobPoller from './ChatJobPoller'
 import ComposerSubmitBridge from './ComposerSubmitBridge'
 import VoiceTranscriptionBridge from './VoiceTranscriptionBridge'
 import StorageProtectionSettings, { StorageProtectionGate } from './StorageProtection'
+import PipelineQueue from './PipelineQueue'
+
+// Heavy screens are code-split: each mounts in its own root (forest-of-roots),
+// so a lazy chunk + Suspense fallback per root is safe. The mount points are
+// in initially-hidden studio pages, and chunks are local files in the Tauri
+// bundle, so the fallback is at most a brief blank slot. Screens that other
+// statically-imported components also import stay in the main chunk.
+const NewVideoPage = lazy(() => import('./NewVideoPage'))
+const ImageStudio = lazy(() => import('./ImageStudio'))
+const VideoCharacterDetails = lazy(() =>
+  import('./VideoCharacterScreens').then((module) => ({ default: module.VideoCharacterDetails })))
+const VideoCharacterEditor = lazy(() =>
+  import('./VideoCharacterScreens').then((module) => ({ default: module.VideoCharacterEditor })))
 
 // React owns the workspace document. Views attach to stable workspace slots.
 function App() {
@@ -131,6 +141,8 @@ function App() {
     let textPromptDialogRoot: Root | undefined
     let mediaLightboxRoot: Root | undefined
     let videoFeedbackRoot: Root | undefined
+    let pipelineQueueRoot: Root | undefined
+    let pipelineQueueElement: HTMLElement | undefined
     let brandHeadingRoot: Root | undefined
     let videoSidebarContentRoot: Root | undefined
     let imageStudioRoot: Root | undefined
@@ -278,6 +290,15 @@ function App() {
         globalToastRoot?.unmount()
         globalToastRoot = createRoot(toast)
         globalToastRoot.render(<GlobalToast mount={toast} />)
+      }
+      if (!pipelineQueueElement || pipelineQueueElement.ownerDocument !== workspaceDocument) {
+        pipelineQueueRoot?.unmount()
+        pipelineQueueElement?.remove()
+        pipelineQueueElement = workspaceDocument.createElement('div')
+        pipelineQueueElement.id = 'pipelineQueueMount'
+        workspaceDocument.body.append(pipelineQueueElement)
+        pipelineQueueRoot = createRoot(pipelineQueueElement)
+        pipelineQueueRoot.render(<PipelineQueue />)
       }
       const confirmDialog = workspaceDocument.getElementById('confirmDialogMount')
       if (confirmDialog) {
@@ -447,7 +468,7 @@ function App() {
       if (newVideoPageMount) {
         newVideoPageRoot?.unmount()
         newVideoPageRoot = createRoot(newVideoPageMount)
-        newVideoPageRoot.render(<NewVideoPage mount={newVideoPageMount} />)
+        newVideoPageRoot.render(<Suspense fallback={null}><NewVideoPage mount={newVideoPageMount} /></Suspense>)
       }
       if (videoModeControl) {
         videoModeSelectorRoot?.unmount()
@@ -574,12 +595,12 @@ function App() {
       const videoCharacterDetails = workspaceDocument.getElementById('videoCharacterDetailsMount')
       if (videoCharacterDetails) {
         videoCharacterDetailsRoot = createRoot(videoCharacterDetails)
-        videoCharacterDetailsRoot.render(<VideoCharacterDetails mount={videoCharacterDetails} />)
+        videoCharacterDetailsRoot.render(<Suspense fallback={null}><VideoCharacterDetails mount={videoCharacterDetails} /></Suspense>)
       }
       const videoCharacterEditor = workspaceDocument.getElementById('videoCharacterEditorMount')
       if (videoCharacterEditor) {
         videoCharacterEditorRoot = createRoot(videoCharacterEditor)
-        videoCharacterEditorRoot.render(<VideoCharacterEditor mount={videoCharacterEditor} />)
+        videoCharacterEditorRoot.render(<Suspense fallback={null}><VideoCharacterEditor mount={videoCharacterEditor} /></Suspense>)
       }
       workspaceDocument.querySelectorAll<HTMLElement>('[data-react-studio-heading="true"]').forEach((mount) => {
         const root = createRoot(mount)
@@ -1054,7 +1075,7 @@ function App() {
       if (imageStudioMount && imageSidebarMount) {
         imageStudioRoot?.unmount()
         imageStudioRoot = createRoot(imageStudioMount)
-        imageStudioRoot.render(<ImageStudio mount={imageStudioMount} sidebar={imageSidebarMount} />)
+        imageStudioRoot.render(<Suspense fallback={null}><ImageStudio mount={imageStudioMount} sidebar={imageSidebarMount} /></Suspense>)
       }
       for (const id of ['navHome', 'navImage', 'navVideo', 'settingsRailButton', 'studioSidebarBin', 'memoryButton']) {
         const mount = workspaceDocument.getElementById(id)
@@ -1343,6 +1364,8 @@ function App() {
       textPromptDialogRoot?.unmount()
       mediaLightboxRoot?.unmount()
       videoFeedbackRoot?.unmount()
+      pipelineQueueRoot?.unmount()
+      pipelineQueueElement?.remove()
       modelSetupMachineStatusRoot?.unmount()
       modelCapabilityFeedbackRoot?.unmount()
       conversationListRoot?.unmount()
@@ -1463,7 +1486,7 @@ function App() {
     }
   }, [portals])
 
-  return <div className="tara-shell"><WorkspaceMarkup /><WorkspacePortals store={portals} /></div>
+  return <div className="tara-shell"><a className="skip-link" href="#mainContent">Skip to main content</a><WorkspaceMarkup /><WorkspacePortals store={portals} /></div>
 }
 
 export default App

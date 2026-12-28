@@ -167,6 +167,15 @@ class OllamaProvider:
         self._run_lifecycle("rm", model, on_progress, on_process)
 
 
+class _LlamaCppChatError(RuntimeError):
+    """Internal: one llama.cpp chat attempt failed with an HTTP status."""
+
+    def __init__(self, status: int | None, detail: str):
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
 class LlamaCppProvider:
     """llama.cpp ``llama-server`` adapter using its OpenAI-compatible local API.
 
@@ -253,23 +262,129 @@ class LlamaCppProvider:
             response["thinking"] = reasoning
         return response
 
-    def _request(self, payload: dict, timeout: float) -> dict:
+    # -- Compute-error handling -------------------------------------------
+    # llama-server answers HTTP 500 "Compute error" when prefill/decode
+    # fails on the GPU (typically memory pressure: a large model, a large
+    # server-side ctx-size, another model resident, or a long prompt with
+    # unbounded output). That is not a reason to silently switch models:
+    # retry the SAME model once with a reduced context/output budget, then
+    # surface a clear error naming the model and the server's reason.
+    _COMPUTE_MARKERS = ("compute error", "out of memory", "failed to allocate",
+                        "allocation failed", "metal", "cuda error", "kv cache")
+
+    @classmethod
+    def _is_compute_error(cls, status: int | None, detail: str) -> bool:
+        return bool(status and status >= 500
+                    and any(marker in detail.casefold() for marker in cls._COMPUTE_MARKERS))
+
+    @staticmethod
+    def _error_detail(raw: str) -> str:
+        detail = raw.strip()
+        try:
+            parsed = json.loads(detail)
+        except ValueError:
+            return detail[:1200]
+        error = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(error, dict):
+            return str(error.get("message") or error)[:1200]
+        if error:
+            return str(error)[:1200]
+        return detail[:1200]
+
+    def _chat_error(self, payload: dict, status: int | None, detail: str,
+                    *, retried: bool) -> RuntimeError:
+        model = self.model_id or str(payload.get("model") or "local-model")
+        status_text = f" (HTTP {status})" if status else ""
+        retry_text = (" Tara retried once with reduced context/output and it still failed."
+                      if retried else "")
+        return RuntimeError(
+            f"Model unavailable: llama.cpp model '{model}' rejected the chat "
+            f"request{status_text}: {detail or 'no reason given by the server'}."
+            f"{retry_text} Retry, or choose a smaller text model for Text "
+            "generation in AI models settings.")
+
+    @staticmethod
+    def _reduced_payload(payload: dict) -> dict:
+        """Same model/messages, halved context and output budgets.
+
+        llama-server fixes ctx-size when the model loads, so a per-request
+        context reduction means sending less history: keep system messages
+        and the latest message intact, then the newest earlier messages
+        that fit the halved budget. The caller's payload is not mutated
+        (the planner reuses its request for a correction attempt).
+        """
+        reduced = dict(payload)
+        options = dict(payload.get("options") or {})
+        try:
+            current_ctx = int(options.get("num_ctx") or 16384)
+        except (TypeError, ValueError):
+            current_ctx = 16384
+        reduced_ctx = max(2048, current_ctx // 2)
+        options["num_ctx"] = reduced_ctx
+        try:
+            current_predict = int(options.get("num_predict") or 0)
+        except (TypeError, ValueError):
+            current_predict = 0
+        # Chat sends no num_predict (unbounded output until ctx fills);
+        # cap the retry. Never raise an already-small budget.
+        options["num_predict"] = (min(current_predict, max(64, current_predict // 2))
+                                  if current_predict else 1024)
+        reduced["options"] = options
+        messages = [message for message in payload.get("messages") or []
+                    if isinstance(message, dict)]
+        budget_chars = reduced_ctx * 3
+
+        def size(message: dict) -> int:
+            return len(str(message.get("content") or ""))
+
+        if messages and sum(size(message) for message in messages) > budget_chars:
+            system = [message for message in messages if message.get("role") == "system"]
+            rest = [message for message in messages if message.get("role") != "system"]
+            kept = list(system)
+            used = sum(size(message) for message in kept)
+            tail: list[dict] = []
+            for message in reversed(rest):
+                if tail and used + size(message) > budget_chars:
+                    continue
+                tail.append(message)
+                used += size(message)
+            reduced["messages"] = kept + list(reversed(tail))
+        return reduced
+
+    def _request_once(self, payload: dict, timeout: float) -> dict:
         body = json.dumps(self._openai_payload(payload, self.model_id)).encode("utf-8")
         request = urllib.request.Request(
             f"{self.host}/v1/chat/completions", data=body,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                result = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            # Preserve the local server's actionable rejection reason. Without
+            # this, failures appear only as an opaque HTTP status.
+            detail = self._error_detail(exc.read(2048).decode("utf-8", errors="replace"))
+            raise _LlamaCppChatError(exc.code, detail) from exc
         if not isinstance(result, dict) or result.get("error"):
             detail = result.get("error") if isinstance(result, dict) else "invalid response envelope"
-            raise RuntimeError(f"llama.cpp chat failed: {detail}")
+            raise _LlamaCppChatError(500, self._error_detail(str(detail)))
         choices = result.get("choices") or []
         if not choices or not isinstance(choices[0], dict):
             raise ValueError("llama.cpp returned no chat choice.")
         return {"message": self._ollama_message(choices[0]), "done": True,
                 "done_reason": choices[0].get("finish_reason"),
                 "eval_count": (result.get("usage") or {}).get("completion_tokens")}
+
+    def _request(self, payload: dict, timeout: float) -> dict:
+        try:
+            return self._request_once(payload, timeout)
+        except _LlamaCppChatError as exc:
+            if not self._is_compute_error(exc.status, exc.detail):
+                raise self._chat_error(payload, exc.status, exc.detail, retried=False) from exc
+        try:
+            return self._request_once(self._reduced_payload(payload), timeout)
+        except _LlamaCppChatError as exc:
+            raise self._chat_error(payload, exc.status, exc.detail, retried=True) from exc
 
     def chat(self, payload: dict, timeout: float = 90) -> dict:
         return self._request(payload, timeout)
@@ -279,16 +394,21 @@ class LlamaCppProvider:
         result = self.chat({"model": self.model_id, "stream": False, "messages": [{"role": "user", "content": text}], "options": payload.get("options", {})}, timeout)
         return {"response": result["message"].get("content", ""), "done": True}
 
-    def stream_chat(self, payload: dict, timeout: float = 180,
-                    cancelled: Callable[[], bool] | None = None) -> Iterator[dict]:
+    def _stream_once(self, payload: dict, timeout: float,
+                     cancelled: Callable[[], bool] | None = None) -> Iterator[dict]:
         body = self._openai_payload(payload, self.model_id)
         body["stream"] = True
         request = urllib.request.Request(
             f"{self.host}/v1/chat/completions", data=json.dumps(body).encode("utf-8"),
             headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            for raw_line in response:
+        try:
+            response = urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            detail = self._error_detail(exc.read(2048).decode("utf-8", errors="replace"))
+            raise _LlamaCppChatError(exc.code, detail) from exc
+        with response as stream:
+            for raw_line in stream:
                 if cancelled and cancelled():
                     break
                 line = raw_line.decode("utf-8").strip()
@@ -298,9 +418,29 @@ class LlamaCppProvider:
                 if not data or data == "[DONE]":
                     continue
                 event = json.loads(data)
+                if isinstance(event, dict) and event.get("error"):
+                    raise _LlamaCppChatError(500, self._error_detail(str(event["error"])))
                 choices = event.get("choices") if isinstance(event, dict) else None
                 if choices and isinstance(choices[0], dict):
                     yield {"message": self._ollama_message(choices[0]), "done": bool(choices[0].get("finish_reason"))}
+
+    def stream_chat(self, payload: dict, timeout: float = 180,
+                    cancelled: Callable[[], bool] | None = None) -> Iterator[dict]:
+        yielded = False
+        try:
+            for item in self._stream_once(payload, timeout, cancelled):
+                yielded = True
+                yield item
+            return
+        except _LlamaCppChatError as exc:
+            # Never retry after partial output: the caller already showed
+            # it, and a second stream would duplicate or contradict it.
+            if yielded or not self._is_compute_error(exc.status, exc.detail):
+                raise self._chat_error(payload, exc.status, exc.detail, retried=False) from exc
+        try:
+            yield from self._stream_once(self._reduced_payload(payload), timeout, cancelled)
+        except _LlamaCppChatError as exc:
+            raise self._chat_error(payload, exc.status, exc.detail, retried=True) from exc
 
     def discover(self) -> list[dict]:
         return [dict(item, provider=self.provider_id, installed=True) for item in self.models]
@@ -400,20 +540,57 @@ class ManagedModelProvider:
             return {**payload, "model": self.model.removeprefix("ollama:")}
         return payload
 
-    def chat(self, payload, timeout=90):
+    def _fallback_model(self):
+        """Opt-in fallback model reference from settings; empty means off.
+
+        Failover is never implicit: without ``model_fallback`` in settings
+        the primary model's error propagates unchanged.
+        """
+        data = getattr(self.settings, "data", {}) or {}
+        fallback = str(data.get("model_fallback") or "").strip()
+        return fallback if fallback and fallback != self.model else ""
+
+    def _call(self, operation, payload, timeout, cancelled=None):
         from tara.runtime import runtime_for
-        with runtime_for(self.settings).lease(self.model) as provider:
-            return provider.chat(self._payload(payload), timeout)
+        if operation == "stream_chat":
+            with runtime_for(self.settings).lease(
+                    self.model, cancelled=cancelled or (lambda: False)) as provider:
+                yield from provider.stream_chat(self._payload(payload), timeout, cancelled)
+        else:
+            with runtime_for(self.settings).lease(self.model) as provider:
+                yield getattr(provider, operation)(self._payload(payload), timeout)
+
+    def _with_fallback(self, operation, payload, timeout, cancelled=None):
+        # Only connection-level failures fail over. A reachable model that
+        # rejects the request (bad model name, invalid payload, HTTP error
+        # body) must surface its own error, not silently change models.
+        fallback = self._fallback_model()
+        yielded = False
+        try:
+            for item in self._call(operation, payload, timeout, cancelled):
+                yielded = True
+                yield item
+        except (OSError, TimeoutError, urllib.error.URLError) as primary_error:
+            # HTTPError means the runtime answered; that is not "down".
+            if yielded or not fallback or isinstance(primary_error, urllib.error.HTTPError):
+                raise
+            try:
+                yield from ManagedModelProvider(self.settings, fallback)._call(
+                    operation, payload, timeout, cancelled)
+            except Exception as fallback_error:
+                raise RuntimeError(
+                    f"Model {self.model} is unreachable ({primary_error}) and the "
+                    f"configured fallback {fallback} also failed ({fallback_error})."
+                ) from fallback_error
+
+    def chat(self, payload, timeout=90):
+        return next(self._with_fallback("chat", payload, timeout))
 
     def generate(self, payload, timeout=180):
-        from tara.runtime import runtime_for
-        with runtime_for(self.settings).lease(self.model) as provider:
-            return provider.generate(self._payload(payload), timeout)
+        return next(self._with_fallback("generate", payload, timeout))
 
     def stream_chat(self, payload, timeout=180, cancelled=None):
-        from tara.runtime import runtime_for
-        with runtime_for(self.settings).lease(self.model, cancelled=cancelled or (lambda: False)) as provider:
-            yield from provider.stream_chat(self._payload(payload), timeout, cancelled)
+        yield from self._with_fallback("stream_chat", payload, timeout, cancelled)
 
     def running_models(self):
         if self.provider_id in {"llama.cpp", "openai-server"}:

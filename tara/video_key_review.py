@@ -52,7 +52,7 @@ def _extract(source, indices, directory, prefix):
         pattern = str(directory / f"{prefix}-{offset}-%06d.jpg")
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(source), "-map", "0:v:0",
                         "-vf", f"select={expression},scale=384:-2", "-fps_mode", "vfr",
-                        "-q:v", "3", "-y", pattern], capture_output=True, check=True)
+                        "-q:v", "3", "-y", pattern], capture_output=True, check=True, timeout=600)
         files = sorted(directory.glob(f"{prefix}-{offset}-*.jpg"))
         if len(files) != len(chunk):
             raise ValueError("Could not extract all requested review frames.")
@@ -177,7 +177,7 @@ def context_review(video, prompt, model, host, fps, stream, metadata, threshold,
     except (TypeError, ValueError):
         probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
                                 "-show_entries", "stream=nb_read_frames", "-of", "json", str(video)],
-                               capture_output=True, text=True, check=True)
+                               capture_output=True, text=True, check=True, timeout=600)
         count = int(json.loads(probe.stdout)["streams"][0]["nb_read_frames"])
     if count < 2:
         raise VideoReviewError("The video has too few frames for review.")

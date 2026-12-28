@@ -22,7 +22,7 @@ class VisionRuntimeTests(unittest.TestCase):
     @patch("tara.runtime.urllib.request.urlopen")
     @patch("tara.runtime.LlamaCppRuntime")
     def test_reuses_matching_server(self, runtime, urlopen):
-        runtime.return_value.provider.host = "http://127.0.0.1:11435"
+        runtime.return_value.provider_for.return_value.host = "http://127.0.0.1:11435"
         response = urlopen.return_value.__enter__.return_value
         response.read.return_value = b'{"data":[{"id":"vision"}]}'
         # json.load reads from the response.
@@ -36,6 +36,7 @@ class VisionRuntimeTests(unittest.TestCase):
     def test_temporary_server_stops_after_review_error(self, runtime, urlopen, popen):
         instance = runtime.return_value
         instance.provider.host = "http://127.0.0.1:11435"
+        instance.provider_for.return_value.host = "http://127.0.0.1:45678"
         instance.executable = "/bin/llama-server"
         instance._verified_model_path.return_value = "/models/v.gguf"
         ready = MagicMock()
@@ -44,10 +45,11 @@ class VisionRuntimeTests(unittest.TestCase):
         popen.return_value.poll.return_value = None
         with self.assertRaisesRegex(ValueError, "review failed"):
             with vision_llama_provider(self.settings, "llama.cpp:vision") as provider:
-                self.assertNotEqual(provider.host, instance.provider.host)
+                self.assertEqual(provider.host, "http://127.0.0.1:45678")
                 raise ValueError("review failed")
-        instance.stop.assert_called_once()
-        self.assertIn("--alias", popen.call_args.args[0])
+        # The router is shared across inference leases and stays up while idle.
+        instance.stop.assert_not_called()
+        popen.assert_not_called()
 
 
 if __name__ == "__main__":

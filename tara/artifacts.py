@@ -10,6 +10,7 @@ import shutil
 import uuid
 from pathlib import Path
 
+from tara.atomic_io import atomic_write_json
 from tara.config import DATA_DIR, Settings
 from tara.policy import FolderPolicy
 
@@ -39,7 +40,7 @@ def stage_artifact(source: Path, filename: str | None = None, kind: str | None =
         shutil.copyfileobj(incoming, outgoing)
     metadata = {"filename": safe_name, "kind": artifact_kind, "destination": destination}
     metadata_path = ARTIFACT_DIR / f"{token}.meta.json"
-    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    atomic_write_json(metadata_path, metadata)
     try:
         metadata_path.chmod(0o600)
     except OSError:

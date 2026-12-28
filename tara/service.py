@@ -1444,14 +1444,14 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
             return self.active_profile_id
         return self.default_user_id
 
-    def create_conversation(self, kind: str = "chat", title: str = "New Chat", conversation_id: str = "") -> dict:
+    def create_conversation(self, kind: str = "chat", title: str = "New Chat", conversation_id: str = "", binned_ids=None) -> dict:
         if conversation_id and not re.fullmatch(r"[a-f0-9]{32}", conversation_id):
             raise ValueError("The video conversation identifier is invalid.")
         conversation_id = conversation_id or uuid.uuid4().hex
         kind = "video" if kind == "video" else "chat"
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
-            created = memory.create_conversation(conversation_id, title, self.current_user_id(), kind=kind)
+            created = memory.create_conversation(conversation_id, title, self.current_user_id(), kind=kind, binned_ids=binned_ids)
         finally:
             memory.close()
         return created
@@ -1482,24 +1482,34 @@ class ChatService(VideoServiceMixin, ModelServiceMixin):
             raise ValueError("A video conversation with an active generation cannot be deleted.")
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
-            memory.user_id = self.current_user_id()
+            user_id = self.current_user_id()
+            memory.user_id = user_id
+            owner = memory.conversation_user(conversation_id)
+            if owner is not None and owner != user_id:
+                raise ValueError("That saved conversation belongs to another profile.")
             episodes = memory.conversation_history(conversation_id)
             outcomes = [episode["outcome"] for episode in episodes]
             outcomes.extend(version.get("assistant", "") for episode in episodes for version in episode.get("versions", []))
-            if not memory.delete_conversation(conversation_id, self.current_user_id()):
-                raise ValueError("That saved conversation no longer exists.")
+            conversation_deleted = memory.delete_conversation(conversation_id, user_id)
+            # Bin entries are kept in local storage, so a conversation may
+            # already be gone while its linked project record remains. Treat
+            # missing records as an idempotent delete and still remove linked
+            # projects; this lets users clear stale Bin entries safely.
             for project in linked_projects:
                 self.video_projects.delete(project["id"])
-            return {"deleted": True, "id": conversation_id, "temporary_artifacts_removed": discard_chat_artifacts(outcomes), "video_projects_removed": len(linked_projects)}
+            return {"deleted": True, "id": conversation_id,
+                    "conversation_deleted": conversation_deleted,
+                    "temporary_artifacts_removed": discard_chat_artifacts(outcomes),
+                    "video_projects_removed": len(linked_projects)}
         finally:
             memory.close()
 
-    def rename_conversation(self, conversation_id: str, title: str) -> dict:
+    def rename_conversation(self, conversation_id: str, title: str, binned_ids=None) -> dict:
         if not re.fullmatch(r"(?:[a-f0-9]{16,64}|video_[a-f0-9]{16,64}|default)", conversation_id):
             raise ValueError("Choose a saved conversation to rename.")
         memory = Memory(DATA_DIR / "memory.sqlite")
         try:
-            if not memory.rename_conversation(conversation_id, title, self.current_user_id()):
+            if not memory.rename_conversation(conversation_id, title, self.current_user_id(), binned_ids=binned_ids):
                 raise ValueError("That saved conversation no longer exists.")
             return next(item for item in memory.conversations(self.current_user_id()) if item["id"] == conversation_id)
         finally:

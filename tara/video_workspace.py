@@ -7,6 +7,7 @@ import re
 import shutil
 import uuid
 
+from tara.atomic_io import atomic_write_json, atomic_write_text
 from tara.config import DATA_DIR
 
 
@@ -22,9 +23,9 @@ def _register(root, project_id):
     registry = _registry(project_id)
     registry.mkdir(parents=True, exist_ok=True)
     marker = root / ".tara-workspace.json"
-    marker.write_text(json.dumps({"project_id": str(project_id), "path": str(root.resolve())}))
+    atomic_write_json(marker, {"project_id": str(project_id), "path": str(root.resolve())})
     name = hashlib.sha256(str(root.resolve()).encode()).hexdigest() + ".json"
-    (registry / name).write_text(marker.read_text())
+    atomic_write_text(registry / name, marker.read_text())
 
 
 def discard_video_workspaces(project_id):

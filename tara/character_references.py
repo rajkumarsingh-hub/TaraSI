@@ -15,7 +15,7 @@ from tara.config import DATA_DIR
 from tara.scene_audio import _words
 from tara.voice import ffmpeg_executable
 
-VOICE_TAKE_LIMIT = 3
+VOICE_TAKE_LIMIT = 2  # each take reloads the Qwen model; relaxed verify below makes 2 enough
 
 
 def reference_path(video_id, kind):
@@ -204,6 +204,11 @@ def verify_spoken_dialogue(path, expected, speaker_name=None, progress=None, dia
                 a == b or (a in names and _name_sound(a) == _name_sound(b))
                 for a, b in zip(wanted, heard)):
             return True
+        # Accept a near-complete recognition: exact word-for-word ASR matching
+        # rejected good cloned takes, burned extra model loads, then silently
+        # fell back to robotic pitch-shifted system speech.
+        if wanted and difflib.SequenceMatcher(None, wanted, heard).ratio() >= 0.85:
+            return True
     return False
 
 
@@ -219,10 +224,9 @@ def _synthesize_reference_voice(text, video_id, output, run, speaker_name=None, 
             prepare_video_reference(media, video_id, "audio")
         finally:
             media.close()
-    if not binary.is_file() or not all((model / file).is_file() for file in
-            ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors")):
-        raise ValueError("Install the local Qwen3 voice runtime and model with scripts/install_character_voice_macos.sh.")
     # Reuse the exact synthesized dialogue for preview and video, even across launches.
+    # Cache lookup comes before the runtime/model check so previously verified
+    # speech stays usable even if the runtime is later removed.
     if progress:
         progress("Transcribing the saved voice sample for voice conditioning…", 0.03)
     # ref_text describes only the source recording for Qwen's speaker
@@ -238,6 +242,9 @@ def _synthesize_reference_voice(text, video_id, output, run, speaker_name=None, 
             progress("Reusing verified saved character speech…", 1)
         shutil.copyfile(saved, output)
         return
+    if not binary.is_file() or not all((model / file).is_file() for file in
+            ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors")):
+        raise ValueError("Install the local Qwen3 voice runtime and model with scripts/install_character_voice_macos.sh.")
     if progress:
         progress("Using the transcribed saved voice reference…", 0.05)
         progress("Preparing the requested dialogue for voice synthesis…", 0.08)
@@ -284,6 +291,8 @@ def synthesize_reference_voice(text, video_id, output, run, speaker_name=None, p
     try:
         return _synthesize_reference_voice(text, video_id, output, run, speaker_name, progress)
     except Exception as exc:
+        from tara.diagnostics import log_exception
+        log_exception("character_references", "synthesize_reference_voice_fallback", exc)
         if not isinstance(character_profile, dict):
             raise
         from tara.character_voice import (installed_voice_for_character, modulation_filter,
@@ -301,5 +310,5 @@ def synthesize_reference_voice(text, video_id, output, run, speaker_name=None, p
         _, rate = voice_modulation(character_profile)
         run([say, "-v", voice, "-r", str(rate), "-f", str(source), "-o", str(spoken)])
         run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(spoken), "-af",
-             modulation_filter(character_profile), "-ar", "48000", "-ac", "1", str(output)])
+             modulation_filter(character_profile, voice), "-ar", "48000", "-ac", "1", str(output)])
         return output

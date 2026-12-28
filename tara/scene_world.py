@@ -46,7 +46,43 @@ def world_constraints(shot, manifest):
                         re.search(r"\b(?:slow(?:ly)?|gentle(?:ly)?)\b", action_context, re.I)
                         and re.search(r"\b(?:walk|walking|step|stepping|wade|wading|move|moving)\b", action_context, re.I)
                         and re.search(r"\b(?:water|puddle|pond|stream|river|shallow)\b", action_context, re.I)) else ""
-    return (room + f"Visible cast for this shot: {cast or 'none'}. Do not invent people, animals, dolls, "
+    environment = ""
+    plan = (manifest or {}).get("story_plan") or {}
+    sid = shot.get("scene_id")
+    for env in plan.get("environments", []) or []:
+        if sid and isinstance(env, dict) and env.get("scene_id") != sid:
+            continue
+        text = str(env.get("description") or env.get("environment") or "").strip()
+        if text:
+            environment = text
+            break
+    if not environment:
+        environment = str(shot.get("environment") or "").strip()
+    performance = ""
+    brief_text = " ".join(str((manifest or {}).get(k) or "")
+                          for k in ("brief", "topic", "voice_performance",
+                                    "performance", "source_brief"))
+    if re.search(r"\b(nursery rhyme|rhyme|poem|song|singing|sung)\b",
+                 brief_text + " " + action_context, re.I):
+        performance = ("PERFORMANCE: this is a musical rhyme/poem. The "
+                       "character sings each line as a complete musical "
+                       "phrase with clear rhythm and melody, mouth "
+                       "opening and closing on the syllables, a natural "
+                       "breath pause between lines, and expression and "
+                       "gentle body sway following the music. Lines "
+                       "never overlap. ")
+    sections = ("CINEMATIC CONTINUITY: one continuous scene in one "
+                "designed place; layout, clothing, props and light "
+                "direction stay consistent across cuts while the "
+                "camera moves - a stable layout never means a static "
+                "camera. CAMERA: one smooth motivated move per shot "
+                "(push-in, pull-back, pan or track as directed), "
+                "ending at a visibly different framing than it "
+                "starts. PHYSICS: gravity, contact, hinge and weather "
+                "boundaries below are literal. ")
+    return (("ENVIRONMENT: " + environment + " " if environment else "")
+            + sections + performance
+            + room + f"Visible cast for this shot: {cast or 'none'}. Do not invent people, animals, dolls, "
             "faces or creatures as decoration, including outdoors, unless explicitly requested. "
             "Keep the same room geometry, doors, windows, furniture, garden and prop positions across shots. "
             "Use real relative dimensions: compare every living subject and object to the same scale, "
@@ -59,10 +95,8 @@ def world_constraints(shot, manifest):
             "leave debris unless the prompt clearly establishes that event and its source. Water effects must "
             "begin at the point of contact, follow the direction of motion and gravity, and settle naturally. "
             "Do not add a new object at the waterline after a splash. "
-            "Weather changes over time in the same world: show rain easing, clouds moving apart and sunlight "
-            "reaching the same plants and surfaces with consistent light direction and shadows when requested. "
             "Let expressions and gestures progress with the dialogue and mood. Preserve intentional cuts. "
-            + gentle_water + " Scene context: " + world["setting"][:1800])
+            + gentle_water + " " + _physics(shot, manifest))
 
 
 def continuity_direction(scenes, index):
@@ -79,4 +113,14 @@ def continuity_direction(scenes, index):
             "a second copy. Preserve room layout and relative sizes even across camera cuts.")
 
 
-WORLD_CHECKS = ("room_function", "scale", "cast_only", "world_layout", "prop_continuity", "lighting_mood")
+def _physics(shot, manifest):
+    from tara.visual_quality import physics_direction
+    plan = (manifest or {}).get("story_plan") or {}
+    speaking = bool((manifest or {}).get("lip_synced_requested")
+                    and plan.get("dialogues"))
+    return physics_direction(shot, manifest, speaking=speaking)
+
+
+WORLD_CHECKS = ("room_function", "scale", "cast_only", "world_layout", "prop_continuity", "lighting_mood",
+                "single_instance_props", "weather_boundary", "openable_state", "gravity_contact",
+                "camera_movement", "face_readable", "exposure", "room_detail")

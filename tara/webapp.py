@@ -32,6 +32,7 @@ from datetime import datetime
 from tara.agent import Agent
 from tara.artifacts import ARTIFACT_DIR, downloads_directory, locate_artifact, mime_type as artifact_mime_type, remove_artifact, save_artifact
 from tara.config import DATA_DIR, Settings, load
+from tara.diagnostics import log_exception
 from tara.memory import ConversationTitleConflict, Memory
 from tara.policy import FolderPolicy
 from tara.tools import _ReadableText, _read_public_url
@@ -48,10 +49,25 @@ else:
     WEB_DIR = Path(__file__).resolve().parent / "web"
     REACT_WEB_DIR = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 MAX_TEXT = 20_000
+MAX_VIDEO_STORY_PLAN_BODY = 1_000_000
+MAX_VIDEO_PROJECT_BODY = 1_000_000
 MAX_AUDIO = 16 * 1024 * 1024
 MAX_CHART_SVG = 1_000_000
 MAX_MEDIA_REQUEST = MAX_MEDIA_BYTES + 2_000_000
 CHART_TEMP_DIR = DATA_DIR / "temp" / "charts"
+
+GENERIC_INTERNAL_ERROR = "Something went wrong. Please try again."
+
+
+def _internal_error(exc: BaseException, operation: str = "request") -> dict:
+    """Log the real exception locally; return a generic client payload.
+
+    Raw exception text can contain filesystem paths, model/tool output, or
+    other local detail, so it must never reach the HTTP client in a 500.
+    """
+    log_exception("webapp", operation, exc)
+    return {"error": GENERIC_INTERNAL_ERROR}
+
 
 
 def _within(path: Path, root: Path) -> bool:
@@ -299,7 +315,7 @@ def _enroll_upload(body: bytes, content_type: str, service: ChatService, profile
 def make_handler(service: ChatService, media_library: MediaLibrary | None = None, *, private_transport: bool = False):
     media_library = media_library or MediaLibrary(DATA_DIR / "media-library")
     service.media_library = media_library
-    image_jobs = ImageStudioJobs(service.settings, media_library)
+    image_jobs = ImageStudioJobs(service.settings, media_library, service)
     from tara.operation_log import OperationLog
     operation_log = OperationLog(DATA_DIR / "operation-log.jsonl")
     service.operation_log = operation_log
@@ -312,6 +328,13 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
     session_token = secrets.token_urlsafe(32)
     class Handler(BaseHTTPRequestHandler):
         server_version = "TaraLocal/1.0"
+        # Socket inactivity timeout (seconds) for reading the request/body
+        # and writing the response; it does not cap handler execution time,
+        # so synchronous work before the first write is unaffected. Long
+        # generation runs in background jobs (202 + short polls), and large
+        # uploads/downloads reset the timer on each chunk, so 60s only
+        # reaps connections that have genuinely stalled.
+        timeout = 60
 
         def log_message(self, _format: str, *_args) -> None:
             return
@@ -377,6 +400,17 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             self.wfile.write(payload)
 
         def do_GET(self) -> None:
+            try:
+                self._do_GET()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as exc:
+                try:
+                    self._json(500, _internal_error(exc, "get"))
+                except OSError:
+                    pass
+
+        def _do_GET(self) -> None:
             if not self._authorized():
                 return
             parsed = urlparse(self.path)
@@ -593,13 +627,13 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 try:
                     self._json(200, service.settings_snapshot())
                 except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, _internal_error(exc))
                 return
             if parsed.path == "/api/settings/model-discovery":
                 try:
                     self._json(200, service.model_discovery_snapshot())
                 except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, _internal_error(exc))
                 return
             if parsed.path == "/api/models/setup":
                 check_usage = parse_qs(parsed.query).get("check_usage", ["0"])[0] == "1"
@@ -614,19 +648,19 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     conversation_id = parse_qs(parsed.query).get("conversation_id", ["default"])[0]
                     self._json(200, {"messages": service.history(conversation_id)})
                 except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, _internal_error(exc))
                 return
             if parsed.path == "/api/conversations":
                 try:
                     self._json(200, {"conversations": service.conversations()})
                 except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, _internal_error(exc))
                 return
             if parsed.path == "/api/memory":
                 try:
                     self._json(200, service.memories())
                 except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, _internal_error(exc))
                 return
             if parsed.path == "/api/video/rules":
                 from tara.video_rules import applicable_rules, video_rule_catalog
@@ -639,13 +673,13 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     rules = applicable_rules(video_type)
                     self._json(200, {"loaded": True, "rule_count": len(rules)})
                 except (OSError, ValueError) as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, _internal_error(exc))
                 return
             if parsed.path == "/api/video/projects":
                 try:
                     self._json(200, service.video_project_list())
                 except Exception as exc:
-                    self._json(500, {"error": str(exc)})
+                    self._json(500, _internal_error(exc))
                 return
             if parsed.path == "/api/video/characters":
                 from tara.character_assets import character_image_id
@@ -657,6 +691,10 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 return
             if parsed.path == "/api/video/languages":
                 self._json(200, service.video_language_settings())
+                return
+            if parsed.path == "/api/pipelines/queue":
+                from tara.pipeline_scheduler import queue_for
+                self._json(200, queue_for(service).snapshot())
                 return
             if parsed.path.startswith("/api/video/jobs/"):
                 job_id = parsed.path.rsplit("/", 1)[-1]
@@ -772,11 +810,11 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     return
                 if parsed.path == "/api/conversations":
                     data = json.loads(self._body(10_000))
-                    self._json(201, {"conversation": service.create_conversation(str(data.get("kind", "chat")), str(data.get("title", "New Chat")), str(data.get("conversation_id", "")))})
+                    self._json(201, {"conversation": service.create_conversation(str(data.get("kind", "chat")), str(data.get("title", "New Chat")), str(data.get("conversation_id", "")), data.get("binned_ids"))})
                     return
                 if parsed.path == "/api/conversations/rename":
                     data = json.loads(self._body(10_000))
-                    conversation = service.rename_conversation(str(data.get("id", "")), str(data.get("title", "")))
+                    conversation = service.rename_conversation(str(data.get("id", "")), str(data.get("title", "")), data.get("binned_ids"))
                     self._json(200, {"conversation": conversation})
                     return
                 if parsed.path == "/api/conversations/merge":
@@ -785,12 +823,12 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     self._json(200, {"conversation": conversation})
                     return
                 if parsed.path == "/api/video/projects":
-                    data = json.loads(self._body(80_000))
+                    data = json.loads(self._body(MAX_VIDEO_PROJECT_BODY))
                     project = service.create_video_project(data)
                     self._json(201, {"project": project})
                     return
                 if parsed.path == "/api/video/projects/update":
-                    data = json.loads(self._body(80_000))
+                    data = json.loads(self._body(MAX_VIDEO_PROJECT_BODY))
                     project_id = str(data.pop("project_id", ""))
                     project = service.update_video_project(project_id, data)
                     self._json(200, {"project": project})
@@ -809,8 +847,17 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     self._json(200, {"prompt": service.generate_video_prompt(data)})
                     return
                 if parsed.path == "/api/video/story-plan":
-                    data = json.loads(self._body(80_000))
-                    self._json(200, service.generate_video_story_plan(data))
+                    data = json.loads(self._body(MAX_VIDEO_STORY_PLAN_BODY))
+                    try:
+                        result = service.generate_video_story_plan(data)
+                    except RuntimeError as exc:
+                        # Story-planner failures are expected local-model
+                        # conditions (startup, context, or generation timeout).
+                        # Give the user the actionable reason instead of the
+                        # generic 500 response used for unrelated operations.
+                        self._json(502, {"error": str(exc)[:1200]})
+                        return
+                    self._json(200, result)
                     return
                 if parsed.path == "/api/video/languages":
                     data = json.loads(self._body(10_000))
@@ -1222,7 +1269,7 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     return
                 self._json(404, {"error": "Not found."})
             except ConversationTitleConflict as exc:
-                self._json(409, {"error": str(exc), "duplicate_title": True, "existing_conversation_id": exc.existing_id, "existing_title": exc.title})
+                self._json(409, {"error": str(exc), "duplicate_title": True, "existing_conversation_id": exc.existing_id, "existing_title": exc.title, "existing_kind": exc.existing_kind})
             except NoRecognizedSpeech as exc:
                 self._json(422, {"error": str(exc)})
             except UnknownSpeakerError as exc:
@@ -1230,8 +1277,7 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             except (ValueError, json.JSONDecodeError) as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:
-                detail = " ".join(str(exc).split())[:500] or f"{type(exc).__name__} (no further detail)."
-                self._json(500, {"error": detail})
+                self._json(500, _internal_error(exc, "post"))
 
         def do_DELETE(self) -> None:
             if not self._authorized():
@@ -1299,7 +1345,7 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
             except Exception as exc:
-                self._json(500, {"error": str(exc)})
+                self._json(500, _internal_error(exc))
 
     return Handler
 

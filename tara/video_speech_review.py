@@ -13,53 +13,66 @@ from tara.scene_audio import _words
 
 
 def evaluate_speech(manifest, segments, duration):
+    """Verify spoken/sung lines against the script, name-aware.
+
+    Uses the same alignment as song verification: normalisation,
+    homophones and proper-name mishearings (a name Whisper hears as a
+    near-sounding English word, or merged into the next word) are
+    tolerated, while a missing content word or a wrong/missing line is
+    still a mismatch that blocks export. Exact-token matching here
+    previously rejected a correctly sung line solely because the
+    character's name was misheard, after the full render had finished.
+    """
     plan = manifest.get("story_plan") or {}
-    cues = []
+    raw_cues = []
     if manifest.get("lip_synced_requested"):
-        cues.extend(plan.get("dialogues") or [])
+        raw_cues.extend((cue, True) for cue in plan.get("dialogues") or [])
     if manifest.get("narration_requested"):
-        cues.extend(plan.get("narration") or [])
+        raw_cues.extend((cue, False) for cue in plan.get("narration") or [])
     try:
-        cues = sorted((float(c["time_seconds"]), str(c["text"])) for c in cues if c.get("text"))
+        cues = sorted(
+            [(dict(cue), visible) for cue, visible in raw_cues
+             if str(cue.get("text") or "").strip()],
+            key=lambda item: float(item[0]["time_seconds"]))
         words = []
         for segment in segments:
             start, length = float(segment["start"]), float(segment["duration"])
             if not math.isfinite(start + length) or start < 0 or length < 0 or start > duration:
                 raise ValueError("Invalid speech timing")
-            for word in _words(str(segment["text"])).split():
-                words.append((word, start, min(duration, start + length)))
-        expected = [word for _, text in cues for word in _words(text).split()]
-        if not expected or not words:
+            words.append({"text": str(segment["text"]), "start": start,
+                          "duration": length})
+        if not cues or not words:
             return {"status": "unavailable"}
-        observed = [w[0] for w in words]
-        keep_range = None
-        repair_reason = None
-        if observed != expected:
-            matches = [i for i in range(len(observed) - len(expected) + 1)
-                       if observed[i:i + len(expected)] == expected]
-            if not matches:
-                return {"status": "mismatch"}
-            def distance(start):
-                offset, total = start, 0
-                for planned, text in cues:
-                    total += abs(words[offset][1] - planned)
-                    offset += len(_words(text).split())
-                return total
-            chosen = min(matches, key=distance)
-            repair_reason = ("duplicate" if observed == expected * (len(observed) // len(expected))
-                             and len(observed) % len(expected) == 0 else "extraneous")
-            words = words[chosen:chosen + len(expected)]
-            keep_range = [max(0, words[0][1] - 0.2), min(duration, words[-1][2] + 0.2)]
-        aligned, offset = [], 0
-        for planned, text in cues:
-            size = len(_words(text).split())
-            if not size:
-                continue
-            begin, end = words[offset][1], words[offset + size - 1][2]
-            aligned.append({"planned": planned, "start": begin, "end": end})
-            offset += size
-        status = "verified" if all(abs(c["start"] - c["planned"]) <= 0.75 for c in aligned) else "timing_mismatch"
-        return {"status": repair_reason or status, "cues": aligned, **({"keep_range": keep_range} if keep_range else {})}
+        from tara.song_performance import align_lyrics_scored
+        names = [profile.get("name") for profile
+                 in manifest.get("character_profiles", [])
+                 if isinstance(profile, dict)]
+        result = align_lyrics_scored(cues, words, names)
+        if result is None:
+            return {"status": "unavailable"}
+        detail = {"score": result["score"],
+                  "line_scores": result["line_scores"],
+                  "transcript": result["transcript"],
+                  "unmatched": result["unmatched"]}
+        if not result["accepted"]:
+            missing = [str(cue["text"]) for (cue, _visible), line_score, unmatched
+                       in zip(cues, result["line_scores"],
+                              result["unmatched_lines"])
+                       if unmatched or line_score < 0.60]
+            return {"status": "mismatch", "missing_lines": missing, **detail}
+        aligned = [{"planned": float(cue["time_seconds"]),
+                    "start": begin, "end": end}
+                   for (cue, _visible), (begin, end)
+                   in zip(cues, result["intervals"])]
+        if result["extra_before"] or result["extra_after"]:
+            return {"status": "extraneous", "cues": aligned,
+                    "keep_range": [max(0, result["first_word_at"] - 0.2),
+                                   min(duration, result["last_word_end"] + 0.2)],
+                    **detail}
+        status = ("verified" if all(abs(cue["start"] - cue["planned"]) <= 0.75
+                                     for cue in aligned)
+                  else "timing_mismatch")
+        return {"status": status, "cues": aligned, **detail}
     except (KeyError, TypeError, ValueError, IndexError, AttributeError):
         return {"status": "unavailable"}
 
@@ -126,7 +139,7 @@ def review_video_speech(path, manifest, duration):
             subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(path), "-map", "0:a:0",
                             "-vn", "-ac", "1", "-ar", "16000", str(wav)], capture_output=True, check=True, timeout=60)
             if locale.lower().startswith("en"):
-                words = _english_segments(wav)
+                words = _english_segments(wav, include_low_confidence=True)
                 if words is not None:
                     return evaluate_speech(manifest, words, duration)
             binary = Voice("", 0)._ensure_transcriber()

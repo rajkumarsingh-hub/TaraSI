@@ -113,7 +113,7 @@
       "revision": "f306259444116d71927188af2fbbf7fdc1a8089a",
       "adapter_id": "ltx-mlx",
       "installer": "huggingface_snapshot",
-      "size_gb": 12,
+      "size_gb": 20,
       "minimum_memory_gb": 16,
       "recommended_memory_gb": 16,
       "minimum_disk_extra_gb": 5,

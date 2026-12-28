@@ -1,5 +1,6 @@
 // @ts-nocheck
 import createVideoProjects from './videoProjectController'
+import { binnedConversationIds, resolveConversationTitleConflictMessage } from './conversationTitleConflict'
 
 // The controller owns asynchronous work and communicates with React views by
 // workspace events. Its document listeners are scoped to the workspace mount.
@@ -183,7 +184,10 @@ export function startWorkspaceController() {
       });
     }
     function confirmAction(message, detail = '') { return requestConfirmDialog('confirm',{message,detail}); }
-    function chooseConversationConflict(existingTitle) { return requestConfirmDialog('conversation-conflict',{existingTitle}); }
+    async function chooseConversationConflict(existingTitle, existingId = '', existingKind = '') {
+      const message = await resolveConversationTitleConflictMessage(existingTitle, existingId, existingKind, window.localStorage).catch(() => '');
+      return requestConfirmDialog('conversation-conflict',{existingTitle, message});
+    }
     function requestAdminPassword(action){
       return new Promise(resolve=>{
         const id=++adminPasswordDialogSequence;adminPasswordDialogResolvers.set(id,resolve);
@@ -602,14 +606,14 @@ export function startWorkspaceController() {
       if(!title||!input||!save)return;
       save.disabled=true;
       try{
-        const data=await postJSON('/api/conversations/rename',{id:conversation.id,title});
+        const data=await postJSON('/api/conversations/rename',{id:conversation.id,title,binned_ids:binnedConversationIds(window.localStorage)});
         conversation.title=data.conversation.title;
         if(conversation.id===activeConversationId)setWorkspaceTitle(`${conversation.kind==='video'?'Video studio':'Chat with Tara'} · ${conversation.title}`);
         renderConversationList();toast(`Renamed to “${conversation.title}”.`);
       }catch(error){
         save.disabled=false;
         if(error.data?.duplicate_title){
-          const choice=await chooseConversationConflict(error.data.existing_title||title);
+          const choice=await chooseConversationConflict(error.data.existing_title||title, error.data.existing_conversation_id||'', error.data.existing_kind||'');
           if(choice==='merge'){
             try{
               const merged=await postJSON('/api/conversations/merge',{source_id:conversation.id,target_id:error.data.existing_conversation_id});
@@ -1387,6 +1391,34 @@ export function startWorkspaceController() {
         document.getElementById('firstRunText').textContent=firstRunState.text;
       }
       setModelSetupMachineStatus(`This machine: ${specs.processor_name||specs.architecture||'hardware unknown'} · macOS ${specs.os_version||'unknown'} · ${specs.memory_gb??'—'} GB unified memory · ${specs.free_disk_gb??'—'} GB free · FFmpeg ${specs.ffmpeg_available?'available':'missing'} · Ollama ${textModel.runner_installed?'installed':'not detected'}.`);
+      const installedRows=document.getElementById('installedModelSummaryRows');
+      if(installedRows){
+        installedRows.replaceChildren();
+        const addInstalledSummary=(name,details,link='',linkLabel='Model details')=>{
+          const row=document.createElement('div');row.className='installed-model-summary-row';
+          const heading=document.createElement('strong');heading.textContent=name;
+          const detail=document.createElement('span');detail.textContent=details;
+          row.append(heading,detail);
+          if(link){const anchor=document.createElement('a');anchor.href=link;anchor.rel='noreferrer';anchor.textContent=linkLabel;row.append(anchor);}
+          installedRows.append(row);
+        };
+        const choices=textModel.suggested||[];
+        const installedChat=new Set([...(textModel.installed_models||[]),...Object.keys(textModel.model_refs||{})]);
+        for(const name of installedChat){
+          const choice=choices.find(item=>item.name===name||item.id===name);
+          const selected=(textModel.selected===name||textModel.selected===textModel.model_refs?.[name]);
+          const details=[selected?'Selected for chat':'Installed',choice?.provider||(choice?.gguf?'llama.cpp':'Ollama'),choice?.size_gb?`~${choice.size_gb} GB download`:null,choice?.memory_gb?`${choice.memory_gb} GB memory`:null,choice?.license||null,choice?.recommended_context_window?`Tara context cap ${Number(choice.recommended_context_window).toLocaleString()} tokens`:null].filter(Boolean).join(' · ');
+          addInstalledSummary(`${choice?.display_name||name} · local chat`,details,choice?.source_url||choice?.license_url||'');
+        }
+        const seenInstalled=new Set();
+        for(const model of setup.models||[]){
+          if(!model.installed||seenInstalled.has(model.id))continue;
+          seenInstalled.add(model.id);
+          const details=[model.selected?'Selected for video generation, upscaling, and section updates':'Installed',model.runtime,`Minimum ${model.min_memory_gb} GB memory`,`Recommended ${model.recommended_memory_gb} GB`,`~${model.size_gb} GB download`,model.default_path,`License: ${model.license||'review terms'}`].filter(Boolean).join(' · ');
+          addInstalledSummary(model.name,details,model.source_url||model.license_url||'',model.source_url?'Model source':'Review license terms');
+        }
+        document.getElementById('installedModelSummary').hidden=installedRows.childElementCount===0;
+      }
       const grid=document.getElementById('modelSetupGrid');
       const active=setup.active_install;
       const operationActive=Boolean(active&&['queued','running','cancelling'].includes(active.status));
@@ -1437,6 +1469,7 @@ export function startWorkspaceController() {
       for(const model of setup.models||[]) {
         if(seenVideoModels.has(model.id))continue;
         seenVideoModels.add(model.id);
+        if(model.installed)continue;
         const card=document.createElement('article');card.className='model-setup-card';
         const header=document.createElement('header');const title=document.createElement('h4');title.textContent=model.name;
         const badge=document.createElement('span');badge.className=`compatibility-pill ${model.compatible?(model.limited?'limited':''):'blocked'}`;
@@ -1513,8 +1546,10 @@ export function startWorkspaceController() {
       else document.querySelectorAll('.utility-destination[data-main-nav="true"]').forEach(button=>{if(button.id===active)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');});
     }
     function usedVideoProjectTitles(excludeId='') {
+      // Binned projects do not reserve their title.
+      const binned=new Set(binnedConversationIds(window.localStorage));
       return new Set([
-        ...conversationItems.filter(item=>item.kind==='video'&&item.id!==excludeId).map(item=>String(item.title||'').trim()),
+        ...conversationItems.filter(item=>item.kind==='video'&&item.id!==excludeId&&!binned.has(item.id)).map(item=>String(item.title||'').trim()),
       ].map(title=>title.toLocaleLowerCase()));
     }
     function uniqueVideoProjectTitle(candidate,excludeId='') {
@@ -1547,12 +1582,12 @@ export function startWorkspaceController() {
       if(currentId&&!currentId.startsWith('local-')){
         const existing=conversationItems.find(item=>item.id===currentId);
         if(existing&&existing.title!==title){
-          const result=await postJSON('/api/conversations/rename',{id:currentId,title});
+          const result=await postJSON('/api/conversations/rename',{id:currentId,title,binned_ids:binnedConversationIds(window.localStorage)});
           existing.title=result.conversation.title;setVideoProjectTitle(existing.title);renderConversationList();
         }
         return currentId;
       }
-      const data=await postJSON('/api/conversations',{kind:'video',title});
+      const data=await postJSON('/api/conversations',{kind:'video',title,binned_ids:binnedConversationIds(window.localStorage)});
       const conversation=data.conversation;
       setVideoProjectTitle(conversation.title);
       form.dataset.conversationId=conversation.id;form.dataset.localDraft='false';

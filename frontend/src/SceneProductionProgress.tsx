@@ -1,29 +1,68 @@
+import VideoGenerationPipeline, { type VideoPipelineStep } from './VideoGenerationPipeline'
+
 export type ScenePipeline = {
   stage: string; status?: string; message?: string; total: number; images: number; animations: number
   steps?: Array<{ id: string; label: string; status: string; count?: number | null; total?: number | null }>
+  log?: Array<{ stage: string; message: string; at?: number }>
 }
 
-const statusLabels: Record<string, string> = {
-  complete: 'Complete', active: 'In progress', waiting: 'Waiting', review: 'Awaiting approval',
-  ready: 'Ready to export', paused: 'Paused', failed: 'Needs attention',
+const shortLabels: Record<string, string> = {
+  planning: 'Plan Story', timing: 'Measure Dialogue', voice: 'Prepare Voices',
+  references: 'References', reference_review: 'Approve References',
+  images: 'Scene Images', image_review: 'Approve Images', model: 'Load Video Model',
+  animations: 'Animate Scenes', video_review: 'Approve Animations',
+  assembly: 'Join Scenes', sound: 'Mix Audio', sync: 'Synchronize Voice',
+  lipdub: 'LipDub Refinement', lip_check: 'Lip-sync Check',
+  quality: 'Verify Video/Audio', export: 'Save to Library', complete: 'Video Ready',
+}
+
+const statusMap: Record<string, VideoPipelineStep['status']> = {
+  complete: 'complete', active: 'active', waiting: 'waiting',
+  review: 'active', ready: 'active', paused: 'cancelled', failed: 'failed',
 }
 
 export default function SceneProductionProgress({ pipeline }: { pipeline: ScenePipeline }) {
-  const steps = pipeline.steps || []
+  // Backend already returns only applicable stages; drop any skipped
+  // stage defensively so counts/percent match the visible snakeline.
+  const steps = (pipeline.steps || []).filter(step => step.status !== 'skipped')
   const completed = steps.filter(step => step.status === 'complete').length
+  const activeStep = steps.find(step => ['active', 'review', 'ready'].includes(step.status))
+  const activeFraction = activeStep
+    ? (activeStep.total != null && activeStep.total > 0 && activeStep.count != null
+      ? Math.min(1, activeStep.count / activeStep.total) : 0.5)
+    : 0
+  const percent = steps.length
+    ? Math.min(100, (completed + activeFraction) / steps.length * 100) : 0
+  const complete = steps.length > 0 && completed === steps.length
+  const running = Boolean(activeStep)
+  const unifiedSteps: VideoPipelineStep[] = steps.map(step => ({
+    id: step.id,
+    label: (shortLabels[step.id] || step.label)
+      + (step.total != null && step.total > 0 && step.count != null
+        ? ` ${step.count}/${step.total}` : '')
+      + (step.status === 'review' ? ' · Awaiting approval'
+        : step.status === 'ready' ? ' · Ready to export'
+        : step.status === 'paused' ? ' · Paused'
+        : step.status === 'failed' ? ' · Needs attention' : ''),
+    status: statusMap[step.status] || 'waiting',
+  }))
   return <section className="cat-video-card cat-scene-pipeline" aria-label="Video production pipeline">
     <strong>Video production pipeline</strong>
-    <p role="status">{pipeline.message || 'Preparing video production…'}</p>
-    {steps.length > 0 && <>
-      <progress aria-label="Completed production checkpoints" max={steps.length} value={completed} />
-      <small>{completed} of {steps.length} checkpoints complete</small>
-      <ol>{steps.map((step, index) => <li key={step.id} data-status={step.status}
-        aria-current={['active', 'review', 'ready', 'paused', 'failed'].includes(step.status) ? 'step' : undefined}>
-        <span>{step.status === 'complete' ? '✓' : index + 1 + '.'} {step.label}</span>
-        <small>{step.total != null && step.total > 0 && step.count != null
-          ? `${step.count}/${step.total} · ${statusLabels[step.status] || step.status}`
-          : statusLabels[step.status] || step.status}</small>
-      </li>)}</ol>
-    </>}
+    <small>{completed} of {steps.length} checkpoints complete</small>
+    <VideoGenerationPipeline
+      progress={pipeline.message || 'Preparing video production…'}
+      progressPercent={percent}
+      steps={unifiedSteps}
+      unifiedSteps={unifiedSteps}
+      complete={complete}
+      running={running}
+      currentOperation={pipeline.message || ''}
+      phase={pipeline.stage}
+      operationLog={(pipeline.log || []).map(entry => ({
+        event: entry.stage,
+        operation: entry.message,
+        timestamp: entry.at ? entry.at * 1000 : undefined,
+      }))}
+    />
   </section>
 }

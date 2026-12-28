@@ -3,7 +3,7 @@ import math
 from pathlib import Path
 
 
-def prepare_timing(project, root, settings, stop):
+def prepare_timing(project, root, settings, stop, progress=None):
     from tara.video_production import schedule, speech_manifest, run, check_stop
     from tara.scene_speech import _cue_key, _speech_seconds, _synthesize_cue, scene_speech
     from tara.video_format import brief_video_format
@@ -14,7 +14,7 @@ def prepare_timing(project, root, settings, stop):
     from tara.vocal_performance import performance_direction
     if performance_direction(manifest)[0] == "song":
         from tara.song_performance import prepare_song
-        return prepare_song(project, root, settings, stop)
+        return prepare_song(project, root, settings, stop, progress)
     cues = sorted([(dict(c), True) for c in plan.get("dialogues", []) if manifest.get("lip_synced_requested")]
                   + [(dict(c), False) for c in plan.get("narration", []) if manifest.get("narration_requested")],
                   key=lambda x: float(x[0]["time_seconds"]))
@@ -47,7 +47,8 @@ def prepare_timing(project, root, settings, stop):
             for cue, visible, seconds in group:
                 at = max(float(cue["time_seconds"])-scene["start"]/fps, cursor)
                 positions.append((cue, visible, at))
-                cursor = at + seconds/speed + .12
+                # Phrase gap: lines must not run into each other.
+                cursor = at + seconds/speed + .30
             offsets.append(positions)
             # Preserve at least a brief readable visual beat, without forcing
             # every shot to retain its original length when speech needs room.

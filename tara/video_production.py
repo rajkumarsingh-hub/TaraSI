@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from tara.atomic_io import atomic_write_json
 from tara.config import DATA_DIR
 from tara.video import (resolve_character_references, selected_video_model, video_dimensions,
                         video_frame_count, video_output_frame_count)
@@ -22,14 +23,181 @@ from tara.video_styles import style_direction
 ROOT = DATA_DIR / "video-production"
 
 
-def scene_pipeline(state):
-    """Report the production checkpoints shared by all three studio pages."""
+# One unified pipeline for every video generation: all New Video stages,
+# with the relevant character-video stages mixed in (character voice and
+# animation audio, video-model load, voice synchronisation, LipDub
+# lip-sync refinement and the lip-sync check). Character generation
+# reports the same stage ids through its progress messages.
+PIPELINE_STEPS = [
+    ("planning", "Plan story and prompt"),
+    ("timing", "Measure dialogue and timing"),
+    ("voice", "Prepare character voices and animation audio"),
+    ("references", "Prepare character, location and prop references"),
+    ("reference_review", "Approve reference sheets"),
+    ("images", "Generate and check scene images"),
+    ("image_review", "Approve scene images"),
+    ("model", "Load video model"),
+    ("animations", "Animate and check scenes"),
+    ("video_review", "Approve scene animations"),
+    ("assembly", "Join approved scenes"),
+    ("sound", "Mix audio and finalize tracks"),
+    ("sync", "Synchronize voice"),
+    ("lipdub", "Lip-sync refinement (LipDub)"),
+    ("lip_check", "Lip-sync check"),
+    ("quality", "Verify final video and audio"),
+    ("export", "Save video to library"),
+    ("complete", "Video ready"),
+]
+PIPELINE_STAGE_IDS = [key for key, _ in PIPELINE_STEPS]
+
+# Stages that only appear when the prompt/requirements actually call for
+# them. Everything else (planning, timing, scene images/animations and
+# their approval gates, model load, assembly, quality, export) is part of
+# every scene production. Approvals are inherent gates in this workflow;
+# reference approval additionally needs reference designs to approve.
+_CONDITIONAL_STAGES = {
+    "voice": "speech",
+    "references": "references",
+    "reference_review": "reference_review",
+    "sound": "audio",
+    "sync": "speech",
+    "lipdub": "lip_sync",
+    "lip_check": "lip_sync",
+}
+
+
+def _truthy_cues(value):
+    return isinstance(value, list) and any(
+        isinstance(cue, dict) and str(cue.get("text") or "").strip()
+        or isinstance(cue, str) and cue.strip() for cue in value)
+
+
+def pipeline_requirements(project=None, state=None):
+    """Derive which conditional stages this generation actually needs.
+
+    Tara's analysis of the prompt/plan decides: LipDub and the lip-sync
+    check only for requested lip-sync with speaking dialogue, voice/sync
+    only with dialogue or narration, sound only with some audio track,
+    and references/reference approval only when characters, locations,
+    props or supplied reference assets produce reference designs.
+    Unknown legacy state (no project, nothing stored) keeps every stage.
+    """
+    state = state or {}
+    stored = state.get("pipeline_requirements")
+    if project is None and isinstance(stored, dict) and stored:
+        requirements = {key: bool(stored.get(key, True)) for key in
+                        ("dialogue", "narration", "speech", "audio",
+                         "lip_sync", "references", "reference_review")}
+    elif project is None:
+        # Scenes alone cannot prove a stage is unneeded (audio/lip-sync
+        # live in the manifest), so keep every stage; only settled
+        # designs can remove the reference stages below.
+        requirements = {key: True for key in ("dialogue", "narration", "speech",
+                        "audio", "lip_sync", "references", "reference_review")}
+    else:
+        manifest = (project or {}).get("manifest") or {}
+        plan = manifest.get("story_plan") or {}
+        timing = manifest.get("production_timing") or {}
+        scenes = state.get("scenes") or []
+        shots = [s.get("shot") or {} for s in scenes if isinstance(s, dict)]
+        plan_shots = [s for s in plan.get("shots") or [] if isinstance(s, dict)]
+        dialogue = (_truthy_cues(plan.get("dialogues"))
+                    or _truthy_cues(timing.get("dialogues"))
+                    or any(_truthy_cues(shot.get("dialogues")) for shot in shots + plan_shots)
+                    or bool(manifest.get("lip_synced_requested")))
+        narration = (_truthy_cues(plan.get("narration"))
+                     or _truthy_cues(timing.get("narration"))
+                     or bool(manifest.get("narration_requested")))
+        speech = dialogue or narration
+        reference_audio = any(
+            ref.get("use_audio") for scene in scenes if isinstance(scene, dict)
+            for ref in scene.get("references") or [] if isinstance(ref, dict))
+        music = any(manifest.get(key) for key in
+                    ("music_requested", "song_requested", "background_music_requested"))
+        audio = speech or bool(manifest.get("ambience_requested")) or music or reference_audio
+        characters = bool(
+            manifest.get("character_profiles") or manifest.get("reference_characters")
+            or plan.get("characters")
+            or any(shot.get("characters") for shot in shots + plan_shots))
+        references = bool(
+            characters or state.get("designs")
+            or manifest.get("brief_reference_image_ids")
+            or manifest.get("brief_reference_video_ids")
+            or any(shot.get("environment") or shot.get("location") or shot.get("props")
+                   for shot in shots + plan_shots))
+        requirements = {
+            "dialogue": dialogue, "narration": narration, "speech": speech,
+            "audio": audio,
+            "lip_sync": bool(manifest.get("lip_synced_requested")) and dialogue,
+            "references": references, "reference_review": references,
+        }
+    # Once designs are known, reference approval exists only if there is
+    # something to approve; no designs also means no references stage.
+    if state.get("designs_ready"):
+        requirements["reference_review"] = bool(state.get("designs"))
+        requirements["references"] = bool(state.get("designs"))
+    return requirements
+
+
+def applicable_pipeline_steps(requirements):
+    """The snakeline stages for this generation, in pipeline order."""
+    return [(key, label) for key, label in PIPELINE_STEPS
+            if requirements.get(_CONDITIONAL_STAGES.get(key, ""), True)]
+
+
+def _stage_applicable(state, stage):
+    requirements = (state or {}).get("pipeline_requirements")
+    if not isinstance(requirements, dict) or not requirements:
+        return True
+    return bool(requirements.get(_CONDITIONAL_STAGES.get(stage, ""), True))
+
+
+def record_pipeline_stage(state, stage, message):
+    """Move the unified pipeline to a stage and log the transition.
+
+    Stages that do not apply to this generation are neither shown nor
+    logged, so progress counts and the operation log stay truthful.
+    """
+    if not _stage_applicable(state, stage):
+        return None
+    state["pipeline_stage"] = stage
+    state["message"] = message
+    log = state.setdefault("pipeline_log", [])
+    entry = {"stage": stage, "message": message, "at": time.time()}
+    if not log or log[-1].get("stage") != stage or log[-1].get("message") != message:
+        log.append(entry)
+        del log[:-200]
+    try:
+        from tara.diagnostics import log_event
+        log_event("video_pipeline", stage, "stage", message=message)
+    except Exception:
+        pass
+    return entry
+
+
+def scene_pipeline(state, project=None):
+    """Report the applicable production checkpoints shared by all pages.
+
+    Only stages this generation needs are returned, so the snakeline,
+    checkpoint counts and operation log all reflect the actual work.
+    """
+    state = state or {}
+    requirements = pipeline_requirements(project, state)
+    state["pipeline_requirements"] = requirements
+    steps = applicable_pipeline_steps(requirements)
+    step_ids = [key for key, _ in steps]
     message = str(state.get("message") or "")
     stage = state.get("pipeline_stage")
-    if not stage:
+    if stage not in PIPELINE_STAGE_IDS:
         stage = ("animations" if "animating" in message.lower() else
                  "images" if "scene image" in message.lower() else
                  "references" if "reference" in message.lower() else "timing")
+    if stage not in step_ids:
+        # A stage recorded before requirements were known (or since
+        # removed): advance to the next applicable stage after it.
+        later = [key for key in step_ids
+                 if PIPELINE_STAGE_IDS.index(key) > PIPELINE_STAGE_IDS.index(stage)]
+        stage = later[0] if later else step_ids[-1]
     scenes = state.get("scenes") or []
     status = state.get("status")
     total = len(scenes)
@@ -37,22 +205,11 @@ def scene_pipeline(state):
     animations = sum(s.get("video_status") in {"ready", "approved"} for s in scenes)
     approved_images = sum(s.get("image_status") == "approved" for s in scenes)
     approved_animations = sum(s.get("video_status") == "approved" for s in scenes)
-    steps = [
-        ("planning", "Plan story and prompt"), ("timing", "Measure dialogue and timing"),
-        ("references", "Prepare character, location and prop references"),
-        ("reference_review", "Approve reference sheets"), ("images", "Generate and check scene images"),
-        ("image_review", "Approve scene images"), ("animations", "Animate and check scenes"),
-        ("video_review", "Approve scene animations"), ("assembly", "Join approved scenes"),
-        ("sound", "Mix audio and finalize tracks"), ("quality", "Verify final video and audio"),
-        ("export", "Save video to library"),
-        ("complete", "Video ready"),
-    ]
-    active = {"planning": 0, "timing": 1, "references": 2, "reference_review": 3,
-              "images": 4, "image_review": 5, "animations": 6, "video_review": 7,
-              "ready": 8, "assembly": 8, "sound": 9, "quality": 10,
-              "export": 11, "complete": 12}.get(stage, 1)
-    if status in {"reference_review", "image_review", "video_review", "ready"}:
-        active = {"reference_review": 3, "image_review": 5, "video_review": 7, "ready": 8}[status]
+    active = step_ids.index(stage)
+    if status in {"reference_review", "image_review", "video_review"} and status in step_ids:
+        active = step_ids.index(status)
+    elif status == "ready":
+        active = step_ids.index("assembly")
     if status == "complete":
         active = len(steps)
     counts = {"images": images, "image_review": approved_images,
@@ -67,8 +224,16 @@ def scene_pipeline(state):
                     else "active")
         result.append({"id": key, "label": label, "status": mode,
                        "count": counts.get(key), "total": total if key in counts else None})
+    log = [entry for entry in state.get("pipeline_log") or []
+           if entry.get("stage") in step_ids]
     return {"stage": stage, "status": status, "message": message, "total": total,
-            "images": images, "animations": animations, "steps": result}
+            "images": images, "animations": animations, "steps": result,
+            "requirements": requirements,
+            "stage_total": len(steps),
+            "stage_completed": sum(s["status"] == "complete" for s in result),
+            "log": log[-50:]}
+
+
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v"}
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aiff", ".aif", ".flac", ".ogg"}
@@ -88,7 +253,8 @@ def fingerprint(project):
     keys = ("visual_style", "video_format", "story_plan", "story_plan_text_edited", "input_mode", "video_languages",
             "source_brief", "character_profiles", "character_mapping_previews", "reference_characters",
             "brief_reference_image_ids", "brief_reference_video_ids", "lip_synced_requested",
-            "narration_requested", "ambience_requested", "voice_style", "resolution", "production_timing")
+            "narration_requested", "ambience_requested", "narration_volume", "ambience_volume",
+            "voice_style", "resolution", "production_timing")
     value = [project.get(k) for k in ("prompt", "target_duration", "aspect_ratio", "frame_rate")]
     value.append({k: manifest.get(k) for k in keys})
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
@@ -96,9 +262,7 @@ def fingerprint(project):
 
 def write_state(root, state):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = root / "state.tmp"
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, root / "state.json")
+    atomic_write_json(root / "state.json", state, ensure_ascii=False)
 
 
 def read_state(root):
@@ -347,7 +511,19 @@ def visual_review(storyboards, images, instruction, checks):
                              "visible evidence in reason. Mark uncertain checks false.",
                              "images": [encoded_image(p, 512) for p in images]}]}
     value = json.loads(storyboards.vision_chat(payload, timeout=180)["message"]["content"])
-    return review_verdict(value, checks)
+    passed, reason = review_verdict(value, checks)
+    if passed:
+        from tara.visual_quality import review_contradictions
+        contradictions = review_contradictions(reason)
+        if contradictions:
+            return False, (reason + " Review evidence contradicts its pass: "
+                           + ", ".join(contradictions) + ".")[:600]
+    return passed, reason
+
+
+def _reject_criteria(shot, manifest, staging=None, speaking=False):
+    from tara.visual_quality import review_instruction
+    return review_instruction(shot, manifest, staging, speaking)
 
 
 def plan_staging(storyboards, project, scene, paths, labels, stop):
@@ -421,15 +597,19 @@ class VideoProduction:
             raise ValueError("That saved video project was not found.")
         return project
 
-    def _public(self, state):
+    def _public(self, state, project=None):
         if not state:
             return {"status": "empty", "scenes": []}
         return {**{k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration")},
-                "pipeline": scene_pipeline(state)}
+                "pipeline": scene_pipeline(state, project)}
 
     def _save(self, root, state):
         with self.lock:
             write_state(root, state)
+
+    def _stage(self, root, state, stage, message):
+        record_pipeline_stage(state, stage, message)
+        self._save(root, state)
 
     def _reconcile(self, root, state):
         """Never reuse approval after a scene artifact was removed or replaced."""
@@ -656,25 +836,29 @@ class VideoProduction:
 
     def _prepare(self, project, root, state, stop):
         from tara.production_timing import prepare_timing
+        state["pipeline_requirements"] = pipeline_requirements(project, state)
         if not state.get("timing_ready"):
-            state["pipeline_stage"] = "timing"
-            state["message"] = "Measuring dialogue and allocating scene time…"
-            self._save(root, state)
-            prepared, timeline, measured = prepare_timing(project, root, self.service.settings, stop)
+            self._stage(root, state, "timing",
+                        "Measuring dialogue and allocating scene time…")
+            prepared, timeline, measured = prepare_timing(
+                project, root, self.service.settings, stop,
+                progress=lambda message: self._stage(root, state, "timing", message))
             check_stop(stop)
             if measured:
                 project = self.service.video_projects.save_production_timing(
                     project, prepared["target_duration"], prepared["manifest"], prepared["prompt"])
             state.update(fingerprint=fingerprint(project), scenes=timeline, timing_ready=True,
                          duration=project["target_duration"])
-            self._save(root, state)
+            self._stage(root, state, "voice",
+                        "Character voices ready. Preparing animation audio…")
         else:
             project = self._project(project["id"])
         self._designs(project, root, state, stop)
 
     def _designs(self, project, root, state, stop):
         """Create review sheets and retain a single canonical image per design."""
-        state["pipeline_stage"] = "references"
+        record_pipeline_stage(state, "references",
+                              "Preparing character, location and prop references…")
         from PIL import Image
         folder = root / "designs"
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -738,6 +922,8 @@ class VideoProduction:
                 state["designs"] = list(designs.values())
                 self._save(root, state)
             scene["design_ids"] = ids
+        state["pipeline_requirements"] = pipeline_requirements(
+            project, {**state, "designs": list(designs.values()), "designs_ready": True})
         state.update(designs=list(designs.values()), designs_ready=True, status="reference_review" if designs else "image_review",
                      message="Review character, location and object reference sheets." if designs else "Preparing scene images.")
         if not designs:
@@ -771,8 +957,8 @@ class VideoProduction:
         finally:
             partial.unlink(missing_ok=True)
 
-    def _images(self, project, root, state, indices, stop, retry=True):
-        state["pipeline_stage"] = "images"
+    def _images(self, project, root, state, indices, stop, retry=2):
+        record_pipeline_stage(state, "images", "Generating scene images…")
         from tara.image_model import render_local_image
         from tara.world_visuals import conditioned_references, world_direction
         from tara.scene_world import world_constraints, continuity_direction, WORLD_CHECKS
@@ -792,20 +978,24 @@ class VideoProduction:
                                if r.get("stage") == "image"]}, stop, project["manifest"])
             paths, labels = self._references(project, shot, root, scene, stop)
             designs = {d["id"]: d for d in state.get("designs", [])}
+            # Character design sheets only. Location/prop sheets
+            # already contain a composed scene (often with the
+            # character and prop in place); feeding them back makes
+            # the image model draw those elements a second time.
+            # The room is described by the environment text instead.
             guides = [(root / "designs" / (ident + ".png"), designs[ident]["label"])
-                      for ident in scene.get("design_ids", []) if ident in designs]
+                      for ident in scene.get("design_ids", [])
+                      if ident in designs
+                      and designs[ident].get("kind") == "character"]
             if guides:
                 existing = {label.casefold() for _, label in guides}
                 extras = [(p, label) for p, label in zip(paths, labels) if label.casefold() not in existing]
                 paths, labels = zip(*(guides + extras))
                 paths, labels = list(paths), list(labels)
-            if i and state["scenes"][i-1].get("image_status") in {"ready", "approved"}:
-                prev = root / f"scene-{i-1}.png"
-                location = shot.get("scene_id") or shot.get("location")
-                previous = state["scenes"][i-1]["shot"]
-                if prev.is_file() and location and location == (previous.get("scene_id") or previous.get("location")):
-                    paths.append(prev)
-                    labels.append("Previous scene: continuity only")
+            # The previous scene image is used for review comparison
+            # only, never as a generation reference: image models
+            # tend to draw the character from that reference AND the
+            # character from the design sheet, producing duplicates.
             instruction = "\n".join(str(shot.get(k) or "") for k in
                                     ("scene_title", "location", "environment", "action", "staging", "camera", "lighting", "props", "characters"))
             plan = project["manifest"].get("story_plan") or {}
@@ -839,9 +1029,18 @@ class VideoProduction:
                       "\nReference observations: " + scene["reference_notes"] +
                       "\nReference designs: " + ", ".join(labels[:4]))
             prompt = visual_only_prompt(prompt, project["manifest"])
-            prompt += ("\nFINAL IMAGE RULE: Do not draw subtitles, captions, lyrics, dialogue, labels, signs, "
-                       "watermarks or other added text anywhere in the image. Character clothing graphics "
-                       "may remain only when explicitly part of that character's saved design.")
+            cast_names = [str(n) for n in shot.get("characters", [])
+                          if isinstance(n, str)]
+            prompt += ("\nFINAL COUNT RULE: exactly "
+                       + (str(len(cast_names)) + " character(s) in the "
+                          "whole image: " + ", ".join(cast_names)
+                          if cast_names else "the named cast")
+                       + ". No extra, duplicated, background or "
+                       "window-reflection people. Each named prop "
+                       "appears exactly once in the whole image. "
+                       "Clean frame, plain surfaces, no added "
+                       "lettering; clothing graphics only as in the "
+                       "saved character design.")
             target = root / f"scene-{i}.png"
             with conditioned_references(paths, labels) as guides:
                 encoded = [base64.b64encode(p.read_bytes()).decode() for p in guides]
@@ -867,8 +1066,9 @@ class VideoProduction:
                     "whole scene for the requested style, identity, location, props, physical interaction, "
                     "and absence of added text. Reject subtitles, captions, lyrics, labels, signs or watermarks; "
                     "allow only explicitly specified graphics that belong to clothing. "
-                    "duplicates. Reject unrequested background figures, implausible relative sizes, "
+                    "Reject duplicated props or characters. Reject unrequested background figures, implausible relative sizes, "
                     "furniture unsuitable for the room, changes to fixed layout and ungrounded objects. "
+                    + _reject_criteria(shot, project["manifest"], scene.get("staging")) +
                     "The previous shot is included when available; compare persistent layout, scale and "
                     "prop state, allowing intentional cuts. " + continuity_direction(state["scenes"], i) +
                     " Compare the scene with the intended world: " + world_constraints(shot, project["manifest"]) +
@@ -882,13 +1082,13 @@ class VideoProduction:
                 passed = True
             if not passed and retry:
                 scene["image_correction"] = "Correct these visible issues: " + reason
-                self._images(project, root, state, [i], stop, retry=False)
+                self._images(project, root, state, [i], stop, retry=retry - 1)
                 state["status"] = "working"
             self._save(root, state)
         state.update(status="image_review", message="Review the scene images before animation.")
 
-    def _videos(self, project, root, state, indices, stop, retry=True):
-        state["pipeline_stage"] = "animations"
+    def _videos(self, project, root, state, indices, stop, retry=2):
+        record_pipeline_stage(state, "model", "Load video model…")
         from tara.scene_speech import scene_speech
         from tara.character_video import _A2V_WITH_AUDIO_CONTEXT
         from tara.scene_speech import visual_only_prompt
@@ -913,8 +1113,8 @@ class VideoProduction:
             scene = state["scenes"][i]
             if scene.get("image_status") != "approved":
                 raise ValueError("Approve the scene image before animating it.")
-            state["message"] = f"Animating scene {i+1}/{len(state['scenes'])}"
-            self._save(root, state)
+            self._stage(root, state, "animations",
+                        f"Animate scenes · Animation stage {i+1} of {len(state['scenes'])}")
             start, end = scene["start"]/fps, scene["end"]/fps
             duration = end-start
             shot = scene["shot"]
@@ -935,8 +1135,8 @@ class VideoProduction:
                       "physically plausible contact, object paths and occlusion. Never make props appear or vanish. "
                       "Use camera movement to reveal offscreen objects naturally. No panels or watermarks.\n"
                         + motion + "\n" + world_constraints(shot, manifest) +
-                      "\nNo subtitles, captions, lyrics, labels, signs, watermarks or other added visible text. "
-                      "Keep the frame free of burned-in text." +
+                      "\nClean cinematic frame, edge to edge, plain surfaces only; "
+                      "clothing graphics exactly as in the approved image, nothing added." +
                       "\n" + continuity_direction(state["scenes"], i) +
                       f"\nPart {scene['part']+1} of {scene['parts']}; progress without restarting.\n"
                       + scene.get("video_note", "") + "\n" + scene.get("video_correction", "") + "\n"
@@ -946,19 +1146,21 @@ class VideoProduction:
                 cues = sorted((c for c in plan["dialogues"] if isinstance(c, dict) and c.get("text")),
                               key=lambda c: float(c.get("time_seconds", 0)))
                 if cues:
+                    # Timing and speaker only. Putting the exact spoken
+                    # words in the visual prompt is what invites the
+                    # model to draw them as garbled burned-in lyrics;
+                    # the words already reach it through the audio guide.
                     prompt += ("\nLIP-SYNC PERFORMANCE: Keep the named speaking character's face visible, "
                                "unobstructed and large enough to read. Use a medium or close view during the "
                                "line; hold the shot instead of cutting away. Match clear mouth opening and "
                                "closing to the supplied audio syllables, with expressive singing shapes when "
                                "the delivery is sung. A voice over a static or closed mouth is incorrect. "
-                               "The following exact, time-coded words are articulation cues only; never render "
-                               "them as on-screen text.\n" + "\n".join(
-                                   f"{float(c.get('time_seconds', 0)):.2f}s — "
-                                   f"{str(c.get('speaker') or 'visible character')}: {str(c['text']).strip()}"
-                                   for c in cues) +
-                               "\nNever render these cues as visible text.")
-            prompt += ("\nFINAL FRAME RULE: No subtitles, captions, lyrics, labels, signs, watermarks or other "
-                       "added visible text. Keep every frame free of burned-in text.")
+                               "Speaking turns (timing reference for mouth movement only):\n" + "\n".join(
+                                   f"{float(c.get('time_seconds', 0)):.2f}s, "
+                                   f"{str(c.get('speaker') or 'visible character')} speaks"
+                                   for c in cues))
+            prompt += ("\nFINAL FRAME RULE: clean cinematic frame edge to edge; "
+                       "plain walls and surfaces, no added lettering of any kind.")
             target = root / f"clip-{i}.mp4"
             from tara.production_review import boundary, identity_score, mouth_score, frame_at, assess
             previous_frame, scene["boundary_review"] = boundary(self.storyboards, root, state["scenes"], i, fps, stop)
@@ -1004,8 +1206,25 @@ class VideoProduction:
                     env = render_environment(command, DATA_DIR)
                     # Use the same local MLX environment as the main renderer.
                     run(command, stop, {**os.environ, **env})
+                from tara.visual_quality import (camera_plan, finish_filter,
+                                                 parse_mean_luma)
+                speaking = bool(local_manifest.get("lip_synced_requested")
+                                and plan.get("dialogues"))
+                plan_camera = camera_plan(shot, speaking)
+                scene["camera_plan"] = plan_camera
+                probe = subprocess.run(
+                    ["ffmpeg", "-nostdin", "-v", "info", "-i", str(raw),
+                     "-vf", "fps=2,signalstats,metadata=print:key=lavfi.signalstats.YAVG",
+                     "-an", "-f", "null", "-"],
+                    capture_output=True, text=True, timeout=120)
+                mean_luma = parse_mean_luma(probe.stderr)
+                scene["mean_luma"] = mean_luma
+                night = bool(re.search(r"\b(night|midnight|dusk|evening|moonlight)\b",
+                                       motion, re.I))
+                finish = finish_filter(plan_camera, width, height, duration,
+                                       mean_luma, night)
                 run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", raw, "-an", "-vf",
-                     f"fps={fps},scale={width}:{height},setsar=1", "-frames:v", str(scene["end"]-scene["start"]),
+                     f"fps={fps},{finish}", "-frames:v", str(scene["end"]-scene["start"]),
                      "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                      "-movflags", "+faststart", target], stop)
                 if mixed:
@@ -1051,8 +1270,20 @@ class VideoProduction:
             if any(a < start < b or a < end < b for a, b in intervals):
                 scene["audio_review"] = {"status": "crosses_scene_boundary"}
             check_stop(stop)
+            from tara.generation_record import build_generation_record
+            scene["generation_record"] = build_generation_record(
+                model=model,
+                seed=4100 + i * 137 + scene.get("revision", 0) * 7919,
+                prompt=prompt, source="scene_production",
+                params={"scene_index": i, "width": width, "height": height,
+                        "fps": fps, "duration_seconds": duration,
+                        "revision": scene.get("revision", 0)})
             scene["video_status"] = "ready"
             scene["video_asset"] = asset_stamp(target)
+            from tara.video_text_check import inspect_video_text, requested_apparel_text
+            text_check = inspect_video_text(target, lambda: check_stop(stop),
+                                            requested_apparel_text(manifest))
+            scene["text_check"] = text_check
             try:
                 with tempfile.TemporaryDirectory(prefix="review-", dir=root) as tmp:
                     samples = sample_frames(target, Path(tmp), stop)
@@ -1065,13 +1296,19 @@ class VideoProduction:
                         "object paths and contact. Allow natural occlusion. Camera movement alone does not "
                         "prove action. " + style_direction(manifest.get("visual_style")) +
                         " Reject unexpected figures, size changes, furniture drift and abrupt weather or "
-                        "lighting changes. Check expression against the intended performance. " +
+                        "lighting changes. Check expression against the intended performance. "
+                        + _reject_criteria(shot, manifest, scene.get("staging"),
+                                           bool(local_manifest.get("lip_synced_requested") and plan.get("dialogues"))) + " " +
                         world_constraints(shot, manifest) + " Shot: " + json.dumps(shot, ensure_ascii=False),
                         ("style", "identity", "continuity", "action", "physical_motion", "no_text", *WORLD_CHECKS))
                     from tara.world_visuals import expects_motion
                     if expects_motion(shot.get("action")) and not self.storyboards.check_scene_motion(target, i):
                         passed = False
                         reason = "Little frame change detected for the requested movement. " + reason
+                    if scene.get("text_check", {}).get("status") == "text_detected":
+                        passed = False
+                        reason = ("Visible garbled text was detected in the clip; "
+                                  "regenerate with a clean frame. " + reason)
                     identity = scene.get("identity_score") or {}
                     if identity.get("status") == "estimated" and (
                             not identity.get("compatible") or
@@ -1084,6 +1321,13 @@ class VideoProduction:
             except Exception as exc:
                 scene["video_review"] = "Manual review needed: " + str(exc)[:250]
                 passed = True
+            if scene.get("text_check", {}).get("status") == "text_detected":
+                # A pixel-level text detection is never waived by a
+                # failed/unavailable vision review.
+                passed = False
+                reason = ("Visible garbled text was detected in the clip; "
+                          "regenerate with a clean frame.")
+                scene["video_review"] = "Review suggested: " + reason
             intervals = (manifest.get("production_timing") or {}).get("dialogue_intervals", [])
             scene["lip_review"] = mouth_score(self.storyboards, root, i, scene, intervals, fps, stop)
             lip = scene["lip_review"]
@@ -1107,7 +1351,10 @@ class VideoProduction:
                     scene["boundary_review"]["output_note"] = str(exc)[:250]
             if not passed and retry:
                 scene["video_correction"] = "Correct these visible issues: " + reason
-                self._videos(project, root, state, [i], stop, retry=False)
+                # A correction retry must use a fresh seed; re-rendering
+                # the same seed reproduces the same defects.
+                scene["revision"] = scene.get("revision", 0) + 1
+                self._videos(project, root, state, [i], stop, retry=retry - 1)
                 state["status"] = "working"
             self._save(root, state)
         state.update(status="video_review", message="Review the scene animations before export.")
@@ -1135,7 +1382,7 @@ class VideoProduction:
                     if state.get("fingerprint") != fingerprint(project):
                         return {"status": "stale", "message": "The project changed. Prepare the scene images again.", "scenes": []}
                     self._reconcile(root, state)
-                return self._public(state)
+                return self._public(state, project)
             if action == "cancel":
                 if active:
                     self.jobs[str(root)].set()
@@ -1175,18 +1422,18 @@ class VideoProduction:
                             shutil.rmtree(root / folder, ignore_errors=True)
                     state = {"fingerprint": fingerprint(project), "scenes": new_scenes, "status": "new"}
                     self._start(root, state, lambda stop: self._prepare(project, root, state, stop))
-                    return self._public(state)
+                    return self._public(state, project)
                 else:
                     self._reconcile(root, state)
                 if not state.get("designs_ready"):
                     self._start(root, state, lambda stop: self._prepare(project, root, state, stop))
-                    return self._public(state)
+                    return self._public(state, project)
                 if any(not (root / "designs" / (d["id"] + ".sheet.png")).is_file()
                        for d in state.get("designs", [])):
                     self._start(root, state, lambda stop: self._designs(project, root, state, stop))
-                    return self._public(state)
+                    return self._public(state, project)
                 if state.get("status") == "reference_review":
-                    return self._public(state)
+                    return self._public(state, project)
                 indices = [i for i, s in enumerate(state["scenes"]) if s["image_status"] not in {"ready", "approved"}]
                 if indices:
                     self._start(root, state, lambda stop: self._images(project, root, state, indices, stop))
@@ -1195,7 +1442,7 @@ class VideoProduction:
                                        else "video_review" if all(s["video_status"] in {"ready", "approved"} for s in state["scenes"])
                                        else "image_review")
                     self._save(root, state)
-                return self._public(state)
+                return self._public(state, project)
             if not state or state.get("fingerprint") != fingerprint(project):
                 raise ValueError("The project changed. Prepare the scene images again.")
             if action in {"upload_begin", "upload_chunk", "upload_finish"}:
@@ -1244,7 +1491,7 @@ class VideoProduction:
                     self._render_design_sheet(project, root, design, stop)
                     state.update(status="reference_review", message="Review the updated reference sheets.")
                 self._start(root, state, revise)
-                return self._public(state)
+                return self._public(state, project)
             if action == "approve_designs":
                 if state.get("status") != "reference_review":
                     raise ValueError("Prepare the reference sheets first.")
@@ -1256,16 +1503,16 @@ class VideoProduction:
                                        else "video_review" if all(s["video_status"] == "ready" for s in state["scenes"])
                                        else "image_review")
                     self._save(root, state)
-                    return self._public(state)
+                    return self._public(state, project)
                 self._start(root, state, lambda stop: self._images(project, root, state,
                     [i for i, s in enumerate(state["scenes"]) if s["image_status"] not in {"ready", "approved"}], stop))
-                return self._public(state)
+                return self._public(state, project)
             if action == "review_designs":
                 if not state.get("designs_ready") or not state.get("designs"):
                     raise ValueError("No reference sheets are available.")
                 state.update(status="reference_review", message="Review character, location and object reference sheets.")
                 self._save(root, state)
-                return self._public(state)
+                return self._public(state, project)
             if action == "preview":
                 i = self._index(state, data)
                 kind = data.get("kind")
@@ -1353,7 +1600,7 @@ class VideoProduction:
                     self._start(root, state, lambda stop: self._images(project, root, state, indices, stop))
                 else:
                     self._start(root, state, lambda stop: self._videos(project, root, state, sorted(set(indices+dependents)), stop))
-                return self._public(state)
+                return self._public(state, project)
             if action == "approve_images":
                 self._reconcile(root, state)
                 if not all(s["image_status"] in {"ready", "approved"} for s in state["scenes"]):
@@ -1362,17 +1609,41 @@ class VideoProduction:
                     scene["image_status"] = "approved"
                 indices = [i for i, s in enumerate(state["scenes"]) if s["video_status"] not in {"ready", "approved"}]
                 self._start(root, state, lambda stop: self._videos(project, root, state, indices, stop))
-                return self._public(state)
+                return self._public(state, project)
             if action == "approve_videos":
                 self._reconcile(root, state)
                 if not all(s["image_status"] == "approved" and s["video_status"] in {"ready", "approved"}
                            for s in state["scenes"]):
                     raise ValueError("Prepare all scene animations first.")
+                # Early per-scene text gate: a scene whose own clip
+                # already failed the pixel text check is regenerated
+                # alone now, instead of failing the whole export
+                # after assembly.
+                flagged = [i for i, s in enumerate(state["scenes"])
+                           if (s.get("text_check") or {}).get("status")
+                           == "text_detected"]
+                if flagged:
+                    for i in flagged:
+                        scene = state["scenes"][i]
+                        scene["video_status"] = "pending"
+                        scene["video_correction"] = (
+                            "Clean frame only: plain surfaces, no added "
+                            "lettering anywhere; clothing graphics "
+                            "exactly as in the approved image.")
+                        scene["revision"] = scene.get("revision", 0) + 1
+                    state.update(status="working",
+                                 message="Regenerating scene(s) "
+                                 + ", ".join(str(i + 1) for i in flagged)
+                                 + " with a clean frame…")
+                    self._save(root, state)
+                    self._start(root, state, lambda stop: self._videos(
+                        project, root, state, flagged, stop))
+                    return self._public(state, project)
                 for scene in state["scenes"]:
                     scene["video_status"] = "approved"
                 state.update(status="ready", message="Scenes approved and ready to export.")
                 self._save(root, state)
-                return self._public(state)
+                return self._public(state, project)
             raise ValueError("Unknown scene production action.")
 
     @staticmethod
@@ -1395,8 +1666,8 @@ class VideoProduction:
             ident = uuid.uuid4().hex
             folder = root / "inputs" / ident
             folder.mkdir(parents=True, mode=0o700)
-            (folder / "meta.json").write_text(json.dumps({"id": ident, "name": name, "suffix": suffix,
-                                                         "kind": kind, "size": size}))
+            atomic_write_json(folder / "meta.json", {"id": ident, "name": name, "suffix": suffix,
+                                                         "kind": kind, "size": size})
             (folder / "partial").touch()
             return {"upload_id": ident, "kind": kind}
         ident = str(data.get("upload_id") or "")
@@ -1526,6 +1797,7 @@ class VideoProduction:
         if not approved:
             raise ValueError("The approved scene files changed or were removed. Review them again.")
         root, state = approved
+        state["pipeline_requirements"] = pipeline_requirements(project, state)
         fps = int(project["frame_rate"])
         width, height = video_dimensions(project)
         frames = video_output_frame_count(float(project["target_duration"]), fps)
@@ -1551,8 +1823,119 @@ class VideoProduction:
             check_cancel()
         import tempfile
         with tempfile.TemporaryDirectory(prefix="assembly-", dir=root) as tmp:
-            audio = self.reviewed_audio(root, state["scenes"], fps, Path(tmp) / "approved-audio.m4a", checked)
+            tmp = Path(tmp)
+            self._stage(root, state, "assembly", "Assemble video…")
+            self._stage(root, state, "sound", "Mix audio and finalize tracks…")
+            audio = self.reviewed_audio(root, state["scenes"], fps, tmp / "approved-audio.m4a", checked)
             ranges = [{"path": root / f"clip-{i}.mp4", "start_frame": s["start"],
                        "end_frame_exclusive": s["end"]} for i, s in enumerate(state["scenes"])]
-            assemble_scene_clips(ranges, output, frames, fps, width, height, audio_source=audio,
+            assembled = tmp / "assembled.mp4"
+            self._stage(root, state, "sync", "Synchronize voice…")
+            assemble_scene_clips(ranges, assembled, frames, fps, width, height, audio_source=audio,
                                  run_command=checked)
+            final = self._lipdub_refine(project, root, state, assembled, audio, tmp,
+                                        frames, fps, width, height, checked)
+            shutil.copyfile(final, output)
+            self._stage(root, state, "lip_check", "Lip-sync check…")
+            try:
+                from tara.lip_sync import diagnose_lip_sync
+                sync = diagnose_lip_sync(output, check_cancel)
+                state["lip_sync_check"] = sync
+                if sync.get("status") == "diagnostic_only":
+                    record_pipeline_stage(
+                        state, "lip_check",
+                        f"Lip-sync check: mouth offset {sync.get('offset_ms')}ms "
+                        f"(positive = mouth late), correlation "
+                        f"{sync.get('correlation')} (advisory).")
+            except Exception as exc:  # advisory only, but never silent
+                state["lip_sync_check"] = {"status": "unavailable", "reason": str(exc)[:250]}
+                record_pipeline_stage(state, "lip_check",
+                                      f"Lip-sync check unavailable: {str(exc)[:160]}")
+            self._stage(root, state, "quality", "Verify final video and audio…")
+
+    def _lipdub_refine(self, project, root, state, assembled, audio, tmp,
+                       frames, fps, width, height, checked):
+        """Character-pipeline LipDub finish for New Video assembly."""
+        manifest = project.get("manifest") or {}
+        if not pipeline_requirements(project, state)["lip_sync"]:
+            # Not a speaking/lip-sync generation: no LipDub stage in the
+            # snakeline or the operation log.
+            return assembled
+        self._stage(root, state, "lipdub", "Lip-sync refinement (LipDub)…")
+        from tara.character_video import (LIPDUB_PREFER, build_lipdub_command,
+                                          build_lipdub_prompt, error_summary,
+                                          lipdub_dimensions, lipdub_lora_path,
+                                          lipdub_model_pack, lipdub_padded_frames)
+        model = selected_video_model(self.service.settings.data)
+        lora = lipdub_lora_path(model) if LIPDUB_PREFER else None
+        pack, gemma = lipdub_model_pack(model) if lora else (None, None)
+        if lora is None or pack is None:
+            record_pipeline_stage(
+                state, "lipdub",
+                "LipDub LoRA / LTX-2.3 pack not installed; keeping the "
+                "audio-driven animation.")
+            self._save(root, state)
+            return assembled
+        profiles = manifest.get("character_profiles") or []
+        character = profiles[0] if profiles else {}
+        duration = frames / fps
+        padded = lipdub_padded_frames(frames)
+        attempts = [lipdub_dimensions(width, height, 320, 576),
+                    lipdub_dimensions(width, height, 256, 448)]
+        if attempts[1] == attempts[0]:
+            attempts = attempts[:1]
+        runtime_python = Path(model["runtime_path"]).with_name("python")
+        candidate = tmp / "lipdubbed.mp4"
+        for index, (try_w, try_h) in enumerate(attempts):
+            reference = tmp / f"lipdub-reference-{index}.mp4"
+            try:
+                checked(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(assembled),
+                         "-vf", (f"scale={try_w}:{try_h}:flags=lanczos,"
+                                 f"tpad=stop_mode=clone:stop_duration="
+                                 f"{(padded - frames) / fps:.6f}"),
+                         "-af", "apad", "-frames:v", str(padded),
+                         "-t", f"{padded / fps:.6f}", "-r", str(fps),
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                         "-pix_fmt", "yuv420p", "-c:a", "aac", str(reference)])
+                candidate.unlink(missing_ok=True)
+                checked(build_lipdub_command(
+                    runtime_python, model, seed=4100, width=try_w, height=try_h,
+                    output=candidate, prompt=build_lipdub_prompt(character),
+                    reference_video=reference, lora=lora, pack=pack,
+                    gemma=gemma, low_ram=True))
+            except Exception as exc:
+                record_pipeline_stage(
+                    state, "lipdub",
+                    f"LipDub attempt {index + 1} at {try_w}x{try_h} failed "
+                    f"({error_summary(exc)})."
+                    + (" Retrying smaller…" if index + 1 < len(attempts)
+                       else " Keeping the audio-driven animation."))
+                self._save(root, state)
+                continue
+            if not (candidate.is_file() and candidate.stat().st_size > 0):
+                continue
+            from tara.video_text_check import inspect_video_text, requested_apparel_text
+            check = inspect_video_text(candidate, lambda: None,
+                                       requested_apparel_text(manifest))
+            if check.get("status") != "clear":
+                record_pipeline_stage(state, "lipdub",
+                                      "LipDub output failed the visible-text check; "
+                                      "keeping the audio-driven animation.")
+                self._save(root, state)
+                return assembled
+            refined = tmp / "lipdub-refined.mp4"
+            command = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(candidate)]
+            if audio:
+                command += ["-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
+            command += ["-vf", f"scale={width}:{height}:flags=lanczos",
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                        "-pix_fmt", "yuv420p", "-c:a", "aac",
+                        "-frames:v", str(frames), "-r", str(fps),
+                        "-t", f"{duration:.6f}", "-movflags", "+faststart",
+                        str(refined)]
+            checked(command)
+            record_pipeline_stage(state, "lipdub",
+                                  f"LipDub refinement complete at {try_w}x{try_h}.")
+            self._save(root, state)
+            return refined
+        return assembled

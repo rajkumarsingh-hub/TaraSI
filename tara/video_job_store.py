@@ -9,6 +9,13 @@ from pathlib import Path
 
 
 class VideoJobStore:
+    @staticmethod
+    def _connect(path):
+        db = sqlite3.connect(path, timeout=10)
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
     def __init__(self, path: Path):
         self.path = path
         self.rust = os.environ.get("TARA_TAURI_WORKER") == "1"
@@ -16,7 +23,7 @@ class VideoJobStore:
             self._request("job_recover", {})
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path, timeout=10)) as db, db:
+        with closing(self._connect(path)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS jobs (
                 id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL,
                 status TEXT NOT NULL, updated_at TEXT NOT NULL)""")
@@ -41,7 +48,7 @@ class VideoJobStore:
             })
             return
         stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-        with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
+        with closing(self._connect(self.path)) as db, db:
             db.execute("""INSERT INTO jobs VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at""",
                 (job["job_id"], job["project_id"], job.get("kind", "generation"), job["status"], stamp))
@@ -52,7 +59,7 @@ class VideoJobStore:
     def get(self, job_id: str):
         if self.rust:
             return self._request("job_get", {"job_id": job_id}).get("job")
-        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+        with closing(self._connect(self.path)) as db:
             row = db.execute("SELECT id, project_id, kind, status FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not row:
             return None

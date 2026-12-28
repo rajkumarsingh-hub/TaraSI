@@ -17,6 +17,7 @@ import time
 import uuid
 
 from tara.config import DATA_DIR
+from tara.diagnostics import log_exception
 from tara.model_providers import provider_for_model
 from tara.video import (selected_video_model, video_characters, save_video_character,
                         video_frame_count, video_dimensions, video_export_dimensions)
@@ -284,8 +285,8 @@ class StoryboardService:
                 try:
                     provider_for_model(self.settings, model).generate(
                         {"model": model, "keep_alive": 0}, timeout=5)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log_exception("storyboard", "release_ollama_model", exc)
 
     def event(self, p, stage, message, done=None, total=None):
         self.check_cancelled()
@@ -865,15 +866,15 @@ class StoryboardService:
                 entry["staging"] = self.plan_staging(p, shot, characters, location, props, refs)
                 self.save(p)
             staging = entry["staging"]
-            prompt = (f"One continuous cinematic shot in {location['name']}. {location.get('description', '')}. "
+            prompt = (f"One continuous shot in the selected style in {location['name']}. {location.get('description', '')}. "
                 f"Scene blocking: {staging['start']}. "
                 f"Action in progress: {shot['action']}. "
                 f"Camera framing: {shot.get('camera', '')}. Lighting: {shot.get('lighting', '')}. "
-                "Character appearance: " + "; ".join(f"{c['name']}: {c.get('identity', '')}, wearing {c.get('outfit', '')}" for c in characters)
+                "Subject appearance: " + "; ".join(f"{c['name']}: {c.get('identity', '')}, {c.get('outfit', '')}" for c in characters)
                 + ". Objects: " + "; ".join(f"{x['name']}: {x.get('description', '')}" for x in props)
-                + ". All subjects share the same perspective, scale, lighting and ground plane. "
+                + ". All subjects share the same perspective, scale and lighting, positioned as the action requires. "
                 "Show physical contact with the relevant objects, natural shadows and occlusion. "
-                "The character is inside the setting, performing the action. Single full frame, "
+                "Subjects are inside the setting performing the planned action, unless the shot is object-only. Single full frame, "
                 "no collage, inset, split screen, isolated portrait or pasted layers. "
                 "Use the previous scene only for layout and design continuity; honor the new camera and action. "
                 + world_direction(" ".join([shot["action"], location["name"], location.get("description", ""),
@@ -912,14 +913,14 @@ class StoryboardService:
                    "options": {"temperature": 0.1}, "messages": [{"role": "user",
                    "content": "The images are design references in this order: " + ", ".join(names) +
                    ". They are NOT separate layers or separate shots. Study their visible appearance. "
-                   "Plan one coherent shot where people occupy the location and physically interact with props. "
+                   "Plan one coherent shot where the planned subjects occupy the location and interact with any planned props. "
                    "Return JSON with strings start and motion, and a placements object keyed by character or prop name. "
                    "Each placement has normalized x (center), y (bottom), and h (height), from 0 to 1. "
                    "Place held objects at the intended contact point. In start, describe the visible appearance "
-                   "of each character including face, hair and outfit, the location geometry and recognizable "
+                   "of each subject using only its planned identity/appearance details, the location geometry and recognizable "
                    "details, prop appearance, screen positions, relative scale, pose, contact points and lighting. "
                    "Place the action at a plausible moment already in progress. In motion, describe the "
-                   "successive physical movements of bodies, hands and props through the shot, the result "
+                   "successive movements of the subjects and any props through the shot, the result "
                    "of the action and camera movement. Preserve the requested action; do not invent dialogue. "
                    "Shot details: " + json.dumps(details, ensure_ascii=False),
                    "images": [base64.b64encode(Path(path).read_bytes()).decode() for path in refs]}]}
@@ -934,7 +935,8 @@ class StoryboardService:
             return staging
         except StoryboardCancelled:
             raise
-        except Exception:
+        except Exception as exc:
+            log_exception("storyboard", "vision_staging", exc)
             self.event(p, "images", "Vision staging unavailable; using the planned action and direct references.")
             return {"start": str(shot["action"]), "motion": str(shot["action"])}
 
@@ -1042,7 +1044,8 @@ class StoryboardService:
                 _, rate = voice_modulation(profile)
                 self.run_cmd(["say", "-v", voice, "-r", str(rate), "-f", str(source), "-o", str(audio)])
             seconds = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=nw=1:nk=1", str(audio)], capture_output=True, text=True, check=True).stdout)
+                "-of", "default=nw=1:nk=1", str(audio)], capture_output=True, text=True, check=True,
+                timeout=30).stdout)
             available = duration * weights[j] / sum(weights)
             speed = max(1.0, seconds / max(0.01, available - 0.12))
             if speed > 1.35:
@@ -1247,7 +1250,7 @@ class StoryboardService:
                         "--prompt", STYLES[p["style"]] + ". Maintain the exact identity, clothing, setting and props of the approved frame. "
                         + f"Action: {shot['action']}. Motion over the shot: {motion}. "
                         + f"Camera movement: {shot.get('camera', '')}. Lighting: {shot.get('lighting', '')}. "
-                        + "Continue the action from the starting pose. Move the body, hands and objects through "
+                        + "Continue the action from the starting pose. Move the subjects and any objects through "
                         + "the environment with realistic contact, weight and changing poses. Keep the setting stable. "
                         + world + " Natural motion, no subtitles, text or watermarks."]
                     if entry.get("animation_revision"):
@@ -1332,6 +1335,20 @@ class StoryboardService:
                             command += ["--seed", str(4100 + i * 137)]
                         raw.unlink(missing_ok=True)
                     entry["animation_review"] = assessment
+                    from tara.generation_record import build_generation_record
+                    scene_seed = None
+                    if "--seed" in command:
+                        try:
+                            scene_seed = int(command[command.index("--seed") + 1])
+                        except (ValueError, IndexError):
+                            scene_seed = None
+                    entry["generation_record"] = build_generation_record(
+                        model=model, seed=scene_seed,
+                        prompt=command[command.index("--prompt") + 1]
+                        if "--prompt" in command else shot.get("action", ""),
+                        source="storyboard_scene",
+                        params={"scene_index": i, "fps": fps,
+                                "duration_seconds": duration})
                     self.save(p)
                     if not speaking and shot.get("sound"):
                         self.run_cmd(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(folder / "raw.mp4"),
@@ -1393,7 +1410,32 @@ class StoryboardService:
                 raise ValueError("Export duration differs from the planned scene durations.")
             from tara.video_text_check import require_text_free_video
             self.event(p, "export", "Checking assembled video for visible text")
-            require_text_free_video(staged)
+            # Fail closed: pending/unavailable animation review already
+            # returned above; manual approval is the explicit user
+            # override and is recorded on the export gate decision.
+            text_check = require_text_free_video(staged)
+            from tara.generation_record import (
+                append_generation_record, build_generation_record)
+            from tara.video_export_gate import evaluate_export_gate
+            manual = [i + 1 for i, entry in enumerate(p["shots"])
+                      if (entry.get("animation_review") or {}).get("status") == "approved"]
+            gate = evaluate_export_gate(
+                {"status": "passed", "pixel_text_check": text_check,
+                 "burned_subtitles_detected": False},
+                output_path=str(final))
+            if manual:
+                gate["override_used"] = True
+                gate["reasons"].append(
+                    f"scenes {manual} approved manually by user")
+            p["export_gate"] = gate
+            append_generation_record(p, build_generation_record(
+                model=selected_video_model(self.settings.data),
+                seeds=[(entry.get("generation_record") or {}).get("seed")
+                       for entry in p["shots"]],
+                prompt="\n".join(str(s.get("action") or "") for s in shots),
+                source="storyboard_export",
+                params={"scenes": len(shots), "fps": fps,
+                        "manual_approved_scenes": manual}))
             self.event(p, "export", "Export streams and duration verified")
             shutil.copyfile(staged, final)
             record = self.media.add_path(final, filename=final.name, kind="video")

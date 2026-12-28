@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from unittest import mock
 
-from tara.memory import Memory
+from tara.memory import ConversationTitleConflict, Memory
 
 
 class MemoryTests(unittest.TestCase):
@@ -69,6 +69,32 @@ class MemoryTests(unittest.TestCase):
                 memory.add_episode(f"turn {number}", [], f"reply {number}")
             recent = memory.recent_episodes(limit=2)
             self.assertEqual([turn["user_text"] for turn in recent], ["turn 1", "turn 2"])
+            memory.close()
+
+
+    def test_binned_titles_do_not_block_rename_or_create_and_bin_may_hold_duplicates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "memory.sqlite"
+            memory = Memory(path)
+            memory.create_conversation("a" * 32, "Rain", kind="video")
+            # "Rain" is now only in the Bin: renaming another project to it
+            # succeeds, and creating one keeps the exact name (no suffix).
+            memory.create_conversation("b" * 32, "Cloud", kind="video")
+            self.assertTrue(memory.rename_conversation("b" * 32, "Rain", binned_ids=["a" * 32]))
+            created = memory.create_conversation("c" * 32, "Rain", kind="video", binned_ids=["a" * 32, "b" * 32])
+            self.assertEqual(created["title"], "Rain")
+            # Several binned projects may share the name; ids stay unique.
+            titles = [(item["id"], item["title"]) for item in memory.conversations()]
+            self.assertEqual(sorted(titles), [("a" * 32, "Rain"), ("b" * 32, "Rain"), ("c" * 32, "Rain")])
+            # A non-binned project with the name still blocks a rename.
+            memory.create_conversation("d" * 32, "Storm", kind="video")
+            with self.assertRaises(ConversationTitleConflict):
+                memory.rename_conversation("d" * 32, "Rain", binned_ids=["a" * 32, "b" * 32])
+            # No database-wide unique index rejects same-name binned rows.
+            index = memory._db.execute(
+                "select name from sqlite_master where type='index' and name='conversations_user_title_unique'"
+            ).fetchone()
+            self.assertIsNone(index)
             memory.close()
 
 

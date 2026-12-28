@@ -24,7 +24,7 @@ RATE = 24000
 # Evidence must come from the story, never from the proposed sound cue itself.
 _SOURCES = {
     "rain": r"\b(rain|rainfall|raining|raindrops|rainy)\b",
-    "wind": r"\b(wind|windy|breeze|breezy|outdoors|outside|field|forest|garden|beach|meadow|mountain|playground|park|stadium)\b",
+    "wind": r"\b(wind|windy|breeze|breezy|gusts?|howling wind)\b",
     "birds": r"\b(birds?|chirping|birdsong)\b",
     "water": r"\b(stream|river|waterfall|ocean|waves|surf|fountain|splash(?:es|ing)?|pour(?:s|ing)? water|flowing water)\b",
     "footsteps": r"\b(walk(?:s|ing)?|run(?:s|ning)?|jog(?:s|ging)?|footsteps|steps|stomp(?:s|ing)?)\b",
@@ -35,11 +35,11 @@ _SOURCES = {
     "door": r"\b(door opens|door closes|door slams|opening the door|closing the door)\b",
     "insects": r"\b(crickets?|insects? (?:buzz|chirp|hum)|cicadas?|buzzing bees)\b",
     "leaves": r"\b(rustling leaves|leaves rustle|foliage rustles|leaves flutter|leaves rustling)\b",
-    "chopping": r"\b(chop(?:s|ping)?|slic(?:e|es|ing)|dicing|minc(?:e|es|ing))\b",
+    "chopping": r"\b(chop(?:s|ping|ped)?|slicing|dicing|mincing)\b",
     "sizzle": r"\b(sizzl(?:e|es|ing)|frying|searing|sizzling oil)\b",
     "utensils": r"\b(stir(?:s|ring)?|whisk(?:s|ing)?|clinking|clinks|utensils? clatter|scrap(?:e|es|ing) (?:the )?pan)\b",
     "appliance": r"\b(blend(?:s|ing)?|grind(?:s|ing)?|mixer runs|blender runs|processor runs)\b",
-    "pouring": r"\b(pour(?:s|ing)?|tipp(?:ing|ed) .{0,30} into)\b",
+    "pouring": r"\bpour(?:s|ing)?\b[^.]{0,40}\b(water|tea|oil|milk|juice|into|jug|bottle|pot|cup|glass)\b|\btipp(?:ing|ed) .{0,30} into\b",
     "impact": r"\b(collid(?:e|es|ing)|crash(?:es|ing)?|knock(?:s|ing)?|slam(?:s|ming)?|thud(?:s|ding)?)\b",
 }
 
@@ -47,26 +47,21 @@ _SOURCES = {
 def complete_soundscape(cues, shots, duration, brief=""):
     """Add effects for visible actions the storyboard omitted, at shot times."""
     cues = ground_cues(cues, shots, duration, brief)
-    effects = ("insects", "leaves", "chopping", "sizzle", "utensils", "appliance", "pouring", "impact")
+    effects = ("insects", "leaves", "chopping", "sizzle", "utensils", "appliance", "pouring", "impact",
+               "footsteps", "door")
     for shot in shots:
         description = " ".join(str(shot.get(key) or "") for key in ("scene_title", "action", "staging"))
         start, end = float(shot["start_seconds"]), float(shot["end_seconds"])
-        garden = bool(re.search(r"\b(garden|orchard|forest|woodland|meadow|park)\b", description, re.I))
-        indoor = bool(re.search(_SOURCES["room"], description, re.I))
-        outdoor = garden or bool(re.search(_SOURCES["wind"], description, re.I))
+        # Generic: only sounds grounded in the shot/brief text itself.
+        # A setting noun (garden, room, street) never invents a bed.
         candidates = list(effects)
-        if garden and not indoor:
-            candidates += ["wind", "birds"]
-        if indoor and not outdoor:
-            candidates += ["room"]
         for sound in candidates:
-            inferred = garden and not indoor and sound in {"wind", "birds", "insects", "leaves"}
             aliases = {"insects": r"insects?|crickets?|cicadas?|bees?", "leaves": r"leaves|foliage|rustling",
                        "wind": r"wind|breeze", "birds": r"birds?|birdsong", "room": r"room tone"}
             if re.search(r"\b(?:no|without|silent|omit|exclude)\s+(?:any\s+)?(?:" +
                          aliases.get(sound, re.escape(sound)) + r")\b", str(brief), re.I):
                 continue
-            if not inferred and not re.search(_SOURCES[sound], description, re.I) and sound != "room":
+            if not re.search(_SOURCES[sound], description, re.I):
                 continue
             if any(c["sound"] == sound and c["start_seconds"] < end and c["end_seconds"] > start for c in cues):
                 continue
@@ -84,9 +79,43 @@ def ground_cues(cues, shots, duration, brief=""):
                           for shot in shots if isinstance(shot, dict))
     outdoor = bool(re.search(_SOURCES["wind"], scene_text, re.I))
     indoor = bool(re.search(_SOURCES["room"], scene_text, re.I))
+    # Ambient beds are continuous scene sound: once grounded anywhere
+    # in the scene/brief, a bed keeps its full interval instead of
+    # being clipped to the shots that happen to mention its source
+    # (which made rain/room tone disappear and return between shots).
+    beds = {"rain", "wind", "water", "fire", "traffic", "birds",
+            "insects", "leaves", "room"}
     grounded = []
     for cue in cues:
         sound = cue["sound"]
+        if sound in beds:
+            explicit = re.search(
+                r"\b(sound of|sounds of|hear|sfx|sound effect)\b[^.\n]{0,80}"
+                + _SOURCES[sound], str(brief), re.I)
+            if re.search(_SOURCES[sound], scene_text, re.I) or explicit or \
+                    re.search(_SOURCES[sound], str(brief), re.I):
+                grounded.append(dict(cue))
+            continue
+        if sound == "footsteps":
+            # Footsteps cover the full movement shot(s) they overlap.
+            movement = [shot for shot in shots if isinstance(shot, dict)
+                        and re.search(_SOURCES["footsteps"], " ".join(
+                            str(shot.get(key) or "") for key in
+                            ("scene_title", "action", "staging")), re.I)]
+            overlapping = [shot for shot in movement
+                           if float(shot["start_seconds"]) < cue["end_seconds"]
+                           and float(shot["end_seconds"]) > cue["start_seconds"]]
+            if overlapping:
+                grounded.append({**cue,
+                                 "start_seconds": min(
+                                     cue["start_seconds"],
+                                     min(float(s["start_seconds"])
+                                         for s in overlapping) + 0.3),
+                                 "end_seconds": max(
+                                     cue["end_seconds"],
+                                     max(float(s["end_seconds"])
+                                         for s in overlapping))})
+                continue
         for shot in shots:
             if not isinstance(shot, dict):
                 continue
@@ -95,9 +124,7 @@ def ground_cues(cues, shots, duration, brief=""):
             # the brief, even when its source is outside the frame.
             explicit = re.search(r"\b(sound of|sounds of|hear|sfx|sound effect)\b[^.\n]{0,80}" + _SOURCES[sound],
                                  str(brief), re.I)
-            shared_outdoor = sound == "wind" and outdoor and not indoor
-            shared_indoor = sound == "room" and indoor and not outdoor
-            if not re.search(_SOURCES[sound], description, re.I) and not (explicit or shared_outdoor or shared_indoor):
+            if not re.search(_SOURCES[sound], description, re.I) and not explicit:
                 continue
             try:
                 start = max(cue["start_seconds"], float(shot["start_seconds"]))
@@ -106,24 +133,15 @@ def ground_cues(cues, shots, duration, brief=""):
                 continue
             if end - start >= 0.1:
                 grounded.append({**cue, "start_seconds": start, "end_seconds": end})
-    # Supply a quiet bed only when the setting supports it.
-    if not any(c["sound"] in {"rain", "wind", "water", "fire", "room", "traffic"} for c in grounded):
-        for shot in shots:
-            description = " ".join(str(shot.get(key) or "") for key in ("scene_title", "action", "staging"))
-            sound = next((s for s in ("rain", "water", "fire", "traffic", "room", "wind")
-                          if re.search(_SOURCES[s], description, re.I)), None)
-            if sound:
-                grounded.append({"sound": sound, "start_seconds": shot["start_seconds"],
-                                 "end_seconds": shot["end_seconds"], "level": "soft"})
-            elif outdoor != indoor:
-                grounded.append({"sound": "wind" if outdoor else "room", "start_seconds": shot["start_seconds"],
-                                 "end_seconds": shot["end_seconds"], "level": "soft"})
+    # No invented beds: silence is preferable to ungrounded ambience.
     # Rejoin adjacent portions of the same cue after checking shot evidence.
     merged = []
-    for cue in sorted(grounded, key=lambda c: (c["sound"], c["level"], c["start_seconds"])):
-        if (merged and merged[-1]["sound"] == cue["sound"] and merged[-1]["level"] == cue["level"]
+    for cue in sorted(grounded, key=lambda c: (c["sound"], c["start_seconds"])):
+        if (merged and merged[-1]["sound"] == cue["sound"]
                 and cue["start_seconds"] <= merged[-1]["end_seconds"] + 0.05):
             merged[-1]["end_seconds"] = max(merged[-1]["end_seconds"], cue["end_seconds"])
+            if "soft" in {merged[-1]["level"], cue["level"]}:
+                merged[-1]["level"] = "soft"
         else:
             merged.append(dict(cue))
     return normalize_cues(sorted(merged, key=lambda c: c["start_seconds"]), duration)
@@ -187,7 +205,7 @@ def fill_episode_ambience(cues, shots, duration):
         ("fire", r"\b(fireplace|campfire|crackling fire)\b"),
         ("traffic", r"\b(traffic|busy street)\b"),
         ("room", r"\b(indoors|inside|room|kitchen|bedroom|house|window)\b"),
-        ("wind", r"\b(outdoors|outside|forest|garden|field|mountain|beach|breeze|wind)\b"),
+        ("wind", r"\b(wind|windy|breeze|breezy|gusts?)\b"),
     )
     additions = []
     previous_scene, previous_bed = None, None
@@ -219,9 +237,11 @@ def fill_episode_ambience(cues, shots, duration):
     # Merge adjacent beds of the same sound and level to avoid audible seams.
     merged = []
     for cue in sorted(cues + additions, key=lambda c: (c["sound"], c["level"], c["start_seconds"])):
-        if (merged and merged[-1]["sound"] == cue["sound"] and merged[-1]["level"] == cue["level"]
+        if (merged and merged[-1]["sound"] == cue["sound"]
                 and cue["start_seconds"] <= merged[-1]["end_seconds"] + 0.05):
             merged[-1]["end_seconds"] = max(merged[-1]["end_seconds"], cue["end_seconds"])
+            if "soft" in {merged[-1]["level"], cue["level"]}:
+                merged[-1]["level"] = "soft"
         else:
             merged.append(dict(cue))
     return sorted(merged, key=lambda c: c["start_seconds"])[:32]
@@ -454,6 +474,10 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
     """Mix a local soundscape under the existing voice track, preserving video."""
     if not manifest.get("ambience_requested"):
         return {"status": "not_requested"}
+    from tara.audio_mix import AMBIENCE_BASE_GAIN, ambience_volume, volume_filter
+    gain = ambience_volume(manifest)
+    if gain == 0:
+        return {"status": "muted", "ambience_volume": 0.0}
     cues = planned_cues(manifest, duration)
     if not cues:
         return {"status": "unverified", "reason": "No supported scene sounds were planned.", "cue_count": 0}
@@ -484,12 +508,13 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
         if has_voice:
             # Effects remain subordinate to the performance, duck more
             # decisively under speech/music, and receive a safe output ceiling.
-            filters = ("[0:a:0]asplit=2[voice][side];[1:a:0]volume=0.70[quietbed];"
+            filters = (f"[0:a:0]asplit=2[voice][side];[1:a:0]{volume_filter(AMBIENCE_BASE_GAIN * gain)}[quietbed];"
                        "[quietbed][side]sidechaincompress=threshold=0.025:ratio=6:attack=12:release=420[bed];"
                        "[voice][bed]amix=inputs=2:normalize=0,alimiter=limit=0.79:latency=1[mix]")
             command.extend(["-filter_complex", filters, "-map", "0:v:0", "-map", "[mix]"])
         else:
-            command.extend(["-map", "0:v:0", "-map", "1:a:0"])
+            command.extend(["-filter_complex", f"[1:a:0]{volume_filter(gain)}[bed]",
+                            "-map", "0:v:0", "-map", "[bed]"])
         command.extend(["-map", "0:s?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                         "-c:s", "copy", "-t", f"{duration:.6f}", "-movflags", "+faststart", str(staged)])
         check_cancel()
@@ -501,6 +526,6 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
         if not staged.is_file() or staged.stat().st_size == 0:
             raise RuntimeError("The scene sound mix could not be exported.")
         staged.replace(video_path)
-    return {"status": "mixed", "cue_count": len(rendered),
+    return {"status": "mixed", "ambience_volume": gain, "cue_count": len(rendered),
             "sounds": sorted({cue["sound"] for cue in rendered}),
             "method": ("Stable Audio 3 Small SFX" if generated else "Local synthesized cues") + "; voice ducking when an audio track exists."}

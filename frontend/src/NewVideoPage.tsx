@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import { binnedConversationIds, resolveConversationTitleConflictMessage } from './conversationTitleConflict'
 import VideoGenerationPipeline, { type VideoFrameProgress, type VideoOperationEvent, type VideoPipelineStep, type VideoProcessingState, type VideoResourceSnapshot, type VideoReviewSummary, type VideoRunMetrics } from './VideoGenerationPipeline'
 import VideoProjectSectionUpdate from './VideoProjectSectionUpdate'
 import VideoFlowComparison from './VideoFlowComparison'
@@ -9,7 +10,10 @@ import VideoBriefReferences from './VideoBriefReferences'
 import ParallelRecovery from './ParallelRecovery'
 import MediaVideoPlayer from './MediaVideoPlayer'
 import MediaThumbnail from './MediaThumbnail'
-import StoryboardStudio from './StoryboardStudio'
+import { autoMapCast, castLocksMarker, castReplacements, mappedCastPrompt, mappedStory, replaceCastText, type Character, type CharacterMapping, type StoryPlan } from './videoCastMapping'
+
+// Code-split: only loaded when the user opens the storyboard studio.
+const StoryboardStudio = lazy(() => import('./StoryboardStudio'))
 import VideoSceneReview from './VideoSceneReview'
 import SceneProductionProgress, { type ScenePipeline } from './SceneProductionProgress'
 import { beginStudioActivity, trackVideoActivity } from './studioActivity'
@@ -84,6 +88,9 @@ const voiceStyles = [
 ] as const
 type VoiceStyle = typeof voiceStyles[number][0]
 const readVoiceStyle = (value: unknown): VoiceStyle => voiceStyles.find(([id]) => id === value)?.[0] || 'auto'
+// Linear gain persisted in the project manifest; 1 keeps historical levels, 0 mutes.
+const readVolume = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1.5 ? value : 1
 
 function HelpHint({ id, label, children }: { id: string; label: string; children: string }) {
   const [open, setOpen] = useState(false)
@@ -94,111 +101,6 @@ function HelpHint({ id, label, children }: { id: string; label: string; children
     <span id={id} role="tooltip" className={open ? 'open' : ''}>{children}</span>
   </span>
 }
-type Character = {
-  id: string
-  name: string
-  description: string
-  reference_images?: string[]
-  generated_media_id?: string
-  character_image_id?: string
-  dialogue_style?: string
-  storyboard_style?: string
-  video_specs?: { aspect_ratio?: string; frame_rate?: string | number; resolution?: string; style?: string }
-}
-type Dialogue = { time_seconds: number; speaker: string; text: string; delivery?: string }
-type Shot = {
-  id: string
-  start_seconds: number
-  end_seconds: number
-  scene_title: string
-  characters: string[]
-  action: string
-  staging: string
-  camera: string
-  lighting: string
-  dialogue: Dialogue[]
-}
-type StoryPlan = {
-  duration_seconds: number
-  duration_rationale?: string
-  soundscape?: Array<{ sound: string; start_seconds: number; end_seconds: number; level: string }>
-  characters: Array<{ name: string; visual_identity: string; dialogue_style?: string }>
-  scenes: Array<{ id: string; title: string; start_seconds: number; end_seconds: number; shot_ids: string[] }>
-  shots: Shot[]
-  dialogues: Dialogue[]
-}
-type CharacterMapping = Record<string, string | null>
-
-// Match names as whole words and replace in one pass so two characters can swap names.
-function replaceCastText(text: string, replacements: Array<[string, string]>) {
-  const entries = replacements.filter(([from, to]) => from && from !== to)
-    .sort((a, b) => b[0].length - a[0].length)
-  if (!entries.length) return text
-  const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const lookup = new Map(entries.map(([from, to]) => [from.toLowerCase(), to]))
-  const pattern = new RegExp('(?<![\\p{L}\\p{N}_])(?:' + entries.map(([from]) => escape(from)).join('|') + ')(?![\\p{L}\\p{N}_])', 'giu')
-  return text.replace(pattern, match => lookup.get(match.toLowerCase()) ?? match)
-}
-
-function autoMapCast(story: StoryPlan, selected: Character[]): CharacterMapping {
-  const mapping: CharacterMapping = Object.fromEntries(story.characters.map(role => [role.name, null]))
-  const remaining = new Set(selected.map(character => character.id))
-  const words = (text: string) => new Set(text.toLowerCase().match(/[a-z]{3,}/g) || [])
-  const pairs = story.characters.flatMap((role, index) => selected.map((character, order) => {
-    const a = words(role.visual_identity + ' ' + (role.dialogue_style || ''))
-    const b = words(character.description + ' ' + (character.dialogue_style || ''))
-    const overlap = [...a].filter(word => b.has(word)).length
-    return { role: role.name, id: character.id, index, order, score: (role.name.toLowerCase() === character.name.toLowerCase() ? 1000 : 0) + overlap }
-  })).sort((a, b) => b.score - a.score || a.index - b.index || a.order - b.order)
-  for (const pair of pairs) {
-    if (!mapping[pair.role] && remaining.has(pair.id)) {
-      mapping[pair.role] = pair.id
-      remaining.delete(pair.id)
-    }
-  }
-  return mapping
-}
-
-function castReplacements(story: StoryPlan, mapping: CharacterMapping, library: Character[], identities = false): Array<[string, string]> {
-  return story.characters.flatMap(role => {
-    const character = library.find(item => item.id === mapping[role.name])
-    if (!character) return []
-    const pairs: Array<[string, string]> = [[role.name, character.name]]
-    if (identities) {
-      pairs.push([role.visual_identity, character.description])
-      if (role.dialogue_style && character.dialogue_style) pairs.push([role.dialogue_style, character.dialogue_style])
-    }
-    return pairs
-  })
-}
-
-function mappedStory(story: StoryPlan, mapping: CharacterMapping, library: Character[]): StoryPlan {
-  const replacements = castReplacements(story, mapping, library)
-  const visit = (value: unknown, key = ''): unknown => {
-    if (typeof value === 'string') return /(^id$|_id$|_ids$)/.test(key) ? value : replaceCastText(value, replacements)
-    if (Array.isArray(value)) return value.map(item => visit(item, key))
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, visit(v, k)]))
-    return value
-  }
-  const result = visit(story) as StoryPlan
-  result.characters = story.characters.map((role, index) => {
-    const character = library.find(item => item.id === mapping[role.name])
-    return character ? { ...result.characters[index], name: character.name, visual_identity: character.description,
-      dialogue_style: character.dialogue_style || role.dialogue_style } : result.characters[index]
-  })
-  return result
-}
-
-const castLocksMarker = 'AUTHORITATIVE CONFIGURED CHARACTER LOCKS'
-function mappedCastPrompt(text: string, story: StoryPlan, mapping: CharacterMapping, library: Character[]) {
-  const main = text.split(castLocksMarker)[0].trimEnd()
-  const mapped = replaceCastText(main, castReplacements(story, mapping, library, true))
-  const cast = story.characters.map(role => library.find(item => item.id === mapping[role.name])).filter((item): item is Character => Boolean(item))
-  if (!cast.length) return mapped
-  return mapped + '\n\n' + castLocksMarker + ' — preserve these designs exactly:\n' + cast.map(character =>
-    '- ' + character.name + ': ' + character.description + (character.dialogue_style ? '\n  Dialogue style: ' + character.dialogue_style : '')).join('\n')
-}
-
 function CharacterPortrait({ character, preview }: { character: Character; preview?: string }) {
   const image = preview || character.character_image_id || character.generated_media_id || character.reference_images?.[0]
   return image ? <MediaThumbnail id={image} kind={preview || character.character_image_id || character.reference_images?.[0] === image ? 'image' : 'video'}
@@ -436,6 +338,8 @@ export default function NewVideoPage({ mount }: Props) {
   const [lipSyncEnabled, setLipSyncEnabled] = useState(true)
   const [narrationEnabled, setNarrationEnabled] = useState(false)
   const [ambientSoundEnabled, setAmbientSoundEnabled] = useState(true)
+  const [narrationVolume, setNarrationVolume] = useState(1)
+  const [ambienceVolume, setAmbienceVolume] = useState(1)
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('auto')
   const [comparisonMode, setComparisonMode] = useState<ExecutionMode>('parallel')
   const [comparisonRunning, setComparisonRunning] = useState(false)
@@ -450,6 +354,7 @@ export default function NewVideoPage({ mount }: Props) {
   const [mappingPreviews, setMappingPreviews] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const promptRequest = useRef<AbortController | null>(null)
+  const [promptElapsed, setPromptElapsed] = useState<number | null>(null)
   const conversationRequestId = useRef(crypto.randomUUID().replaceAll('-', ''))
   const targetLibraryId = useRef('recent')
   const conversationLoadGeneration = useRef(0)
@@ -501,6 +406,13 @@ export default function NewVideoPage({ mount }: Props) {
   const [videoLanguagesLoading, setVideoLanguagesLoading] = useState(true)
 
   useEffect(() => () => promptRequest.current?.abort(), [])
+  useEffect(() => {
+    if (promptElapsed === null) return
+    const started = Date.now() - promptElapsed * 1000
+    const timer = window.setInterval(() => setPromptElapsed(Math.floor((Date.now() - started) / 1000)), 1000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [promptElapsed === null])
 
   useEffect(() => {
     let live = true
@@ -707,6 +619,8 @@ export default function NewVideoPage({ mount }: Props) {
     setLipSyncEnabled(true)
     setNarrationEnabled(false)
     setAmbientSoundEnabled(true)
+    setNarrationVolume(1)
+    setAmbienceVolume(1)
     setPhase('brief')
     setGenerationStatus('idle')
     setPlan(null)
@@ -822,6 +736,8 @@ export default function NewVideoPage({ mount }: Props) {
       setLipSyncEnabled(Boolean(manifest.lip_synced_requested))
       setNarrationEnabled(Boolean(manifest.narration_requested))
       setAmbientSoundEnabled(Boolean(manifest.ambience_requested))
+      setNarrationVolume(readVolume(manifest.narration_volume))
+      setAmbienceVolume(readVolume(manifest.ambience_volume))
       setExecutionMode('auto')
       const originalPrompt = String(manifest.story_plan_prompt_original || (storyPlan ? project.prompt || '' : ''))
       setPlan(storyPlan)
@@ -1112,6 +1028,7 @@ export default function NewVideoPage({ mount }: Props) {
     reference_characters: Object.fromEntries(Object.entries(referenceCharacters).filter(([image, character]) => referenceImageIds.includes(image) && selectedIds.includes(character))),
     frame_rate: Number(fps), resolution,
     narration: narrationEnabled, ambience: ambientSoundEnabled, subtitles: false,
+    narration_volume: narrationVolume, ambience_volume: ambienceVolume,
     lip_synced: lipSyncEnabled, character_ids: selectedIds,
     video_languages: selectedVideoLanguages.map(code => ({ code, name: videoLanguageLabel(code) })),
   })
@@ -1123,6 +1040,7 @@ export default function NewVideoPage({ mount }: Props) {
     if (!effectiveBrief) { setError('Describe the project or select a reference video.'); return }
     const controller = new AbortController()
     promptRequest.current = controller
+    setPromptElapsed(0)
     setBusy(true); setError(''); setNotice(''); setPhase('brief')
     let endActivity = () => {}
     try {
@@ -1167,9 +1085,11 @@ export default function NewVideoPage({ mount }: Props) {
       setProjectStatus('draft')
       setDraftSaved(true)
       setPhase('review')
-      setNotice(result.story_plan?.planner_model === 'local MLX Gemma 3 12B'
-        ? 'Prompt generated and saved using the local Gemma story planner. Review every section, then generate the video.'
-        : 'Prompt generated and saved. Review every section, then generate the video.')
+      setNotice('Prompt generated and saved'
+        + (result.story_plan?.planner_model ? ` by ${result.story_plan.planner_model}` : '')
+        + (typeof result.story_plan?.planner_seconds === 'number' ? ` in ${result.story_plan.planner_seconds}s` : '')
+        + '. Review every section, then generate the video.'
+        + (result.story_plan?.planner_warning ? ` Note: ${result.story_plan.planner_warning}.` : ''))
       publishProjectHeader(String(saved.project.title || projectTitle()))
       dispatchBridgeEvent(mount.ownerDocument, 'tara:video-project-list-load-request', {})
       void activateSavedConversation(linkedConversationId).catch(() => undefined)
@@ -1182,6 +1102,7 @@ export default function NewVideoPage({ mount }: Props) {
       endActivity()
       if (promptRequest.current === controller) {
         promptRequest.current = null
+        setPromptElapsed(null)
         setBusy(false)
       }
     }
@@ -1205,7 +1126,7 @@ export default function NewVideoPage({ mount }: Props) {
     for (const delay of [0, 350, 900]) {
       if (delay) await new Promise(resolve => window.setTimeout(resolve, delay))
       try {
-        result = await readResponse(await fetch('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'video', title: requestedTitle, conversation_id: conversationRequestId.current }) }))
+        result = await readResponse(await fetch('/api/conversations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'video', title: requestedTitle, conversation_id: conversationRequestId.current, binned_ids: binnedConversationIds(mount.ownerDocument.defaultView?.localStorage) }) }))
         break
       } catch (error) { lastError = error }
     }
@@ -1245,6 +1166,7 @@ export default function NewVideoPage({ mount }: Props) {
       conversation_id: linkedConversationId,
       target_duration: Number(outputDuration), aspect_ratio: outputAspect, frame_rate: Number(fps), resolution,
       narration: narrationEnabled, ambience: ambientSoundEnabled, subtitles: false, lip_synced: lipSyncEnabled,
+      narration_volume: narrationVolume, ambience_volume: ambienceVolume,
       generation_flow: 'auto',
       auto_duration: true, fit_length_to_script: true,
       character_ids: directInput ? selectedIds : mappedIds,
@@ -1321,7 +1243,17 @@ export default function NewVideoPage({ mount }: Props) {
     publishProjectHeader(projectTitle())
     if (!conversationId) return
     try {
-      await readResponse(await fetch('/api/conversations/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: conversationId, title: projectTitle() }) }))
+      const response = await fetch('/api/conversations/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: conversationId, title: projectTitle(), binned_ids: binnedConversationIds(mount.ownerDocument.defaultView?.localStorage) }) })
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        if (data.duplicate_title) {
+          setError(await resolveConversationTitleConflictMessage(
+            data.existing_title || projectTitle(), data.existing_conversation_id || '', data.existing_kind,
+            mount.ownerDocument.defaultView?.localStorage))
+          return
+        }
+        throw new Error(data.error || 'The project name could not be saved.')
+      }
       dispatchBridgeEvent(mount.ownerDocument, 'tara:conversation-list-load-request', {})
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'The project name could not be saved.')
@@ -1452,12 +1384,13 @@ export default function NewVideoPage({ mount }: Props) {
     const sampleTitle = `${title || projectTitle()} · 10s comparison`.slice(0, 120)
     const sampleBrief = `Create a ten second excerpt with a clear visual action and continuous objects from this story: ${brief || title || projectTitle()}`
     const settings = { visualStyle, selectedIds, aspect, fps, resolution, narrationEnabled, ambientSoundEnabled,
-      lipSyncEnabled, selectedVideoLanguages }
+      narrationVolume, ambienceVolume, lipSyncEnabled, selectedVideoLanguages }
     resetToNewProject()
     setTitle(sampleTitle); setBrief(sampleBrief); setDuration('10')
     setVisualStyle(settings.visualStyle); setSelectedIds(settings.selectedIds); setAspect(settings.aspect)
     setFps(settings.fps); setResolution(settings.resolution); setNarrationEnabled(settings.narrationEnabled)
     setAmbientSoundEnabled(settings.ambientSoundEnabled)
+    setNarrationVolume(settings.narrationVolume); setAmbienceVolume(settings.ambienceVolume)
     setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages)
     publishProjectHeader(sampleTitle)
     setNotice('Review this 10 second brief, then generate its prompt. Use the same saved sample for both flows.')
@@ -1495,9 +1428,9 @@ export default function NewVideoPage({ mount }: Props) {
         </section>
   )
 
-  if (storyboard) return <StoryboardStudio key={storyboardId} document={mount.ownerDocument} initialId={storyboardId}
+  if (storyboard) return <Suspense fallback={null}><StoryboardStudio key={storyboardId} document={mount.ownerDocument} initialId={storyboardId}
     initialStyle={visualStyle === 'cinematic_cartoon_3d' ? 'cartoon' : visualStyle === 'photorealistic_3d' ? 'realistic' : 'cinematic'}
-    onBack={() => { setStoryboard(false); setStoryboardId('') }} />
+    onBack={() => { setStoryboard(false); setStoryboardId('') }} /></Suspense>
 
   return <div className="category-video-page-content">
     <ParallelRecovery projectId={projectId || ''} onStarted={id => {
@@ -1516,7 +1449,7 @@ export default function NewVideoPage({ mount }: Props) {
       <button type="button" className={phase === 'complete' ? 'active' : ''} aria-current={phase === 'complete' ? 'step' : undefined} onClick={() => setPhase('complete')} disabled={directInput ? !projectId : !plan}><i>{directInput ? 2 : 3}</i> Video</button>
     </div>
     {activityError && <p role="alert" className="cat-video-error">Could not check generation status. Retrying automatically. {activityError}</p>}
-    {scenePipeline && !(phase === 'complete' && generationStatus === 'idle') && <SceneProductionProgress pipeline={scenePipeline} />}
+    {phase === 'complete' && generationStatus === 'idle' && scenePipeline && <SceneProductionProgress pipeline={scenePipeline} />}
 
     {phase === 'brief' && <form className={`cat-video-workbench${stacked ? ' cat-video-direct-workbench' : ''}`} onSubmit={event => {
       if (!canGenerateStyle) { event.preventDefault(); setError('This style is available for selection only. Video generation is not connected yet.'); return }
@@ -1598,7 +1531,7 @@ export default function NewVideoPage({ mount }: Props) {
         </section>
 
         {videoFormat !== 'storytelling' && <div className="cat-video-prompt-actions" data-generating={busy && Boolean(promptRequest.current)}>
-          <button className="cat-video-primary" type="submit" disabled={generationLocked || episodeUploading || (inputMode === 'topic' && Boolean(formatError)) || !(directInput ? suppliedScript.trim() : effectiveBrief)}>{busy && promptRequest.current ? <><span className="cat-video-spinner"/> Writing the plan…</> : directInput ? 'Generate Video' : referenceVideoIds.length ? 'Plan next episode' : 'Generate prompt'}<span aria-hidden="true">→</span></button>
+          <button className="cat-video-primary" type="submit" disabled={generationLocked || episodeUploading || (inputMode === 'topic' && Boolean(formatError)) || !(directInput ? suppliedScript.trim() : effectiveBrief)}>{busy && promptRequest.current ? <><span className="cat-video-spinner"/> Writing the plan…{promptElapsed !== null ? ` ${promptElapsed}s` : ''}{promptElapsed !== null && promptElapsed >= 55 ? ' · planner still writing; it fails clearly rather than lowering quality' : ''}</> : directInput ? 'Generate Video' : referenceVideoIds.length ? 'Plan next episode' : 'Generate prompt'}<span aria-hidden="true">→</span></button>
           {busy && promptRequest.current && <button className="cat-video-secondary" type="button" onClick={cancelPromptGeneration}>Cancel generation</button>}
           <button className="cat-video-secondary" type="button" onClick={() => void saveDraft()} disabled={busy || episodeUploading || !(directInput ? suppliedScript.trim() : effectiveBrief) || draftSaved}>{draftSaved ? 'Draft saved' : 'Save draft'}</button>
         </div>}
@@ -1618,6 +1551,15 @@ export default function NewVideoPage({ mount }: Props) {
             <label><input type="checkbox" checked={lipSyncEnabled} onChange={event => { setLipSyncEnabled(event.target.checked); resetGenerated() }} />Lip-sync</label>
             <label><input type="checkbox" checked={narrationEnabled} onChange={event => { setNarrationEnabled(event.target.checked); resetGenerated() }} />Narration</label>
             <label><input type="checkbox" checked={ambientSoundEnabled} onChange={event => { setAmbientSoundEnabled(event.target.checked); resetGenerated() }} />Ambient sound</label>
+          </div>
+          <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
+            <label>Narration volume {Math.round(narrationVolume * 100)}%
+              <input type="range" min={0} max={150} step={5} value={Math.round(narrationVolume * 100)} disabled={!narrationEnabled} aria-label="Narration volume" onChange={event => { setNarrationVolume(Number(event.target.value) / 100); setDraftSaved(false) }} />
+            </label>
+            <label>Ambience volume {Math.round(ambienceVolume * 100)}%
+              <input type="range" min={0} max={150} step={5} value={Math.round(ambienceVolume * 100)} disabled={!ambientSoundEnabled} aria-label="Ambience volume" onChange={event => { setAmbienceVolume(Number(event.target.value) / 100); setDraftSaved(false) }} />
+            </label>
+            <small>100% keeps the current mix; 0% mutes that stem.</small>
           </div>
           <div className="cat-video-field cat-video-voice-field">
             <div className="cat-video-field-heading"><label htmlFor="cat-video-voice-performance">Voice performance</label>
@@ -1652,7 +1594,7 @@ export default function NewVideoPage({ mount }: Props) {
       {videoFormat === 'storytelling' && <>
         <div className="cat-video-full-width-cast">{castSection}</div>
         <div className="cat-video-prompt-actions cat-video-full-width-actions" data-generating={busy && Boolean(promptRequest.current)}>
-          <button className="cat-video-primary" type="submit" disabled={generationLocked || episodeUploading || (inputMode === 'topic' && Boolean(formatError)) || !(directInput ? suppliedScript.trim() : effectiveBrief)}>{busy && promptRequest.current ? <><span className="cat-video-spinner"/> Writing the plan…</> : directInput ? 'Generate Video' : referenceVideoIds.length ? 'Plan next episode' : 'Generate prompt'}<span aria-hidden="true">→</span></button>
+          <button className="cat-video-primary" type="submit" disabled={generationLocked || episodeUploading || (inputMode === 'topic' && Boolean(formatError)) || !(directInput ? suppliedScript.trim() : effectiveBrief)}>{busy && promptRequest.current ? <><span className="cat-video-spinner"/> Writing the plan…{promptElapsed !== null ? ` ${promptElapsed}s` : ''}{promptElapsed !== null && promptElapsed >= 55 ? ' · planner still writing; it fails clearly rather than lowering quality' : ''}</> : directInput ? 'Generate Video' : referenceVideoIds.length ? 'Plan next episode' : 'Generate prompt'}<span aria-hidden="true">→</span></button>
           {busy && promptRequest.current && <button className="cat-video-secondary" type="button" onClick={cancelPromptGeneration}>Cancel generation</button>}
           <button className="cat-video-secondary" type="button" onClick={() => void saveDraft()} disabled={busy || episodeUploading || !(directInput ? suppliedScript.trim() : effectiveBrief) || draftSaved}>{draftSaved ? 'Draft saved' : 'Save draft'}</button>
         </div>

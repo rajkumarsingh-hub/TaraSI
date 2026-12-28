@@ -98,6 +98,7 @@ export default function VideoGenerationPipeline({
   subtitlesRequested = false,
   audioRequested = false,
   assemblyNeeded = false,
+  unifiedSteps,
 }: {
   progress: string
   progressPercent: number
@@ -123,6 +124,7 @@ export default function VideoGenerationPipeline({
   subtitlesRequested?: boolean
   audioRequested?: boolean
   assemblyNeeded?: boolean
+  unifiedSteps?: VideoPipelineStep[]
 }) {
   const percent = Math.max(0, Math.min(100, Number(progressPercent) || 0))
   const active = running && !complete
@@ -186,7 +188,7 @@ export default function VideoGenerationPipeline({
   const reviewState = steps.find(step => step.id === 'review')?.status === 'skipped' ? 'Skipped' : workerState(['review'], reviewActive, complete && steps.find(step => step.id === 'review')?.status === 'complete')
   const processingMode = active ? processing?.mode || 'idle' : 'idle'
   const processingScope = retaking ? (processingMode === 'parallel' ? 'Retakes and review' : 'Retakes') : ({ prepare: 'Preparation', load_model: 'Model loading', render: 'Video generation', review: 'Review', export: 'Export' } as Record<string, string>)[phase] || 'Pipeline'
-  const simpleFlow = characterVideo || steps.some(step => step.id === 'review' && step.status === 'skipped')
+  const simpleFlow = characterVideo || Boolean(unifiedSteps?.length) || steps.some(step => step.id === 'review' && step.status === 'skipped')
   const activePhase = phase || steps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.id || ''
   const statusOf = (ids: string[]): VideoPipelineStep['status'] => {
     const states = ids.map(id => steps.find(step => step.id === id)?.status).filter((state): state is VideoPipelineStep['status'] => Boolean(state))
@@ -196,7 +198,7 @@ export default function VideoGenerationPipeline({
     if (states.length && states.every(state => state === 'complete' || state === 'skipped')) return 'complete'
     return 'waiting'
   }
-  const visibleSteps: VideoPipelineStep[] = characterVideo
+  const visibleSteps: VideoPipelineStep[] = unifiedSteps?.length ? unifiedSteps : characterVideo
     ? (() => {
         const operation = currentOperation.toLowerCase()
         const activeIndex = operation.includes('prepare project') ? 0
@@ -262,17 +264,22 @@ export default function VideoGenerationPipeline({
         ]
         return all
       })()
+  // Only applicable stages appear in the snakeline: conditional stages
+  // (narration, subtitles, audio, assembly, LipDub, approvals, ...) that
+  // this generation does not need are omitted, not shown as skipped, so
+  // the stage count and per-stage progress reflect the actual work.
+  const applicableSteps = visibleSteps.filter(step => step.status !== 'skipped')
   const animationSubstage = currentOperation.match(/Animation stage \d+ of \d+/i)?.[0]
-  const stageRows = Array.from({ length: Math.ceil(visibleSteps.length / pipelineColumns) }, (_, index) =>
-    visibleSteps.slice(index * pipelineColumns, (index + 1) * pipelineColumns))
+  const stageRows = Array.from({ length: Math.ceil(applicableSteps.length / pipelineColumns) }, (_, index) =>
+    applicableSteps.slice(index * pipelineColumns, (index + 1) * pipelineColumns))
   const stageProgress = (step: VideoPipelineStep) => {
     if (step.status === 'complete' || step.status === 'skipped') return 100
     if (step.status !== 'active') return 0
     if (step.id === 'animate_scenes' && frameProgress?.total) {
       return Math.max(0, Math.min(100, frameProgress.completed / frameProgress.total * 100))
     }
-    const index = visibleSteps.findIndex(candidate => candidate.id === step.id)
-    const stageSpan = 100 / Math.max(1, visibleSteps.length)
+    const index = applicableSteps.findIndex(candidate => candidate.id === step.id)
+    const stageSpan = 100 / Math.max(1, applicableSteps.length)
     return Math.max(0, Math.min(100, (percent - index * stageSpan) / stageSpan * 100))
   }
   const openCentralLog = () => document.dispatchEvent(new CustomEvent('tara:open-operation-log', { detail: { itemId, activity } }))

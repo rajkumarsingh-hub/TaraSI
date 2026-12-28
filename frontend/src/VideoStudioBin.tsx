@@ -4,6 +4,7 @@ import { requestConfirmation } from './confirmRequest'
 import { downloadMediaFile } from './useMediaObjectUrl'
 import { isTauriRuntime } from './isTauriRuntime'
 import { readVideoConversationBin, writeVideoConversationBin, VIDEO_CONVERSATION_BIN_EVENT, type BinnedVideoConversation } from './videoConversationBin'
+import { planBinRestoreRenames, VIDEO_LIBRARIES_KEY, VIDEO_MEMBERSHIPS_KEY } from './conversationTitleConflict'
 
 type BinItem = {
   id: string
@@ -122,9 +123,53 @@ export default function VideoStudioBin({ mount }: { mount: HTMLElement }) {
     if (item._type === 'Video conversation') {
       const conversations = readVideoConversationBin(mount.ownerDocument.defaultView?.localStorage)
       if (name === 'restore') {
-        writeVideoConversationBin(mount.ownerDocument, conversations.filter(conversation => conversation.id !== item.id))
-        setItems(current => current.filter(entry => entry.id !== item.id || entry._type !== 'Video conversation'))
-        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: `${item.name || 'Video conversation'} restored to its library.` })
+        if (pending) return
+        setPending(`Video conversation-${item.id}`)
+        try {
+          const doc = mount.ownerDocument
+          const storage = doc.defaultView?.localStorage
+          const readStored = <T,>(key: string, fallback: T): T => {
+            try { const value = storage?.getItem(key); return value ? JSON.parse(value) as T : fallback } catch { return fallback }
+          }
+          const [listResponse, storyboardResponse] = await Promise.all([
+            fetch('/api/conversations', { cache: 'no-store' }),
+            fetch('/api/storyboard', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'summaries' }) }).catch(() => null),
+          ])
+          const list = await listResponse.json()
+          if (!listResponse.ok) throw new Error(list.error || 'Could not load conversations before restoring.')
+          const storyboard = storyboardResponse ? await storyboardResponse.json().catch(() => ({})) : {}
+          const all = (Array.isArray(list.conversations) ? list.conversations : []) as Array<{ id: string; title?: string; kind?: string }>
+          const restored = all.find(conversation => conversation.id === item.id)
+            || { id: item.id, title: item.name || 'Video conversation', kind: 'video' }
+          // The restored project keeps its name. A same-name project already
+          // in the same library is renamed to "Name (n)" first; a same-name
+          // project in another library is left alone.
+          const renames = planBinRestoreRenames({
+            restored,
+            conversations: all,
+            binnedIds: conversations.map(conversation => conversation.id),
+            memberships: readStored<Record<string, string>>(VIDEO_MEMBERSHIPS_KEY, {}),
+            libraries: readStored<Array<{ id: string; name: string }>>(VIDEO_LIBRARIES_KEY, []),
+            storyboardIds: Array.isArray(storyboard.projects) ? storyboard.projects.map((project: { id?: string }) => project.id).filter(Boolean) : [],
+          })
+          for (const rename of renames) {
+            const response = await fetch('/api/conversations/rename', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id: rename.id, title: rename.toTitle, binned_ids: conversations.map(conversation => conversation.id) }),
+            })
+            const result = await response.json()
+            if (!response.ok) throw new Error(result.error || `Could not rename the existing “${rename.fromTitle}” before restoring.`)
+            dispatchBridgeEvent(doc, 'tara:conversation-renamed', { id: rename.id, title: result.conversation?.title || rename.toTitle, kind: 'video', active: false })
+          }
+          writeVideoConversationBin(doc, conversations.filter(conversation => conversation.id !== item.id))
+          setItems(current => current.filter(entry => entry.id !== item.id || entry._type !== 'Video conversation'))
+          dispatchBridgeEvent(doc, 'tara:conversation-list-load-request', {})
+          dispatchBridgeEvent(doc.getElementById('toast') || mount, 'tara:toast-show', { message: renames.length
+            ? `“${restored.title || item.name || 'Video conversation'}” restored to its library. The existing project with that name was renamed to ${renames.map(rename => `“${rename.toTitle}”`).join(', ')}.`
+            : `${item.name || 'Video conversation'} restored to its library.` })
+        } catch (error) {
+          dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+        } finally { setPending('') }
         return
       }
       if (name === 'delete') {

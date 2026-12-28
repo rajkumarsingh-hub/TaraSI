@@ -385,6 +385,21 @@ class ModelServiceMixin:
                 initial_progress = f"Syncing the MLX model pack from Hugging Face bucket {bucket_id}…"
             else:
                 command = [str(hf_cli), "download", repo, "--revision", revision, "--local-dir", str(output)]
+                if model_id == "ltx23_mlx_q4":
+                    # Install only Tara's minimal LTX-2.3 runtime pack. The
+                    # full repository also contains dev/1.1 transformers and
+                    # training LoRAs that this local generation path does not use.
+                    for pattern in (
+                        "transformer-distilled.safetensors",
+                        "connector.safetensors",
+                        "vae_encoder.safetensors",
+                        "vae_decoder.safetensors",
+                        "audio_vae.safetensors",
+                        "vocoder.safetensors",
+                        "spatial_upscaler_x2_v1_1.safetensors",
+                        "*.json",
+                    ):
+                        command.extend(["--include", pattern])
                 initial_progress = "Downloading pinned model components from Hugging Face…"
             process = svc.subprocess.Popen(command, stdout=svc.subprocess.PIPE, stderr=svc.subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
             with self.lock:

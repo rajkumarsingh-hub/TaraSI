@@ -15,7 +15,7 @@ type ImageItem = { id: string; filename: string; url: string; width?: number; he
 type SavedCharacter = { id: string; name: string; storyboard_style?: string; video_specs?: Record<string, string> }
 type Library = { id: string; name: string }
 type LibraryState = { libraries: Library[]; memberships: Record<string, string> }
-type Job = ImagePipelineState & { id: string; status: 'running' | 'cancelling' | 'complete' | 'failed' | 'cancelled'; started_at: number; media?: ImageItem }
+type Job = ImagePipelineState & { id: string; status: 'queued' | 'running' | 'cancelling' | 'complete' | 'failed' | 'cancelled'; started_at: number; media?: ImageItem }
 const recent = { id: 'recent', name: 'Recent' }
 const imageLibrary = { id: 'images', name: 'Images' }
 const storageKey = 'tara.image-studio.libraries.v1'
@@ -85,7 +85,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
   const [now, setNow] = useState(Date.now())
   const folders = [imageLibrary, recent, ...library.libraries]
   const currentFolder = folders.find(item => item.id === folder) || imageLibrary
-  const busy = starting || job?.status === 'running' || job?.status === 'cancelling'
+  const busy = starting || job?.status === 'queued' || job?.status === 'running' || job?.status === 'cancelling'
 
   useEffect(() => {
     let active = true
@@ -131,14 +131,14 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
   }, [doc])
   useEffect(() => { try { localStorage.setItem(storageKey, JSON.stringify(library)) } catch { /* session only */ } }, [library])
   useEffect(() => {
-    if (!job || !['running', 'cancelling'].includes(job.status)) return
+    if (!job || !['queued', 'running', 'cancelling'].includes(job.status)) return
     let active = true
     const poll = async () => {
       try {
         const next = await api<Job>('/api/image-studio/jobs/' + job.id)
         if (!active) return
         setJob(next)
-        if (!['running', 'cancelling'].includes(next.status)) {
+        if (!['queued', 'running', 'cancelling'].includes(next.status)) {
           localStorage.removeItem(jobKey)
           localStorage.removeItem(jobLabelKey)
           setPendingImage(null)
@@ -326,7 +326,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
           <label>Aspect ratio <select value={subject === 'scene' ? aspect : '9:16'} disabled={subject !== 'scene'} onChange={e => setAspect(e.target.value)}><option>1:1</option><option>16:9</option><option>9:16</option></select></label></div>
           <label>Reference image <select value={reference} onChange={e => setReference(e.target.value)}><option value="">None</option>{images.map(item => <option key={item.id} value={item.id}>{item.filename}</option>)}</select></label>
           <button className="cat-video-primary" type="submit" disabled={busy || !prompt.trim()}>{busy ? 'Generating…' : 'Generate image'}</button>
-          {busy && <div className="image-studio-progress" role="status"><progress/><span>{job?.status === 'cancelling' ? 'Cancelling…' : 'Generating locally…'} {job ? Math.max(0, Math.floor(now / 1000 - job.started_at)) + 's' : ''}</span><button type="button" onClick={() => void cancel()} disabled={!job || job.status === 'cancelling'}>Cancel</button></div>}
+          {busy && <div className="image-studio-progress" role="status"><progress/><span>{job?.status === 'cancelling' ? 'Cancelling…' : job?.status === 'queued' ? 'Waiting for local resources…' : 'Generating locally…'} {job ? Math.max(0, Math.floor(now / 1000 - job.started_at)) + 's' : ''}</span><button type="button" onClick={() => void cancel()} disabled={!job || job.status === 'cancelling'}>Cancel</button></div>}
           {job && <ImageGenerationPipeline job={job} />}
           {job?.status === 'complete' && job.media && <div className="image-studio-result"><ImageTile item={job.media} onOpen={() => { setSelected(job.media!); setPreview(true) }}/><button type="button" onClick={() => { move(job.media!.id, 'images'); open('library') }}>View in Images</button></div>}
           {job?.status === 'cancelled' && <p role="status">Image generation cancelled.</p>}

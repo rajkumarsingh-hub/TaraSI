@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
+import { EmptyState, LoadingState } from './StateViews'
 
 type Choice = {
   id: string; name: string; display_name?: string; memory_gb: number; size_gb: number
@@ -72,10 +73,12 @@ export default function RecommendedChatModels({ mount, initialState }: Props) {
   const specs = state.specifications || {}
   const textModel = state.text_model
   const isInstalled = (choice: Choice) => textModel.installed_models.includes(choice.name) || Boolean(textModel.model_refs?.[choice.name])
-  if (!state.loaded) return <p role="status" aria-live="polite">Loading local model recommendations…</p>
-  if (textModel.suggested.length === 0) return <p role="status">No chat models are recommended for this device right now.</p>
+  if (!state.loaded) return <LoadingState message="Loading local model recommendations…" />
+  if (textModel.suggested.length === 0) return <EmptyState role="status" message="No chat models are recommended for this device right now." />
+  const available = textModel.suggested.filter((choice) => !isInstalled(choice))
+  if (available.length === 0) return <p className="catalog-footnote">All recommended chat models are installed. Their details are listed above.</p>
   return <>
-    {[...textModel.suggested].sort((a,b)=>Number(isInstalled(b))-Number(isInstalled(a))).map((choice) => {
+    {available.map((choice) => {
       const installed = isInstalled(choice)
       const ready = installed && (textModel.selected === choice.name || textModel.selected === textModel.model_refs?.[choice.name])
       const runtimeInstalled = choice.gguf ? Boolean(textModel.llama_installed) : textModel.runner_installed

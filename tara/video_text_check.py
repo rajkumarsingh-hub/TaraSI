@@ -9,20 +9,37 @@ import sys
 import time
 from pathlib import Path
 
+from tara.atomic_io import atomic_write_json
 from tara.config import DATA_DIR
 
 
 def requested_apparel_text(manifest: dict | None) -> tuple[str, ...]:
     """Extract exact, explicitly requested print from character clothing descriptions."""
+    # Accept a project dict as well as a manifest.
+    if isinstance(manifest, dict) and isinstance(manifest.get("manifest"), dict):
+        manifest = manifest["manifest"]
     values = []
     for profile in (manifest or {}).get("character_profiles") or []:
         if not isinstance(profile, dict):
             continue
         fields = profile.get("identity_fields") if isinstance(profile.get("identity_fields"), dict) else {}
-        clothing = str(fields.get("clothing") or "")
-        for match in re.finditer(r"[\"'“”‘’]([^\"'“”‘’\n]{1,40})[\"'“”‘’]", clothing):
-            value = re.sub(r"\s+", " ", match.group(1)).strip()
-            if value and value not in values:
+        clothing = " ".join(str(fields.get(k) or "") for k in
+                            ("clothing", "outfit", "appearance"))
+        clothing += " " + str(profile.get("visual_identity") or "")
+        clothing += " " + str(profile.get("clothing") or "")
+        found = [m.group(1) for m in re.finditer(
+            r"[\"'“”‘’]([^\"'“”‘’\n]{1,40})[\"'“”‘’]", clothing)]
+        # Unquoted print: "ENJOY shirt", "shirt with ENJOY printed",
+        # "the word ENJOY on his chest".
+        found += [m.group(1) for m in re.finditer(
+            r"\b(?:word|text|print(?:ed)?|lettering)\s+([A-Z][A-Z0-9 ]{1,20}?)"
+            r"(?:\s+on|\s+across|[,.;]|$)", clothing)]
+        found += [m.group(1) for m in re.finditer(
+            r"\b([A-Z]{3,12})\s+(?:shirt|t-shirt|tee|top|jacket|"
+            r"sweater|hoodie|dress|cap|hat)\b", clothing)]
+        for raw in found:
+            value = re.sub(r"\s+", " ", raw).strip(" .,")
+            if value and value not in values and len(value) <= 40:
                 values.append(value)
     return tuple(values)
 
@@ -40,6 +57,10 @@ def _allowed_apparel_detection(result: dict, allowed_text: tuple[str, ...] | lis
         return None
     # Explicit clothing print belongs around the character's body. This keeps
     # a matching word in the usual lower subtitle band from using the exception.
+    # A caption layout is a wide, thin band spanning most of the frame
+    # width; clothing print is compact and sits on the torso.
+    if width > 0.55 and height < 0.09:
+        return None
     if x < 0.12 or x + width > 0.88 or y < 0.32 or y + height > 0.78:
         return None
     return str(result.get("text") or "")
@@ -97,8 +118,8 @@ def save_video_text_evidence(path: Path, result: dict, project_id: str, job_id: 
     folder = DATA_DIR / "video-check-evidence" / project_id / job_id
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "detector-result.json").write_text(
-            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(folder / "detector-result.json", result,
+                          ensure_ascii=False, indent=2)
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             return folder

@@ -1,6 +1,6 @@
 # Tara Video Studio
 
-This is the current feature and release-check reference for Video Studio. Older phase logs, transfer checkpoints, process IDs, and repeated test output were removed; implementation history belongs in Git. The broader desktop migration is tracked in [ARCHITECTURE_MIGRATION_PLAN.md](ARCHITECTURE_MIGRATION_PLAN.md).
+This is the current feature and release-check reference for Video Studio. Older phase logs, transfer checkpoints, process IDs, and repeated test output were removed; implementation history belongs in Git. The broader desktop migration is tracked in [ARCHITECTURE_MIGRATION_PLAN.md](ARCHITECTURE_MIGRATION_PLAN.md). Forward work (export-gate verification first, then narration/ambience, timelines, calibration, lip-sync, reproducible generation) is ordered in [docs/video-production-future.md](docs/video-production-future.md), refreshed 2026-12-26; the capabilities and limits below were not re-run in a packaged build on that date.
 
 ## Current capabilities
 
@@ -27,3 +27,7 @@ This is the current feature and release-check reference for Video Studio. Older 
 ## Release verification
 
 Use disposable projects and local media. Follow [the test guide](tests/VIDEO_TESTING.md). Do not treat a smoke render or passing unit tests as a substitute for app-level review. Do not leave verification media in the user’s library.
+
+## Export-gate verification — 2026-12-26
+
+Export now fails closed at the recording choke point (`tara/video_export_gate.py`, enforced in `record_video_export` / `record_video_segment_update` / `record_video_reanalysis`): export is blocked when visual review is unavailable, missing, or stale, and when the burned-in text/subtitle pixel check is missing, unavailable, or detects text. Fast mode remains an explicit user choice to skip visual review only; it never bypasses the pixel-text check, and any override is logged and stored on the export record. Recovered renders are recorded only after the pixel-text check passes on the actual file. Verified by fake-reviewer unit tests (`tests/test_video_export_gate.py`: reviewer down blocks, text detected blocks, missing/stale blocks, clear review allows) run locally with Mac-only dependencies stubbed; a packaged-app end-to-end run with a real vision reviewer is still required (remaining work item 1). Each export also records a reproducible generation record (model, seed(s), key parameters, final-prompt SHA-256, timestamps) in the project manifest; lip-sync scoring (`tara/lip_sync_verification.py`) and reviewer score calibration (`tara/review_calibration.py`) harnesses are advisory/synthetic until labelled data exists.

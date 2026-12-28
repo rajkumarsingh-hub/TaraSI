@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { requestConfirmation } from './confirmRequest'
+import { EmptyState, ErrorState } from './StateViews'
 
 type Variant = { quant: string; size_bytes?: number; download_gb?: number; minimum_memory_gb?: number }
 type Candidate = {
@@ -115,6 +117,16 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
         : hasGguf
           ? `GGUF files are available, but Tara does not yet have an installer for ${candidate.task.toLowerCase()}.${evaluations ? ` Published evaluations: ${evaluations}.` : ''}`
           : `No compatible GGUF quant was found in this repository.${evaluations ? ` Published evaluations: ${evaluations}.` : ''}`
+      if (installed) {
+        const summary = mount.ownerDocument.getElementById('installedInventoryModelSummary')
+        const top = mount.ownerDocument.getElementById('installedModelSummary') as HTMLElement | null
+        if (top) top.hidden = false
+        return summary ? createPortal(<div className="installed-model-summary-row" key={candidate.id}>
+          <strong>{candidate.id} · {quant || llamaModel?.id || 'GGUF'}</strong>
+          <span>Installed · {llamaModel ? 'llama.cpp' : 'Ollama'} · {candidate.task} · {sizeGb.toFixed(1)} GB · minimum {neededMemory} GB memory · {candidate.license || 'license details in model card'}</span>
+          <a href={candidate.url} rel="noopener noreferrer" target="_blank">Model card and license</a>
+        </div>, summary) : null
+      }
       return <article className="model-catalog-card" key={candidate.id}>
         <header><h4>{candidate.id}</h4><span className={`compatibility-pill ${installed || fits ? '' : 'blocked'}`}>{badge}</span></header>
         <div className="model-catalog-metrics">
@@ -157,8 +169,8 @@ export default function ModelDiscoveryCandidates({ mount, initialState }: Props)
         <div data-model-progress-key={candidate.id} />
       </article>
     })}
-    {!candidates.length && <div className="model-catalog-empty" role="status" aria-live="polite">{state.empty_message}</div>}
-    {state.errors_message && <div className="model-catalog-empty" role="status" aria-live="polite">{state.errors_message}</div>}
+    {!candidates.length && <EmptyState as="div" className="model-catalog-empty" role="status" message={state.empty_message} />}
+    {state.errors_message && <ErrorState className="model-catalog-empty" role="status" message={state.errors_message} />}
     {state.notice && <p className="catalog-footnote">{state.notice}</p>}
   </>
 }

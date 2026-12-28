@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import { EmptyState } from './StateViews'
 
 type Server = { id: string; name: string; status: string; tool_count?: number; error?: string; tools?: string[] }
 type State = { servers: Server[]; pendingId?: string }
@@ -50,6 +51,6 @@ export default function McpServerList({ mount, initialState }: Props) {
         <div className="settings-item-source">{(server.tools || []).join(', ')}</div>
       </div>
       <button type="button" className="memory-close" disabled={state.pendingId === server.id} onClick={() => disconnect(server)}>Disconnect</button>
-    </li>) : <li className="settings-empty">No MCP servers are connected.</li>}
+    </li>) : <EmptyState as="li" className="settings-empty" message="No MCP servers are connected." />}
   </>
 }

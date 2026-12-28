@@ -2,37 +2,86 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import hashlib
 import hmac
 import re
 import secrets
 import sqlite3
+import threading
 import time
+import types
 import os
 from pathlib import Path
 
+from tara.memory_embeddings import (
+    EMBEDDING_KINDS,
+    cosine_similarity,
+    pack_vector,
+    unpack_vector,
+    validate_vector,
+)
 from tara.skills import BUILTIN_SKILLS
 from tara.storage_lock import acquire_legacy_database_lock, release_legacy_database_lock
 from tara.web_access import PERMISSION_LABELS, permission_for_request, permission_covers
 
 TOKEN = re.compile(r"[a-z0-9]+")
 PENDING_EPISODE_OUTCOME = "Tara was interrupted before finishing this reply."
+# Embeddings-based recall (future-scope item 4) is OFF unless explicitly
+# enabled AND a real embedding provider is injected; see
+# tara/memory_embeddings.py. No text-embedding model ships with Tara yet,
+# so enabling the flag alone changes nothing.
+EMBEDDINGS_ENV_FLAG = "TARA_MEMORY_EMBEDDINGS"
+# Minimum cosine similarity for a semantic hit to be used by
+# relevant_memories; weaker hits fall through to the keyword results.
+EMBEDDING_MIN_SCORE = 0.2
 
 
 class ConversationTitleConflict(ValueError):
-    def __init__(self, title: str, existing_id: str):
+    def __init__(self, title: str, existing_id: str, existing_kind: str = ""):
         super().__init__(f'A conversation named “{title}” already exists.')
         self.title = title
         self.existing_id = existing_id
+        self.existing_kind = existing_kind
+
+
+def _serialized(method):
+    """Run a Memory method under the instance lock (legacy SQLite only).
+
+    The legacy connection is shared across threads, so every method runs
+    whole under one re-entrant lock: multi-statement transactions and
+    cursor fetches can never interleave with another thread's work. The
+    Rust-backed store serializes on its own side and is left untouched.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        if getattr(self, "_rust_storage", False):
+            return method(self, *args, **kwargs)
+        lock = getattr(self, "_db_lock", None)
+        if lock is None:
+            return method(self, *args, **kwargs)
+        with lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 class Memory:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, embeddings_enabled: bool | None = None, embedding_provider=None):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.user_id = "default"
+        self._db_lock = threading.RLock()
         self._rust_storage = os.environ.get("TARA_TAURI_WORKER") == "1"
+        if embeddings_enabled is None:
+            embeddings_enabled = os.environ.get(EMBEDDINGS_ENV_FLAG, "").strip().lower() in {"1", "true", "yes", "on"}
+        # Tauri mode: the Rust broker has no text-embedding operation, so
+        # embeddings stay a no-op there (keyword recall via the broker is
+        # unchanged) until the broker grows storage + search operations.
+        self._embeddings_enabled = bool(embeddings_enabled) and not self._rust_storage
+        self._embedding_provider = embedding_provider
         if self._rust_storage:
             self._db = None
             self._fts_available = False
@@ -40,7 +89,9 @@ class Memory:
             self._fts_available = bool(result.get("fts_available"))
             return
         self._storage_lock = acquire_legacy_database_lock(path)
-        self._db = sqlite3.connect(path)
+        self._db = sqlite3.connect(path, timeout=10, check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA foreign_keys=ON")
         path.parent.chmod(0o700)
         if path.exists():
             path.chmod(0o600)
@@ -94,18 +145,43 @@ class Memory:
         if "kind" not in conversation_columns:
             self._db.execute("alter table conversations add column kind text not null default 'chat'")
         self._db.execute(
-            "insert or ignore into conversations(id,title,created_at,updated_at) "
-            "select 'default','Earlier conversation',min(created_at),max(created_at) from episodes having count(*) > 0"
+            "insert or ignore into conversations(id,title,created_at,updated_at,title_key) "
+            "select 'default','Earlier conversation',min(created_at),max(created_at),? "
+            "from episodes having count(*) > 0",
+            (self._title_key("Earlier conversation"),),
         )
         self._db.execute("delete from conversations where not exists (select 1 from episodes e where e.conversation_id=conversations.id)")
-        for conversation_id, title in self._db.execute("select id,title from conversations").fetchall():
-            self._db.execute("update conversations set title_key=? where id=?", (self._title_key(title), conversation_id))
-        try:
-            self._db.execute("create unique index if not exists conversations_user_title_unique on conversations(user_id,title_key)")
-        except sqlite3.IntegrityError:
-            # Keep old data readable if it predates title uniqueness; all new
-            # writes still check collisions while holding an immediate lock.
-            pass
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS tara_storage_migrations"
+            "(migration_id TEXT PRIMARY KEY, applied_at REAL NOT NULL)"
+        )
+        applied_migrations = {
+            row[0] for row in self._db.execute("SELECT migration_id FROM tara_storage_migrations")
+        }
+        # Rewrite title keys once, as a recorded migration, instead of on
+        # every start. A later row with an empty key (for example written by
+        # an older build) still triggers the same repair.
+        if "memory-title-key-v1" not in applied_migrations or self._db.execute(
+            "select 1 from conversations where title_key='' and trim(title)<>'' limit 1"
+        ).fetchone():
+            for conversation_id, title, title_key in self._db.execute(
+                "select id,title,title_key from conversations"
+            ).fetchall():
+                if title_key != self._title_key(title):
+                    self._db.execute(
+                        "update conversations set title_key=? where id=?",
+                        (self._title_key(title), conversation_id),
+                    )
+            self._db.execute(
+                "INSERT OR IGNORE INTO tara_storage_migrations(migration_id,applied_at) VALUES(?,?)",
+                ("memory-title-key-v1", time.time()),
+            )
+        # Title uniqueness applies only to conversations that are not in the
+        # Bin: the Bin may hold several projects with the same name (each has
+        # a unique id), and a library project may reuse a binned name. A
+        # database-wide unique index cannot express that, so drop the legacy
+        # index and enforce uniqueness in code, excluding binned ids.
+        self._db.execute("drop index if exists conversations_user_title_unique")
         try:
             self._db.execute(
                 "create virtual table if not exists memory_search using fts5(kind unindexed, item_id unindexed, searchable)"
@@ -113,8 +189,16 @@ class Memory:
             self._fts_available = True
         except sqlite3.OperationalError:
             self._fts_available = False
-        if self._fts_available:
-            # Backfill old rows once, then index each new memory item as it is saved.
+        if self._fts_available and (
+            "memory-fts-backfill-v1" not in applied_migrations
+            or self._db.execute(
+                "select (select count(*) from teachings) + (select count(*) from episodes)"
+                " != (select count(*) from memory_search)"
+            ).fetchone()[0]
+        ):
+            # Backfill old rows once (recorded as a migration, and re-run if
+            # the index count drifts, e.g. rows saved while FTS was missing),
+            # then index each new memory item as it is saved.
             for kind, table, text_expr in (
                 ("teaching", "teachings", "text"),
                 ("episode", "episodes", "user_text || ' ' || actions || ' ' || outcome"),
@@ -127,6 +211,29 @@ class Memory:
                         "insert into memory_search(kind,item_id,searchable) values(?,?,?)",
                         (kind, str(item_id), searchable),
                     )
+            self._db.execute(
+                "INSERT OR IGNORE INTO tara_storage_migrations(migration_id,applied_at) VALUES(?,?)",
+                ("memory-fts-backfill-v1", time.time()),
+            )
+        # Additive and downgrade-safe: older builds ignore this table.
+        # Rows are only written when embeddings are enabled with a
+        # provider, or via an explicit store_embedding call.
+        self._db.execute(
+            """
+            create table if not exists memory_embeddings (
+                kind text not null check (kind in ('teaching', 'episode')),
+                item_id integer not null,
+                model_id text not null,
+                dimension integer not null,
+                vector blob not null,
+                created_at real not null,
+                primary key (kind, item_id, model_id)
+            )
+            """
+        )
+        self._db.execute(
+            "create index if not exists memory_embeddings_model on memory_embeddings(model_id, kind)"
+        )
         self._db.execute(
             """
             create table if not exists approvals (
@@ -276,12 +383,26 @@ class Memory:
     def _title_key(title: str) -> str:
         return " ".join(title.split()).casefold()
 
-    def _available_title(self, title: str, user_id: str, exclude_id: str | None = None) -> str:
+    @staticmethod
+    def _clean_binned_ids(binned_ids) -> list[str]:
+        # The Bin lives in the frontend (localStorage), so callers pass the
+        # binned conversation ids whose titles must not block reuse.
+        cleaned: list[str] = []
+        for value in binned_ids or []:
+            item = str(value).strip()[:80]
+            if item and item not in cleaned:
+                cleaned.append(item)
+            if len(cleaned) >= 1000:
+                break
+        return cleaned
+
+    def _available_title(self, title: str, user_id: str, exclude_id: str | None = None, binned_ids=None) -> str:
+        binned = self._clean_binned_ids(binned_ids)
         if self._rust_storage:
-            return str(self._rust("available_title", {"title": title, "user_id": user_id, "exclude_id": exclude_id})["title"])
+            return str(self._rust("available_title", {"title": title, "user_id": user_id, "exclude_id": exclude_id, "binned_ids": binned})["title"])
         base = " ".join(title.split())[:80] or "New Chat"
         rows = self._db.execute("select id,title_key from conversations where user_id=?", (user_id,)).fetchall()
-        used = {key for conversation_id, key in rows if conversation_id != exclude_id}
+        used = {key for conversation_id, key in rows if conversation_id != exclude_id and conversation_id not in binned}
         candidate = base
         suffix_number = 2
         while self._title_key(candidate) in used:
@@ -315,6 +436,7 @@ class Memory:
         if self._fts_available:
             self._db.execute("insert into memory_search values('teaching',?,?)", (str(cur.lastrowid), cleaned))
         self._db.commit()
+        self._maybe_embed("teaching", int(cur.lastrowid), cleaned)
         return int(cur.lastrowid)
 
     def teaching_entries(self, limit: int = 200, user_id: str | None = None) -> list[dict]:
@@ -343,10 +465,12 @@ class Memory:
                 return False
             if self._fts_available:
                 self._db.execute("delete from memory_search where kind='teaching' and item_id=?", (str(teaching_id),))
+            self._delete_embeddings("teaching", teaching_id)
             self._db.execute("update teachings set text=? where id=? and user_id=?", (cleaned, teaching_id, owner))
             if self._fts_available:
                 self._db.execute("insert into memory_search values('teaching',?,?)", (str(teaching_id), cleaned))
             self._db.commit()
+            self._maybe_embed("teaching", teaching_id, cleaned)
             return True
         except Exception:
             self._db.rollback()
@@ -366,6 +490,7 @@ class Memory:
                 return False
             if self._fts_available:
                 self._db.execute("delete from memory_search where kind='teaching' and item_id=?", (str(teaching_id),))
+            self._delete_embeddings("teaching", teaching_id)
             self._db.execute("delete from teachings where id=? and user_id=?", (teaching_id, owner))
             self._db.commit()
             return True
@@ -402,10 +527,12 @@ class Memory:
                 return False
             if self._fts_available:
                 self._db.execute("delete from memory_search where kind='episode' and item_id=?", (str(episode_id),))
+            self._delete_embeddings("episode", episode_id)
             self._db.execute("update episodes set actions='[]' where id=? and user_id=?", (episode_id, owner))
             if self._fts_available:
                 self._db.execute("insert into memory_search values('episode',?,?)", (str(episode_id), f"{row[0]} {row[1]}"))
             self._db.commit()
+            self._maybe_embed("episode", episode_id, f"{row[0]} {row[1]}")
             return True
         except Exception:
             self._db.rollback()
@@ -1129,10 +1256,10 @@ class Memory:
         ).fetchall()
         return [row[0] for row in reversed(rows)]
 
-    def create_conversation(self, conversation_id: str, title: str = "New Chat", user_id: str | None = None, kind: str = "chat") -> dict:
+    def create_conversation(self, conversation_id: str, title: str = "New Chat", user_id: str | None = None, kind: str = "chat", binned_ids=None) -> dict:
         now = time.time()
         owner = user_id or self.user_id
-        unique_title = self._available_title(title, owner)
+        unique_title = self._available_title(title, owner, binned_ids=binned_ids)
         if self._rust_storage:
             result = self._rust("create_conversation", {"conversation_id": conversation_id, "title": unique_title, "title_key": self._title_key(unique_title), "user_id": owner, "kind": kind, "created_at": now})
             return result["conversation"]
@@ -1169,15 +1296,16 @@ class Memory:
         ).fetchone()
         return row is None or row[0] == "New Chat"
 
-    def rename_conversation(self, conversation_id: str, title: str, user_id: str | None = None) -> bool:
+    def rename_conversation(self, conversation_id: str, title: str, user_id: str | None = None, binned_ids=None) -> bool:
         cleaned = " ".join(title.split())[:80]
         if not cleaned:
             raise ValueError("A conversation name can't be empty.")
         owner = user_id or self.user_id
+        binned = self._clean_binned_ids(binned_ids)
         if self._rust_storage:
-            result = self._rust_raw("rename_conversation", {"conversation_id": conversation_id, "title": cleaned, "title_key": self._title_key(cleaned), "user_id": owner, "updated_at": time.time()})
+            result = self._rust_raw("rename_conversation", {"conversation_id": conversation_id, "title": cleaned, "title_key": self._title_key(cleaned), "user_id": owner, "updated_at": time.time(), "binned_ids": binned})
             if result.get("code") == "title_conflict":
-                raise ConversationTitleConflict(result.get("existing_title", ""), result.get("existing_id", ""))
+                raise ConversationTitleConflict(result.get("existing_title", ""), result.get("existing_id", ""), result.get("existing_kind", ""))
             if result.get("ok") is not True:
                 raise ValueError("The conversation could not be renamed.")
             return bool(result.get("changed"))
@@ -1186,12 +1314,17 @@ class Memory:
             if not self._db.execute("select 1 from conversations where id=? and user_id=?", (conversation_id, owner)).fetchone():
                 self._db.rollback()
                 return False
+            # Binned conversations never block a name: only a non-binned
+            # conversation with the same title is a conflict.
+            placeholders = ",".join("?" for _ in binned)
             conflict = self._db.execute(
-                "select id,title from conversations where user_id=? and title_key=? and id<>? limit 1",
-                (owner, self._title_key(cleaned), conversation_id),
+                "select id,title,kind from conversations where user_id=? and title_key=? and id<>?"
+                + (f" and id not in ({placeholders})" if binned else "")
+                + " limit 1",
+                (owner, self._title_key(cleaned), conversation_id, *binned),
             ).fetchone()
             if conflict:
-                raise ConversationTitleConflict(conflict[1], conflict[0])
+                raise ConversationTitleConflict(conflict[1], conflict[0], conflict[2])
             self._db.execute(
                 "update conversations set title=?,title_key=?,updated_at=? where id=? and user_id=?",
                 (cleaned, self._title_key(cleaned), time.time(), conversation_id, owner),
@@ -1239,6 +1372,11 @@ class Memory:
         episode_ids = [str(row[0]) for row in self._db.execute("select id from episodes where conversation_id=? and user_id=?", (conversation_id, owner))]
         if self._fts_available and episode_ids:
             self._db.executemany("delete from memory_search where kind='episode' and item_id=?", [(item_id,) for item_id in episode_ids])
+        if episode_ids:
+            self._db.executemany(
+                "delete from memory_embeddings where kind='episode' and item_id=?",
+                [(int(item_id),) for item_id in episode_ids],
+            )
         self._db.execute("delete from episodes where conversation_id=? and user_id=?", (conversation_id, owner))
         self._db.execute("delete from conversations where id=? and user_id=?", (conversation_id, owner))
         self._db.commit()
@@ -1264,6 +1402,7 @@ class Memory:
                     "delete from memory_search where kind='episode' and item_id=?",
                     (str(episode_id),),
                 )
+            self._delete_embeddings("episode", episode_id)
             self._db.execute(
                 "delete from episodes where id=? and conversation_id=? and user_id=?",
                 (episode_id, conversation_id, owner),
@@ -1301,6 +1440,7 @@ class Memory:
             revised, count = pattern.subn(replacement, outcome)
             if count:
                 self._db.execute("update episodes set outcome=? where id=? and user_id=?", (revised, episode_id, owner))
+                self._delete_embeddings("episode", episode_id)
                 if self._fts_available:
                     row = self._db.execute("select user_text,actions from episodes where id=? and user_id=?", (episode_id, owner)).fetchone()
                     self._db.execute("delete from memory_search where kind='episode' and item_id=?", (str(episode_id),))
@@ -1377,6 +1517,7 @@ class Memory:
                 cur_id = replace_episode_id
                 if self._fts_available:
                     self._db.execute("delete from memory_search where kind='episode' and item_id=?", (str(cur_id),))
+                self._delete_embeddings("episode", cur_id)
             else:
                 cur = self._db.execute(
                     "insert into episodes (user_text, actions, outcome, created_at, conversation_id, user_id, duration_seconds) values (?, ?, ?, ?, ?, ?, ?)",
@@ -1389,13 +1530,56 @@ class Memory:
                     (str(cur_id), f"{user_text} {json.dumps(actions)} {outcome}"),
                 )
             self._db.commit()
+            self._maybe_embed("episode", int(cur_id), f"{user_text} {outcome}")
             return int(cur_id)
         except Exception:
             self._db.rollback()
             raise
 
     def relevant_memories(self, query: str, limit: int = 5, conversation_id: str | None = None) -> list[dict]:
-        """Retrieve the most relevant teachings and past turns using local SQLite FTS5."""
+        """Retrieve the most relevant teachings and past turns.
+
+        Default (embeddings flag off, no provider, or Tauri/Rust storage):
+        exactly the previous local SQLite FTS5 / token-overlap behaviour.
+        With embeddings enabled and a provider injected (legacy SQLite
+        only), semantic hits above EMBEDDING_MIN_SCORE come first and any
+        remaining slots are filled from the keyword results, so items
+        that have no stored vector yet are never hidden. Result dicts
+        keep the keyword shape: teachings {kind, text}, episodes
+        {kind, user_text, actions, outcome}.
+        """
+        if limit <= 0:
+            return self._relevant_memories_keyword(query, limit, conversation_id)
+        if self._embeddings_enabled and self._embedding_provider is not None:
+            try:
+                semantic = self.embedding_search(
+                    self._provider_embed(query), limit=limit,
+                    conversation_id=conversation_id, min_score=EMBEDDING_MIN_SCORE,
+                )
+            except Exception:
+                semantic = []
+            if semantic:
+                result = [
+                    {key: value for key, value in item.items() if key not in ("id", "score")}
+                    for item in semantic
+                ]
+                if len(result) < limit:
+                    seen = {
+                        (item["kind"], item.get("text") or item.get("user_text"), item.get("outcome"))
+                        for item in result
+                    }
+                    for item in self._relevant_memories_keyword(query, limit, conversation_id):
+                        key = (item["kind"], item.get("text") or item.get("user_text"), item.get("outcome"))
+                        if key not in seen:
+                            result.append(item)
+                            seen.add(key)
+                        if len(result) >= limit:
+                            break
+                return result[:limit]
+        return self._relevant_memories_keyword(query, limit, conversation_id)
+
+    def _relevant_memories_keyword(self, query: str, limit: int = 5, conversation_id: str | None = None) -> list[dict]:
+        """Keyword recall: local SQLite FTS5, token-overlap fallback."""
         if self._rust_storage and self._fts_available:
             terms = list(dict.fromkeys(TOKEN.findall(query.lower())))
             if not terms:
@@ -1437,6 +1621,197 @@ class Memory:
                 if row:
                     result.append({"kind": kind, "user_text": row[0], "actions": json.loads(row[1]), "outcome": row[2]})
         return result
+
+    # --- Embeddings plumbing (future-scope item 4) ---------------------
+    # Storage + cosine retrieval only; no model ships yet. Automatic
+    # embedding/recall needs _embeddings_enabled and an injected provider
+    # (see tara/memory_embeddings.py). Explicit store_embedding /
+    # embedding_search calls work whenever vectors exist, flag or not, so
+    # tests and a future backfill can inject vectors directly. Tauri/Rust
+    # storage has no embedding operation: every method below is a no-op
+    # there (returns False / [] / 0) and keyword recall is untouched.
+
+    @property
+    def embeddings_enabled(self) -> bool:
+        """True only when the flag is on and storage is legacy SQLite."""
+        return self._embeddings_enabled
+
+    def _provider_model_id(self) -> str:
+        model_id = getattr(self._embedding_provider, "model_id", None)
+        return str(model_id) if model_id else "injected"
+
+    def _provider_embed(self, text: str) -> list[float]:
+        provider = self._embedding_provider
+        embed = getattr(provider, "embed", None)
+        vector = embed(text) if callable(embed) else provider(text)
+        return validate_vector(vector)
+
+    def _delete_embeddings(self, kind: str, item_id: int) -> None:
+        """Drop stored vectors for an item whose text changed or is gone.
+
+        Runs regardless of the flag so vectors stored during an earlier
+        enabled period never outlive their source text. Caller owns the
+        surrounding transaction/commit.
+        """
+        self._db.execute(
+            "delete from memory_embeddings where kind=? and item_id=?", (kind, int(item_id))
+        )
+
+    def _maybe_embed(self, kind: str, item_id: int, text: str) -> None:
+        """Embed one saved item if enabled; never fail the memory write.
+
+        Runs after the write commits, under the instance lock, so a
+        provider must be local and fast. A provider failure leaves the
+        item unembedded; keyword recall still finds it and
+        backfill_embeddings can retry later.
+        """
+        if not self._embeddings_enabled or self._embedding_provider is None:
+            return
+        try:
+            self.store_embedding(kind, item_id, self._provider_embed(text), model_id=self._provider_model_id())
+        except Exception:
+            pass
+
+    def store_embedding(self, kind: str, item_id: int, vector, model_id: str | None = None) -> bool:
+        """Store one vector for a teaching/episode. False in Tauri mode.
+
+        Raises ValueError for an unknown kind, an invalid vector, a
+        missing source item, or a dimension that differs from vectors
+        already stored under the same model_id (use a new model_id, or
+        clear_embeddings first, when the model changes).
+        """
+        if self._rust_storage:
+            return False
+        if kind not in EMBEDDING_KINDS:
+            raise ValueError(f"Unknown memory kind for embedding: {kind!r}")
+        values = validate_vector(vector)
+        model = str(model_id or self._provider_model_id())
+        table = "teachings" if kind == "teaching" else "episodes"
+        if not self._db.execute(f"select 1 from {table} where id=?", (int(item_id),)).fetchone():
+            raise ValueError(f"No {kind} with id {item_id} to attach an embedding to.")
+        existing = self._db.execute(
+            "select dimension from memory_embeddings where model_id=? limit 1", (model,)
+        ).fetchone()
+        if existing and int(existing[0]) != len(values):
+            raise ValueError(
+                f"Embedding dimension {len(values)} does not match dimension "
+                f"{int(existing[0])} already stored for model {model!r}."
+            )
+        self._db.execute(
+            "insert into memory_embeddings(kind,item_id,model_id,dimension,vector,created_at) "
+            "values(?,?,?,?,?,?) on conflict(kind,item_id,model_id) do update set "
+            "dimension=excluded.dimension, vector=excluded.vector, created_at=excluded.created_at",
+            (kind, int(item_id), model, len(values), pack_vector(values), time.time()),
+        )
+        self._db.commit()
+        return True
+
+    def clear_embeddings(self, model_id: str | None = None) -> int:
+        """Delete stored vectors (one model, or all); returns row count."""
+        if self._rust_storage:
+            return 0
+        if model_id is None:
+            cursor = self._db.execute("delete from memory_embeddings")
+        else:
+            cursor = self._db.execute("delete from memory_embeddings where model_id=?", (str(model_id),))
+        self._db.commit()
+        return int(cursor.rowcount)
+
+    def embedding_search(self, query_vector, limit: int = 5, conversation_id: str | None = None,
+                         model_id: str | None = None, min_score: float | None = None) -> list[dict]:
+        """Rank stored vectors by cosine similarity to ``query_vector``.
+
+        Only vectors stored under ``model_id`` (default: the provider's)
+        and owned by the current user are considered; episodes can be
+        scoped to one conversation. Rows whose dimension differs from
+        the query, or whose blob is malformed, are skipped. Returns []
+        in Tauri mode. Each hit is the keyword result shape plus ``id``
+        and ``score``. Brute-force scan: fine for a personal memory
+        store; revisit only if row counts reach tens of thousands.
+        """
+        if self._rust_storage or limit <= 0:
+            return []
+        query = validate_vector(query_vector)
+        model = str(model_id or self._provider_model_id())
+        rows = self._db.execute(
+            "select kind,item_id,dimension,vector from memory_embeddings where model_id=?", (model,)
+        ).fetchall()
+        scored = []
+        for kind, item_id, dimension, blob in rows:
+            if int(dimension) != len(query):
+                continue
+            vector = unpack_vector(bytes(blob), int(dimension))
+            if vector is None:
+                continue
+            score = cosine_similarity(query, vector)
+            if score is None or (min_score is not None and score < min_score):
+                continue
+            scored.append((score, kind, int(item_id)))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        result = []
+        for score, kind, item_id in scored:
+            if kind == "teaching":
+                row = self._db.execute(
+                    "select text from teachings where id=? and user_id=?", (item_id, self.user_id)
+                ).fetchone()
+                if row:
+                    result.append({"kind": kind, "id": item_id, "text": row[0], "score": score})
+            else:
+                if conversation_id is None:
+                    row = self._db.execute(
+                        "select user_text,actions,outcome from episodes where id=? and user_id=?",
+                        (item_id, self.user_id),
+                    ).fetchone()
+                else:
+                    row = self._db.execute(
+                        "select user_text,actions,outcome from episodes "
+                        "where id=? and user_id=? and conversation_id=?",
+                        (item_id, self.user_id, conversation_id),
+                    ).fetchone()
+                if row:
+                    result.append({
+                        "kind": kind, "id": item_id, "user_text": row[0],
+                        "actions": json.loads(row[1]), "outcome": row[2], "score": score,
+                    })
+            if len(result) >= limit:
+                break
+        return result
+
+    def backfill_embeddings(self, limit: int | None = None) -> dict:
+        """Embed teachings/episodes that have no vector for the provider.
+
+        Maintenance operation for when a real provider is first wired:
+        runs under the instance lock, so pass ``limit`` to batch it.
+        Returns {"embedded": n, "failed": n, "remaining": n}; all zero
+        when embeddings are disabled, no provider is set, or storage is
+        Tauri/Rust.
+        """
+        counts = {"embedded": 0, "failed": 0, "remaining": 0}
+        if not self._embeddings_enabled or self._embedding_provider is None:
+            return counts
+        model = self._provider_model_id()
+        pending = []
+        for kind, table, text_expr in (
+            ("teaching", "teachings", "text"),
+            ("episode", "episodes", "user_text || ' ' || outcome"),
+        ):
+            for item_id, text in self._db.execute(
+                f"select id, {text_expr} from {table} where user_id=? and not exists "
+                "(select 1 from memory_embeddings where kind=? and item_id=id and model_id=?) "
+                "order by id",
+                (self.user_id, kind, model),
+            ).fetchall():
+                pending.append((kind, int(item_id), str(text)))
+        if limit is not None:
+            counts["remaining"] = max(0, len(pending) - max(0, limit))
+            pending = pending[: max(0, limit)]
+        for kind, item_id, text in pending:
+            try:
+                self.store_embedding(kind, item_id, self._provider_embed(text), model_id=model)
+                counts["embedded"] += 1
+            except Exception:
+                counts["failed"] += 1
+        return counts
 
     def recent_episodes(self, limit: int | None = 8, conversation_id: str | None = None) -> list[dict]:
         """Return turns chronologically; pass limit=None for the full conversation."""
@@ -1496,6 +1871,14 @@ class Memory:
             )
         ranked.sort(key=lambda item: item[0], reverse=True)
         return [item[1] for item in ranked[:limit]]
+
+    # Guard every instance method with the per-instance lock; see
+    # _serialized. __init__ creates the lock and static methods do not
+    # touch the connection, so both are excluded.
+    for _name, _method in list(locals().items()):
+        if _name != "__init__" and isinstance(_method, types.FunctionType):
+            locals()[_name] = _serialized(_method)
+    del _name, _method
 
 
 def _tokens(text: str) -> set[str]:

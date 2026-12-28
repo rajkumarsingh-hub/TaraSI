@@ -162,7 +162,7 @@ export default memo(function WorkspaceMarkup() {
 <div className={"sidebar-resize-handle"} id={"sidebarResizeHandle"} role={"slider"} tabIndex={0} aria-label={"Resize Sidebar"} aria-orientation={"horizontal"}>
 </div>
 </aside>
-<main className={"main"}>
+<main className={"main"} id={"mainContent"} tabIndex={-1}>
 <header className={"topbar"}>
 <div>
 <div className={"top-title"} id={"workspaceTitle"}>{"Chat with Tara"}</div>
@@ -387,7 +387,7 @@ export default memo(function WorkspaceMarkup() {
 </div>
 </section>
 <section className={"video-panel"} id={"videoProjectsPanel"} role={"tabpanel"} aria-labelledby={"videoProjectsTab"} hidden={true}>
-<div id={"videoProjectsHeadingMount"} data-react-studio-heading={"true"} data-title={"Saved projects"} data-subtitle={"Projects are stored locally on this Mac. Select a draft to edit it, remove one you no longer need, or update a short section of a Tara-generated video. Updates save as a new version and preserve the original."}>
+<div id={"videoProjectsHeadingMount"} data-react-studio-heading={"true"}>
 </div>
 <ul className={"video-project-list"} id={"videoProjects"}>
 </ul>
@@ -400,7 +400,7 @@ export default memo(function WorkspaceMarkup() {
 </section>
 <section className={"video-panel"} id={"studioLibraryPanel"} hidden={true}>
 <section className={"studio-subpanel"} id={"studioVideosContent"} hidden={true}>
-<div id={"studioVideosHeadingMount"} data-react-studio-heading={"true"} data-title={"Videos"}>
+<div id={"studioVideosHeadingMount"} data-react-studio-heading={"true"}>
 </div>
 <input id={"studioVideoUpload"} type={"file"} accept={"video/mp4,video/quicktime,video/webm,video/x-m4v,video/x-msvideo"} multiple={true} hidden={true} />
 <div className={"studio-gallery-groups"}>
@@ -419,13 +419,13 @@ export default memo(function WorkspaceMarkup() {
 </div>
 </section>
 <section className={"studio-subpanel"} id={"studioCharactersContent"} hidden={true}>
-<div id={"studioCharactersHeadingMount"} data-react-studio-heading={"true"} data-title={"Characters"} data-subtitle={"Saved character configurations for image and video generation."}>
+<div id={"studioCharactersHeadingMount"} data-react-studio-heading={"true"}>
 </div>
 <div className={"studio-character-grid"} id={"videoCharacterList"} data-react-video-character-gallery={"true"}>
 </div>
 </section>
 <section className={"studio-subpanel"} id={"studioBinContent"} hidden={true}>
-<div id={"studioBinHeadingMount"} data-react-studio-heading={"true"} data-title={"Temporary Bin"} data-subtitle={"Restore items to their library or permanently delete them."}>
+<div id={"studioBinHeadingMount"} data-react-studio-heading={"true"}>
 </div>
 <div id={"studioBinItems"} className={"studio-bin-list"} data-react-studio-bin={"true"}>
 </div>
@@ -602,6 +602,12 @@ export default memo(function WorkspaceMarkup() {
 </div>
 <div id={"modelSetupProgress"} hidden={true}>
 </div>
+<section className={"installed-model-summary"} id={"installedModelSummary"} aria-live={"polite"} hidden={true}>
+<h3>{"Installed components and models"}</h3>
+<div id={"installedModelSummaryRows"}></div>
+<div id={"installedAudioModelSummary"}></div>
+<div id={"installedInventoryModelSummary"}></div>
+</section>
 <div data-react-settings-heading={"true"} data-title-id={"recommendedChatModelsHeading"} data-title={"Recommended chat models"} data-description={"Curated chat models, including Qwen4 when it is available for this device. These recommendations are separate from the searchable, popularity-ranked catalog below."}>
 </div>
 <div className={"model-setup-grid"} id={"modelSetupGrid"} aria-live={"polite"}>

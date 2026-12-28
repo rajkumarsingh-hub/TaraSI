@@ -49,7 +49,7 @@ export default function ConfirmDialog({ mount }: { mount: HTMLElement }) {
   }
 
   const message = request?.kind === 'conversation-conflict'
-      ? `A conversation named “${request.existingTitle || ''}” already exists. Would you like to merge them or choose a different title?`
+      ? `${request.message || `A conversation named “${request.existingTitle || ''}” already exists.`} Would you like to merge them or choose a different title?`
       : request?.message || ''
 
   return <dialog ref={dialogRef} className="tara-confirm-dialog" onCancel={(event) => {

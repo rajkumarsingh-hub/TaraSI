@@ -465,7 +465,10 @@ class Toolbox:
         if not blurb.startswith("#"):
             blurb = f"# {name}\n\n{blurb}"
         (dest / "README.md").write_text(blurb if blurb.endswith("\n") else blurb + "\n")
-        subprocess.run(["git", "init"], cwd=dest, capture_output=True, text=True)
+        try:
+            subprocess.run(["git", "init"], cwd=dest, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
         return f"Created {dest}."
 
     def remember(self, arguments: dict) -> str:
@@ -724,7 +727,10 @@ class Toolbox:
             'tell application "System Events" to get name of '
             "(processes whose background only is false)"
         )
-        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+        try:
+            result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            return "Couldn't list apps: listing visible apps timed out."
         if result.returncode != 0:
             return (
                 "Couldn't list apps. Allow this terminal under "
@@ -741,7 +747,10 @@ class Toolbox:
             from tara.broker_client import request_authorization
             result = request_authorization("process.open_application", {"app_name": name})
             return str(result.get("message") or "The permission request was denied.")
-        result = subprocess.run(["open", "-a", name], capture_output=True, text=True)
+        try:
+            result = subprocess.run(["open", "-a", name], capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return f"Couldn't open {name}: opening the app timed out."
         if result.returncode != 0:
             return result.stderr.strip() or f"Couldn't open {name}."
         return f"Opened {name}."
@@ -889,11 +898,10 @@ class Toolbox:
                 scene += f"\n\nPreserve this saved character exactly: {character['name']}. Visual identity: {str(character.get('description', '')).strip()}."
                 if character.get("image_guidance"):
                     scene += f" Image-generation guidance: {str(character['image_guidance']).strip()}."
-        if not explicit_style:
-            from tara.video_styles import style_direction
-            scene = style_direction("realistic") + " " + scene
-        else:
-            scene = "Create the requested image in the explicitly requested visual style. " + scene
+        # Style comes from the user's prompt/settings only; no default
+        # photorealistic (or any) style is imposed when none was chosen.
+        scene = ("Create the requested image in the explicitly requested visual style. " + scene
+                 if explicit_style else scene)
         if not subject:
             from tara.world_visuals import world_direction
             scene += "\n" + world_direction(scene)
@@ -992,9 +1000,9 @@ class Toolbox:
                 parsed = urlparse(endpoint)
                 if parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.scheme not in {"http", "https"}:
                     return "Set a local image-generation backend in Tara Settings. Remote endpoints are not supported."
-                negative = "text, watermark, border" if explicit_style else "cartoon, illustration, drawing, vector art, text, watermark, border"
-                if re.search(r"\b(lettering|word|written text|text reads|graphic text)\b", prompt, re.I):
-                    negative = ", ".join(part for part in negative.split(", ") if part != "text")
+                negative = "watermark, border"
+                if not re.search(r"\b(lettering|words?|written text|text|sign|poster|title|label|logo)\b", prompt, re.I):
+                    negative += ", text"
                 payload = {"prompt": scene, "negative_prompt": negative, "steps": 28, "width": width, "height": height, "cfg_scale": 7, "batch_size": 1}
                 image_endpoint = "/sdapi/v1/txt2img"
                 if reference_images:
@@ -1228,7 +1236,10 @@ def re_delete(script: str) -> bool:
 
 
 def _osascript(script: str, success: str) -> str:
-    result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True)
+    try:
+        result = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return "AppleScript timed out after 60 seconds."
     if result.returncode != 0:
         detail = result.stderr.strip() or "osascript failed"
         if "not allowed" in detail.lower() or "1002" in detail:
@@ -1719,7 +1730,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "create_image",
-            "description": "Generate a full raster image using Tara's selected local LTX-2.5 model and insert it inline in the chat. Default to photorealistic real-world imagery unless the current request or active image context specifies a style. Explicit paths are honored at download time; otherwise the configured Images location is used, falling back to system Downloads.",
+            "description": "Generate a full raster image using Tara's selected local LTX-2.5 model and insert it inline in the chat. Use only the style the current request or active image context specifies; impose no default style. Explicit paths are honored at download time; otherwise the configured Images location is used, falling back to system Downloads.",
             "parameters": {"type": "object", "properties": {"prompt": {"type": "string"}, "subject_type": {"type": "string", "enum": ["scene", "character", "prop", "tool"], "description": "Use character, prop or tool for an isolated subject asset; these are saved as transparent portrait PNGs. Use scene for complete images with backgrounds."}, "path": {"type": "string", "description": "Optional user-requested destination; saved only when the person clicks Download."}}, "required": ["prompt"]},
         },
     },

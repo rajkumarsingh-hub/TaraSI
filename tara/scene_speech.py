@@ -270,6 +270,8 @@ def scene_speech(manifest, duration, folder, run, settings):
                   key=lambda item: float(item[0]["time_seconds"]))
     if not cues:
         return None, None
+    from tara.audio_mix import narration_volume, volume_filter
+    narration_gain = narration_volume(manifest)
     profiles = {str(p.get("name", "")).casefold(): p for p in manifest.get("character_profiles", [])
                 if isinstance(p, dict)}
     files, filters, dialogue_labels, all_labels = [], [], [], []
@@ -291,7 +293,8 @@ def scene_speech(manifest, duration, folder, run, settings):
             raise ValueError("A spoken line is too long for its scene. Shorten it or increase the duration.")
         files += ["-i", str(audio)]
         modulation = "aresample=48000" if reference else modulation_filter(profile)
-        filters.append(f"[{i}:a]{modulation},atempo={speed:.6f},adelay={round(start * 1000)}:all=1[a{i}]")
+        gain = "" if visible else f",{volume_filter(narration_gain)}"
+        filters.append(f"[{i}:a]{modulation},atempo={speed:.6f}{gain},adelay={round(start * 1000)}:all=1[a{i}]")
         all_labels.append(f"[a{i}]")
         if visible:
             dialogue_labels.append(f"[a{i}]")

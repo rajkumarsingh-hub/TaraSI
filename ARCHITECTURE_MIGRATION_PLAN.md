@@ -15,6 +15,8 @@ The security and IPC invariants live in [ARCHITECTURE_CONTRACTS.md](ARCHITECTURE
 
 ## Current status (2026-12-10)
 
+_Documentation refreshed 2026-12-26; the status table below was not re-verified against code on that date and keeps its 2026-12-10 dating. Groundwork added 2026-12-26: [UI parity capture checklist](docs/ui-parity-capture-checklist.md) for Step 4 and [Step 11/14 plan](docs/migration-step11-14-plan.md). Windows remains deferred below, yet a maintained Windows build script (`build_tauri_windows.ps1`) exists — that contradiction is a decision for Raj, recorded in [README](README.md#decisions-needed-raj); do not delete the script or claim Windows support until he decides. Likewise, local/self-signed signing is not Developer ID/notarization; distribution needs Raj's Apple Developer credentials._
+
 | Step | Scope | Status |
 |---|---|---|
 | 1 | Capture existing UI and behavior | Complete for primary Home, Settings Overview, and Video Studio Create layouts. Populated, narrow, dark, and error-state captures remain parity references to add as needed. |
@@ -57,4 +59,8 @@ Migration is complete when the standard macOS app uses the target UI/IPC/storage
 - [Python UI baseline](UI_BASELINE.md)
 - [Model adapters](MODEL_ADAPTERS.md)
 - [Video workflow](VIDEO_WORKFLOW_PROGRESS.md)
+- [Future video production work](docs/video-production-future.md)
+- [UI parity capture checklist (Step 4)](docs/ui-parity-capture-checklist.md)
+- [Migration Step 11/14 plan and Hindi UI assessment](docs/migration-step11-14-plan.md)
+- [Diagnostics](DIAGNOSTICS.md)
 - [Test commands and isolation](tests/VIDEO_TESTING.md)

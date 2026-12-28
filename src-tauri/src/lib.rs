@@ -958,6 +958,7 @@ fn api_permission_intent(
                     | "/api/video/characters"
                     | "/api/video/languages"
                     | "/api/video/rules"
+                    | "/api/pipelines/queue"
                     | "/api/image-studio/model"
                     | "/api/operation-log"
             ) || media_content
@@ -1269,7 +1270,7 @@ fn api_permission_intent(
         let id = route.trim_start_matches("/api/conversations/");
         if id.is_empty()
             || id.len() > 80
-            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
         {
             return Err("invalid_request".into());
         }
@@ -2078,6 +2079,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                 let storage_request_id = request_id.clone();
                                 let storage_payload = frame.payload;
                                 let storage_inner = inner.clone();
+                                #[cfg(debug_assertions)]
                                 eprintln!("Tara storage broker: operation={storage_operation} stage=started");
                                 let storage_started = Instant::now();
                                 let spawn_result = dispatch_storage_broker(move || {
@@ -2219,6 +2221,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                     );
                                     let payload = match result {
                                         Ok(payload) => {
+                                            #[cfg(debug_assertions)]
                                             eprintln!("Tara storage broker: operation={storage_operation} status=ok elapsed_ms={}", storage_started.elapsed().as_millis());
                                             payload
                                         }
@@ -2346,7 +2349,7 @@ fn spawn_worker(app: tauri::AppHandle, inner: Arc<Inner>) -> Result<(), String> 
                                         && !title.chars().any(char::is_control)
                                         && !id.is_empty()
                                         && id.len() <= 80
-                                        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                                        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
                                     {
                                         Some((title.to_owned(), format!("Allow Tara to permanently delete “{title}” and its associated temporary artifacts?")))
                                     } else {
@@ -3895,6 +3898,7 @@ async fn conversation_list(worker: tauri::State<'_, WorkerManager>) -> Result<Va
         eprintln!("Tara conversation list IPC: error=invalid_response");
         return Err("invalid_response".into());
     };
+    #[cfg(debug_assertions)]
     eprintln!("Tara conversation list IPC: rows={}", conversations.len());
     Ok(result)
 }
@@ -4153,6 +4157,7 @@ async fn conversation_history(
         eprintln!("Tara conversation history IPC: error=invalid_response");
         return Err("invalid_response".into());
     };
+    #[cfg(debug_assertions)]
     eprintln!("Tara conversation history IPC: messages={}", messages.len());
     Ok(result)
 }
@@ -4611,6 +4616,7 @@ async fn legacy_api_request(
     )
     .await?;
     let response = parse_legacy_response(&worker, payload)?;
+    #[cfg(debug_assertions)]
     if method == "GET" && path.split('?').next() == Some("/api/conversations") {
         let count = serde_json::from_str::<Value>(&response.body)
             .ok()
@@ -5409,6 +5415,7 @@ pub fn run() {
             } else {
                 tauri::webview::PermissionResponse::Deny
             };
+            #[cfg(debug_assertions)]
             eprintln!(
                 "Tara webview microphone permission: origin={}, decision={}",
                 url.map(|url| url.origin().ascii_serialization())
@@ -5578,6 +5585,15 @@ mod api_permission_tests {
         assert!(question.contains("generated files not downloaded"));
         assert!(question.contains("A saved chat"));
         assert!(!question.contains("chat-123456789"));
+
+        let (target, _) = api_permission_intent(
+            "DELETE",
+            "/api/conversations/video_0123456789abcdef0123456789abcdef",
+            r#"{"title":"Video Project"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(target, "conversation “Video Project”");
     }
 
     #[test]

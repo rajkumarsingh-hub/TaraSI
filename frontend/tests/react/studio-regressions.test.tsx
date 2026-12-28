@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import VideoSidebarNav from '../../src/VideoSidebarNav'
 import { VideoCharacterDetails, VideoCharacterEditor } from '../../src/VideoCharacterScreens'
 import VideoStudioBin from '../../src/VideoStudioBin'
+import VideoStudioSectionHeading from '../../src/VideoStudioSectionHeading'
 import VideoMediaGroup from '../../src/VideoMediaGroup'
 import { writeVideoConversationBin } from '../../src/videoConversationBin'
 
@@ -23,6 +24,27 @@ afterEach(() => {
 })
 
 describe('studio navigation and recovery', () => {
+  it('keeps the Bin control without repeating the workspace heading or description', () => {
+    const root = mount('studioBinHeadingMount')
+    root.dataset.title = 'Temporary Bin'
+    root.dataset.subtitle = 'Restore items to their library or permanently delete them.'
+    render(<VideoStudioSectionHeading mount={root} />, { container: root })
+    expect(screen.getByRole('button', { name: 'Empty Bin' })).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: 'Temporary Bin' })).toBeNull()
+    expect(screen.queryByText('Restore items to their library or permanently delete them.')).toBeNull()
+  })
+
+  it('omits repeated Video Studio panel titles while retaining meaningful group headings', () => {
+    const root = mount('studioVideosHeadingMount')
+    root.dataset.title = 'Videos'
+    const { rerender } = render(<VideoStudioSectionHeading mount={root} />, { container: root })
+    expect(root.textContent).toBe('')
+    root.dataset.headingTag = 'h3'
+    root.dataset.title = 'Uploaded'
+    rerender(<VideoStudioSectionHeading mount={root} />)
+    expect(screen.getByRole('heading', { name: 'Uploaded', level: 3 })).toBeTruthy()
+  })
+
   it('updates library panels, headings and category navigation', () => {
     const nav = mount('nav')
     const images = mount('studioImagesContent')
@@ -133,6 +155,24 @@ describe('studio navigation and recovery', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Delete permanently' }))
     await screen.findByText('The Temporary Bin is empty.')
     expect(request).toHaveBeenCalledTimes(2)
+    expect(window.localStorage.getItem('tara.video.conversation-bin.v1')).toBe('[]')
+  })
+
+  it('permanently deletes a binned video conversation with Tara’s video-prefixed ID', async () => {
+    const root = mount('bin')
+    const confirmation = mount('confirmDialogMount')
+    confirmation.addEventListener('tara:confirm-dialog-open', event => {
+      const id = (event as CustomEvent<{ id: number }>).detail.id
+      confirmation.dispatchEvent(new CustomEvent('tara:confirm-dialog-result', { detail: { id, value: true } }))
+    })
+    const id = 'video_0123456789abcdef0123456789abcdef'
+    writeVideoConversationBin(document, [{ id, title: 'Video Project', kind: 'video', deleted_at: 1 }])
+    const request = vi.fn().mockResolvedValue(reply({ deleted: true }))
+    vi.stubGlobal('fetch', request)
+    render(<VideoStudioBin mount={root} />, { container: root })
+    fireEvent.click(screen.getByRole('button', { name: 'Delete permanently' }))
+    await screen.findByText('The Temporary Bin is empty.')
+    expect(request).toHaveBeenCalledWith(`/api/conversations/${id}`, expect.objectContaining({ method: 'DELETE' }))
     expect(window.localStorage.getItem('tara.video.conversation-bin.v1')).toBe('[]')
   })
 

@@ -18,6 +18,48 @@ from pathlib import Path
 from tara.config import DATA_DIR
 
 
+SAMPLES_PER_SECOND = 8  # mouth_landmarks.swift samples at 8 fps
+
+
+def best_mouth_lag(mouth: list[float | None],
+                   energy: list[float]) -> tuple[float, int] | None:
+    """(correlation, lag_samples) aligning mouth aperture to audio energy.
+
+    ``lag > 0`` pairs mouth[i] with energy[i + lag]: the mouth pattern
+    precedes the matching sound, i.e. the mouth moves *early* (for
+    example it starts at t=0 instead of waiting out the silent lead-in).
+    ``lag < 0`` means the mouth is late. Callers reporting an offset in
+    milliseconds must use ``-lag`` so positive means "mouth late"; the
+    previous ``+lag * 125`` reporting inverted this and made an early
+    mouth look late. The lead-in is already present in both the final
+    audio track and the conditioning slices, so it must not be added
+    again here.
+    """
+    def correlation(pairs: list[tuple[float, float]]) -> float | None:
+        if len(pairs) < 12:
+            return None
+        a, b = zip(*pairs)
+        ma, mb = sum(a) / len(a), sum(b) / len(b)
+        denom = math.sqrt(sum((x - ma) ** 2 for x in a)
+                          * sum((y - mb) ** 2 for y in b))
+        return (sum((x - ma) * (y - mb) for x, y in pairs) / denom
+                if denom > 1e-9 else None)
+
+    scores = []
+    for lag in range(-4, 5):
+        pairs = [(value, energy[i + lag]) for i, value in enumerate(mouth)
+                 if value is not None and 0 <= i + lag < len(energy)]
+        score = correlation(pairs)
+        if score is not None:
+            scores.append((score, lag))
+    return max(scores) if scores else None
+
+
+def mouth_offset_ms(lag_samples: int) -> int:
+    """Signed mouth offset: positive = mouth late, negative = mouth early."""
+    return -lag_samples * (1000 // SAMPLES_PER_SECOND)
+
+
 def diagnose_lip_sync(video, check_cancel=lambda: None):
     """Measure single-face mouth aperture against audio energy at several offsets."""
     unavailable = {"status": "unavailable", "verified": False}
@@ -74,25 +116,15 @@ def diagnose_lip_sync(video, check_cancel=lambda: None):
             coverage = sum(x is not None for x in mouth) / max(1, len(mouth))
             if coverage < 0.6:
                 return {**unavailable, "status": "insufficient_face_coverage", "face_coverage": round(coverage, 3)}
-            def correlation(pairs):
-                if len(pairs) < 12:
-                    return None
-                a, b = zip(*pairs)
-                ma, mb = sum(a) / len(a), sum(b) / len(b)
-                denom = math.sqrt(sum((x-ma)**2 for x in a) * sum((y-mb)**2 for y in b))
-                return sum((x-ma)*(y-mb) for x, y in pairs) / denom if denom > 1e-9 else None
-            scores = []
-            for lag in range(-4, 5):
-                pairs = [(value, energy[i + lag]) for i, value in enumerate(mouth)
-                         if value is not None and 0 <= i + lag < len(energy)]
-                score = correlation(pairs)
-                if score is not None:
-                    scores.append((score, lag))
-            if not scores:
+            best = best_mouth_lag(mouth, energy)
+            if best is None:
                 return {**unavailable, "status": "insufficient_motion"}
-            score, lag = max(scores)
+            score, lag = best
             return {"status": "diagnostic_only", "verified": False, "face_coverage": round(coverage, 3),
-                    "correlation": round(score, 3), "offset_ms": lag * 125}
+                    "correlation": round(score, 3),
+                    # Positive = mouth late, negative = mouth early.
+                    "offset_ms": mouth_offset_ms(lag),
+                    "mouth_lead_ms": -mouth_offset_ms(lag)}
     except InterruptedError:
         log_exception("lip_sync", "diagnose_lip_sync:except:94")
         raise

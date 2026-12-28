@@ -87,10 +87,20 @@ export default function ModelActivity({ panel }: { panel: HTMLElement }) {
     finally { setPendingId('') }
   }
   const audioCards = panel.querySelector('#audioModelCards')
+  const installedAudioSummary = panel.querySelector('#installedAudioModelSummary')
   const audioCapability = panel.querySelector('#audioCapabilityStatus')
   const audioModel = audio.find(model => model.id === 'qwen2-audio')
+  const installedAudio = audio.filter(model => model.status === 'installed')
+  const availableAudio = audio.filter(model => model.status !== 'installed')
+  const installedSummary = panel.querySelector('#installedModelSummary') as HTMLElement | null
+  if (installedSummary && installedAudio.length) installedSummary.hidden = false
   return <>
-  {audioCards && createPortal(audio.map(model => {
+  {installedAudioSummary && createPortal(installedAudio.map(model => <div className="installed-model-summary-row" key={model.id}>
+    <strong>{model.name}</strong>
+    <span>{model.id === 'stable_audio_3_small_sfx' ? 'Installed · ambient sound effects generation · up to 120 seconds per clip · Stability AI and Gemma terms' : model.id === 'mlx-audio' ? 'Installed · Apple Silicon audio model runtime' : 'Installed · audio understanding and listening model · ~6.56 GB download'}</span>
+    {model.id === 'stable_audio_3_small_sfx' && <a href="https://huggingface.co/stabilityai/stable-audio-3-small-sfx" rel="noreferrer">Model card and license</a>}
+  </div>), installedAudioSummary)}
+  {audioCards && createPortal(availableAudio.map(model => {
     const percent = Math.max(0, Math.min(100, Number(model.progress_percent || 0)))
     const label = model.status === 'missing' ? 'Not installed' : model.status === 'incomplete' ? 'Incomplete' : model.status === 'downloading' ? 'Downloading' : model.status === 'installed' ? 'Installed' : 'Unverified'
     return <article className="model-setup-card" key={model.id}>

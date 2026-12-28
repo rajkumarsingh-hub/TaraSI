@@ -2226,7 +2226,7 @@
       if(!title||!input||!save)return;
       save.disabled=true;
       try{
-        const data=await postJSON('/api/conversations/rename',{id:conversation.id,title});
+        const data=await postJSON('/api/conversations/rename',{id:conversation.id,title,binned_ids:binnedConversationIds()});
         conversation.title=data.conversation.title;
         if(conversation.id===activeConversationId)setWorkspaceTitle(`${conversation.kind==='video'?'Video studio':'Chat with Tara'} · ${conversation.title}`);
         renderConversationList();toast(`Renamed to “${conversation.title}”.`);
@@ -3152,9 +3152,15 @@
       if(document.getElementById('workspaceTitle')?.dataset.reactWorkspaceTitle==='true')document.dispatchEvent(new CustomEvent('tara:main-navigation-state',{detail:{active}}));
       else document.querySelectorAll('.utility-destination[data-main-nav="true"]').forEach(button=>{if(button.id===active)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');});
     }
+    function binnedConversationIds() {
+      // Binned projects do not reserve their title; the backend ignores
+      // these ids when checking for a title conflict.
+      try { const items=JSON.parse(window.localStorage.getItem('tara.video.conversation-bin.v1')||'[]'); return Array.isArray(items)?items.map(item=>item&&item.id).filter(Boolean):[]; } catch { return []; }
+    }
     function usedVideoProjectTitles(excludeId='') {
+      const binned=new Set(binnedConversationIds());
       return new Set([
-        ...conversationItems.filter(item=>item.kind==='video'&&item.id!==excludeId).map(item=>String(item.title||'').trim()),
+        ...conversationItems.filter(item=>item.kind==='video'&&item.id!==excludeId&&!binned.has(item.id)).map(item=>String(item.title||'').trim()),
       ].map(title=>title.toLocaleLowerCase()));
     }
     function uniqueVideoProjectTitle(candidate,excludeId='') {
@@ -3187,12 +3193,12 @@
       if(currentId&&!currentId.startsWith('local-')){
         const existing=conversationItems.find(item=>item.id===currentId);
         if(existing&&existing.title!==title){
-          const result=await postJSON('/api/conversations/rename',{id:currentId,title});
+          const result=await postJSON('/api/conversations/rename',{id:currentId,title,binned_ids:binnedConversationIds()});
           existing.title=result.conversation.title;setVideoProjectTitle(existing.title);renderConversationList();
         }
         return currentId;
       }
-      const data=await postJSON('/api/conversations',{kind:'video',title});
+      const data=await postJSON('/api/conversations',{kind:'video',title,binned_ids:binnedConversationIds()});
       const conversation=data.conversation;
       setVideoProjectTitle(conversation.title);
       form.dataset.conversationId=conversation.id;form.dataset.localDraft='false';

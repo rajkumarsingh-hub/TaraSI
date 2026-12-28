@@ -4,6 +4,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import { isTauriRuntime } from './isTauriRuntime'
 import { isStudioWorking, useStudioActivityUpdates } from './studioActivity'
+import { ErrorState } from './StateViews'
+import { binnedConversationIds } from './conversationTitleConflict'
 
 type Conversation = { id: string; title?: string; kind?: string; message_count?: number; _workingPlaceholder?: boolean }
 type ListState = { conversations: Conversation[]; activeId: string; workingIds: string[] }
@@ -135,7 +137,7 @@ export default function ConversationList({ mount, initialState, scope = 'chat', 
       const conversation = state.conversations.find(item => item.id === conversationId && item.kind === 'video')
       if (!conversation || !title || conversation.title === title) return
       try {
-        const response = await fetchFromMount(mount, '/api/conversations/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: conversationId, title }) })
+        const response = await fetchFromMount(mount, '/api/conversations/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: conversationId, title, binned_ids: binnedConversationIds(mount.ownerDocument.defaultView?.localStorage) }) })
         const result = await response.json()
         if (!response.ok) {
           if (response.status === 409) return
@@ -292,7 +294,7 @@ export default function ConversationList({ mount, initialState, scope = 'chat', 
     if (!title || save.disabled) return
     save.disabled = true
     try {
-      const response = await fetchFromMount(mount, '/api/conversations/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, title }) })
+      const response = await fetchFromMount(mount, '/api/conversations/rename', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, title, binned_ids: binnedConversationIds(mount.ownerDocument.defaultView?.localStorage) }) })
       const data = await response.json()
       if (!response.ok) {
         if (data.duplicate_title) {
@@ -317,7 +319,9 @@ export default function ConversationList({ mount, initialState, scope = 'chat', 
     if (scope === 'chat') return conversation.kind !== 'video'
     if (conversation.kind === 'video' && binnedIds.includes(conversation.id)) return false
     if (conversation.kind !== 'video') return false
-    if (libraryId === 'recent') return !memberships[conversation.id]
+    // A membership pointing at a deleted library must not hide the row
+    // everywhere: it falls back to Recent, where the user can find it.
+    if (libraryId === 'recent') return !memberships[conversation.id] || !libraries.some(library => library.id === memberships[conversation.id])
     return memberships[conversation.id] === libraryId
   })
   return <>{visibleConversations.map(conversation => {
@@ -376,7 +380,7 @@ export default function ConversationList({ mount, initialState, scope = 'chat', 
           <button type="button" role="menuitem" className="conversation-context-delete" disabled={deletingIds.has(conversation.id)} onClick={() => { setMenuConversationId(null); void deleteConversation(conversation) }}><DeleteIcon />Permanently delete</button>
         </div>, mount.ownerDocument.body)}
     </div>
-  })}{loadError && <div className="conversation-list-error" role="note">Couldn’t load saved conversations. {loadError} <button type="button" onClick={() => setReloadToken(value => value + 1)}>Retry</button></div>}</>
+  })}{loadError && <ErrorState className="conversation-list-error" role="note" message={<>Couldn’t load saved conversations. {loadError}</>} onRetry={() => setReloadToken(value => value + 1)} />}</>
 }
 
 export class ConversationListErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {

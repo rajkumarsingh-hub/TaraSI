@@ -96,6 +96,8 @@ def make_scene_voice(text, manifest, duration, destination, run_command, setting
 
 
 def mix_culinary_narration(video, manifest, duration, run_command, settings):
+    from tara.audio_mix import narration_volume, volume_filter
+    narration_gain = narration_volume(manifest)
     cues = (manifest.get("story_plan") or {}).get("narration") or []
     if not cues:
         raise ValueError("Culinary narration needs dialogue in the recipe scenes.")
@@ -128,7 +130,7 @@ def mix_culinary_narration(video, manifest, duration, run_command, settings):
                 raise ValueError("A narration line is too long for its scene. Shorten it or increase the duration.")
             audio_files.append(audio_file)
             filters.append(f"[{index + 1}:a]aresample=48000,atempo={speed:.6f},"
-                           f"adelay={round(start * 1000)}:all=1[a{index}]")
+                           f"{volume_filter(narration_gain)},adelay={round(start * 1000)}:all=1[a{index}]")
         labels = "".join(f"[a{i}]" for i in range(len(audio_files)))
         filters.append(f"{labels}amix=inputs={len(audio_files)}:normalize=0,"
                        f"apad,atrim=duration={duration:.6f},alimiter=limit=0.95:latency=1[mix]")

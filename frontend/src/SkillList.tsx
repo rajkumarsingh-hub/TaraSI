@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import { EmptyState } from './StateViews'
 
 type Skill = { id: string; name: string; description: string; source?: string; enabled: boolean }
 type State = { skills: Skill[]; pendingId?: string }
@@ -60,6 +61,6 @@ export default function SkillList({ mount, initialState }: Props) {
         aria-label={`${skill.enabled ? 'Disable' : 'Enable'} skill: ${skill.name}`}
         onChange={(event) => requestToggle(skill, event.currentTarget.checked)}
       />
-    </li>) : <li className="settings-empty">No skills are available.</li>}
+    </li>) : <EmptyState as="li" className="settings-empty" message="No skills are available." />}
   </>
 }

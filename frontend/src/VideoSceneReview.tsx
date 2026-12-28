@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import SceneProductionProgress, { type ScenePipeline } from './SceneProductionProgress'
+import type { ScenePipeline } from './SceneProductionProgress'
 
 type Scene = {
   start: number; end: number; shot: { scene_title?: string; title?: string; action?: string }
@@ -145,7 +145,6 @@ export default function VideoSceneReview({ projectId, busy, plannedDuration, onE
     <p className="cat-video-eyebrow">SCENE PRODUCTION</p>
     <h2>{stage === 'image' ? 'Review scene images' : 'Review scene animations'}</h2>
     <p role="status">{production?.message || 'Prepare the scene images to begin.'}</p>
-    {production?.pipeline && <SceneProductionProgress pipeline={production.pipeline} />}
     {production?.duration && <p>Measured video duration: {Number(production.duration.toFixed(2))} seconds
       {plannedDuration != null && Math.abs(production.duration - plannedDuration) > 0.05 &&
         <> · Prompt plan: {plannedDuration}s. Dialogue timing changed the saved scene timeline.</>}</p>}

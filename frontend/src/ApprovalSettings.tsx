@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import { apiGet, apiPost, type SettingsResponse, type SettingsUpdateResponse } from './apiTypes'
 
 export type Approval = { key: string; label: string; enabled: boolean }
 type PermissionKey = 'web_access.public_get' | 'web_access.public_all_methods' | 'web_access.private_all_methods'
@@ -20,9 +21,7 @@ export default function ApprovalSettings({ mount }: Props) {
 
   const refresh = async () => {
     try {
-      const response = await fetch('/api/settings', { cache: 'no-store' })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.error || 'Could not load Tara’s web permissions.')
+      const data = await apiGet<SettingsResponse>('/api/settings', 'Could not load Tara’s web permissions.')
       setEnabled(data.web_permissions || {})
       setSearch((current) => ({ ...current, ...(data.web_search || {}) }))
     } catch (error) {
@@ -34,12 +33,8 @@ export default function ApprovalSettings({ mount }: Props) {
   const saveSearch = async (clearKey = false) => {
     setSaving('web-search')
     try {
-      const response = await fetch('/api/settings/web-search', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...search, api_key: apiKey, clear_key: clearKey }),
-      })
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.error || result.message || 'Could not save web search settings.')
+      await apiPost<SettingsUpdateResponse>('/api/settings/web-search',
+        { ...search, api_key: apiKey, clear_key: clearKey }, 'Could not save web search settings.')
       setApiKey('')
       await refresh()
       dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Web search settings saved.' })
@@ -56,12 +51,8 @@ export default function ApprovalSettings({ mount }: Props) {
     setEnabled((current) => ({ ...current, [permission]: value }))
     setSaving(permission)
     try {
-      const response = await fetch('/api/settings/web-permission', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ permission, enabled: value }),
-      })
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.error || 'Could not update the web permission.')
+      await apiPost<SettingsUpdateResponse>('/api/settings/web-permission',
+        { permission, enabled: value }, 'Could not update the web permission.')
       dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: 'Web access permission saved.' })
     } catch (error) {
       setEnabled(previous)

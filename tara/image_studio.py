@@ -17,9 +17,10 @@ from tara.video_slot import try_acquire_video_slot
 
 
 class ImageStudioJobs:
-    def __init__(self, settings, media_library):
+    def __init__(self, settings, media_library, service=None):
         self.settings = settings
         self.media = media_library
+        self.service = service
         self.lock = threading.Lock()
         self.jobs = {}
 
@@ -131,7 +132,8 @@ class ImageStudioJobs:
         if not name.lower().endswith(".png"):
             name += ".png"
         subject_prompt = " Isolated fully visible subject on a plain contrasting studio background." if subject != "scene" else ""
-        arguments = {"prompt": style_direction(style) + " " + prompt + subject_prompt, "path": name,
+        from tara.prompt_conditioning import CLEAN_FRAME
+        arguments = {"prompt": style_direction(style) + " " + prompt + subject_prompt + " " + CLEAN_FRAME, "path": name,
                      "width": width, "height": height, "reference_images": refs,
                      "mapping_preview": mapping_preview,
                      "transparent": subject != "scene", "character_id": character_id, "character_style": style,
@@ -145,20 +147,27 @@ class ImageStudioJobs:
         steps = {"analysis": bool(analysis_id or video_reference), "extract": bool(not image_model_status()["ready"] and model.get("generation_enabled") and
                  model.get("id") in {"ltx23_mlx_q4", "ltx25_mlx_q8"}), "cutout": subject != "scene"}
         with self.lock:
-            if any(job["status"] in {"running", "cancelling"} for job in self.jobs.values()):
-                raise ValueError("An image is already being generated. Wait for it to finish or cancel it.")
             job_id = uuid.uuid4().hex
             cancel = threading.Event()
-            self.jobs[job_id] = {"id": job_id, "status": "running", "started_at": time.time(), "cancel": cancel,
+            self.jobs[job_id] = {"id": job_id, "status": "queued", "started_at": time.time(), "cancel": cancel,
                                  "item_id": character_id or job_id, "item_name": name.removesuffix(".png"),
                                  "activity": "character_image" if character_id else "image",
                                  "stage": "prepare", "current_operation": "Preparing image request and references",
                                  "progress_percent": 2, "pipeline_steps": self._steps("prepare", **steps),
                                  "stage_started_at": time.time(), "stage_timings": {},
                                  "operation_log": [], "unit_progress": None}
-            self._event(job_id, "generation_started", "Image generation started", status="running")
-            self._event(job_id, "stage_started", "Preparing image request and references", stage="prepare")
-        threading.Thread(target=self._run, args=(job_id, arguments, cancel, steps), daemon=True).start()
+            self._event(job_id, "generation_queued", "Image generation queued", status="queued")
+        from tara.pipeline_scheduler import queue_for
+        def run(slot):
+            with self.lock:
+                job = self.jobs.get(job_id)
+                if not job or cancel.is_set():
+                    return
+                job["status"] = "running"
+                self._event(job_id, "generation_started", "Image generation started", status="running")
+                self._event(job_id, "stage_started", "Preparing image request and references", stage="prepare")
+            self._run(job_id, arguments, cancel, steps, slot)
+        queue_for(self.service).submit(job_id, "image", name.removesuffix(".png"), run)
         return self.get(job_id)
 
     @staticmethod
@@ -173,7 +182,7 @@ class ImageStudioJobs:
         return [{"id": key, "label": label, "status": "complete" if i < index else
                  "active" if i == index else "waiting"} for i, (key, label) in enumerate(stages)]
 
-    def _run(self, job_id, arguments, cancel, steps):
+    def _run(self, job_id, arguments, cancel, steps, slot):
         def progress(stage, fraction=None, units=None):
             percentages = {"prepare": 2, "analyze": 7, "render": 20, "extract": 78,
                            "cutout": 87, "save": 96, "complete": 100}
@@ -209,9 +218,6 @@ class ImageStudioJobs:
                             progress_percent=job.get("progress_percent"), status=job.get("status"),
                             unit_progress=units or job.get("unit_progress"))
         try:
-            slot = try_acquire_video_slot()
-            if slot is None:
-                raise ValueError("The local video or image generator is busy. Try again when it finishes.")
             with slot:
                 if arguments.get("character_id") and not cancel.is_set():
                     from tara.video import video_characters
@@ -387,7 +393,12 @@ class ImageStudioJobs:
             job = self.jobs.get(job_id)
             if not job:
                 raise ValueError("Image generation job not found.")
-            if job["status"] == "running":
+            if job["status"] == "queued":
+                from tara.pipeline_scheduler import queue_for
+                queue_for(self.service).cancel(job_id)
+                job["cancel"].set()
+                job.update(status="cancelled", error="Image generation cancelled while waiting.", finished_at=time.time())
+            elif job["status"] == "running":
                 job["cancel"].set()
                 job["status"] = "cancelling"
         return self.get(job_id)

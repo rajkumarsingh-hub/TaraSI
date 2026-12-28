@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Callable
 
 from tara.config import DATA_DIR
+from tara.diagnostics import log_event, log_exception
 from tara.speech_providers import SpeechRecognitionProvider, SpeechSynthesisProvider
 
 MARKDOWN = re.compile(r"[`*_#>]")
@@ -93,7 +96,33 @@ class Voice:
         verify: Callable[[Path], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> str:
-        """Record one utterance, stopping after speech is followed by silence."""
+        """Record one utterance, stopping after speech is followed by silence.
+
+        Audio goes to a unique 0600 temp file (never a fixed, predictable
+        path) and is unlinked as soon as transcription returns, so mic
+        recordings do not persist on disk.
+        """
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd, name = tempfile.mkstemp(prefix="tara-utterance-", suffix=".wav", dir=DATA_DIR)
+        except OSError as exc:
+            log_exception("voice", "listen", exc)
+            print("I couldn't create a temporary recording file.")
+            return ""
+        wav = Path(name)
+        try:
+            os.close(fd)
+            return self._listen_to(wav, verify, cancel_event)
+        finally:
+            wav.unlink(missing_ok=True)
+            wav.with_suffix(".transcript.txt").unlink(missing_ok=True)
+
+    def _listen_to(
+        self,
+        wav: Path,
+        verify: Callable[[Path], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> str:
         ffmpeg = ffmpeg_executable()
         if not ffmpeg:
             print("ffmpeg is not installed, so I can't hear the microphone.")
@@ -102,8 +131,6 @@ class Voice:
         if device is None:
             print("No microphone showed up in ffmpeg.")
             return ""
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        wav = DATA_DIR / "last-utterance.wav"
         print("Listening. Speak naturally; pause when you're done.")
         proc = subprocess.Popen(
             [
@@ -198,25 +225,34 @@ class Voice:
         app = binary.parents[2]
         transcript_file = wav.with_suffix(".transcript.txt")
         transcript_file.unlink(missing_ok=True)
-        result = subprocess.run(
-            ["open", "-W", "-n", str(app), "--args", str(wav), str(transcript_file), locale],
-            capture_output=True,
-            text=True,
-            timeout=40,
-        )
+        try:
+            result = subprocess.run(
+                ["open", "-W", "-n", str(app), "--args", str(wav), str(transcript_file), locale],
+                capture_output=True,
+                text=True,
+                timeout=40,
+            )
+        except subprocess.TimeoutExpired as exc:
+            self.last_error = "macOS speech recognition timed out."
+            log_exception("voice", "transcribe", exc)
+            print(self.last_error, file=sys.stderr)
+            return ""
         if not transcript_file.exists():
             message = (result.stderr or result.stdout or "macOS did not return a transcription.").strip()
             self.last_error = message
+            log_event("voice", "transcribe", "exception", exception_message=message)
             print(message, file=sys.stderr)
             return ""
         transcript = transcript_file.read_text(errors="replace").strip()
         transcript_file.unlink(missing_ok=True)
         if transcript.startswith("ERROR:"):
             self.last_error = transcript.removeprefix("ERROR:").strip()
+            log_event("voice", "transcribe", "exception", exception_message=self.last_error)
             print(self.last_error, file=sys.stderr)
             return ""
         if not transcript:
             self.last_error = "macOS returned an empty transcription."
+            log_event("voice", "transcribe", "exception", exception_message=self.last_error)
             print(self.last_error, file=sys.stderr)
             return ""
         self.last_error = ""
@@ -235,11 +271,13 @@ class Voice:
         source = scripts / "transcribe.swift"
         if not source.exists() or not shutil.which("swiftc"):
             self.last_error = "Speech transcription isn't available (missing swiftc or scripts/transcribe.swift)."
+            log_event("voice", "ensure_transcriber", "exception", exception_message=self.last_error)
             print(self.last_error)
             return None
         info_plist = source.with_name("tara-transcribe-Info.plist")
         if not info_plist.exists():
             self.last_error = "Speech transcription isn't available (missing tara-transcribe-Info.plist)."
+            log_event("voice", "ensure_transcriber", "exception", exception_message=self.last_error)
             print(self.last_error)
             return None
         app_contents = DATA_DIR / "bin" / "TaraTranscriber.app" / "Contents"
@@ -255,39 +293,55 @@ class Voice:
             or info_plist.stat().st_mtime > bundle_info.stat().st_mtime
         ):
             print("Preparing speech recognition. This happens once.", file=sys.stderr)
-            build = subprocess.run(
-                [
-                    "swiftc",
-                    "-O",
-                    "-o",
-                    str(binary),
-                    str(source),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            try:
+                build = subprocess.run(
+                    [
+                        "swiftc",
+                        "-O",
+                        "-o",
+                        str(binary),
+                        str(source),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+            except subprocess.TimeoutExpired as exc:
+                self.last_error = "Compiling speech recognition timed out."
+                log_exception("voice", "compile_transcriber", exc)
+                print(self.last_error, file=sys.stderr)
+                return None
             if build.returncode != 0:
                 self.last_error = build.stderr.strip() or "Could not compile speech recognition."
+                log_event("voice", "compile_transcriber", "exception", exception_message=self.last_error)
                 print(self.last_error, file=sys.stderr)
                 return None
             shutil.copy2(info_plist, bundle_info)
-            signature = subprocess.run(
-                [
-                    "codesign",
-                    "--force",
-                    "--deep",
-                    "--sign",
-                    "-",
-                    "--identifier",
-                    "com.tara.speech-transcriber",
-                    "--timestamp=none",
-                    str(binary),
-                ],
-                capture_output=True,
-                text=True,
-            )
+            try:
+                signature = subprocess.run(
+                    [
+                        "codesign",
+                        "--force",
+                        "--deep",
+                        "--sign",
+                        "-",
+                        "--identifier",
+                        "com.tara.speech-transcriber",
+                        "--timestamp=none",
+                        str(binary),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired as exc:
+                self.last_error = "Signing the speech transcriber app timed out."
+                log_exception("voice", "sign_transcriber", exc)
+                print(self.last_error, file=sys.stderr)
+                return None
             if signature.returncode != 0:
                 self.last_error = signature.stderr.strip() or "Could not sign the speech transcriber app."
+                log_event("voice", "sign_transcriber", "exception", exception_message=self.last_error)
                 print(self.last_error, file=sys.stderr)
                 return None
         self._transcriber = binary
@@ -306,11 +360,16 @@ def audio_device_index(ffmpeg: str | None = None) -> str | None:
     ffmpeg = ffmpeg or ffmpeg_executable()
     if not ffmpeg:
         return None
-    probe = subprocess.run(
-        [ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        probe = subprocess.run(
+            [ffmpeg, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except subprocess.TimeoutExpired as exc:
+        log_exception("voice", "audio_device_index", exc)
+        return None
     listing = probe.stderr
     audio = listing.split("audio devices:", 1)
     section = audio[1] if len(audio) == 2 else listing
@@ -332,12 +391,26 @@ def ffmpeg_executable() -> str | None:
     return next((path for path in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if Path(path).is_file()), None)
 
 
+_installed_voices_cache: list[dict] | None = None
+
+
 def installed_macos_voices() -> list[dict]:
-    """Return voices installed in macOS's local `say` speech engine."""
+    """Return voices installed in macOS's local `say` speech engine.
+
+    Cached per process: this shells out to `say -v ?` and was called per
+    dialogue cue. Newly downloaded voices appear after an app restart.
+    """
+    global _installed_voices_cache
+    if _installed_voices_cache is not None:
+        return [dict(v) for v in _installed_voices_cache]
     say = say_executable()
     if not say:
         return []
-    result = subprocess.run([say, "-v", "?"], capture_output=True, text=True, timeout=10)
+    try:
+        result = subprocess.run([say, "-v", "?"], capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        log_exception("voice", "installed_macos_voices", exc)
+        return []
     voices: dict[str, dict] = {}
     for line in result.stdout.splitlines():
         # Localized voice labels can contain spaces and parentheses, and some
@@ -348,7 +421,8 @@ def installed_macos_voices() -> list[dict]:
         name, locale, sample = (part.strip() for part in match.groups())
         voices.setdefault(name, {"id": name, "name": name, "locale": locale, "sample": sample,
                                  "type": "macos_tts", "source": "Installed on this Mac"})
-    return sorted(voices.values(), key=lambda item: (item["locale"], item["name"].lower()))
+    _installed_voices_cache = sorted(voices.values(), key=lambda item: (item["locale"], item["name"].lower()))
+    return [dict(v) for v in _installed_voices_cache]
 
 
 def say_executable() -> str | None:

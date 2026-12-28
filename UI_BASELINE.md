@@ -12,7 +12,7 @@ The Step 1 chat record contains three screenshots captured on 2026-12-06 from a 
 | UI-02 | Settings Overview |
 | UI-03 | Video Studio Create |
 
-Screenshot payloads are in the chat record, not checked into this repository. Capture equivalent content, theme, and window states when comparing. OS fonts, scaling, and webviews can differ.
+Screenshot payloads are in the chat record, not checked into this repository. Capture equivalent content, theme, and window states when comparing. OS fonts, scaling, and webviews can differ. The capture list, procedure, storage location (`docs/ui-parity/captures/`), and acceptance criteria are in the [UI parity capture checklist](docs/ui-parity-capture-checklist.md) (added 2026-12-26); completeness can be checked read-only with `python3 scripts/check_ui_parity_captures.py`.
 
 ## Reference behavior checklist
 

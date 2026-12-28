@@ -6,11 +6,10 @@ from tara.video_format import brief_video_format
 
 
 def rhyme_lines(text):
-    if not re.search(r"\b(?:nursery rhyme|rhyme|rhymes)\b", text, re.I) or re.search(r"\b(?:song|singing|chorus)\b", text, re.I):
-        return []
-    blocks = re.findall(r'[“"]([^“”"]+)[”"]', text, re.S)
-    return max(([line.strip(' ,.!?') for line in block.splitlines() if line.strip(' ,.!?')]
-                for block in blocks), key=len, default=[]) if blocks else []
+    # A brief that says "sings"/"song" still contains rhyme lines that
+    # need sung timing; excluding those compressed four lines into 10s.
+    from tara.prompt_quality import sung_lines
+    return sung_lines(str(text or ""))
 
 
 def automatic_bounds(text, estimate):
@@ -18,7 +17,8 @@ def automatic_bounds(text, estimate):
     if "target_duration" in brief_video_format(text):
         return estimate, estimate
     if len(rhyme_lines(text)) >= 2:
-        return max(1, math.ceil(estimate * .85)), math.ceil(estimate * 1.15)
+        # Never shrink below the sung-line floor; extra time is fine.
+        return estimate, math.ceil(estimate * 1.15)
     return None  # The planner uses actual story beats, not the length of the description.
 
 
@@ -42,8 +42,8 @@ def estimate_duration(text, aspect="16:9"):
         return math.ceil(explicit)
     lines = rhyme_lines(text)
     if len(lines) >= 2:
-        words = sum(len(line.split()) for line in lines)
-        return min(limit, math.ceil(max(len(lines) * 3, words / 2) + 4))
+        from tara.prompt_quality import minimum_sung_duration
+        return min(limit, minimum_sung_duration(lines))
     ends = re.findall(r"(?im)^\s*\d+(?:\.\d+)?\s*[-–—]\s*(\d+(?:\.\d+)?)s\b", text)
     if ends:
         return min(limit, max(1, math.ceil(max(map(float, ends)))))

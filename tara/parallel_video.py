@@ -571,7 +571,10 @@ def execute_review(payload: dict, settings, cancelled: threading.Event) -> dict:
                              "planned_pairs": len(review.get("planned_pair_indices") or []),
                              "object_provenance_status": review.get("object_provenance_status"),
                              "transitions_checked": review["transitions_checked"], "review_available": review_available, "approved": approved,
-                             "status": "passed" if approved else "attention"},
+                             # Honest status: a down reviewer is
+                             # "unavailable", not merely "attention";
+                             # the export gate blocks on it.
+                             "status": "passed" if approved else "attention" if review_available else "unavailable"},
                   "repair": {"attempts": used, "seam_history": seam_history, "adjusted_ranges": adjustments, "unresolved_ranges": ([{"start": 0, "end": frames}] if not review_available else []) + [
                       {"start": w["start_pixel_frame"], "end": w["end_pixel_frame"]}
                       for w in review.get("repair_windows", [])] + [
@@ -742,6 +745,18 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
         if not isinstance(project, dict):
             raise ValueError("The frozen export project is missing.")
         candidate = _broker("dependency_candidate", scope)
+        # Fail closed when the broker surfaces the dependency review:
+        # a down reviewer must not export. (When the broker does not
+        # surface it, dependency ordering in Rust is the control; the
+        # pixel-text check below still gates this export.)
+        candidate_review = candidate.get("review") if isinstance(candidate, dict) else None
+        if isinstance(candidate_review, dict) and (
+                candidate_review.get("review_available") is False
+                or candidate_review.get("status") == "unavailable"):
+            raise ValueError(
+                "Export blocked: visual review was unavailable for the "
+                "reviewed candidate. Restore the local vision reviewer "
+                "before exporting.")
         manifest = project.get("manifest") or {}
         from tara.service import _project_subtitles_enabled
         subtitles = _project_subtitles_enabled(project)
@@ -794,6 +809,7 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
             audio_review["status"] = "unavailable"
             audio_score = None
         check_cancel()
+        from tara.generation_record import build_generation_record
         committed = _broker("artifact_commit", scope)
         reference = committed["asset_ref"]
         result = {"schema_version": 1, "run_id": run_id, "task_id": task_id,
@@ -802,6 +818,10 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
                   "finished_at_unix_seconds": int(time.time()), "output_refs": [reference],
                   "export": {"subtitle_track": track, "subtitle_source": tracks["subtitle_source"],
                              "pixel_text_check": text_check,
+                             "export_gate": {"decision": "allowed",
+                                             "pixel_text_status": "clear",
+                                             "review_available": (candidate_review or {}).get("review_available") if isinstance(candidate_review, dict) else None},
+                             "generation_record": build_generation_record(prompt=project.get("prompt"), source="parallel_export", params={"target_duration": project.get("target_duration"), "frame_rate": project.get("frame_rate")}),
                              "audio_source": tracks["audio_source"], "audio_score": audio_score,
                              "soundscape": soundscape,
                              "audio_status": audio_review["status"],

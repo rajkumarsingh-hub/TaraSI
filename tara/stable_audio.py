@@ -1,11 +1,11 @@
 """Stable Audio 3 sound effects runtime, isolated from Tara's Python environment."""
-import json
 import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
+from tara.atomic_io import atomic_write_json
 from tara.config import DATA_DIR
 
 ROOT = DATA_DIR / "models" / "stable-audio-3-small-sfx"
@@ -45,7 +45,7 @@ def generate_jobs(jobs, directory, check_cancel):
         return False
     directory = Path(directory)
     job_file = directory / "stable-jobs.json"
-    job_file.write_text(json.dumps(jobs))
+    atomic_write_json(job_file, jobs)
     env = {**os.environ, "HF_HUB_OFFLINE": "1"}
     process = subprocess.Popen([str(python_path()), str(SCRIPT), "generate", str(ROOT), "--jobs", str(job_file)],
                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -17,6 +17,9 @@ import traceback
 from tara.config import DATA_DIR
 
 _lock = threading.Lock()
+# Rotate at 10 MiB, keeping one backup (diagnostics.jsonl.1): bounded disk
+# use (~20 MiB worst case) while retaining recent history for debugging.
+_MAX_DIAGNOSTICS_BYTES = 10 * 1024 * 1024
 _context = ContextVar("tara_diagnostic_context", default={})
 
 
@@ -49,8 +52,27 @@ def log_event(component: str, operation: str, event: str, **context) -> None:
         data = (json.dumps(clean(row), ensure_ascii=False, default=str) + "\n").encode("utf-8")
         with _lock:
             DATA_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-            fd = os.open(DATA_DIR / "diagnostics.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            path = DATA_DIR / "diagnostics.jsonl"
             try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            # Rotate before appending so the live file stays near the cap.
+            # A single oversized record is still written to a fresh file
+            # rather than rotating forever. os.replace keeps one backup.
+            if size and size + len(data) > _MAX_DIAGNOSTICS_BYTES:
+                backup = DATA_DIR / "diagnostics.jsonl.1"
+                os.replace(path, backup)
+                try:
+                    backup.chmod(0o600)
+                except OSError:
+                    pass
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
                 os.write(fd, data)
             finally:
                 os.close(fd)

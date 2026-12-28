@@ -74,6 +74,11 @@ class _MemorySocket:
     def sendall(self, payload: bytes) -> None:
         self.output.write(payload)
 
+    def settimeout(self, _timeout: float | None) -> None:
+        # BaseHTTPRequestHandler's socketserver setup applies the handler's
+        # timeout to real sockets. This in-memory transport has no socket I/O.
+        pass
+
     def close(self) -> None:
         pass
 
