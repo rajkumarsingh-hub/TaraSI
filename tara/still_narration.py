@@ -71,7 +71,11 @@ def still_review_criteria() -> str:
         "any visible hand. Reject a prop the action says is held, "
         "carried or gripped when no hand visibly grips its handle or "
         "body, when the hand is not in contact with it, or when the "
-        "prop floats beside or above the character."
+        "prop floats beside or above the character. Compare houses "
+        "and buildings against the location reference: reject changed "
+        "building count, wall/roof colour or shape, door/window "
+        "count or position, position swaps, and extra or missing "
+        "buildings."
     )
 
 

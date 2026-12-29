@@ -25,6 +25,7 @@ VISUAL_CHECKS = (
     "camera_movement",
     "hand_anatomy",
     "prop_contact",
+    "location_continuity",
     "face_readable",
     "exposure",
     "room_detail",
@@ -373,7 +374,12 @@ def review_instruction(shot, manifest=None, staging=None, speaking=False):
         "the brief keeps dry (precipitation belongs only beyond the "
         "window/door glass), or new splashing/pooling after the weather "
         "clears; outdoor vegetation such as a full tree growing inside "
-        "a room, or unrequested animals/figures; a "
+        "a room, or unrequested animals/figures; "
+        "buildings or houses differing from the location reference: "
+        "changed building count, wall or roof colour, roof shape, "
+        "door/window count or position, relative size, left/right "
+        "position swap, or extra/missing buildings, path, fence or "
+        "trees moved from the reference layout; a "
         "door, gate or window opening by itself, swinging both ways, "
         "changing hinge side, or changing open/closed state without a "
         "visible hand causing it; extra or missing arms or hands on "

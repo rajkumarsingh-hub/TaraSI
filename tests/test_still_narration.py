@@ -110,7 +110,8 @@ class StillNarrationModeTests(unittest.TestCase):
                        "wrong prop", "rain or water inside",
                        "extra or missing arms/hands",
                        "missing, merged or extra fingers",
-                       "no hand visibly grips", "floats beside"):
+                       "no hand visibly grips", "floats beside",
+                       "changed building count", "extra or missing buildings"):
             self.assertIn(phrase, criteria)
         for phrase in ("exactly two arms and two hands",
                        "five separate fingers", "visibly wraps"):

@@ -272,7 +272,7 @@ def scene_pipeline(state, project=None):
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v"}
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aiff", ".aif", ".flac", ".ogg"}
-CHECKS = ("style", "identity", "location", "props", "interaction", "no_duplicates", "no_text", "hand_anatomy", "prop_contact")
+CHECKS = ("style", "identity", "location", "props", "interaction", "no_duplicates", "no_text", "hand_anatomy", "prop_contact", "location_continuity")
 
 
 def root_for(project_id):
@@ -1264,15 +1264,20 @@ class VideoProduction:
                                if r.get("stage") == "image"]}, stop, project["manifest"])
             paths, labels = self._references(project, shot, root, scene, stop)
             designs = {d["id"]: d for d in state.get("designs", [])}
-            # Character design sheets only. Location/prop sheets
-            # already contain a composed scene (often with the
-            # character and prop in place); feeding them back makes
-            # the image model draw those elements a second time.
-            # The room is described by the environment text instead.
-            guides = [(root / "designs" / (ident + ".png"), designs[ident]["label"])
-                      for ident in scene.get("design_ids", [])
-                      if ident in designs
-                      and designs[ident].get("kind") == "character"]
+            # Canonical design anchors in identity priority order:
+            # character first, then the empty location sheet (exact
+            # architecture/layout anchor), then canonical props.
+            # Location sheets are empty-place designs, so they anchor
+            # buildings without duplicating the cast.
+            _priority = {"character": 0, "location": 1, "prop": 2}
+            guides = sorted(
+                [(root / "designs" / (ident + ".png"), designs[ident]["label"])
+                 for ident in scene.get("design_ids", [])
+                 if ident in designs
+                 and designs[ident].get("kind") in _priority],
+                key=lambda item: _priority[
+                    next(d.get("kind") for d in designs.values()
+                         if d["label"] == item[1])])
             if guides:
                 existing = {label.casefold() for _, label in guides}
                 extras = [(p, label) for p, label in zip(paths, labels) if label.casefold() not in existing]
@@ -1340,6 +1345,16 @@ class VideoProduction:
                        "Clean frame, plain surfaces, no added "
                        "lettering; clothing graphics only as in the "
                        "saved character design.")
+            prompt += ("\nLOCATION CONTINUITY RULE: the Location "
+                       "reference is the exact place to reproduce: same "
+                       "building count, same positions left/right, same "
+                       "wall and roof colours, roof shape, door/window "
+                       "count and positions, relative sizes, path, "
+                       "fence and trees in the same places in every "
+                       "scene. Do not redesign, recolour, swap, add or "
+                       "remove buildings. The location reference is "
+                       "empty only as a design sheet; place the named "
+                       "cast and props into that same place.")
             target = root / f"scene-{i}.png"
             with conditioned_references(paths, labels) as guides:
                 encoded = [base64.b64encode(p.read_bytes()).decode() for p in guides]
