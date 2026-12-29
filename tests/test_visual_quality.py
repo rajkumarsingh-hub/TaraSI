@@ -258,6 +258,26 @@ class VisualQualityTests(unittest.TestCase):
         self.assertIn("PERFORMANCE", text)
         self.assertNotIn("fixed in every shot", text)
 
+    def test_location_design_has_no_cast_or_action(self):
+        from tara.video_production import location_design_description
+        text = location_design_description(
+            "A bedroom with a bed, wardrobe and window. "
+            "Krish stands in the middle holding a red ball. "
+            "He looks sad while singing. The door is on the right wall.",
+            ["Krish"])
+        self.assertIn("bedroom with a bed", text)
+        self.assertIn("door is on the right wall", text)
+        self.assertNotIn("Krish", text)
+        self.assertNotIn("holding", text)
+
+    def test_staging_props_dedupe_and_drop_architecture(self):
+        from tara.video_production import clean_staging_props
+        props = clean_staging_props([
+            {"name": "Ball"}, {"name": "red ball"},
+            {"name": "Window"}, {"name": "wooden table"}])
+        self.assertEqual([p["name"] for p in props],
+                         ["wooden table", "red ball"])
+
 
 if __name__ == '__main__':
     unittest.main()

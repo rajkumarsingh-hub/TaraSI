@@ -602,6 +602,71 @@ def _reject_criteria(shot, manifest, staging=None, speaking=False):
     return review_instruction(shot, manifest, staging, speaking)
 
 
+# Fixed architectural features belong to the location design, never to a
+# separate prop design: a "Window" prop sheet invites the renderer to
+# draw a second window, and duplicate prop designs ("red ball" + "Ball")
+# invite a second copy of the prop.
+_ARCHITECTURAL_FEATURES = {
+    "window", "door", "wall", "floor", "ceiling", "roof", "stairs",
+    "staircase", "gate", "archway", "pillar", "column", "balcony",
+}
+
+
+def clean_staging_props(props, shot_text=""):
+    """De-duplicate staging props by head noun, most specific name first."""
+    candidates = []
+    for prop in props or []:
+        if not isinstance(prop, dict):
+            continue
+        name = re.sub(r"\s+", " ", str(prop.get("name") or "")).strip()
+        if not name:
+            continue
+        if shot_text and name.casefold() not in shot_text:
+            continue
+        head = re.sub(r"[^a-z0-9 ]", "", name.casefold()).split()
+        if not head or head[-1] in _ARCHITECTURAL_FEATURES:
+            continue
+        candidates.append((len(name), name.casefold(),
+                           {"name": name,
+                            "description": str(prop.get("description") or "")[:500]}))
+    result, seen = [], set()
+    for _, lowered, prop in sorted(candidates, key=lambda item: -item[0]):
+        head = re.sub(r"[^a-z0-9 ]", "", lowered).split()[-1]
+        if head in seen:
+            continue
+        seen.add(head)
+        result.append(prop)
+    return result[:4]
+
+
+def location_design_description(description, cast_names=()):
+    """Place-only text for a location reference: no cast, no action.
+
+    A location sheet must show the empty place. Feeding it the shot's
+    action prose ("<character> stands holding ...") makes the image
+    model draw a generic substitute person in the room, who is then
+    shown at reference approval as if they were the selected character.
+    """
+    names = [str(n).strip() for n in cast_names if str(n).strip()]
+    sentences = re.split(r"(?<=[.!?])\s+", str(description or ""))
+    kept = []
+    for sentence in sentences:
+        text = sentence.strip()
+        if not text:
+            continue
+        if any(re.search(r"\b" + re.escape(name) + r"\b", text, re.I)
+               for name in names):
+            continue
+        if re.search(r"\b(he|she|they|his|her|their|him|them)\b", text, re.I) \
+                and re.search(r"\b(stand|stands|standing|sit|sits|sitting|"
+                              r"hold|holds|holding|walk|walks|walking|look|"
+                              r"looks|looking|sing|sings|singing|speak|speaks|"
+                              r"speaking|smile|smiles|smiling)\b", text, re.I):
+            continue
+        kept.append(text)
+    return " ".join(kept)[:2000]
+
+
 def plan_staging(storyboards, project, scene, paths, labels, stop):
     """Use the same spatial planning principles as Storyboard before drawing a frame."""
     shot = scene["shot"]
@@ -638,11 +703,13 @@ def plan_staging(storyboards, project, scene, paths, labels, stop):
         if not all(isinstance(value.get(k), str) and value[k].strip() for k in ("start", "motion")):
             return fallback
         raw_props = value.get("props") if isinstance(value.get("props"), list) else []
-        props = [{"name": p["name"].strip()[:100], "description": str(p.get("description") or "")[:500]}
-                 for p in raw_props[:4] if isinstance(p, dict)
-                 and isinstance(p.get("name"), str) and p["name"].strip()]
         shot_text = json.dumps(shot, ensure_ascii=False).casefold()
-        props = [p for p in props if p["name"].casefold() in shot_text]
+        props = clean_staging_props(
+            [{"name": p["name"].strip()[:100],
+              "description": str(p.get("description") or "")[:500]}
+             for p in raw_props[:8] if isinstance(p, dict)
+             and isinstance(p.get("name"), str) and p["name"].strip()],
+            shot_text)
         placements = value.get("placements") if isinstance(value.get("placements"), dict) else {}
         cast = value.get("characters") if isinstance(value.get("characters"), list) else []
         cast = [{"name": c["name"].strip()[:80], "description": str(c.get("description") or "")[:800]}
@@ -879,7 +946,13 @@ class VideoProduction:
             label = name if kind == "character" else ("Location: " if kind == "location" else "Object: ") + name
             if label.casefold() in {str(s).casefold() for s in labels}:
                 continue
-            key = hashlib.sha256((style + "\0" + kind + "\0" + str(name).casefold()).encode()).hexdigest()
+            if kind == "location":
+                description = location_design_description(
+                    description, [c["name"] for c in characters.values()])
+            # v2: location anchors are empty-place designs; the version in
+            # the key stops reuse of older anchors that contain a person.
+            key = hashlib.sha256((style + "\0v2\0" + kind + "\0" + str(name).casefold()
+                                  + "\0" + str(description)).encode()).hexdigest()
             target = folder / (key + ".png")
             try:
                 with Image.open(target) as image:
@@ -889,7 +962,10 @@ class VideoProduction:
                 partial = folder / (key + ".partial.png")
                 partial.unlink(missing_ok=True)
                 direction = {"character": "One full body character design, clear face and outfit, centered on a plain neutral background.",
-                             "location": "An unoccupied wide view of the location, consistent architecture and layout, no people.",
+                             "location": ("An empty, unoccupied wide view of the location only, consistent "
+                                          "architecture, furniture and layout. Absolutely no people, children, "
+                                          "animals, characters, faces or figures anywhere, and no held or "
+                                          "carried objects: furnishings and fixed features only."),
                              "prop": "One clearly visible isolated object on a plain neutral background, show its shape and materials."}[kind]
                 prompt = f"{style}\n{direction} Design: {name}. {description}. No lettering, borders or panels."
                 slot = try_acquire_video_slot()
@@ -959,10 +1035,18 @@ class VideoProduction:
             location = staging.get("location") or {}
             design_shot = {**shot, "design_characters": inferred}
             if world["room"]:
-                # A shared location reference keeps furniture and geometry stable.
+                # A shared location reference keeps furniture and geometry
+                # stable. It is designed from the place alone, never from
+                # the shot's action prose: action text naming the cast
+                # makes the renderer draw a generic substitute person in
+                # the room instead of the empty place.
+                from tara.scene_design import PLACES, place_design_direction
+                spec = PLACES.get(world.get("place") or "")
                 design_shot["location"] = f"{world['room']} · {world['scene_id'] or 'setting'}"
-                design_shot["environment"] = (world["setting"] + ". Functional furnishings: " +
-                                              world["furnishings"] + ". Preserve relative scale and layout.")
+                design_shot["environment"] = (
+                    place_design_direction(spec, weather=False) if spec else
+                    f"A {world['room']} with functional furnishings: "
+                    f"{world['furnishings']}. Preserve relative scale and layout.")
             if "characters" not in shot:
                 design_shot["characters"] = [c["name"] for c in inferred]
                 design_shot["characters"] += [c["name"] for c in project["manifest"].get("character_profiles", [])
@@ -971,7 +1055,8 @@ class VideoProduction:
                 design_shot["environment"] = location["description"]
                 design_shot["location"] = location.get("name") or shot.get("scene_title") or "Setting"
             self._world_anchors(project, root, design_shot, paths, labels, [], stop)
-            self._world_anchors(project, root, design_shot, paths, labels, staging.get("props") or [], stop)
+            self._world_anchors(project, root, design_shot, paths, labels,
+                                clean_staging_props(staging.get("props") or []), stop)
             names = {str(n).casefold() for n in shot.get("characters", [])}
             names.update(str(c["name"]).casefold() for c in
                          list((project["manifest"].get("story_plan") or {}).get("characters", [])) +

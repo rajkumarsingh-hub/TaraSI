@@ -317,10 +317,17 @@ def review_instruction(shot, manifest=None, staging=None, speaking=False):
     props = named_props(shot, staging)
     prop_text = (", ".join(props) if props else "each named prop")
     return (
-        "Reject the result if any of these are visible: more than one "
-        f"copy of {prop_text} (including one held and another resting); "
-        "weather or water effects inside a room that the brief keeps "
-        "dry, or new splashing/pooling after the weather clears; a "
+        "Reject the result if any of these are visible: a character who "
+        "does not match the reference design's face, hair, age, body "
+        "proportions and outfit colours (a generic substitute person is "
+        "a failure, however plausible); more than one "
+        f"copy of {prop_text} (including one held and another resting), "
+        "or a named prop in the wrong colour, material or pattern; "
+        "rain streaks, splashing, dripping or pooling inside a room that "
+        "the brief keeps dry (precipitation belongs only beyond the "
+        "window/door glass), or new splashing/pooling after the weather "
+        "clears; outdoor vegetation such as a full tree growing inside "
+        "a room, or unrequested animals/figures; a "
         "door, gate or window opening by itself, swinging both ways, "
         "changing hinge side, or changing open/closed state without a "
         "visible hand causing it; a prop floating, flying, hovering or "
