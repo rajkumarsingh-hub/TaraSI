@@ -855,6 +855,18 @@ class ContinuityLayoutGateTests(unittest.TestCase):
                   "staging": ""}]
         self.assertEqual(prop_transfer_notes(shots, ""), {})
 
+    def test_held_prop_staging_never_locked_place(self):
+        # A held prop staged "in its locked place" invites a second
+        # copy rendered at that place (duplicate-prop defect).
+        from tara.prompt_quality import staging_for
+        staging = staging_for(
+            [{"name": "Meera", "kind": "human"}], "sad", "",
+            ["red ball"], speaking=True)
+        self.assertNotIn("locked place", staging)
+        self.assertIn("Exactly one red ball exists", staging)
+        self.assertIn("held or resting exactly as the action states",
+                      staging)
+
     def test_verse_shot_count_repaired_not_failed(self):
         from tara.prompt_quality import expand_compact_plan, sung_lines
         lines = sung_lines(self.VERSE)

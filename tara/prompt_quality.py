@@ -870,8 +870,13 @@ def staging_for(members: list[dict], emotion: str, setting: str = "",
         validated = _physical_prop(str(prop).split())
         if validated and validated not in physical:
             physical.append(validated)
-    prop = (f" The {physical[0]} is in its locked place, visible from "
-            f"the first frame." if physical else "")
+    # A handled prop is not "in its locked place": it is held or
+    # resting exactly as the action states. Saying both invites the
+    # model to render a second copy at the locked place.
+    prop = (f" Exactly one {physical[0]} exists, visible from the "
+            f"first frame, held or resting exactly as the action "
+            f"states; it never duplicates or moves by itself."
+            if physical else "")
     visible = ""
     named = [str(e) for e in elements or []
              if _physical_prop(str(e).split()) or
@@ -2706,9 +2711,11 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
                 f"({arc_by_shot[index]!r} for this beat)")
         # Staging template may only stage physical props.
         for staged in re.findall(
-                r"\bThe ([a-z][\w-]*(?: [a-z][\w-]*)?) is "
-                r"(?:visible from the first frame|in its locked place)",
+                r"\b(?:The ([a-z][\w-]*(?: [a-z][\w-]*)?) is "
+                r"(?:visible from the first frame|in its locked place)"
+                r"|Exactly one ([a-z][\w-]*(?: [a-z][\w-]*)?) exists)",
                 str(shot.get("staging") or ""), re.I):
+            staged = staged[0] or staged[1]
             if not _physical_prop(staged.split()):
                 issues.append(
                     f"shot {index + 1} staging stages a non-physical "
