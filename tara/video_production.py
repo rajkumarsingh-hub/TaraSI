@@ -590,7 +590,7 @@ def visual_review(storyboards, images, instruction, checks):
     passed, reason = review_verdict(value, checks)
     if passed:
         from tara.visual_quality import review_contradictions
-        contradictions = review_contradictions(reason)
+        contradictions = review_contradictions(reason, instruction)
         if contradictions:
             return False, (reason + " Review evidence contradicts its pass: "
                            + ", ".join(contradictions) + ".")[:600]
@@ -1255,6 +1255,10 @@ class VideoProduction:
             if not scene.get("staging"):
                 scene["staging"] = plan_staging(self.storyboards, project, scene, paths, labels, stop)
                 self._save(root, state)
+            canonical = "; ".join(
+                d["kind"] + " " + str(d.get("name") or d["label"]) + ": " + str(d.get("description") or d.get("note") or "")
+                for d in state.get("designs", []))
+            from tara.visual_quality import weather_state_direction
             prompt = (style_direction(project["manifest"].get("visual_style")) +
                       "\nCreate one complete full frame scene, with coherent perspective, contact shadows, "
                       "physically grounded subjects and props. Show the opening pose for this shot. Objects enter "
@@ -1270,6 +1274,11 @@ class VideoProduction:
                           if d["id"] in scene.get("design_ids", []) and d.get("note")) +
                       f"\nPart {scene['part']+1} of {scene['parts']}. " +
                       scene.get("image_note", "") + "\n" + scene.get("continuity_note", "") + "\n" + scene.get("image_correction", "") +
+                      "\nCanonical designs (exact appearance in every scene; a named prop keeps "
+                      "its exact colour, material and pattern from its design in every shot, never a "
+                      "substitute colour or pattern): " + canonical +
+                      "\n" + weather_state_direction(shot) +
+                      "\nDo not add unrequested toys, objects, plants or figures beyond the staging." +
                       "\nReference observations: " + scene["reference_notes"] +
                       "\nReference designs: " + ", ".join(labels[:4]))
             prompt = visual_only_prompt(prompt, project["manifest"])
@@ -1312,7 +1321,12 @@ class VideoProduction:
                     "allow only explicitly specified graphics that belong to clothing. "
                     "Reject duplicated props or characters. Reject unrequested background figures, implausible relative sizes, "
                     "furniture unsuitable for the room, changes to fixed layout and ungrounded objects. "
-                    + _reject_criteria(shot, project["manifest"], scene.get("staging")) +
+                    + _reject_criteria(shot, project["manifest"],
+                        {**(scene.get("staging") or {}),
+                         "props": list((scene.get("staging") or {}).get("props") or []) +
+                         [{"name": str(d.get("name") or d["label"])}
+                          for d in state.get("designs", []) if d.get("kind") == "prop"]}) +
+                    " " + weather_state_direction(shot) +
                     "The previous shot is included when available; compare persistent layout, scale and "
                     "prop state, allowing intentional cuts. " + continuity_direction(state["scenes"], i) +
                     " Compare the scene with the intended world: " + world_constraints(shot, project["manifest"]) +

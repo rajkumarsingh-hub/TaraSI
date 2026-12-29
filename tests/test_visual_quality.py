@@ -297,3 +297,25 @@ class VisualQualityTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WeatherAndColourReviewTests(unittest.TestCase):
+    def test_overcast_shot_has_no_sunshine(self):
+        from tara.visual_quality import weather_state_direction
+        text = weather_state_direction(
+            {"lighting": "Soft diffused daylight through the cloud cover"})
+        self.assertIn("no blue sky", text)
+        self.assertIn("interior", text)
+        sunny = weather_state_direction(
+            {"lighting": "Warm sunlight spreads through the windows"})
+        self.assertIn("cleared", sunny)
+
+    def test_wrong_prop_colour_contradicts_pass(self):
+        from tara.visual_quality import review_contradictions
+        instruction = "more than one copy of red ball, wardrobe (including one held)"
+        self.assertTrue(review_contradictions(
+            "holding exactly one blue ball", instruction))
+        self.assertTrue(review_contradictions(
+            "holding a single multicolored ball", instruction))
+        self.assertEqual(review_contradictions(
+            "holding exactly one red ball, rain outside only", instruction), [])

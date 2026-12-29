@@ -312,6 +312,39 @@ def physics_direction(shot, manifest=None, staging=None, speaking=False):
     return " ".join(rules)
 
 
+def weather_state_direction(shot):
+    """Sky/weather state for THIS shot only, from its lighting/action.
+
+    A story may clear later; an early overcast shot must not borrow the
+    later sunshine, and precipitation stays outside interior glass.
+    """
+    lighting = str((shot or {}).get("lighting") or "")
+    title = str((shot or {}).get("scene_title") or "")
+    action = str((shot or {}).get("action") or "")
+    text = (lighting + " " + title).lower()
+    sunny = bool(re.search(r"\b(sunlight|sunshine|sunny|warm sun|sun shines|bright sun)\b", text))
+    brightening = bool(re.search(r"\b(brighten|brightens|brightening|clearing|clears up|rain (stops|eases|ends))\b", text))
+    overcast = bool(re.search(r"\b(cloud|overcast|rain|rainy|grey|gray|diffused daylight)\b", text))
+    if sunny and not overcast:
+        return ("Weather state for this shot: the sky has cleared; warm "
+                "sunlight and a clear sky are correct now, and no rain "
+                "falls anywhere in this shot.")
+    if brightening:
+        return ("Weather state for this shot: light is only beginning to "
+                "brighten through thinning cloud; the sky is still mostly "
+                "overcast, with no full blue sky or strong sunbeams yet, "
+                "and any remaining rain is outside the glass only.")
+    if overcast:
+        return ("Weather state for this shot: overcast and rainy outside; "
+                "the sky beyond the window is grey cloud with no blue sky, "
+                "no sunshine and no sunbeams in this shot. Rain is visible "
+                "only outside, beyond the closed window glass; the interior "
+                "is completely dry with no rain streaks on walls, ceiling, "
+                "furniture or floor, and no splashing, dripping or pooling "
+                "inside.")
+    return ""
+
+
 def review_instruction(shot, manifest=None, staging=None, speaking=False):
     """Concrete reject criteria shared by image and clip review."""
     props = named_props(shot, staging)
@@ -559,7 +592,7 @@ _DEFECT_PATTERNS = (
 )
 
 
-def review_contradictions(reason):
+def review_contradictions(reason, instruction=""):
     """Defects a reviewer described while still passing the media.
 
     Vision models sometimes narrate a defect and approve anyway; a pass
@@ -567,6 +600,38 @@ def review_contradictions(reason):
     """
     text = str(reason or "").lower()
     found = []
+    # Expected prop colours come from the review instruction itself
+    # ("more than one copy of red ball, ..."): evidence naming that prop
+    # in another colour / multicoloured contradicts a pass.
+    colours = ("red", "blue", "green", "yellow", "orange", "purple",
+               "pink", "white", "black", "brown", "grey", "gray", "gold",
+               "silver", "multicolored", "multicoloured", "multi-colored",
+               "multi-coloured", "patterned", "striped", "polka-dot")
+    match = re.search(r"copy of ([^,(]+)", str(instruction or "").lower())
+    if match:
+        for name in re.split(r",|\band\b", match.group(1)):
+            words = name.strip().split()
+            if len(words) < 2 or words[0] not in colours:
+                continue
+            expected, head = words[0], words[-1]
+            for colour in colours:
+                if colour == expected:
+                    continue
+                if re.search(r"\b" + re.escape(colour) +
+                             r"(?:[/\- ]\w+)?\s+" + re.escape(head) + r"\b", text):
+                    found.append(f"prop colour mismatch described ({colour} {head}, expected {expected})")
+                    break
+            if re.search(r"\b" + re.escape(head) + r"\b[^.]{0,30}\b(?:multicolou?red|patterned|striped)\b", text):
+                found.append("prop pattern mismatch described")
+    if re.search(r"\brain\b[^.]{0,40}\b(?:inside|indoors|in the room|on the (?:floor|walls?|ceiling))\b", text) and not re.search(r"\b(?:no|not|never|without)\b[^.]{0,30}\brain\b", text):
+        found.append("rain inside described")
+    if re.search(r"\b(?:blue sky|sunshine|sunbeams?|sunny)\b", text) and re.search(r"overcast|no blue sky|no sunshine", str(instruction or "").lower()):
+        # Only a contradiction when evidence asserts it without negation.
+        for m in re.finditer(r"\b(?:blue sky|sunshine|sunbeams?|sunny)\b", text):
+            before = text[max(0, m.start()-30):m.start()]
+            if not re.search(r"\b(no|not|never|without)\b[^.]*$", before):
+                found.append("sunshine described in an overcast shot")
+                break
     for pattern, label in _DEFECT_PATTERNS:
         for match in re.finditer(pattern, text):
             before = text[max(0, match.start() - 24):match.start()]
