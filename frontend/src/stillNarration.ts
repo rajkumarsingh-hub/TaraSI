@@ -1,0 +1,44 @@
+// Still-image narration styles: the video is a sequence of still images
+// (comic panels, line art, explainer illustrations) with a narrator voice
+// and a slow zoom/parallax move per scene. There is no character animation,
+// so narration is always on and lip-sync/singing never apply.
+export const stillNarrationStyles = ['comic_book', 'line_art', 'animated_explainer'] as const
+
+export function isStillNarrationStyle(style: string): boolean {
+  return (stillNarrationStyles as readonly string[]).includes(style)
+}
+
+// Voice performances that make sense for a narrator over stills. Singing
+// styles (song/chant/rap) and character speech/dialogue are excluded.
+export const stillNarrationVoiceStyles = ['auto', 'narration', 'story', 'poetry', 'rhyme'] as const
+
+export function effectiveVoiceStyle<T extends string>(style: string, voiceStyle: T): T | 'narration' {
+  if (!isStillNarrationStyle(style)) return voiceStyle
+  return (stillNarrationVoiceStyles as readonly string[]).includes(voiceStyle) ? voiceStyle : 'narration'
+}
+
+// Audio flags actually sent to the backend. In still-narration mode these
+// are forced regardless of any stale checkbox/voice state left over from
+// another style.
+export function effectiveAudioOptions<T extends string>(
+  style: string,
+  options: { narration: boolean; lipSynced: boolean; voiceStyle: T },
+): { narration: boolean; lip_synced: boolean; voice_style: T | 'narration' } {
+  const still = isStillNarrationStyle(style)
+  return {
+    narration: still ? true : options.narration,
+    lip_synced: still ? false : options.lipSynced,
+    voice_style: effectiveVoiceStyle(style, options.voiceStyle),
+  }
+}
+
+export const zoomDirections = [
+  ['alternate', 'Alternate zoom in/out'],
+  ['zoom_in', 'Zoom in'],
+  ['zoom_out', 'Zoom out'],
+] as const
+export type ZoomDirection = typeof zoomDirections[number][0]
+
+export function readZoomDirection(value: unknown): ZoomDirection {
+  return zoomDirections.find(([id]) => id === value)?.[0] || 'alternate'
+}

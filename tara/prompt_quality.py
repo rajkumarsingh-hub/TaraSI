@@ -2576,6 +2576,11 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
     if narration_cues and not narration and options:
         issues.append("narration cues present but narration was not "
                       "requested; remove the narrator")
+    if narration and not lip_synced and not narration_cues and \
+            not brief_forbids_dialogue(brief):
+        issues.append("narration was requested but the plan has no "
+                      "narration cues; write one narration line per "
+                      "scene, off-screen, with no visible narrator")
     vocal = (plan or {}).get("vocal_performance") or {}
     if not dialogues and not narration_cues:
         style = str(vocal.get("style") or "").casefold()

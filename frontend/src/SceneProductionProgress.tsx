@@ -13,12 +13,14 @@ const shortLabels: Record<string, string> = {
   animations: 'Animate Scenes', video_review: 'Approve Animations',
   assembly: 'Join Scenes', sound: 'Mix Audio', sync: 'Synchronize Voice',
   lipdub: 'LipDub Refinement', lip_check: 'Lip-sync Check',
+  narration_script: 'Narration Script', zoom: 'Zoom',
   quality: 'Verify Video/Audio', export: 'Save to Library', complete: 'Video Ready',
 }
 
 const statusMap: Record<string, VideoPipelineStep['status']> = {
-  complete: 'complete', active: 'active', waiting: 'waiting',
-  review: 'active', ready: 'active', paused: 'cancelled', failed: 'failed',
+  complete: 'complete', completed: 'complete', active: 'active', running: 'active',
+  waiting: 'waiting', pending: 'waiting', skipped: 'skipped',
+  review: 'active', ready: 'active', paused: 'cancelled', cancelled: 'cancelled', failed: 'failed',
 }
 
 export default function SceneProductionProgress({ pipeline }: { pipeline: ScenePipeline }) {
@@ -37,7 +39,11 @@ export default function SceneProductionProgress({ pipeline }: { pipeline: SceneP
   const running = Boolean(activeStep)
   const unifiedSteps: VideoPipelineStep[] = steps.map(step => ({
     id: step.id,
-    label: (shortLabels[step.id] || step.label)
+    // Render the backend-provided label as-is (new stage ids such as
+    // narration_script/zoom need no frontend entry); the short-label
+    // table and a humanised id are only fallbacks for a missing label.
+    label: (step.label || shortLabels[step.id]
+      || step.id.replaceAll('_', ' ').replace(/\b\w/g, value => value.toUpperCase()))
       + (step.total != null && step.total > 0 && step.count != null
         ? ` ${step.count}/${step.total}` : '')
       + (step.status === 'review' ? ' · Awaiting approval'

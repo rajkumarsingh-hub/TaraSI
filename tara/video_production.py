@@ -21,6 +21,7 @@ from tara.video import (CLEAN_FRAME_NEGATIVE_PROMPT, resolve_character_reference
                         selected_video_model, video_dimensions,
                         video_frame_count, video_output_frame_count)
 from tara.video_styles import style_direction
+from tara.still_narration import is_still_narration
 
 ROOT = DATA_DIR / "video-production"
 
@@ -32,6 +33,7 @@ ROOT = DATA_DIR / "video-production"
 # reports the same stage ids through its progress messages.
 PIPELINE_STEPS = [
     ("planning", "Plan story and prompt"),
+    ("narration_script", "Narration script"),
     ("timing", "Measure dialogue and timing"),
     ("voice", "Prepare character voices and animation audio"),
     ("references", "Prepare character, location and prop references"),
@@ -41,6 +43,7 @@ PIPELINE_STEPS = [
     ("model", "Load video model"),
     ("animations", "Animate and check scenes"),
     ("video_review", "Approve scene animations"),
+    ("zoom", "Zoom animation"),
     ("assembly", "Join approved scenes"),
     ("sound", "Mix audio and finalize tracks"),
     ("sync", "Synchronize voice"),
@@ -58,6 +61,11 @@ PIPELINE_STAGE_IDS = [key for key, _ in PIPELINE_STEPS]
 # every scene production. Approvals are inherent gates in this workflow;
 # reference approval additionally needs reference designs to approve.
 _CONDITIONAL_STAGES = {
+    "narration_script": "still_narration",
+    "zoom": "still_narration",
+    "model": "animated",
+    "animations": "animated",
+    "video_review": "animated",
     "voice": "speech",
     "references": "references",
     "reference_review": "reference_review",
@@ -89,13 +97,15 @@ def pipeline_requirements(project=None, state=None):
     if project is None and isinstance(stored, dict) and stored:
         requirements = {key: bool(stored.get(key, True)) for key in
                         ("dialogue", "narration", "speech", "audio",
-                         "lip_sync", "references", "reference_review")}
+                         "lip_sync", "references", "reference_review",
+                         "still_narration", "animated")}
     elif project is None:
         # Scenes alone cannot prove a stage is unneeded (audio/lip-sync
         # live in the manifest), so keep every stage; only settled
         # designs can remove the reference stages below.
         requirements = {key: True for key in ("dialogue", "narration", "speech",
                         "audio", "lip_sync", "references", "reference_review")}
+        requirements.update(still_narration=False, animated=True)
     else:
         manifest = (project or {}).get("manifest") or {}
         plan = manifest.get("story_plan") or {}
@@ -127,11 +137,15 @@ def pipeline_requirements(project=None, state=None):
             or manifest.get("brief_reference_video_ids")
             or any(shot.get("environment") or shot.get("location") or shot.get("props")
                    for shot in shots + plan_shots))
+        still = is_still_narration(manifest)
         requirements = {
-            "dialogue": dialogue, "narration": narration, "speech": speech,
-            "audio": audio,
-            "lip_sync": bool(manifest.get("lip_synced_requested")) and dialogue,
+            "dialogue": dialogue and not still,
+            "narration": narration or still,
+            "speech": speech or still,
+            "audio": audio or still,
+            "lip_sync": bool(manifest.get("lip_synced_requested")) and dialogue and not still,
             "references": references, "reference_review": references,
+            "still_narration": still, "animated": not still,
         }
     # Once designs are known, reference approval exists only if there is
     # something to approve; no designs also means no references stage.
@@ -141,10 +155,28 @@ def pipeline_requirements(project=None, state=None):
     return requirements
 
 
+STILL_STAGE_LABELS = {
+    "planning": "Plan Story", "narration_script": "Narration Script",
+    "voice": "Prepare Voice", "timing": "Measure Narration",
+    "references": "References", "reference_review": "Approve References",
+    "images": "Scene Images", "image_review": "Approve Images",
+    "zoom": "Zoom Animation", "assembly": "Join Scenes",
+    "sound": "Mix Audio", "quality": "Verify Video/Audio",
+    "export": "Save to Library", "complete": "Video Ready",
+}
+
+
 def applicable_pipeline_steps(requirements):
     """The snakeline stages for this generation, in pipeline order."""
-    return [(key, label) for key, label in PIPELINE_STEPS
-            if requirements.get(_CONDITIONAL_STAGES.get(key, ""), True)]
+    still = bool(requirements.get("still_narration"))
+    steps = []
+    for key, label in PIPELINE_STEPS:
+        if not requirements.get(_CONDITIONAL_STAGES.get(key, ""), True):
+            continue
+        if still and key in {"sync", "lipdub", "lip_check"}:
+            continue
+        steps.append((key, STILL_STAGE_LABELS.get(key, label) if still else label))
+    return steps
 
 
 def _stage_applicable(state, stage):
@@ -215,7 +247,8 @@ def scene_pipeline(state, project=None):
     if status == "complete":
         active = len(steps)
     counts = {"images": images, "image_review": approved_images,
-              "animations": animations, "video_review": approved_animations}
+              "animations": animations, "video_review": approved_animations,
+              "zoom": animations}
     result = []
     for i, (key, label) in enumerate(steps):
         mode = "complete" if i < active else "waiting"
@@ -256,7 +289,7 @@ def fingerprint(project):
             "source_brief", "character_profiles", "character_mapping_previews", "reference_characters",
             "brief_reference_image_ids", "brief_reference_video_ids", "lip_synced_requested",
             "narration_requested", "ambience_requested", "narration_volume", "ambience_volume",
-            "voice_style", "resolution", "production_timing")
+            "voice_style", "resolution", "production_timing", "zoom_direction")
     value = [project.get(k) for k in ("prompt", "target_duration", "aspect_ratio", "frame_rate")]
     value.append({k: manifest.get(k) for k in keys})
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
@@ -1046,8 +1079,14 @@ class VideoProduction:
         from tara.production_timing import prepare_timing
         state["pipeline_requirements"] = pipeline_requirements(project, state)
         if not state.get("timing_ready"):
+            if is_still_narration(project.get("manifest") or {}):
+                self._stage(root, state, "narration_script",
+                            "Narration script ready. Preparing narrator voice…")
+                self._stage(root, state, "voice", "Prepare Voice…")
             self._stage(root, state, "timing",
-                        "Measuring dialogue and allocating scene time…")
+                        "Measuring narration and allocating scene time…"
+                        if is_still_narration(project.get("manifest") or {})
+                        else "Measuring dialogue and allocating scene time…")
             prepared, timeline, measured = prepare_timing(
                 project, root, self.service.settings, stop,
                 progress=lambda message: self._stage(root, state, "timing", message))
@@ -1058,7 +1097,9 @@ class VideoProduction:
             state.update(fingerprint=fingerprint(project), scenes=timeline, timing_ready=True,
                          duration=project["target_duration"])
             self._stage(root, state, "voice",
-                        "Character voices ready. Preparing animation audio…")
+                        "Narrator voice ready."
+                        if is_still_narration(project.get("manifest") or {})
+                        else "Character voices ready. Preparing animation audio…")
         else:
             project = self._project(project["id"])
         self._designs(project, root, state, stop)
@@ -1207,6 +1248,7 @@ class VideoProduction:
         from tara.world_visuals import conditioned_references, world_direction
         from tara.scene_world import world_constraints, continuity_direction, WORLD_CHECKS
         from tara.scene_speech import visual_only_prompt
+        from tara.still_narration import still_review_criteria
         width, height = video_dimensions(project)
         # FLUX works best at a full scene resolution, independent of preview size.
         iw, ih = (576, 1024) if height > width else (1024, 576)
@@ -1281,6 +1323,10 @@ class VideoProduction:
                       "\nDo not add unrequested toys, objects, plants or figures beyond the staging." +
                       "\nReference observations: " + scene["reference_notes"] +
                       "\nReference designs: " + ", ".join(labels[:4]))
+            if is_still_narration(project["manifest"]):
+                from tara.still_narration import still_image_direction
+                prompt += "\n" + still_image_direction(
+                    project["manifest"].get("visual_style"))
             prompt = visual_only_prompt(prompt, project["manifest"])
             cast_names = [str(n) for n in shot.get("characters", [])
                           if isinstance(n, str)]
@@ -1320,6 +1366,8 @@ class VideoProduction:
                     "and absence of added text. Reject subtitles, captions, lyrics, labels, signs or watermarks; "
                     "allow only explicitly specified graphics that belong to clothing. "
                     "Reject duplicated props or characters. Reject unrequested background figures, implausible relative sizes, "
+                    + (still_review_criteria() + " "
+                       if is_still_narration(project["manifest"]) else "") +
                     "furniture unsuitable for the room, changes to fixed layout and ungrounded objects. "
                     + _reject_criteria(shot, project["manifest"],
                         {**(scene.get("staging") or {}),
@@ -1346,8 +1394,40 @@ class VideoProduction:
                 scene["image_correction"] = "Correct these visible issues: " + reason
                 self._images(project, root, state, [i], stop, retry=retry - 1)
                 state["status"] = "working"
+            elif is_still_narration(project["manifest"]):
+                # Pixel text gate on the still itself: lettering costs
+                # one scene retry, never the whole video at export.
+                from tara.video_text_check import (inspect_video_text,
+                                                   requested_apparel_text)
+                import tempfile as _tempfile
+                with _tempfile.TemporaryDirectory(prefix="still-text-", dir=root) as _tmp:
+                    probe = Path(_tmp) / "probe.mp4"
+                    run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-loop", "1",
+                         "-framerate", "24", "-i", target, "-t", "1",
+                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+                         "-pix_fmt", "yuv420p", "-an", probe], stop)
+                    text_check = inspect_video_text(
+                        probe, lambda: check_stop(stop),
+                        requested_apparel_text(project["manifest"]))
+                scene["still_text_check"] = text_check
+                if text_check.get("status") == "text_detected" and retry:
+                    scene["image_correction"] = (
+                        "Remove every letter, caption, speech bubble, panel "
+                        "border and sign; plain surfaces only, clothing "
+                        "graphics exactly as in the character design.")
+                    scene["revision"] = scene.get("revision", 0) + 1
+                    self._images(project, root, state, [i], stop, retry=retry - 1)
+                    state["status"] = "working"
+                elif text_check.get("status") != "clear":
+                    raise RuntimeError(
+                        f"Visible-text check failed for scene {i + 1} still: "
+                        f"{text_check.get('reason') or text_check.get('status')}. "
+                        "The scene was not approved.")
             self._save(root, state)
-        state.update(status="image_review", message="Review the scene images before animation.")
+        state.update(status="image_review",
+                     message="Review the scene images before zoom animation."
+                     if is_still_narration(project["manifest"])
+                     else "Review the scene images before animation.")
 
     def _videos(self, project, root, state, indices, stop, retry=2):
         record_pipeline_stage(state, "model", "Load video model…")
@@ -1684,6 +1764,145 @@ class VideoProduction:
             self._save(root, state)
         state.update(status="video_review", message="Review the scene animations before export.")
 
+    def _still_clips(self, project, root, state, indices, stop, retry=2):
+        """Zoom animation over approved stills + measured narration.
+
+        No LTX, no lip-sync: deterministic FFmpeg zoom/pan per scene,
+        narration slice from the prepared mix, optional grounded
+        soundscape ducked under narration, pixel text gate per clip.
+        Parallax method is recorded honestly as zoom/pan without
+        segmentation.
+        """
+        import tempfile
+        from tara.still_narration import (CROSSFADE_SECONDS, focal_point,
+                                          scene_zoom, still_clip_command)
+        manifest = project["manifest"]
+        width, height = video_dimensions(project)
+        fps = int(project["frame_rate"])
+        fade_frames = round(CROSSFADE_SECONDS * fps)
+        speech = {**project, "manifest": speech_manifest(project)}
+        from tara.soundscape import planned_cues
+        sounds = (planned_cues(speech["manifest"],
+                               float(project["target_duration"]))
+                  if manifest.get("ambience_requested") else [])
+        for i in indices:
+            check_stop(stop)
+            scene = state["scenes"][i]
+            if scene.get("image_status") != "approved":
+                raise ValueError("Approve the scene image before zoom animation.")
+            self._stage(root, state, "zoom",
+                        f"Zoom Animation · Scene {i + 1} of {len(state['scenes'])}")
+            start, end = scene["start"] / fps, scene["end"] / fps
+            duration = end - start
+            frames = scene["end"] - scene["start"]
+            extra = fade_frames if i < len(state["scenes"]) - 1 else 0
+            direction = scene_zoom(i, manifest.get("zoom_direction"))
+            target = root / f"clip-{i}.mp4"
+            with tempfile.TemporaryDirectory(prefix="still-", dir=root) as tmp:
+                tmp = Path(tmp)
+                audio = None
+                mix = root / "speech" / "mix.wav"
+                if mix.is_file():
+                    audio = tmp / "narration.wav"
+                    run(["ffmpeg", "-nostdin", "-v", "error", "-y",
+                         "-ss", str(start), "-i", mix,
+                         "-t", str(duration + extra / fps), audio], stop)
+                else:
+                    raise ValueError(
+                        "Narration audio is missing. Prepare the scene "
+                        "images again so narration is measured and mixed.")
+                run(still_clip_command(
+                    root / f"scene-{i}.png", audio, target,
+                    width=width, height=height, frames=frames, fps=fps,
+                    direction=direction, focal=focal_point(scene),
+                    extra_frames=extra), stop)
+            scene["zoom"] = {"direction": direction,
+                             "method": "zoom_pan_no_segmentation",
+                             "crossfade_seconds": CROSSFADE_SECONDS if extra else 0}
+            scene.pop("degraded", None)
+            from tara.video_text_check import (early_text_action,
+                                               inspect_video_text,
+                                               requested_apparel_text)
+            text_check = inspect_video_text(
+                target, lambda: check_stop(stop),
+                requested_apparel_text(manifest))
+            scene["text_check"] = text_check
+            if early_text_action(text_check, 0) != "proceed":
+                scene["video_status"] = "pending"
+                detail = (f"Visible-text check failed for scene {i + 1} "
+                          f"zoom clip: {text_check.get('reason') or text_check.get('status')}. "
+                          "Regenerate that scene image with a clean frame.")
+                scene["video_review"] = detail
+                self._save(root, state)
+                raise RuntimeError(detail)
+            if manifest.get("ambience_requested") and sounds:
+                from tara.soundscape import mix_soundscape
+                from tara import stable_audio
+                local_sounds = [
+                    {**c, "start_seconds": max(start, c["start_seconds"]) - start,
+                     "end_seconds": min(end, c["end_seconds"]) - start}
+                    for c in sounds
+                    if c["end_seconds"] > start and c["start_seconds"] < end]
+                if local_sounds:
+                    sound_plan = {"soundscape": local_sounds,
+                                  "shots": [{**scene["shot"],
+                                             "start_seconds": 0,
+                                             "end_seconds": duration}]}
+                    sound_manifest = {**speech["manifest"],
+                                      "story_plan": sound_plan,
+                                      "source_brief": ""}
+                    choice = (self.service.settings.data.get(
+                        "model_capabilities") or {}).get("ambient_audio", "")
+                    try:
+                        scene["soundscape"] = mix_soundscape(
+                            target, sound_manifest, duration + extra / fps,
+                            run_command=lambda cmd: run(cmd, stop),
+                            check_cancel=lambda: check_stop(stop),
+                            use_stable_audio=(
+                                choice == "stable_audio_3_small_sfx"
+                                and stable_audio.ready()))
+                    except InterruptedError:
+                        raise
+                    except (OSError, ValueError, RuntimeError,
+                            subprocess.SubprocessError) as exc:
+                        scene["soundscape"] = {
+                            "status": "unavailable", "reason": str(exc)[:250]}
+                        degraded = scene.setdefault("degraded", [])
+                        if "soundscape:unavailable" not in degraded:
+                            degraded.append("soundscape:unavailable")
+            from tara.video_speech_review import review_video_speech
+            local_manifest = dict(speech["manifest"])
+            plan = dict(local_manifest.get("story_plan") or {})
+            plan["dialogues"] = []
+            plan["narration"] = [
+                {**c, "time_seconds": float(c["time_seconds"]) - start}
+                for c in plan.get("narration", [])
+                if start <= float(c["time_seconds"]) < end]
+            local_manifest["story_plan"] = plan
+            scene["audio_review"] = (
+                review_video_speech(target, local_manifest, duration)
+                if plan["narration"] else {"status": "not_requested"})
+            from tara.generation_record import build_generation_record
+            scene["generation_record"] = build_generation_record(
+                model={"id": "still_narration_zoom", "name": "Still narration zoom"},
+                seed=4100 + i * 137 + scene.get("revision", 0) * 7919,
+                prompt=f"Still {manifest.get('visual_style')} scene, "
+                       f"{direction}, narration, no lip-sync.",
+                source="scene_production_still",
+                params={"scene_index": i, "width": width, "height": height,
+                        "fps": fps, "duration_seconds": duration,
+                        "zoom_direction": direction,
+                        "parallax_method": "zoom_pan_no_segmentation",
+                        "revision": scene.get("revision", 0)})
+            scene["video_status"] = "ready"
+            scene["video_asset"] = asset_stamp(target)
+            scene["video_review"] = (
+                f"Passed: zoom {direction} over approved still, "
+                "narration measured, text check clear.")
+            self._save(root, state)
+        state.update(status="video_review",
+                     message="Review the zoom scenes before export.")
+
     def action(self, data):
         project_id = str(data.get("project_id") or "")
         root = root_for(project_id)
@@ -1923,6 +2142,8 @@ class VideoProduction:
                     (root / f"preview-{n}.mp4").unlink(missing_ok=True)
                 if stage == "image":
                     self._start(root, state, lambda stop: self._images(project, root, state, indices, stop))
+                elif is_still_narration(project["manifest"]):
+                    self._start(root, state, lambda stop: self._still_clips(project, root, state, sorted(set(indices+dependents)), stop))
                 else:
                     self._start(root, state, lambda stop: self._videos(project, root, state, sorted(set(indices+dependents)), stop))
                 return self._public(state, project)
@@ -1933,7 +2154,10 @@ class VideoProduction:
                 for scene in state["scenes"]:
                     scene["image_status"] = "approved"
                 indices = [i for i, s in enumerate(state["scenes"]) if s["video_status"] not in {"ready", "approved"}]
-                self._start(root, state, lambda stop: self._videos(project, root, state, indices, stop))
+                if is_still_narration(project["manifest"]):
+                    self._start(root, state, lambda stop: self._still_clips(project, root, state, indices, stop))
+                else:
+                    self._start(root, state, lambda stop: self._videos(project, root, state, indices, stop))
                 return self._public(state, project)
             if action == "approve_videos":
                 self._reconcile(root, state)
@@ -1970,8 +2194,19 @@ class VideoProduction:
                                  + ", ".join(str(i + 1) for i in flagged)
                                  + " with a clean frame…")
                     self._save(root, state)
-                    self._start(root, state, lambda stop: self._videos(
-                        project, root, state, flagged, stop))
+                    if is_still_narration(project["manifest"]):
+                        # Text in a zoom clip comes from the still:
+                        # regenerate those scene images, not the zoom.
+                        for i in flagged:
+                            state["scenes"][i]["image_status"] = "pending"
+                            state["scenes"][i]["image_correction"] = (
+                                "Remove every letter, caption, speech bubble, "
+                                "panel border and sign; plain surfaces only.")
+                        self._start(root, state, lambda stop: self._images(
+                            project, root, state, flagged, stop))
+                    else:
+                        self._start(root, state, lambda stop: self._videos(
+                            project, root, state, flagged, stop))
                     return self._public(state, project)
                 for scene in state["scenes"]:
                     scene["video_status"] = "approved"
@@ -2158,8 +2393,33 @@ class VideoProduction:
         import tempfile
         with tempfile.TemporaryDirectory(prefix="assembly-", dir=root) as tmp:
             tmp = Path(tmp)
-            self._stage(root, state, "assembly", "Assemble video…")
-            self._stage(root, state, "sound", "Mix audio and finalize tracks…")
+            still = is_still_narration(project["manifest"])
+            self._stage(root, state, "assembly",
+                        "Join Scenes…" if still else "Assemble video…")
+            self._stage(root, state, "sound",
+                        "Mix Audio…" if still else "Mix audio and finalize tracks…")
+            if still:
+                # Crossfade join: each clip except the last carries a
+                # held tail consumed by the fade, so the joined
+                # timeline keeps its exact frame count and narration
+                # timing. No LipDub, no lip-sync check in this mode.
+                from tara.still_narration import crossfade_filter
+                durations = [(sc["end"] - sc["start"]) / fps
+                             for sc in state["scenes"]]
+                graph, _total = crossfade_filter(len(durations), durations)
+                command = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
+                for i in range(len(durations)):
+                    command += ["-i", str(root / f"clip-{i}.mp4")]
+                command += ["-filter_complex", graph,
+                            "-map", "[vout]", "-map", "[aout]",
+                            "-frames:v", str(frames), "-r", str(fps),
+                            "-c:v", "libx264", "-preset", "veryfast",
+                            "-crf", "18", "-pix_fmt", "yuv420p",
+                            "-c:a", "aac", "-b:a", "192k",
+                            "-movflags", "+faststart", str(output)]
+                checked(command)
+                self._stage(root, state, "quality", "Verify Video/Audio…")
+                return
             audio = self.reviewed_audio(root, state["scenes"], fps, tmp / "approved-audio.m4a", checked)
             ranges = [{"path": root / f"clip-{i}.mp4", "start_frame": s["start"],
                        "end_frame_exclusive": s["end"]} for i, s in enumerate(state["scenes"])]

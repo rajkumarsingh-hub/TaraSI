@@ -1,12 +1,14 @@
 import cartoon from './assets/video-styles/cartoon-3d.jpg'
 import cinematic from './assets/video-styles/stylized-3d.png'
 import realistic from './assets/video-styles/photorealistic-3d.jpg'
+import comic from './assets/video-styles/comic-book.jpg'
 
-export type CharacterVisualStyle = 'cartoon' | 'cinematic' | 'realistic'
+export type CharacterVisualStyle = 'cartoon' | 'cinematic' | 'realistic' | 'comic'
 const styles = [
   { id: 'cartoon', label: 'Cartoon', image: cartoon },
   { id: 'cinematic', label: 'Cinematic', image: cinematic },
   { id: 'realistic', label: 'Realistic', image: realistic },
+  { id: 'comic', label: 'Comic', image: comic },
 ] as const
 
 export function characterVisualStyle(profile: { storyboard_style?: unknown; video_specs?: unknown }): CharacterVisualStyle {
@@ -15,6 +17,7 @@ export function characterVisualStyle(profile: { storyboard_style?: unknown; vide
     cartoon: 'cartoon', cinematic_cartoon_3d: 'cartoon',
     cinematic: 'cinematic', cinematic_stylized_3d: 'cinematic', culinary_stylized_3d: 'cinematic',
     realistic: 'realistic', photorealistic_3d: 'realistic', culinary_photorealistic_3d: 'realistic',
+    comic: 'comic', comic_book: 'comic',
   }
   return aliases[String(profile.storyboard_style || '')] || aliases[specs?.style || ''] || 'cinematic'
 }

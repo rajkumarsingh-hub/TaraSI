@@ -186,7 +186,8 @@ def storyboard_characters(settings):
     style_map = {"cartoon": "cartoon", "cinematic_cartoon_3d": "cartoon",
                  "cinematic": "cinematic", "cinematic_stylized_3d": "cinematic",
                  "realistic": "realistic", "photorealistic_3d": "realistic",
-                 "culinary_stylized_3d": "cinematic", "culinary_photorealistic_3d": "realistic"}
+                 "culinary_stylized_3d": "cinematic", "culinary_photorealistic_3d": "realistic",
+                 "comic": "comic", "comic_book": "comic"}
     result = []
     for profile in video_characters(settings):
         specs = profile.get("video_specs") or {}

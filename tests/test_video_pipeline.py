@@ -30,7 +30,7 @@ class UnifiedPipelineTests(unittest.TestCase):
         record_pipeline_stage(state, "animations", "Animate scenes · Animation stage 1 of 1")
         pipeline = scene_pipeline(state)
         self.assertEqual(pipeline["stage"], "animations")
-        self.assertEqual(len(pipeline["steps"]), len(PIPELINE_STEPS))
+        self.assertEqual(len(pipeline["steps"]), len(PIPELINE_STEPS) - 2)  # still-only stages hidden
         by_id = {s["id"]: s["status"] for s in pipeline["steps"]}
         self.assertEqual(by_id["model"], "complete")
         self.assertEqual(by_id["animations"], "active")
@@ -81,7 +81,9 @@ class UnifiedPipelineTests(unittest.TestCase):
                                          {"speaker": "Krish", "text": "Hello"}]}}},
                        {"status": "working",
                         "scenes": [{"shot": {"characters": ["Krish"]}}]})
-        self.assertEqual(len(speaking), len(PIPELINE_STEPS))
+        self.assertEqual(len(speaking), len(PIPELINE_STEPS) - 2)
+        self.assertNotIn("narration_script", speaking)
+        self.assertNotIn("zoom", speaking)
 
     def test_inapplicable_stage_not_logged_or_counted(self):
         project = {"manifest": {}}

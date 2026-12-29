@@ -5,9 +5,10 @@ import MediaThumbnail from './MediaThumbnail'
 import cartoon from './assets/video-styles/cartoon-3d.jpg'
 import cinematic from './assets/video-styles/stylized-3d.png'
 import realistic from './assets/video-styles/photorealistic-3d.jpg'
+import comic from './assets/video-styles/comic-book.jpg'
 import './storyboard.css'
 
-type Style = 'cartoon' | 'cinematic' | 'realistic'
+type Style = 'cartoon' | 'cinematic' | 'realistic' | 'comic'
 type Named = { name: string; identity?: string; outfit?: string; voice_hint?: string; description?: string }
 type Shot = { location: string; characters: string[]; props: string[]; action: string; camera: string; lighting: string; sound: string; duration_seconds: number; dialogue: { speaker: string; text: string }[]; narration: string }
 type Plan = { characters: Named[]; locations: Named[]; props: Named[]; shots: Shot[] }
@@ -220,7 +221,7 @@ export default function StoryboardStudio({ onBack, initialId = '', initialStyle 
     {cancelButton && <div className="sb-actions" role="status"><span>{project?.activity || 'Generation in progress'}</span>{cancelButton}</div>}
     {tab === 'story' && <section id="sb-story" className="sb-card">
       <fieldset className="sb-styles"><legend>Visual style</legend>
-        {([['cartoon',cartoon],['cinematic',cinematic],['realistic',realistic]] as const).map(([value,thumb]) =>
+        {([['cartoon',cartoon],['cinematic',cinematic],['realistic',realistic],['comic',comic]] as const).map(([value,thumb]) =>
           <button type="button" key={value} disabled={!canEditStory} aria-pressed={style === value} onClick={() => setStyle(value)}>
             <img src={thumb} alt="" /><strong>{value[0].toUpperCase()+value.slice(1)}</strong>
           </button>)}

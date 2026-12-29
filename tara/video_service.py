@@ -607,7 +607,8 @@ class VideoServiceMixin:
             "character_ids": [character_id], "generation_flow": "fast",
             "character_video": True, "character_video_dialogue": dialogue, "lip_synced": True,
             "visual_style": {"cartoon": "cinematic_cartoon_3d", "cinematic": "cinematic_stylized_3d",
-                             "realistic": "photorealistic_3d"}.get(character.get("storyboard_style"), "cinematic_stylized_3d"),
+                             "realistic": "photorealistic_3d",
+                             "comic": "comic_book"}.get(character.get("storyboard_style"), "cinematic_stylized_3d"),
         })
         job = self.start_video_generation(project["id"], character_id=character_id, execution_mode="fast")
         return {**job, "project_id": project["id"]}
@@ -708,6 +709,12 @@ class VideoServiceMixin:
         from tara.scene_speech import prepare_scene_speech
         production = getattr(self, "video_production", None)
         scene_approved = bool(production and production.approved(render_project)) and not comparison
+        from tara.still_narration import is_still_narration
+        if is_still_narration(render_manifest) and not scene_approved:
+            raise ValueError(
+                "This visual style uses still images with narration and "
+                "zoom animation. Prepare the reference sheets and scene "
+                "images, approve them, then export the video.")
         from tara.video_segments import needs_scene_render
         needs_assembly = bool(scene_approved or float(render_project["target_duration"]) > MAX_VIDEO_GENERATION_SECONDS
                              or needs_scene_render(render_project))

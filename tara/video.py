@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from tara.video_styles import video_style, style_direction
+from tara.still_narration import is_still_narration, zoom_direction as _zoom_direction
 
 from tara.diagnostics import log_event, log_exception
 
@@ -1465,13 +1466,14 @@ class VideoProjects:
             "character_ids": list(data.get("character_ids", [])),
             "character_profiles": list(data.get("character_profiles", [])),
             "video_languages": list(data.get("video_languages", [])),
-            "narration_requested": bool(data.get("narration", False)),
+            "narration_requested": bool(data.get("narration", False)) or (is_still_narration(video_style(data.get("visual_style"))) and not data.get("character_video")),
+            "zoom_direction": _zoom_direction(data.get("zoom_direction")),
             "narration_volume": normalize_volume(data.get("narration_volume"), "Narration volume"),
             "voice_style": voice_choice(data.get("voice_style")),
             "ambience_requested": bool(data.get("ambience", False)),
             "ambience_volume": normalize_volume(data.get("ambience_volume"), "Ambience volume"),
             "subtitles_requested": data.get("subtitles") is True and not data.get("character_video", False),
-            "lip_synced_requested": bool(data.get("lip_synced", False)),
+            "lip_synced_requested": bool(data.get("lip_synced", False)) and not (is_still_narration(video_style(data.get("visual_style"))) and not data.get("character_video")),
             "resolution": str(data.get("resolution", "320p")),
         }
         reference_paths = manifest["reference_image_paths"]
@@ -2049,7 +2051,8 @@ def character_style(profile):
     aliases = {"cartoon": "cartoon", "cinematic_cartoon_3d": "cartoon",
                "cinematic": "cinematic", "cinematic_stylized_3d": "cinematic",
                "culinary_stylized_3d": "cinematic", "realistic": "realistic",
-               "photorealistic_3d": "realistic", "culinary_photorealistic_3d": "realistic"}
+               "photorealistic_3d": "realistic", "culinary_photorealistic_3d": "realistic",
+               "comic": "comic", "comic_book": "comic"}
     return (aliases.get(profile.get("storyboard_style")) or
             aliases.get((profile.get("video_specs") or {}).get("style")) or "cinematic")
 
@@ -3474,11 +3477,12 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "aspect_ratio": data.get("aspect_ratio", "16:9"),
         "frame_rate": data.get("frame_rate", 24),
         "resolution": data.get("resolution", "320p"),
-        "narration_requested": bool(data.get("narration", False)),
+        "narration_requested": bool(data.get("narration", False)) or is_still_narration(selected_style),
+        "zoom_direction": _zoom_direction(data.get("zoom_direction")),
         "voice_style": voice_choice(data.get("voice_style")),
         "ambience_requested": bool(data.get("ambience", False)),
         "subtitles_requested": bool(data.get("subtitles", False)),
-        "lip_synced_requested": bool(data.get("lip_synced", False)),
+        "lip_synced_requested": bool(data.get("lip_synced", False)) and not is_still_narration(selected_style),
         "video_languages": _normalize_video_languages(settings, data.get("video_languages", [])),
     }
     video_language_names = ", ".join(item["name"] for item in details["video_languages"])

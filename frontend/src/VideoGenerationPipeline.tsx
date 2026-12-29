@@ -191,7 +191,20 @@ export default function VideoGenerationPipeline({
   const reviewState = steps.find(step => step.id === 'review')?.status === 'skipped' ? 'Skipped' : workerState(['review'], reviewActive, complete && steps.find(step => step.id === 'review')?.status === 'complete')
   const processingMode = active ? processing?.mode || 'idle' : 'idle'
   const processingScope = retaking ? (processingMode === 'parallel' ? 'Retakes and review' : 'Retakes') : ({ prepare: 'Preparation', load_model: 'Model loading', render: 'Video generation', review: 'Review', export: 'Export' } as Record<string, string>)[phase] || 'Pipeline'
-  const simpleFlow = characterVideo || Boolean(unifiedSteps?.length) || steps.some(step => step.id === 'review' && step.status === 'skipped')
+  // Backend-provided steps render as-is whenever they are not the legacy
+  // coarse phase list (prepare/load_model/render/review/export) that this
+  // component expands into detailed stages. That covers new stage ids
+  // (e.g. narration_script, zoom) and pipelines with no model/animation/
+  // lipdub stages at all, without any frontend stage table to update.
+  // An explicitly provided unifiedSteps (even empty, while the backend
+  // has not reported stages yet) also wins over the legacy expansion.
+  const legacyPhaseIds = new Set(['prepare', 'load_model', 'render', 'review', 'export'])
+  const backendSteps = unifiedSteps !== undefined ? unifiedSteps
+    : characterVideo ? undefined
+      : steps.length && steps.some(step => !legacyPhaseIds.has(step.id)) ? steps
+        : steps.length && !steps.some(step => step.id === 'load_model') ? steps
+          : undefined
+  const simpleFlow = characterVideo || backendSteps !== undefined || steps.some(step => step.id === 'review' && step.status === 'skipped')
   const activePhase = phase || steps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.id || ''
   const statusOf = (ids: string[]): VideoPipelineStep['status'] => {
     const states = ids.map(id => steps.find(step => step.id === id)?.status).filter((state): state is VideoPipelineStep['status'] => Boolean(state))
@@ -201,7 +214,7 @@ export default function VideoGenerationPipeline({
     if (states.length && states.every(state => state === 'complete' || state === 'skipped')) return 'complete'
     return 'waiting'
   }
-  const visibleSteps: VideoPipelineStep[] = unifiedSteps?.length ? unifiedSteps : characterVideo
+  const visibleSteps: VideoPipelineStep[] = backendSteps !== undefined ? backendSteps : characterVideo
     ? (() => {
         const operation = currentOperation.toLowerCase()
         const activeIndex = operation.includes('prepare project') ? 0

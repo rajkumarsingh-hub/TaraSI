@@ -29,6 +29,7 @@ import lineThumbnail from './assets/video-styles/line-art.jpg'
 import whiteboardThumbnail from './assets/video-styles/whiteboard.jpg'
 import handwritingThumbnail from './assets/video-styles/handwriting.jpg'
 import explainerThumbnail from './assets/video-styles/animated-explainer.jpg'
+import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection } from './stillNarration'
 
 const visualStyles = [
   { id: 'cinematic_cartoon_3d', label: 'Cartoon', description: 'Playful shapes and exaggerated expressions.' },
@@ -81,7 +82,7 @@ const formatStyles: Record<VideoFormat, readonly VisualStyle[]> = {
 const readVideoFormat = (value: unknown, culinary: boolean): VideoFormat =>
   culinary ? 'culinary' : videoFormats.find(([id]) => id === value)?.[0] || 'storytelling'
 const supportedStyle = (style: VisualStyle) => style !== 'whiteboard' && style !== 'handwriting'
-const storyboardStyle = (style: VisualStyle) => ['cinematic_cartoon_3d', 'cinematic_stylized_3d', 'photorealistic_3d'].includes(style)
+const storyboardStyle = (style: VisualStyle) => ['cinematic_cartoon_3d', 'cinematic_stylized_3d', 'photorealistic_3d', 'comic_book'].includes(style)
 const voiceStyles = [
   ['auto', 'Auto detect'], ['speech', 'Speech'], ['dialogue', 'Dialogue'],
   ['narration', 'Narration'], ['story', 'Storytelling'], ['poetry', 'Poetry'],
@@ -341,6 +342,15 @@ export default function NewVideoPage({ mount }: Props) {
   const [ambientSoundEnabled, setAmbientSoundEnabled] = useState(true)
   const [narrationVolume, setNarrationVolume] = useState(1)
   const [ambienceVolume, setAmbienceVolume] = useState(1)
+  const [zoomDirection, setZoomDirection] = useState<ZoomDirection>('alternate')
+  // Still-image styles (comic book, line art, animated explainer) are
+  // narrated stills with a zoom move: narration is required and lip-sync
+  // never applies, whatever stale state another style left behind.
+  const stillNarration = isStillNarrationStyle(visualStyle)
+  const audioOptions = effectiveAudioOptions(visualStyle, { narration: narrationEnabled, lipSynced: lipSyncEnabled, voiceStyle })
+  const effectiveNarration = audioOptions.narration
+  const effectiveLipSync = audioOptions.lip_synced
+  const effectiveVoice = audioOptions.voice_style
   const [executionMode, setExecutionMode] = useState<ExecutionMode>('auto')
   const [comparisonMode, setComparisonMode] = useState<ExecutionMode>('parallel')
   const [comparisonRunning, setComparisonRunning] = useState(false)
@@ -622,6 +632,7 @@ export default function NewVideoPage({ mount }: Props) {
     setAmbientSoundEnabled(true)
     setNarrationVolume(1)
     setAmbienceVolume(1)
+    setZoomDirection('alternate')
     setPhase('brief')
     setGenerationStatus('idle')
     setPlan(null)
@@ -734,8 +745,16 @@ export default function NewVideoPage({ mount }: Props) {
       setAspect(String(project.aspect_ratio || '16:9'))
       setFps(String(project.frame_rate || 24))
       setResolution(String(manifest.resolution || '576p'))
-      setLipSyncEnabled(Boolean(manifest.lip_synced_requested))
-      setNarrationEnabled(Boolean(manifest.narration_requested))
+      const restoredStyle = readVisualStyle(manifest.visual_style)
+      const restoredAudio = effectiveAudioOptions(restoredStyle, {
+        narration: Boolean(manifest.narration_requested),
+        lipSynced: Boolean(manifest.lip_synced_requested),
+        voiceStyle: readVoiceStyle(manifest.voice_style),
+      })
+      setLipSyncEnabled(restoredAudio.lip_synced)
+      setNarrationEnabled(restoredAudio.narration)
+      setVoiceStyle(restoredAudio.voice_style)
+      setZoomDirection(readZoomDirection(manifest.zoom_direction))
       setAmbientSoundEnabled(Boolean(manifest.ambience_requested))
       setNarrationVolume(readVolume(manifest.narration_volume))
       setAmbienceVolume(readVolume(manifest.ambience_volume))
@@ -988,9 +1007,16 @@ export default function NewVideoPage({ mount }: Props) {
     setPhase('brief')
   }
 
+  const applyStillNarrationDefaults = (next: VisualStyle) => {
+    if (!isStillNarrationStyle(next)) return
+    setNarrationEnabled(true)
+    setLipSyncEnabled(false)
+    setVoiceStyle(current => effectiveVoiceStyle(next, current))
+  }
   const chooseStyle = (next: VisualStyle) => {
     if (next === visualStyle) return
     setVisualStyle(next)
+    applyStillNarrationDefaults(next)
     resetGenerated()
   }
   const canGenerateStyle = supportedStyle(visualStyle)
@@ -1000,7 +1026,11 @@ export default function NewVideoPage({ mount }: Props) {
   const chooseFormat = (next: VideoFormat) => {
     if (next === videoFormat) return
     setVideoFormat(next)
-    if (!formatStyles[next].includes(visualStyle)) setVisualStyle(formatStyles[next].find(supportedStyle) || formatStyles[next][0])
+    if (!formatStyles[next].includes(visualStyle)) {
+      const nextStyle = formatStyles[next].find(supportedStyle) || formatStyles[next][0]
+      setVisualStyle(nextStyle)
+      applyStillNarrationDefaults(nextStyle)
+    }
     setVoiceStyle('auto')
     resetGenerated()
   }
@@ -1022,15 +1052,15 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const buildRequest = () => ({
-    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: voiceStyle, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
+    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
     episode_source_id: episodeSourceId,
     brief_reference_video_ids: referenceVideoIds,
     brief_reference_image_ids: referenceImageIds,
     reference_characters: Object.fromEntries(Object.entries(referenceCharacters).filter(([image, character]) => referenceImageIds.includes(image) && selectedIds.includes(character))),
     frame_rate: Number(fps), resolution,
-    narration: narrationEnabled, ambience: ambientSoundEnabled, subtitles: false,
+    narration: effectiveNarration, ambience: ambientSoundEnabled, subtitles: false,
     narration_volume: narrationVolume, ambience_volume: ambienceVolume,
-    lip_synced: lipSyncEnabled, character_ids: selectedIds,
+    lip_synced: effectiveLipSync, character_ids: selectedIds,
     video_languages: selectedVideoLanguages.map(code => ({ code, name: videoLanguageLabel(code) })),
   })
 
@@ -1149,7 +1179,7 @@ export default function NewVideoPage({ mount }: Props) {
     const mappedIds = storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
-      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: voiceStyle, title: derivedTitle,
+      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, title: derivedTitle,
       use_selected_settings: inputMode === 'video_prompt',
       prompt: directInput ? suppliedScript : (storyPlan ? finalPrompt.trim() : effectiveBrief),
       source_brief: directInput ? '' : effectiveBrief,
@@ -1166,7 +1196,7 @@ export default function NewVideoPage({ mount }: Props) {
       story_plan_text_edited: !directInput && promptText !== originalPrompt,
       conversation_id: linkedConversationId,
       target_duration: Number(outputDuration), aspect_ratio: outputAspect, frame_rate: Number(fps), resolution,
-      narration: narrationEnabled, ambience: ambientSoundEnabled, subtitles: false, lip_synced: lipSyncEnabled,
+      narration: effectiveNarration, ambience: ambientSoundEnabled, subtitles: false, lip_synced: effectiveLipSync,
       narration_volume: narrationVolume, ambience_volume: ambienceVolume,
       generation_flow: 'auto',
       auto_duration: true, fit_length_to_script: true,
@@ -1385,14 +1415,14 @@ export default function NewVideoPage({ mount }: Props) {
     const sampleTitle = `${title || projectTitle()} · 10s comparison`.slice(0, 120)
     const sampleBrief = `Create a ten second excerpt with a clear visual action and continuous objects from this story: ${brief || title || projectTitle()}`
     const settings = { visualStyle, selectedIds, aspect, fps, resolution, narrationEnabled, ambientSoundEnabled,
-      narrationVolume, ambienceVolume, lipSyncEnabled, selectedVideoLanguages }
+      narrationVolume, ambienceVolume, lipSyncEnabled, selectedVideoLanguages, zoomDirection }
     resetToNewProject()
     setTitle(sampleTitle); setBrief(sampleBrief); setDuration('10')
     setVisualStyle(settings.visualStyle); setSelectedIds(settings.selectedIds); setAspect(settings.aspect)
     setFps(settings.fps); setResolution(settings.resolution); setNarrationEnabled(settings.narrationEnabled)
     setAmbientSoundEnabled(settings.ambientSoundEnabled)
     setNarrationVolume(settings.narrationVolume); setAmbienceVolume(settings.ambienceVolume)
-    setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages)
+    setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages); setZoomDirection(settings.zoomDirection)
     publishProjectHeader(sampleTitle)
     setNotice('Review this 10 second brief, then generate its prompt. Use the same saved sample for both flows.')
   }
@@ -1430,7 +1460,7 @@ export default function NewVideoPage({ mount }: Props) {
   )
 
   if (storyboard) return <Suspense fallback={<LoadingState message="Loading storyboard…" />}><StoryboardStudio key={storyboardId} document={mount.ownerDocument} initialId={storyboardId}
-    initialStyle={visualStyle === 'cinematic_cartoon_3d' ? 'cartoon' : visualStyle === 'photorealistic_3d' ? 'realistic' : 'cinematic'}
+    initialStyle={visualStyle === 'cinematic_cartoon_3d' ? 'cartoon' : visualStyle === 'photorealistic_3d' ? 'realistic' : visualStyle === 'comic_book' ? 'comic' : 'cinematic'}
     onBack={() => { setStoryboard(false); setStoryboardId('') }} /></Suspense>
 
   return <div className="category-video-page-content">
@@ -1549,13 +1579,14 @@ export default function NewVideoPage({ mount }: Props) {
           </div>
           <small>Tara determines the duration from the brief, actions and dialogue.</small>
           <div className="cat-video-audio-options" role="group" aria-label="Audio options">
-            <label><input type="checkbox" checked={lipSyncEnabled} onChange={event => { setLipSyncEnabled(event.target.checked); resetGenerated() }} />Lip-sync</label>
-            <label><input type="checkbox" checked={narrationEnabled} onChange={event => { setNarrationEnabled(event.target.checked); resetGenerated() }} />Narration</label>
+            <label><input type="checkbox" checked={effectiveLipSync} disabled={stillNarration} onChange={event => { setLipSyncEnabled(event.target.checked); resetGenerated() }} />Lip-sync</label>
+            <label><input type="checkbox" checked={effectiveNarration} disabled={stillNarration} onChange={event => { setNarrationEnabled(event.target.checked); resetGenerated() }} />Narration</label>
             <label><input type="checkbox" checked={ambientSoundEnabled} onChange={event => { setAmbientSoundEnabled(event.target.checked); resetGenerated() }} />Ambient sound</label>
           </div>
+          {stillNarration && <p className="cat-video-privacy-note">{selectedStyle.label} stills use narration — no lip-sync needed. Each scene is a still image with a slow zoom while the narrator speaks.</p>}
           <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
             <label>Narration volume {Math.round(narrationVolume * 100)}%
-              <input type="range" min={0} max={150} step={5} value={Math.round(narrationVolume * 100)} disabled={!narrationEnabled} aria-label="Narration volume" onChange={event => { setNarrationVolume(Number(event.target.value) / 100); setDraftSaved(false) }} />
+              <input type="range" min={0} max={150} step={5} value={Math.round(narrationVolume * 100)} disabled={!effectiveNarration} aria-label="Narration volume" onChange={event => { setNarrationVolume(Number(event.target.value) / 100); setDraftSaved(false) }} />
             </label>
             <label>Ambience volume {Math.round(ambienceVolume * 100)}%
               <input type="range" min={0} max={150} step={5} value={Math.round(ambienceVolume * 100)} disabled={!ambientSoundEnabled} aria-label="Ambience volume" onChange={event => { setAmbienceVolume(Number(event.target.value) / 100); setDraftSaved(false) }} />
@@ -1566,10 +1597,18 @@ export default function NewVideoPage({ mount }: Props) {
             <div className="cat-video-field-heading"><label htmlFor="cat-video-voice-performance">Voice performance</label>
               <HelpHint id="voice-performance-help" label="Voice performance help">Auto detects the form from your brief. Rhymes use meter; songs request singing and melody. Enable narration or lip-sync for voices.</HelpHint>
             </div>
-            <select id="cat-video-voice-performance" value={voiceStyle} onChange={event => { setVoiceStyle(readVoiceStyle(event.target.value)); resetGenerated() }}>
-              {voiceStyles.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            <select id="cat-video-voice-performance" value={effectiveVoice} onChange={event => { setVoiceStyle(readVoiceStyle(event.target.value)); resetGenerated() }}>
+              {voiceStyles.filter(([id]) => !stillNarration || (stillNarrationVoiceStyles as readonly string[]).includes(id)).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
+            {stillNarration && <small>Narration voices only — singing styles do not apply to still images.</small>}
           </div>
+          {stillNarration && <div className="cat-video-field">
+            <label htmlFor="cat-video-zoom-direction">Zoom direction</label>
+            <select id="cat-video-zoom-direction" value={zoomDirection} onChange={event => { setZoomDirection(readZoomDirection(event.target.value)); resetGenerated() }}>
+              {zoomDirections.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <small>Slow zoom/parallax movement applied to each still scene.</small>
+          </div>}
           <fieldset className="cat-video-language-settings">
             <legend>Languages</legend>
             {videoLanguagesLoading ? <small>Loading supported languages…</small> : supportedVideoLanguages.length ? <>
@@ -1621,8 +1660,8 @@ export default function NewVideoPage({ mount }: Props) {
           </section>
           <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>03</span><div><h3>Scene sequence</h3><small>{reviewedPlan.scenes.length} scene{reviewedPlan.scenes.length === 1 ? '' : 's'} · {reviewedPlan.shots.length} timed shots</small></div></div><div className="cat-video-scene-list">{reviewedPlan.scenes.map((scene, index) => <article className="cat-video-scene" key={`${scene.id}-${index}`}><div className="cat-video-scene-time">{formatDuration(scene.start_seconds)}<span>—</span>{formatDuration(scene.end_seconds)}</div><div><strong>{scene.title}</strong><small>{scene.shot_ids.length} shot{scene.shot_ids.length === 1 ? '' : 's'}</small></div></article>)}</div></section>
           <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>04</span><div><h3>Shot direction</h3><small>Action · staging · camera · lighting</small></div></div><div className="cat-video-shot-list">{reviewedPlan.shots.map((shot, index) => <article className="cat-video-shot" key={`${shot.id}-${index}`}><div className="cat-video-shot-head"><span>SHOT {String(index + 1).padStart(2, '0')}</span><strong>{formatDuration(shot.start_seconds)}–{formatDuration(shot.end_seconds)}</strong><b>{shot.scene_title}</b></div><p>{shot.action}</p><dl><div><dt>Staging</dt><dd>{shot.staging}</dd></div><div><dt>Camera</dt><dd>{shot.camera}</dd></div><div><dt>Lighting</dt><dd>{shot.lighting}</dd></div></dl></article>)}</div></section>
-          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>05</span><div><h3>Dialogue & lip-sync</h3><small>{lipSyncEnabled ? 'Visible speaking and listener reactions' : 'Character speech is off'}</small></div></div>{reviewedPlan.dialogues.length ? <ol className="cat-video-dialogue-list">{reviewedPlan.dialogues.map((line, index) => <li key={`${line.speaker}-${line.time_seconds}-${index}`}><time>{formatDuration(line.time_seconds)}</time><span><strong>{line.speaker}</strong><q>{line.text}</q>{line.delivery && <small>{line.delivery}</small>}</span></li>)}</ol> : <p className="cat-video-muted">No character dialogue in this plan. Tara will keep the scene focused on visual storytelling.</p>}{narrationEnabled && <div className="cat-video-narration-callout"><strong>Background narration</strong><p>Voice-over cues and timing are part of the editable generation prompt below. Character speech remains separate and lip-synced.</p></div>}</section>
-          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>06</span><div><h3>Sound & music direction</h3><small>Production guidance for the selected audio options</small></div></div><p>{lipSyncEnabled ? 'Keep each line intelligible and synchronized to the visible speaker. ' : ''}{narrationEnabled ? 'Use a clear narrator distinct from character dialogue. ' : ''} {ambientSoundEnabled ? 'Scene sounds are mixed locally beneath voices.' : 'Scene sound mixing is off.'}</p>{ambientSoundEnabled && Boolean(reviewedPlan.soundscape?.length) && <ul>{reviewedPlan.soundscape?.map((cue, index) => <li key={index}>{cue.sound} · {cue.start_seconds.toFixed(1)}–{cue.end_seconds.toFixed(1)}s · {cue.level}</li>)}</ul>}</section>
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>05</span><div><h3>Dialogue & lip-sync</h3><small>{stillNarration ? 'Narrated still images — no lip-sync' : effectiveLipSync ? 'Visible speaking and listener reactions' : 'Character speech is off'}</small></div></div>{reviewedPlan.dialogues.length ? <ol className="cat-video-dialogue-list">{reviewedPlan.dialogues.map((line, index) => <li key={`${line.speaker}-${line.time_seconds}-${index}`}><time>{formatDuration(line.time_seconds)}</time><span><strong>{line.speaker}</strong><q>{line.text}</q>{line.delivery && <small>{line.delivery}</small>}</span></li>)}</ol> : <p className="cat-video-muted">No character dialogue in this plan. Tara will keep the scene focused on visual storytelling.</p>}{effectiveNarration && <div className="cat-video-narration-callout"><strong>{stillNarration ? 'Narration' : 'Background narration'}</strong><p>{stillNarration ? 'The narrator tells the story over still scenes with a slow zoom. There is no character lip-sync.' : 'Voice-over cues and timing are part of the editable generation prompt below. Character speech remains separate and lip-synced.'}</p></div>}</section>
+          <section className="cat-video-review-section"><div className="cat-video-review-section-heading"><span>06</span><div><h3>Sound & music direction</h3><small>Production guidance for the selected audio options</small></div></div><p>{effectiveLipSync ? 'Keep each line intelligible and synchronized to the visible speaker. ' : ''}{effectiveNarration ? 'Use a clear narrator distinct from character dialogue. ' : ''} {ambientSoundEnabled ? 'Scene sounds are mixed locally beneath voices.' : 'Scene sound mixing is off.'}</p>{ambientSoundEnabled && Boolean(reviewedPlan.soundscape?.length) && <ul>{reviewedPlan.soundscape?.map((cue, index) => <li key={index}>{cue.sound} · {cue.start_seconds.toFixed(1)}–{cue.end_seconds.toFixed(1)}s · {cue.level}</li>)}</ul>}</section>
           <section className="cat-video-review-section cat-video-prompt-editor"><div className="cat-video-review-section-heading"><span>07</span><div><h3>Complete generation prompt</h3><small>Editable · saved with the video project</small></div></div><textarea value={reviewedPrompt} rows={18} maxLength={20000} aria-label="Complete generation prompt" disabled={qualifying} onChange={event => editReviewedPrompt(event.target.value)} /><div className="cat-video-prompt-meta"><span>{reviewedPrompt.length.toLocaleString()} characters</span><span>{editablePrompt === generatedPrompt ? 'Tara generated this prompt' : 'Prompt edited'}</span></div></section>
         </main>
         <aside className="cat-video-review-actions">
@@ -1687,7 +1726,7 @@ export default function NewVideoPage({ mount }: Props) {
     </div>}
 
     {phase === 'complete' && !comparisonStarted && generationStatus === 'idle' && projectId && <VideoSceneReview key={projectId} projectId={projectId} busy={generationLocked} plannedDuration={plan?.duration_seconds} onDuration={setDuration} onFresh={startFresh} onExport={() => void exportApprovedScenes()} />}
-    {phase === 'complete' && !comparisonStarted && generationStatus !== 'complete' && generationStatus !== 'idle' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={pipelineSteps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.id || ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={narrationEnabled || lipSyncEnabled} audioRequested={narrationEnabled || lipSyncEnabled || ambientSoundEnabled} assemblyNeeded={assemblyNeeded} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={generationLocked || qualifying || !(directInput ? suppliedScript.trim() : editablePrompt.trim())}>Resume generation</button>}<button className="cat-video-secondary" type="button" disabled={generationLocked || qualifying} onClick={startFresh}>Start fresh</button></div></section>}
+    {phase === 'complete' && !comparisonStarted && generationStatus !== 'complete' && generationStatus !== 'idle' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={pipelineSteps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.id || ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={effectiveNarration || effectiveLipSync} audioRequested={effectiveNarration || effectiveLipSync || ambientSoundEnabled} unifiedSteps={stillNarration ? pipelineSteps : undefined} assemblyNeeded={assemblyNeeded} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={generationLocked || qualifying || !(directInput ? suppliedScript.trim() : editablePrompt.trim())}>Resume generation</button>}<button className="cat-video-secondary" type="button" disabled={generationLocked || qualifying} onClick={startFresh}>Start fresh</button></div></section>}
 
     {phase === 'complete' && generationStatus === 'failed' && currentOperation === 'Could not start generation' && error &&
       <div className="cat-video-error" role="alert">{error}</div>}
@@ -1700,7 +1739,7 @@ export default function NewVideoPage({ mount }: Props) {
 
     {phase === 'complete' && generationStatus === 'complete' && <section className="cat-video-video-result">
       <header><div><p className="cat-video-eyebrow">VIDEO</p><h2>{title || projectTitle()}</h2><p>Your generated video and project settings are saved in Recent.</p></div><button className="cat-video-secondary" type="button" onClick={() => setPhase(directInput ? 'brief' : 'review')}>{culinary ? '← Culinary script' : directInput ? '← Video Prompt' : '← Prompt review'}</button><button className="cat-video-secondary" type="button" disabled={generationLocked} onClick={startFresh}>Start fresh</button></header>
-      <VideoGenerationPipeline progress={progress || 'Video generation and export completed.'} progressPercent={100} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} actualDurationSeconds={actualDurationSeconds} estimatedRemainingSeconds={0} complete currentOperation={currentOperation || 'Generation complete'} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={narrationEnabled || lipSyncEnabled} audioRequested={narrationEnabled || lipSyncEnabled || ambientSoundEnabled} assemblyNeeded={assemblyNeeded} />
+      <VideoGenerationPipeline progress={progress || 'Video generation and export completed.'} progressPercent={100} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} actualDurationSeconds={actualDurationSeconds} estimatedRemainingSeconds={0} complete currentOperation={currentOperation || 'Generation complete'} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={effectiveNarration || effectiveLipSync} audioRequested={effectiveNarration || effectiveLipSync || ambientSoundEnabled} unifiedSteps={stillNarration ? pipelineSteps : undefined} assemblyNeeded={assemblyNeeded} />
       {videoUrl ? <MediaVideoPlayer className="cat-video-result-player" source={videoUrl} label={title || 'Generated video'} /> : <div className="cat-video-result-unavailable">{videoPath ? 'Video generated: ' + videoPath : progress}</div>}
       {savedExports.at(-1)?.quality_review?.audio_review?.soundscape && <p role="status">
         {(() => {

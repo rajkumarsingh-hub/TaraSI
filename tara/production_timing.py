@@ -15,9 +15,16 @@ def prepare_timing(project, root, settings, stop, progress=None):
     if performance_direction(manifest)[0] == "song":
         from tara.song_performance import prepare_song
         return prepare_song(project, root, settings, stop, progress)
-    cues = sorted([(dict(c), True) for c in plan.get("dialogues", []) if manifest.get("lip_synced_requested")]
-                  + [(dict(c), False) for c in plan.get("narration", []) if manifest.get("narration_requested")],
+    from tara.still_narration import is_still_narration
+    still = is_still_narration(manifest)
+    cues = sorted([(dict(c), True) for c in plan.get("dialogues", []) if manifest.get("lip_synced_requested") and not still]
+                  + [(dict(c), False) for c in plan.get("narration", []) if manifest.get("narration_requested") or still],
                   key=lambda x: float(x[0]["time_seconds"]))
+    if still and not cues:
+        raise ValueError(
+            "This visual style uses still images with narration, but the "
+            "plan has no narration script. Generate the prompt again so "
+            "Tara writes one narration line per scene.")
     if not cues:
         return project, scenes, False
     folder = Path(root) / "speech"
@@ -39,6 +46,37 @@ def prepare_timing(project, root, settings, stop, progress=None):
         index = next((i for i, s in enumerate(scenes) if s["start"]/fps <= at < s["end"]/fps), len(scenes)-1)
         groups[index].append((cue, visible, lengths[_cue_key(cue, visible)]))
     original = [s["end"]-s["start"] for s in scenes]
+    if still:
+        # Scene duration is derived from measured narration + breath.
+        # The voice is never sped up and lines never overlap.
+        from tara.still_narration import layout_narration
+        counts, positions = layout_narration(
+            scenes,
+            [[(cue, lengths[_cue_key(cue, visible)])
+              for cue, visible in group] for group in groups], fps)
+        timed, timeline, cursor = {True: [], False: []}, [], 0
+        for scene, group, starts, count in zip(scenes, groups, positions, counts):
+            for (cue, visible, _seconds), at in zip(group, starts):
+                timed[visible].append(
+                    {**cue, "time_seconds": (cursor + round(at * fps)) / fps})
+            timeline.append({**scene, "start": cursor, "end": cursor + count,
+                             "part": 0, "parts": 1})
+            cursor += count
+        duration = cursor / fps
+        timing = {"scenes": [{k: s[k] for k in ("start", "end", "shot", "part", "parts")}
+                             for s in timeline],
+                  "dialogues": [], "narration": timed[False],
+                  "dialogue_intervals": []}
+        updated_manifest = {**project["manifest"], "production_timing": timing,
+                            "narration_requested": True,
+                            "lip_synced_requested": False}
+        speech = {**manifest, "prepared_speech_files": files,
+                  "story_plan": {**plan, "dialogues": [],
+                                 "narration": timed[False]}}
+        check_stop(stop)
+        scene_speech(speech, duration, folder, lambda cmd: run(cmd, stop), settings)
+        return ({**project, "target_duration": duration,
+                 "manifest": updated_manifest}, timeline, True)
 
     def layout(speed):
         offsets, minimum = [], []
