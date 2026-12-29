@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
+import ModelLicences from './ModelLicences'
+import { licenceBadge, monetisedOutputWarning, type LicenceEntry } from './modelLicences'
 
-type Model = { id: string; name: string; provider: string }
+type Model = { id: string; name: string; provider: string; licence?: LicenceEntry }
 type Capability = {
   id: string
   name: string
@@ -70,8 +72,18 @@ export default function ModelCapabilitySettings({ mount, initialCapabilities }: 
               </>}
           </select>
           <div className="model-capability-hint">{capability.status === 'available' ? `Selected: ${capability.installed_model || 'Choose a model'}` : capability.hint}</div>
+          {(() => {
+            const selected = choices.find((model) => model.id === capability.selected)
+            if (!selected?.licence) return null
+            const warning = monetisedOutputWarning(selected.licence)
+            return <div className="model-capability-hint">
+              Licence: {licenceBadge(selected.licence)} · {selected.licence.licence_name}
+              {warning ? <div role="note">{warning}</div> : null}
+            </div>
+          })()}
         </div>
       </div>
     })}
+    <ModelLicences />
   </>
 }

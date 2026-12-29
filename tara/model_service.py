@@ -59,6 +59,31 @@ class ModelServiceMixin:
         }
         return result
 
+    def model_licence_catalog(self) -> dict:
+        from tara.model_licences import licence_catalog
+        return licence_catalog(self.settings.data)
+
+    def accept_model_licence(self, data: dict) -> dict:
+        from tara.model_licences import (byom_models, licence_for,
+                                         public_entry, record_acceptance)
+        model_id = str((data or {}).get("model_id") or "").strip()
+        if not model_id:
+            raise ValueError("Choose a model whose licence you are accepting.")
+        if (data or {}).get("accepted_terms") is not True:
+            raise ValueError("Review the licence notice and confirm acceptance.")
+        entry = next((item for item in byom_models(self.settings.data)
+                      if item.get("id") == model_id), None) or licence_for(model_id)
+        record_acceptance(self.settings.data, entry)
+        self.settings.save()
+        return {"accepted": True, "licence": public_entry(self.settings.data, entry)}
+
+    def register_byom_model(self, data: dict) -> dict:
+        from tara.model_licences import register_byom
+        result = register_byom(self.settings.data, data or {})
+        if result.get("registered"):
+            self.settings.save()
+        return result
+
     def start_model_install(self, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("Choose a supported Tara model to install.")
@@ -67,6 +92,10 @@ class ModelServiceMixin:
             from tara import stable_audio
             if data.get("accepted_terms") is not True:
                 raise ValueError("Review the Stability AI and Gemma terms before downloading.")
+            from tara.model_licences import licence_for, record_acceptance
+            record_acceptance(self.settings.data, licence_for("stable_audio_3_small_sfx"))
+            record_acceptance(self.settings.data, licence_for("t5gemma"))
+            self.settings.save()
             specs = model_catalog["specifications"]
             if specs["platform"] != "Darwin" or specs["architecture"] != "arm64":
                 raise ValueError("This audio adapter requires Apple Silicon macOS.")
@@ -121,6 +150,8 @@ class ModelServiceMixin:
             return dict(job)
         if data.get("accepted_terms") is not True:
             raise ValueError("Review the selected model license and confirm before downloading.")
+        from tara.model_licences import licence_for, record_acceptance
+        record_acceptance(self.settings.data, licence_for(model_id))
         model = next(item for item in model_catalog["models"] if item["id"] == model_id)
         if model.get("installer") == "huggingface_bucket_sync":
             bucket_id = str(data.get("bucket_id") or model.get("bucket_id") or "").strip()

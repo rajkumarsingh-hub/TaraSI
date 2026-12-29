@@ -654,6 +654,9 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                 except Exception as exc:
                     self._json(500, _internal_error(exc))
                 return
+            if parsed.path == "/api/models/licences":
+                self._json(200, service.model_licence_catalog())
+                return
             if parsed.path == "/api/models/setup":
                 check_usage = parse_qs(parsed.query).get("check_usage", ["0"])[0] == "1"
                 self._json(200, service.model_setup_snapshot(check_usage=check_usage))
@@ -998,6 +1001,14 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
                     data = json.loads(self._body(20_000))
                     assignments = service.set_model_capabilities(data)
                     self._json(200, {"model_capabilities": assignments, "review_approval_percent": data.get("review_approval_percent"), "review_max_iterations": data.get("review_max_iterations")})
+                    return
+                if parsed.path == "/api/models/licences/accept":
+                    data = json.loads(self._body(10_000))
+                    self._json(200, service.accept_model_licence(data))
+                    return
+                if parsed.path == "/api/models/byom":
+                    data = json.loads(self._body(20_000))
+                    self._json(200, service.register_byom_model(data))
                     return
                 if parsed.path == "/api/models/install":
                     data = json.loads(self._body(10_000))

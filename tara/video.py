@@ -339,13 +339,21 @@ def model_setup_catalog(settings: dict) -> dict:
                        "status": model["status"], "message": model["message"], "issues": issues,
                        "license_acknowledged": bool(settings.get(item["license_ack_key"])),
                        "download_required": max(0, item["size_gb"]), "specifications": specs})
+    from tara.model_licences import licence_for, public_entry
+    for item in models:
+        item["licence"] = public_entry(settings, licence_for(item["id"]))
     text_models = catalog.get("text_models", [])
     text_models = [
         {**item, "adapter_available": item.get("adapter_id") in adapters,
          "default_path": "Ollama model store", "provider": adapters.get(item.get("adapter_id"), {}).get("runtime", "")}
         for item in text_models if isinstance(item, dict)
     ]
-    return {"specifications": specs, "models": models, "text_models": text_models}
+    for item in text_models:
+        item["licence"] = public_entry(settings, licence_for(item["id"]))
+    audio_models = [{**item, "licence": public_entry(settings, licence_for(item["id"]))}
+                    for item in catalog.get("audio_models", [])]
+    return {"specifications": specs, "models": models, "text_models": text_models,
+            "audio_models": audio_models}
 
 
 def selected_video_model(settings: dict) -> dict:
@@ -492,6 +500,15 @@ def capability_model_catalog(settings, ollama_models: list[str] | list[dict] | N
         models.append({"id": ref, "name": spec["name"], "provider": "Configured local engine",
                        "installed": spec["ready"], "capabilities": caps,
                        "hint": "Check the runtime executable and model path."})
+    from tara.model_licences import byom_models, licence_for, public_entry
+    for item in byom_models(settings.data):
+        models.append({"id": item["id"], "name": item["name"],
+                       "provider": "Bring your own model", "installed": True,
+                       "hint": "User-brought model; licence notice applies.",
+                       "capabilities": []})
+    for item in models:
+        byom = next((b for b in byom_models(settings.data) if b["id"] == item["id"]), None)
+        item["licence"] = public_entry(settings.data, byom or licence_for(item["id"]))
     choices = {item["id"]: item for item in models}
     current_assignments = settings.data.get("model_capabilities") or {}
     snapshot = settings.data.get("model_capability_defaults") or {}
