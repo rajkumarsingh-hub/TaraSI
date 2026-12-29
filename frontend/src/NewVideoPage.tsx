@@ -343,6 +343,10 @@ export default function NewVideoPage({ mount }: Props) {
   const [narrationVolume, setNarrationVolume] = useState(1)
   const [ambienceVolume, setAmbienceVolume] = useState(1)
   const [zoomDirection, setZoomDirection] = useState<ZoomDirection>('alternate')
+  // Image model mode: Klein multi-reference scenes, Z-Image only, or
+  // hybrid (Z-Image master location reference + Klein scenes). Both
+  // models are Apache-2.0 per the licence registry.
+  const [imageMode, setImageMode] = useState<'klein' | 'z' | 'hybrid'>('klein')
   // Still-image styles (comic book, line art, animated explainer) are
   // narrated stills with a zoom move: narration is required and lip-sync
   // never applies, whatever stale state another style left behind.
@@ -755,6 +759,7 @@ export default function NewVideoPage({ mount }: Props) {
       setNarrationEnabled(restoredAudio.narration)
       setVoiceStyle(restoredAudio.voice_style)
       setZoomDirection(readZoomDirection(manifest.zoom_direction))
+      setImageMode(manifest.image_mode === 'z' || manifest.image_mode === 'hybrid' ? manifest.image_mode : 'klein')
       setAmbientSoundEnabled(Boolean(manifest.ambience_requested))
       setNarrationVolume(readVolume(manifest.narration_volume))
       setAmbienceVolume(readVolume(manifest.ambience_volume))
@@ -1052,7 +1057,7 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const buildRequest = () => ({
-    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
+    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
     episode_source_id: episodeSourceId,
     brief_reference_video_ids: referenceVideoIds,
     brief_reference_image_ids: referenceImageIds,
@@ -1179,7 +1184,7 @@ export default function NewVideoPage({ mount }: Props) {
     const mappedIds = storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
-      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, title: derivedTitle,
+      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, title: derivedTitle,
       use_selected_settings: inputMode === 'video_prompt',
       prompt: directInput ? suppliedScript : (storyPlan ? finalPrompt.trim() : effectiveBrief),
       source_brief: directInput ? '' : effectiveBrief,
@@ -1609,6 +1614,15 @@ export default function NewVideoPage({ mount }: Props) {
             </select>
             <small>Slow zoom/parallax movement applied to each still scene.</small>
           </div>}
+          <div className="cat-video-field">
+            <label htmlFor="cat-video-image-mode">Image model</label>
+            <select id="cat-video-image-mode" value={imageMode} onChange={event => { setImageMode(event.target.value as 'klein' | 'z' | 'hybrid'); resetGenerated() }}>
+              <option value="klein">Klein 4B only · Apache-2.0</option>
+              <option value="hybrid">Hybrid: Z-Image master + Klein scenes · Apache-2.0</option>
+              <option value="z">Z-Image-Turbo only · Apache-2.0</option>
+            </select>
+            <small>Hybrid: Z-Image makes one master location reference; Klein generates scenes from master + character + prop references.</small>
+          </div>
           <fieldset className="cat-video-language-settings">
             <legend>Languages</legend>
             {videoLanguagesLoading ? <small>Loading supported languages…</small> : supportedVideoLanguages.length ? <>

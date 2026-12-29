@@ -3,6 +3,7 @@
 from __future__ import annotations
 from tara.video_styles import video_style, style_direction
 from tara.still_narration import is_still_narration, zoom_direction as _zoom_direction
+from tara.image_model import normalize_image_mode as _image_mode
 
 from tara.diagnostics import log_event, log_exception
 
@@ -1485,6 +1486,8 @@ class VideoProjects:
             "video_languages": list(data.get("video_languages", [])),
             "narration_requested": bool(data.get("narration", False)) or (is_still_narration(video_style(data.get("visual_style"))) and not data.get("character_video")),
             "zoom_direction": _zoom_direction(data.get("zoom_direction")),
+        "image_mode": _image_mode(data.get("image_mode")),
+            "image_mode": _image_mode(data.get("image_mode")),
             "narration_volume": normalize_volume(data.get("narration_volume"), "Narration volume"),
             "voice_style": voice_choice(data.get("voice_style")),
             "ambience_requested": bool(data.get("ambience", False)),

@@ -1,4 +1,14 @@
-"""Local, reference conditioned FLUX image rendering for Image Studio."""
+"""Local image rendering: FLUX.2 Klein 4B multi-reference editing and
+Z-Image-Turbo (mflux MLX) master-reference generation.
+
+Both models are Apache-2.0 (see tara/model_licences.py). Klein natively
+conditions on several reference images (character + location + prop);
+Z-Image-Turbo in mflux is text-to-image plus single-image img2img, so
+it cannot anchor identity/location/prop at once. Hybrid mode therefore
+uses Z-Image for ONE master location/style reference and Klein for the
+scenes. Models load sequentially per render call (one process each),
+which keeps a 24 GB Mac within memory; nothing stays resident.
+"""
 import base64
 import os
 from pathlib import Path
@@ -59,3 +69,97 @@ def render_local_image(prompt, references, output, width, height, cancel, progre
         if paths:
             command.extend(["--image-paths", *paths])
         return run_image_renderer(command, cancel, progress, env={**os.environ, "HF_HUB_OFFLINE": "1"})
+
+
+IMAGE_MODES = ("klein", "z", "hybrid")
+
+
+def normalize_image_mode(value):
+    """klein (default until hybrid is verified) | z | hybrid."""
+    mode = str(value or "").strip().casefold()
+    return mode if mode in IMAGE_MODES else "klein"
+
+
+def z_image_status():
+    runtime = DATA_DIR / "runtime" / "character-image" / "bin"
+    weights = Path(os.environ.get("TARA_Z_IMAGE_MODEL") or
+                   DATA_DIR / "models" / "z-image-turbo-mflux-4bit")
+    executable = runtime / "mflux-generate-z-image-turbo"
+    ready = executable.is_file() and weights.is_dir() and any(
+        weights.rglob("*.safetensors"))
+    downloaded = sum(p.stat().st_size for p in weights.rglob("*")
+                     if p.is_file()) if weights.is_dir() else 0
+    return {"ready": ready, "runtime": runtime, "weights": weights,
+            "executable": executable, "downloaded_bytes": downloaded,
+            "name": "Z-Image-Turbo (Apache-2.0)",
+            "licence": "Apache-2.0", "multi_reference": False}
+
+
+def render_z_image(prompt, output, width, height, cancel, progress,
+                   reference=None, strength=0.55, seed=None):
+    """Z-Image-Turbo via mflux: text-to-image, or single-image img2img.
+
+    `reference` is one image path (img2img); there is no multi-reference
+    conditioning, so identity/location/prop anchoring stays with Klein.
+    """
+    model = z_image_status()
+    if not model["ready"]:
+        raise ValueError(
+            "Z-Image-Turbo is not installed. Install the mflux runtime "
+            "with mflux-generate-z-image-turbo and the "
+            "z-image-turbo-mflux-4bit weights under ~/.tara/models "
+            "(Apache-2.0), or choose Klein only.")
+    command = [str(model["executable"]), "--model", str(model["weights"]),
+               "--prompt", prompt, "--width", str(width),
+               "--height", str(height), "--steps", "8",
+               "--seed", str(seed if seed is not None
+                             else secrets.randbelow(2**31)),
+               "--output", str(output)]
+    if reference:
+        command.extend(["--image-path", str(reference),
+                        "--image-strength", str(strength)])
+    return run_image_renderer(command, cancel, progress,
+                              env={**os.environ, "HF_HUB_OFFLINE": "1"})
+
+
+def render_master_reference(prompt, output, width, height, cancel,
+                            progress, mode="hybrid"):
+    """One master location/style reference. Hybrid/Z use Z-Image when
+    installed and fail directly (no silent Klein substitute) so the
+    chosen mode is what actually ran; Klein mode uses Klein."""
+    mode = normalize_image_mode(mode)
+    if mode in ("z", "hybrid"):
+        return "z-image-turbo", render_z_image(
+            prompt, output, width, height, cancel, progress)
+    return "flux2-klein-4b", render_local_image(
+        prompt, [], output, width, height, cancel, progress)
+
+
+def render_scene_image(mode, prompt, references, output, width, height,
+                       cancel, progress):
+    """Scene render by mode. Hybrid scenes are Klein multi-reference
+    edits (master + character + prop); Z-only scenes are Z img2img from
+    the first reference (character) or text-to-image, accepting the
+    weaker anchoring that mode implies. Returns (model_name, result).
+    """
+    mode = normalize_image_mode(mode)
+    if mode == "z":
+        reference = None
+        if references:
+            raw = base64.b64decode(references[0], validate=True)
+            suffix = (".png" if raw.startswith(b"\x89PNG\r\n\x1a\n")
+                      else ".jpg")
+            handle = tempfile.NamedTemporaryFile(
+                prefix="tara-z-reference-", suffix=suffix, delete=False)
+            handle.write(raw)
+            handle.close()
+            reference = handle.name
+        try:
+            return "z-image-turbo", render_z_image(
+                prompt, output, width, height, cancel, progress,
+                reference=reference)
+        finally:
+            if reference:
+                Path(reference).unlink(missing_ok=True)
+    return "flux2-klein-4b", render_local_image(
+        prompt, references, output, width, height, cancel, progress)
