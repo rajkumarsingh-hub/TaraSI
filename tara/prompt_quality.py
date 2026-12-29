@@ -35,6 +35,18 @@ CONCISE_RULES = (
     "No subtitles, captions, lettering, watermarks or text overlays in the picture."
 )
 
+STILL_RULES = (
+    "RULES: Preserve the brief's events, order and ending; add or omit no major event. "
+    "Keep each character's face, clothing, accessories, proportions and voice consistent; "
+    "show only the listed cast. Keep props identifiable and in place: no unexplained "
+    "appearance, disappearance, duplication or teleportation. Keep layout, lighting, "
+    "weather and screen direction coherent until a planned change; weather stays outdoors. "
+    "Plausible contact and gravity; no floating, clipping, morphing or distorted anatomy. "
+    "One clear subject per scene. Narration is off-screen audio only: no visible narrator, "
+    "no character dialogue, no lip-sync, natural closed or gently expressive mouths. "
+    "No panels, speech bubbles, subtitles, captions, lettering, watermarks or text overlays."
+)
+
 
 def sung_lines(text: str) -> list[str]:
     """Quoted multi-line verse (rhyme/song) from a brief, if present."""

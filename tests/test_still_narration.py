@@ -110,6 +110,11 @@ class StillNarrationModeTests(unittest.TestCase):
                        "wrong prop", "rain or water inside"):
             self.assertIn(phrase, criteria)
 
+    def test_still_rules_have_no_lipsync_direction(self):
+        from tara.prompt_quality import STILL_RULES
+        self.assertIn("no lip-sync", STILL_RULES)
+        self.assertNotIn("mouth visibly opening", STILL_RULES)
+
     def test_manifest_forces_narration_no_lipsync(self):
         # Exercised through the draft-values builder used by project
         # creation; comic style must not keep lip-sync on.

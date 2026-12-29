@@ -52,8 +52,8 @@ def prepare_timing(project, root, settings, stop, progress=None):
         from tara.still_narration import layout_narration
         counts, positions = layout_narration(
             scenes,
-            [[(cue, lengths[_cue_key(cue, visible)])
-              for cue, visible in group] for group in groups], fps)
+            [[(cue, seconds) for cue, _visible, seconds in group]
+             for group in groups], fps)
         timed, timeline, cursor = {True: [], False: []}, [], 0
         for scene, group, starts, count in zip(scenes, groups, positions, counts):
             for (cue, visible, _seconds), at in zip(group, starts):

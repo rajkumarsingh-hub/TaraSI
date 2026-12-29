@@ -2712,12 +2712,12 @@ def render_video_story_plan(plan: dict, configured_characters: list[dict] | None
     # buried the story and lyrics. The planner
     # and reviewers still receive the full rules; the generator gets the
     # short form plus the concrete timeline below.
-    from tara.prompt_quality import (CONCISE_RULES, MAX_PROMPT_CHARS, adjust_dialogue_cues,
+    from tara.prompt_quality import (CONCISE_RULES, MAX_PROMPT_CHARS, STILL_RULES, adjust_dialogue_cues,
         clean_meta_text, clean_sound_mix, dedupe_character_locks, dedupe_sentences, full_character_identity,
         generic_sound_mix, locked_environment, prop_transfer_notes, resolve_voice_line,
         truncate_sentence, unify_feature_colours)
     lines = [
-        CONCISE_RULES,
+        STILL_RULES if is_still_narration(plan.get("visual_style")) else CONCISE_RULES,
         "FORMAT & VISUAL STYLE",
         truncate_sentence(style_direction(plan.get("visual_style")), 700),
         _text_rule_line(plan),
@@ -3544,7 +3544,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
     # plan that passes the quality gate, generation fails clearly with
     # the reason and model guidance instead of delivering a weak prompt.
     from tara.prompt_quality import (
-        CONCISE_RULES, expand_compact_plan, plan_quality_issues,
+        CONCISE_RULES, STILL_RULES, expand_compact_plan, plan_quality_issues,
         planner_output_budget, truncate_sentence)
     from tara.story_planner import planner_guidance, story_planner
     cast_for_planner = [
@@ -3599,7 +3599,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "element the brief names (room objects, window view, garden) "
         "in a concrete fixed layout; name only physical props, never "
         "abstractions like care, a line or an expression as props. "
-        + CONCISE_RULES + " "
+        + (STILL_RULES if is_still_narration(selected_style) else CONCISE_RULES) + " "
         + truncate_sentence(style_direction(selected_style), 300)
         + f" Format: {details['video_format']}, category "
         f"{details['category']}, {aspect}, {details['resolution']}, "
