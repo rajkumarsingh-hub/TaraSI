@@ -278,6 +278,22 @@ class VisualQualityTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in props],
                          ["wooden table", "red ball"])
 
+    def test_prop_registry_one_canonical_across_scenes(self):
+        from tara.video_production import PropDesignRegistry
+        registry = PropDesignRegistry()
+        # Less specific name first, specific name in a later scene.
+        self.assertEqual(registry.register("id-ball", "Ball"),
+                         ("id-ball", None, True))
+        self.assertEqual(registry.register("id-red", "red ball"),
+                         ("id-red", "id-ball", True))
+        self.assertEqual(registry.resolve("id-ball"), "id-red")
+        # A later generic mention aliases to the canonical design.
+        self.assertEqual(registry.register("id-ball2", "ball"),
+                         ("id-red", None, False))
+        # Different objects stay separate.
+        self.assertEqual(registry.register("id-table", "small table"),
+                         ("id-table", None, True))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -639,6 +639,57 @@ def clean_staging_props(props, shot_text=""):
     return result[:4]
 
 
+def _prop_head(name):
+    words = re.sub(r"[^a-z0-9 ]", "", str(name or "").casefold()).split()
+    return words[-1] if words else ""
+
+
+def _prop_specificity(name):
+    words = re.sub(r"[^a-z0-9 ]", "", str(name or "").casefold()).split()
+    return (len(words), len(str(name or "")))
+
+
+class PropDesignRegistry:
+    """One canonical design per prop head noun across ALL scenes.
+
+    Per-scene staging may name the same recurring object differently
+    ("red ball" in one scene, "Ball" in another). Aggregating designs
+    by label then creates two reference sheets for one object, and the
+    renderer draws both. The most specific name wins; every scene's
+    design id is aliased to the canonical design.
+    """
+
+    def __init__(self):
+        self.canonical = {}   # head -> (ident, name)
+        self.aliases = {}     # ident -> canonical ident
+
+    def register(self, ident, name):
+        """Return (canonical_ident, replaced_ident_or_None, is_new)."""
+        head = _prop_head(name)
+        if not head:
+            return ident, None, True
+        existing = self.canonical.get(head)
+        if existing is None:
+            self.canonical[head] = (ident, name)
+            return ident, None, True
+        existing_ident, existing_name = existing
+        if existing_ident == ident:
+            return ident, None, False
+        if _prop_specificity(name) > _prop_specificity(existing_name):
+            self.canonical[head] = (ident, name)
+            self.aliases[existing_ident] = ident
+            return ident, existing_ident, True
+        self.aliases[ident] = existing_ident
+        return existing_ident, None, False
+
+    def resolve(self, ident):
+        seen = set()
+        while ident in self.aliases and ident not in seen:
+            seen.add(ident)
+            ident = self.aliases[ident]
+        return ident
+
+
 def location_design_description(description, cast_names=()):
     """Place-only text for a location reference: no cast, no action.
 
@@ -949,9 +1000,11 @@ class VideoProduction:
             if kind == "location":
                 description = location_design_description(
                     description, [c["name"] for c in characters.values()])
-            # v2: location anchors are empty-place designs; the version in
-            # the key stops reuse of older anchors that contain a person.
-            key = hashlib.sha256((style + "\0v2\0" + kind + "\0" + str(name).casefold()
+            # v2: location anchors are empty-place designs; v3: prop
+            # anchors show the object alone with no hand holding it. The
+            # version in the key stops reuse of older defective anchors.
+            version = "v3" if kind == "prop" else "v2"
+            key = hashlib.sha256((style + "\0" + version + "\0" + kind + "\0" + str(name).casefold()
                                   + "\0" + str(description)).encode()).hexdigest()
             target = folder / (key + ".png")
             try:
@@ -966,7 +1019,10 @@ class VideoProduction:
                                           "architecture, furniture and layout. Absolutely no people, children, "
                                           "animals, characters, faces or figures anywhere, and no held or "
                                           "carried objects: furnishings and fixed features only."),
-                             "prop": "One clearly visible isolated object on a plain neutral background, show its shape and materials."}[kind]
+                             "prop": ("Exactly one isolated object alone, resting on a plain neutral "
+                                      "surface, clearly visible, showing its shape, colour and materials. "
+                                      "Absolutely no hands, fingers, arms, people, faces or figures, and "
+                                      "no second copy of the object.")}[kind]
                 prompt = f"{style}\n{direction} Design: {name}. {description}. No lettering, borders or panels."
                 slot = try_acquire_video_slot()
                 if slot is None:
@@ -1015,6 +1071,7 @@ class VideoProduction:
         folder = root / "designs"
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         designs, staging_cache = {}, {}
+        prop_registry = PropDesignRegistry()
         for i, scene in enumerate(state["scenes"]):
             check_stop(stop)
             shot = scene["shot"]
@@ -1068,7 +1125,20 @@ class VideoProduction:
                     continue
                 kind = "location" if label.startswith("Location: ") else "prop" if label.startswith("Object: ") else "character"
                 ident = hashlib.sha256(label.casefold().encode()).hexdigest()[:24]
-                ids.append(ident)
+                if kind == "prop":
+                    # One canonical sheet per recurring object across
+                    # scenes, however each scene named it.
+                    canonical, replaced, is_new = prop_registry.register(
+                        ident, label.split(": ", 1)[-1])
+                    if replaced:
+                        designs.pop(replaced, None)
+                    if canonical not in ids:
+                        ids.append(canonical)
+                    if not is_new:
+                        continue
+                    ident = canonical
+                else:
+                    ids.append(ident)
                 if ident in designs:
                     continue
                 target = folder / (ident + ".png")
@@ -1083,6 +1153,13 @@ class VideoProduction:
                 state["designs"] = list(designs.values())
                 self._save(root, state)
             scene["design_ids"] = ids
+        for scene in state["scenes"]:
+            resolved = []
+            for ident in scene.get("design_ids", []):
+                canonical = prop_registry.resolve(ident)
+                if canonical in designs and canonical not in resolved:
+                    resolved.append(canonical)
+            scene["design_ids"] = resolved
         state["pipeline_requirements"] = pipeline_requirements(
             project, {**state, "designs": list(designs.values()), "designs_ready": True})
         state.update(designs=list(designs.values()), designs_ready=True, status="reference_review" if designs else "image_review",
@@ -1097,11 +1174,17 @@ class VideoProduction:
         sheet = target.with_suffix(".sheet.png")
         if sheet.is_file():
             return
+        exclusion = {"prop": " Show the object alone in every view: absolutely no hands, "
+                             "fingers, arms, people or figures, and exactly one copy per view.",
+                     "location": " The place is empty and unoccupied in every view: absolutely "
+                                 "no people, animals, characters or figures.",
+                     "character": ""}.get(design["kind"], "")
         prompt = (style_direction(project["manifest"].get("visual_style")) +
                   "\nCreate a clean reference sheet of the exact same " + design["kind"] +
                   " shown in the reference. Show consistent front, side and three quarter views, "
                   "with matching shapes, colors, materials and proportions. Neutral background, "
-                  "clear separation between views, no text or labels. " + design.get("note", ""))
+                  "clear separation between views, no text or labels." + exclusion +
+                  " " + design.get("note", ""))
         slot = try_acquire_video_slot()
         if slot is None:
             raise ValueError("The local GPU is busy. Resume when it is available.")
