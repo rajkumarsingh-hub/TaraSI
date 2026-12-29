@@ -700,11 +700,49 @@ def _repair_reviewed_clip(source, review, project, settings, model, host, thresh
     return assembled, selected, used
 
 
+def _parallel_degraded(speech_review: dict, soundscape: dict) -> list[str]:
+    """Subsystems that did not verify, named for the export record."""
+    degraded = []
+    if (soundscape or {}).get("status") in {"unverified", "unavailable"}:
+        degraded.append(f"soundscape:{soundscape['status']}")
+    if (speech_review or {}).get("status") in {
+            "unavailable", "timing_mismatch", "duplicate", "extraneous"}:
+        degraded.append(f"speech_review:{speech_review['status']}")
+    return degraded
+
+
+def _parallel_export_gate(candidate_review, text_check: dict,
+                          output_path, degraded: list[str]) -> dict:
+    """Run the real fail-closed export gate for a parallel export.
+
+    The visual review comes from the dependency candidate; the
+    pixel-text check ran on this finished output just now, so the
+    combined record is bound to this output at this time. A missing or
+    unavailable candidate review blocks — no fabricated "allowed"
+    record is ever produced.
+    """
+    from tara.video_export_gate import bind_review_to_output, evaluate_export_gate
+    candidate = candidate_review if isinstance(candidate_review, dict) else {}
+    status = str(candidate.get("status") or "")
+    if candidate.get("review_available") is False or status not in {
+            "passed", "repaired", "attention"}:
+        status = "unavailable"
+    review = bind_review_to_output({
+        "status": status,
+        "score": candidate.get("score"),
+        "review_available": candidate.get("review_available"),
+        "pixel_text_check": text_check,
+        "burned_subtitles_detected": False,
+        "degraded": list(degraded),
+    }, str(output_path))
+    return evaluate_export_gate(review, output_path=str(output_path))
+
+
 @trace_operation
 def execute_export(payload: dict, cancelled: threading.Event) -> dict:
     """Export the best available playable clip and retain quality findings."""
     from tara.video import build_subtitle_track, subtitle_track_score
-    from tara.video_tracks import VideoTrackError, ensure_selectable_tracks, score_video_audio
+    from tara.video_tracks import ensure_selectable_tracks, score_video_audio
 
     task, lease = payload.get("task"), payload.get("lease")
     if not isinstance(task, dict) or not isinstance(lease, dict) or task.get("kind") != "finalize_export":
@@ -773,6 +811,15 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
         from tara.video_speech_review import aligned_subtitles, repair_duplicate_speech, review_video_speech
         speech_review = review_video_speech(output, manifest, float(project["target_duration"]))
         speech_review = repair_duplicate_speech(output, manifest, float(project["target_duration"]), speech_review)
+        if speech_review["status"] == "mismatch":
+            # Same rule as the direct path: spoken lines that do not
+            # match the script block export; they are not an
+            # "audio review unavailable" footnote on a saved clip.
+            missing = speech_review.get("missing_lines") or []
+            raise RuntimeError(
+                "Export blocked: spoken lines do not match the script"
+                + (": missing " + "; ".join(missing) if missing else "")
+                + ". Regenerate the scene; the mismatched video was not saved.")
         if track and speech_review["status"] != "not_requested":
             track = aligned_subtitles(manifest, speech_review, float(project["target_duration"]))
         from tara.soundscape import mix_soundscape
@@ -784,17 +831,14 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
             log_exception("soundscape", "parallel_export_mix")
             soundscape = {"status": "unavailable", "reason": "Scene sound mixing failed."}
         report(40)
-        try:
-            tracks = ensure_selectable_tracks(output, track or None, audio_requested)
-        except VideoTrackError:
-            log_exception("parallel_video", "execute_export:except:709")
-            if not track:
-                raise
-            check_cancel()
-            tracks = ensure_selectable_tracks(output, None, audio_requested)
-            track = ""
+        # Subtitle-track failure fails the export directly. Dropping
+        # requested subtitles and exporting anyway is a silent degraded
+        # fallback; there is no user override recorded for it here.
+        tracks = ensure_selectable_tracks(output, track or None, audio_requested)
         from tara.video_tracks import verify_video_export
-        text_check = verify_video_export(output, subtitles, check_cancel)
+        from tara.video_text_check import requested_apparel_text
+        text_check = verify_video_export(output, subtitles, check_cancel,
+                                         requested_apparel_text(manifest))
         if (text_check.get("status") != "clear"
                 or text_check.get("stream_check", {}).get("status") != "clear"):
             from tara.video_text_check import VideoTextCheckError
@@ -809,6 +853,12 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
             audio_review["status"] = "unavailable"
             audio_score = None
         check_cancel()
+        degraded = _parallel_degraded(speech_review, soundscape)
+        # Real gate, before committing the artifact: a missing/
+        # unavailable candidate review or a non-clear text check
+        # blocks here instead of being recorded as "allowed".
+        export_gate = _parallel_export_gate(candidate_review, text_check,
+                                            output, degraded)
         from tara.generation_record import build_generation_record
         committed = _broker("artifact_commit", scope)
         reference = committed["asset_ref"]
@@ -818,9 +868,8 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
                   "finished_at_unix_seconds": int(time.time()), "output_refs": [reference],
                   "export": {"subtitle_track": track, "subtitle_source": tracks["subtitle_source"],
                              "pixel_text_check": text_check,
-                             "export_gate": {"decision": "allowed",
-                                             "pixel_text_status": "clear",
-                                             "review_available": (candidate_review or {}).get("review_available") if isinstance(candidate_review, dict) else None},
+                             "export_gate": export_gate,
+                             "degraded": degraded,
                              "generation_record": build_generation_record(prompt=project.get("prompt"), source="parallel_export", params={"target_duration": project.get("target_duration"), "frame_rate": project.get("frame_rate")}),
                              "audio_source": tracks["audio_source"], "audio_score": audio_score,
                              "soundscape": soundscape,

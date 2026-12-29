@@ -30,7 +30,12 @@ VISUAL_CHECKS = (
 
 _INTERIOR = re.compile(
     r"\b(room|bedroom|kitchen|bathroom|classroom|office|living room|dining|"
-    r"nursery|playroom|hallway|indoors?|interior|inside)\b", re.I)
+    r"nursery|playroom|hallway|study|library|workshop|shop|restaurant|"
+    r"cafe|hospital|clinic|church|school|indoors?|interior|inside)\b", re.I)
+# Food/drink mass nouns are contents, not countable props.
+_MASS_NOUNS = {"tea", "coffee", "milk", "water", "juice", "oil", "rice",
+               "flour", "sugar", "salt", "soup", "food", "bread",
+               "butter", "cheese", "honey"}
 _WEATHER = re.compile(
     r"\b(rain|raining|rainy|storm|thunder|snow|snowing|hail|sleet|drizzle|"
     r"downpour|shower|wind|windy|fog|mist)\b", re.I)
@@ -86,7 +91,8 @@ def named_props(shot, staging=None):
     for name in names:
         clean = re.sub(r"\s+", " ", name).strip(" .").lower()
         clean = re.sub(r"^(the|a|an)\s+", "", clean)
-        if not clean or clean in _PROP_STOP or len(clean) > 60:
+        if (not clean or clean in _PROP_STOP or len(clean) > 60
+                or clean.split()[-1] in _MASS_NOUNS):
             continue
         head = clean.split()[-1]
         if head in seen:
@@ -157,7 +163,9 @@ def camera_plan(shot, speaking=False):
     """
     camera = str((shot or {}).get("camera") or "")
     text = (camera + " " + str((shot or {}).get("action") or "")).lower()
-    if re.search(r"\b(static|locked.off|fixed camera|tripod shot)\b", text):
+    if re.search(r"\b(static camera|locked.off|locked camera|"
+                 r"fixed camera|tripod( shot)?|camera (stays|remains) "
+                 r"(still|fixed|static|locked))\b", text):
         movement = "static"
     elif re.search(r"\b(pull(s|ing)? back|zoom(s|ing)? out|dolly out|"
                    r"widen)\b", text):
@@ -248,7 +256,21 @@ def physics_direction(shot, manifest=None, staging=None, speaking=False):
         rules.append(openable)
     interior = bool(_INTERIOR.search(text))
     weather = bool(_WEATHER.search(text))
-    if interior and weather and not _INDOOR_LIQUID.search(text):
+    # Designed place kind decides the weather boundary: semi-open
+    # places (balcony, courtyard, market, station, worship courtyard)
+    # get a dry covered zone, not generic outdoor weather.
+    from tara.scene_design import detect_place
+    spec = detect_place(text)
+    if spec is not None and spec.kind == "indoor":
+        interior = True
+    if spec is not None and spec.kind == "semi_open" and weather:
+        rules.append(
+            "Weather boundary for this semi-open place: the covered "
+            "area stays dry; precipitation falls beyond the roof, "
+            "awning or canopy edge and its drip line, wet ground only "
+            "outside the covered zone, and no splash reaches into the "
+            "dry zone or the covered interior.")
+    elif interior and weather and not _INDOOR_LIQUID.search(text):
         rules.append(
             "Weather stays outside the building: rain, snow, wind and "
             "spray are visible only beyond windows, doors and other "

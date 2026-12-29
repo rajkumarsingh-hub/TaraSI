@@ -1,50 +1,31 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import ToolApprovalPrompt from '../../src/ToolApprovalPrompt'
+import { describe, expect, it } from 'vitest'
+import { hasNativeRequestBroker, requestConfirmation } from '../../src/confirmRequest'
 
-afterEach(() => {
-  cleanup()
-  document.body.replaceChildren()
-  vi.unstubAllGlobals()
-})
-
-function requestPermission(host: HTMLElement, answer: (decision: 'once' | 'always' | 'reenable' | 'cancel') => Promise<void>) {
-  document.dispatchEvent(new CustomEvent('tara:tool-approval-request', {
-    detail: { host, question: 'Allow Tara to delete this conversation?', alwaysLabel: '', alwaysDecision: 'always', allowAlways: false, answer },
-  }))
-}
-
-describe('tool authorization prompt', () => {
-  it('reveals the hidden authorization host and sends Allow once to the broker', async () => {
-    const host = document.createElement('div')
-    host.id = 'toolApprovalPromptMount'
-    host.hidden = true
-    const root = document.createElement('div')
-    document.body.append(host, root)
-    const answer = vi.fn().mockResolvedValue(undefined)
-    render(<ToolApprovalPrompt mount={host} />, { container: root })
-
-    await act(async () => requestPermission(host, answer))
-
-    expect(host.hidden).toBe(false)
-    expect(screen.getByRole('group', { name: 'Tool permission request' }).textContent).toContain('delete this conversation')
-    fireEvent.click(screen.getByRole('button', { name: 'Allow once' }))
-    await waitFor(() => expect(answer).toHaveBeenCalledWith('once'))
-    await waitFor(() => expect(host.hidden).toBe(true))
+// The in-page ToolApprovalPrompt component was removed deliberately: in the
+// desktop app Rust displays the one authoritative approval prompt for
+// protected requests (see confirmRequest.ts), so there is no React prompt to
+// render or answer. What remains frontend-owned, and is covered here, is the
+// broker detection and the confirm-dialog fallback contract.
+describe('tool authorization prompt ownership', () => {
+  it('reports no native broker outside the Tauri runtime', () => {
+    expect(hasNativeRequestBroker(document)).toBe(false)
   })
 
-  it('cancels a pending authorization and hides its host', async () => {
-    const host = document.createElement('div')
-    host.hidden = true
-    const root = document.createElement('div')
-    document.body.append(host, root)
-    const answer = vi.fn().mockResolvedValue(undefined)
-    render(<ToolApprovalPrompt mount={host} />, { container: root })
+  it('resolves confirmations to false when no confirm dialog is mounted', async () => {
+    document.body.replaceChildren()
+    await expect(requestConfirmation(document, 'Allow Tara to delete this conversation?')).resolves.toBe(false)
+  })
 
-    await act(async () => requestPermission(host, answer))
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-
-    await waitFor(() => expect(answer).toHaveBeenCalledWith('cancel'))
-    await waitFor(() => expect(host.hidden).toBe(true))
+  it('round-trips a confirmation through the mounted confirm dialog', async () => {
+    const mount = document.createElement('div')
+    mount.id = 'confirmDialogMount'
+    document.body.append(mount)
+    mount.addEventListener('tara:confirm-dialog-open', event => {
+      const detail = (event as CustomEvent<{ id: number; message: string }>).detail
+      expect(detail.message).toBe('Allow Tara to delete this conversation?')
+      mount.dispatchEvent(new CustomEvent('tara:confirm-dialog-result', { detail: { id: detail.id, value: true } }))
+    })
+    await expect(requestConfirmation(document, 'Allow Tara to delete this conversation?')).resolves.toBe(true)
+    document.body.replaceChildren()
   })
 })

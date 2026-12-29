@@ -130,12 +130,14 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
     return () => doc.removeEventListener('tara:open-image-studio', onOpen)
   }, [doc])
   useEffect(() => { try { localStorage.setItem(storageKey, JSON.stringify(library)) } catch { /* session only */ } }, [library])
+  const jobId = job?.id
+  const jobStatus = job?.status
   useEffect(() => {
-    if (!job || !['queued', 'running', 'cancelling'].includes(job.status)) return
+    if (!jobId || !jobStatus || !['queued', 'running', 'cancelling'].includes(jobStatus)) return
     let active = true
     const poll = async () => {
       try {
-        const next = await api<Job>('/api/image-studio/jobs/' + job.id)
+        const next = await api<Job>('/api/image-studio/jobs/' + jobId)
         if (!active) return
         setJob(next)
         if (!['queued', 'running', 'cancelling'].includes(next.status)) {
@@ -161,7 +163,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
     void poll()
     const timer = window.setInterval(() => { void poll(); setNow(Date.now()) }, 1500)
     return () => { active = false; window.clearInterval(timer) }
-  }, [job?.id, job?.status])
+  }, [jobId, jobStatus])
   useEffect(() => {
     if (!selected) return
     const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') { setSelected(null); setPreview(false) } }
@@ -224,7 +226,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
     } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
     finally { setAddingUpload(false) }
   }
-  const useReference = (item: ImageItem, next: 'edit' | 'variation') => {
+  const applyReference = (item: ImageItem, next: 'edit' | 'variation') => {
     setReference(item.id); setMode(next); setPrompt(next === 'variation' ? 'Create a variation of the reference image. Preserve its main subject and composition.' : '')
     setSelected(null); setPreview(false); open('new')
   }
@@ -249,7 +251,7 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
       }
     } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
   }
-  const useInVideo = (item: ImageItem) => {
+  const sendToVideo = (item: ImageItem) => {
     dispatchBridgeEvent(doc, 'tara:open-video-studio', { view: 'new-video', newProject: true, referenceImageId: item.id })
     setSelected(null); setPreview(false)
   }
@@ -353,9 +355,9 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
                           await loadImages()
                         } catch (err) { setError(err instanceof Error ? err.message : String(err)) }
                       }}>Create transparent PNG</button>}
-                      <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); useReference(item, 'edit') }}>Edit Image</button>
-                      <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); useReference(item, 'variation') }}>Create Variation</button>
-                      <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); useInVideo(item) }}>Use in Video</button>
+                      <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); applyReference(item, 'edit') }}>Edit Image</button>
+                      <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); applyReference(item, 'variation') }}>Create Variation</button>
+                      <button type="button" onClick={e => { e.currentTarget.closest('details')?.removeAttribute('open'); sendToVideo(item) }}>Use in Video</button>
                       {moveOptions(item, currentFolder.id)}
                     </>}/>)}
               </div>
@@ -372,9 +374,9 @@ export default function ImageStudio({ mount, sidebar }: { mount: HTMLElement; si
         <h2>{selected.filename}</h2>
         {preview && <FullImage item={selected}/>}
         <div className="image-studio-actions">
-          <button type="button" onClick={() => useReference(selected, 'edit')}>Edit Image</button>
-          <button type="button" onClick={() => useReference(selected, 'variation')}>Create Variation</button>
-          <button type="button" onClick={() => useInVideo(selected)}>Use in Video</button>
+          <button type="button" onClick={() => applyReference(selected, 'edit')}>Edit Image</button>
+          <button type="button" onClick={() => applyReference(selected, 'variation')}>Create Variation</button>
+          <button type="button" onClick={() => sendToVideo(selected)}>Use in Video</button>
           <button type="button" onClick={() => void action(selected, 'rename')}>Rename</button>
           <button type="button" onClick={() => void action(selected, 'download')}>Download</button>
           <button type="button" onClick={() => void action(selected, 'trash')}>Move to Bin</button>

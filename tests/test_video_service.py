@@ -17,6 +17,13 @@ from tara.video import system_specifications
 # Export gate fixture: review ran and burned-in text check clear.
 CLEAR_REVIEW = {"status": "passed", "pixel_text_check": {"status": "clear"}, "burned_subtitles_detected": False}
 
+
+def clear_review(path):
+    """CLEAR_REVIEW bound to the output it describes (export gate)."""
+    import time
+    return {**CLEAR_REVIEW, "single_file_export": str(path),
+            "checked_at": time.time()}
+
 class VideoServiceTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -169,7 +176,7 @@ class VideoServiceTests(unittest.TestCase):
         video=export_dir/"generated.mp4"
         subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=c=blue:s=320x240:d=1:r=24","-an","-c:v","libx264","-pix_fmt","yuv420p","-y",str(video)],check=True,capture_output=True)
         project=self.service.create_video_project({"mode":"script","prompt":"A blue screen", "subtitles":True})
-        self.service.video_projects.record_video_export(project["id"],str(video), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project["id"], str(video), clear_review(str(video)))
         result=self.service.save_video_subtitles(project["id"],0,"WEBVTT\n\n00:00:00.000 --> 00:00:00.800\nHello.\n")
         self.assertEqual(result["export"]["subtitle_path"],str(video))
         self.assertTrue(video.is_file())
@@ -254,7 +261,7 @@ class VideoServiceTests(unittest.TestCase):
         export_dir=self.granted/'exports';export_dir.mkdir()
         media=export_dir/'generated.mp4';media.write_bytes(b'video')
         project=self.service.create_video_project({'mode':'script','prompt':'Scene'})
-        self.service.video_projects.record_video_export(project['id'],str(media), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project['id'], str(media), clear_review(str(media)))
         result=self.service.delete_video_project(project['id'])
         self.assertTrue(result['deleted'])
         self.assertEqual(result['deleted_media_files'],[])
@@ -267,7 +274,7 @@ class VideoServiceTests(unittest.TestCase):
         video=export_dir/'generated.mp4';video.write_bytes(b'video')
         image=work_dir/'reference.png';image.write_bytes(b'image')
         project=self.service.create_video_project({'mode':'script','prompt':'Scene'})
-        self.service.video_projects.record_video_export(project['id'],str(video), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project['id'], str(video), clear_review(str(video)))
         saved=self.service.video_projects.get(project['id'])
         saved['manifest']['assets'].append({'path':str(image),'type':'image'})
         self.service.video_projects.db.execute('UPDATE video_projects SET manifest=? WHERE id=?',(json.dumps(saved['manifest']),project['id']))
@@ -282,7 +289,7 @@ class VideoServiceTests(unittest.TestCase):
         export_dir=self.granted/'exports';export_dir.mkdir()
         outside=self.root/'outside.mp4';outside.write_bytes(b'video')
         project=self.service.create_video_project({'mode':'script','prompt':'Scene'})
-        self.service.video_projects.record_video_export(project['id'],str(outside), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project['id'], str(outside), clear_review(str(outside)))
         result=self.service.delete_video_project(project['id'],delete_media_files=True)
         self.assertTrue(outside.is_file())
         self.assertEqual(result['kept_media_files'],[str(outside)])
@@ -293,7 +300,7 @@ class VideoServiceTests(unittest.TestCase):
         outside=self.root/'outside.mp4';outside.write_bytes(b'video')
         link=export_dir/'linked.mp4';link.symlink_to(outside)
         project=self.service.create_video_project({'mode':'script','prompt':'Scene'})
-        self.service.video_projects.record_video_export(project['id'],str(link), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project['id'], str(link), clear_review(str(link)))
         result=self.service.delete_video_project(project['id'],delete_media_files=True)
         self.assertTrue(outside.is_file())
         self.assertTrue(link.is_symlink())
@@ -399,7 +406,7 @@ class VideoServiceTests(unittest.TestCase):
         original=export_dir/"original.mp4";original.write_bytes(b"original")
         partial=export_dir/"replacement.mp4";partial.write_bytes(b"partial")
         project=self.service.create_video_project({"mode":"script","prompt":"A dog"})
-        self.service.video_projects.record_video_export(project["id"],str(original), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project["id"], str(original), clear_review(str(original)))
         job_id="cancel-section"
         self.service.video_jobs[job_id]={"job_id":job_id,"project_id":project["id"],"kind":"section_update","status":"running","output_path":str(partial)}
         self.service.cancel_video_job(job_id)
@@ -476,7 +483,7 @@ class VideoServiceTests(unittest.TestCase):
         source = export_dir / "generated.mp4"
         source.write_bytes(b"mp4")
         project = self.service.create_video_project({"mode": "script", "prompt": "A fox", "target_duration": 4})
-        self.service.video_projects.record_video_export(project["id"], str(source), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project["id"], str(source), clear_review(str(source)))
         probe = mock.Mock(stdout=json.dumps({"format": {"duration": "4.0"}, "streams": [{"width": 512, "height": 288, "r_frame_rate": "24/1"}]}))
         started=[]
 
@@ -495,7 +502,7 @@ class VideoServiceTests(unittest.TestCase):
         export_dir.mkdir()
         outside=self.root / "outside.mp4"; outside.write_bytes(b"mp4")
         project=self.service.create_video_project({"mode":"script","prompt":"Scene"})
-        self.service.video_projects.record_video_export(project["id"],str(outside), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project["id"], str(outside), clear_review(str(outside)))
         with self.assertRaisesRegex(ValueError,"outside Tara's configured Videos library"):
             self.service.start_video_section_update({"project_id":project["id"],"export_index":0,"start":0,"end":2,"prompt":"new shot","story_plan":{"duration_seconds":2,"shots":[{"start_seconds":0,"end_seconds":2,"description":"new shot"}]}})
 
@@ -504,7 +511,7 @@ class VideoServiceTests(unittest.TestCase):
         for payload,message in [({"project_id":project["id"],"export_index":0,"start":0,"end":2,"prompt":"new shot"},"generated")]:
             with self.assertRaisesRegex(ValueError,message): self.service.start_video_section_update(payload)
         export_dir=self.granted / "exports"; export_dir.mkdir()
-        self.service.video_projects.record_video_export(project["id"],str(export_dir / "not-created-yet.mp4"), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project["id"], str(export_dir / "not-created-yet.mp4"), clear_review(str(export_dir / "not-created-yet.mp4")))
         project=self.service.video_projects.get(project["id"])
         with self.assertRaisesRegex(ValueError,"valid section"):
             self.service.start_video_section_update({"project_id":project["id"],"export_index":0,"start":1,"end":7,"prompt":"new shot","story_plan":{"duration_seconds":6,"shots":[{"start_seconds":0,"end_seconds":6,"description":"new shot"}]}})
@@ -513,7 +520,7 @@ class VideoServiceTests(unittest.TestCase):
         export_dir=self.granted / "exports"; export_dir.mkdir()
         source=export_dir / "original.mp4"; source.write_bytes(b"original")
         project=self.service.create_video_project({"mode":"script","prompt":"Scene"})
-        self.service.video_projects.record_video_export(project["id"],str(source), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project["id"], str(source), clear_review(str(source)))
         project=self.service.video_projects.get(project["id"])
         output=export_dir / "updated.mp4"
         job_id="section-success"
@@ -544,7 +551,7 @@ class VideoServiceTests(unittest.TestCase):
         export_dir=self.granted / "exports"; export_dir.mkdir()
         source=export_dir / "original.mp4"; source.write_bytes(b"original")
         project=self.service.create_video_project({"mode":"script","prompt":"Scene"})
-        self.service.video_projects.record_video_export(project["id"],str(source), dict(CLEAR_REVIEW))
+        self.service.video_projects.record_video_export(project["id"], str(source), clear_review(str(source)))
         job_id="section-fail"; output=export_dir / "updated.mp4"
         self.service.video_jobs[job_id]={"job_id":job_id,"project_id":project["id"],"status":"queued","progress":""}
         class FailedProcess:

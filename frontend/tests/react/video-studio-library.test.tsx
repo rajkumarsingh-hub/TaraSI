@@ -159,6 +159,7 @@ describe('React media library', () => {
     const card = await screen.findByRole('button', { name: 'Open image portrait.png' })
     expect(card.querySelector('img')?.src).toContain('/media/thumb')
     expect(card.parentElement?.className).toContain('studio-media-portrait')
+    fireEvent.click(screen.getByLabelText('More actions for portrait.png'))
     expect(screen.getByRole('link', { name: 'Download' }).getAttribute('href')).toBe('/media/full?download=1')
     fireEvent.click(card)
     expect(opened).toHaveBeenCalledOnce()
@@ -328,15 +329,21 @@ describe('React character library', () => {
     render(<VideoCharacterEditor mount={editor} />, { container: editor })
 
     editor.dispatchEvent(new CustomEvent('tara:video-character-editor-setup', { detail: { character: null } }))
+    // New characters use the structured identity fields (Appearance tab);
+    // aspect ratio lives under the Video tab; save is "Save character".
     fireEvent.change(screen.getByLabelText('Character name'), { target: { value: 'Mina' } })
-    fireEvent.change(screen.getByLabelText('Visual identity'), { target: { value: 'A curious inventor' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Performance' }))
+    fireEvent.change(screen.getByLabelText('Personality and expressions'), { target: { value: 'A curious inventor' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Video' }))
     fireEvent.change(screen.getByLabelText('Aspect ratio'), { target: { value: '9:16' } })
-    fireEvent.submit(screen.getByRole('button', { name: 'Save character configuration' }).closest('form')!)
+    fireEvent.submit(screen.getByRole('button', { name: 'Save character' }).closest('form')!)
 
     await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Character configuration saved.'))
     const [, options] = (fetch as ReturnType<typeof vi.fn>).mock.calls.find(([url, init]) => url === '/api/video/characters' && init?.method === 'POST') as [string, RequestInit]
     const payload = JSON.parse(String(options.body))
-    expect(payload).toMatchObject({ name: 'Mina', description: 'A curious inventor', video_specs: { aspect_ratio: '9:16' } })
+    expect(payload).toMatchObject({ name: 'Mina', video_specs: { aspect_ratio: '9:16' } })
+    expect(payload.description).toContain('Personality and expressions: A curious inventor')
+    expect(payload.identity_fields).toMatchObject({ name: 'Mina', expression: 'A curious inventor' })
     expect(details.hidden).toBe(false)
     expect(gallery.hidden).toBe(true)
     expect(refresh).toHaveBeenCalledOnce()
@@ -356,7 +363,7 @@ describe('React character library', () => {
 
     editor.dispatchEvent(new CustomEvent('tara:video-character-editor-setup', { detail: { character } }))
     fireEvent.change(screen.getByLabelText('Character name'), { target: { value: 'Mina Updated' } })
-    fireEvent.submit(screen.getByRole('button', { name: 'Save character configuration' }).closest('form')!)
+    fireEvent.submit(screen.getByRole('button', { name: 'Save character' }).closest('form')!)
     expect((await screen.findByRole('status')).textContent).toContain('Character was not saved. Storage is locked.')
     expect(form.hidden).toBe(false)
     fireEvent.click(screen.getByRole('button', { name: '← Cancel' }))
@@ -372,9 +379,11 @@ describe('React character library', () => {
     render(<VideoCharacterDetails mount={detailMount} />, { container: detailMount })
     act(() => detailMount.dispatchEvent(new CustomEvent('tara:video-character-display', { detail: { character } })))
     expect(await screen.findByText('A curious inventor')).toBeTruthy()
-    expect(screen.getByText('Aspect ratio').nextElementSibling?.textContent).toBe('9:16')
+    expect(screen.getByText('9:16 · 320p')).toBeTruthy()
+    // Editing is inline on the profile now, not a separate editor screen.
     fireEvent.click(screen.getByRole('button', { name: 'Edit Configuration' }))
-    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ detail: { character } }))
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeTruthy()
+    expect(setup).not.toHaveBeenCalled()
   })
 
   it('moves a character to the Bin directly and updates the gallery, matching the Python gallery action', async () => {

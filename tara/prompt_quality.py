@@ -11,6 +11,10 @@ from __future__ import annotations
 import math
 import re
 
+from tara.scene_design import PLACES as _PLACE_SPECS
+from tara.scene_design import detect_place as _detect_place
+from tara.scene_design import place_design_direction as _place_design
+
 # A sung line needs roughly three seconds, plus a short intro/outro.
 SECONDS_PER_SUNG_LINE = 3.25
 INTRO_SECONDS = 1.5
@@ -212,7 +216,9 @@ _HAND_STATES = (
     (r"\bon (?:his|her|their) (?:back|shoulder)\b", "on the back/shoulder"),
 )
 _PROP_STOP = {"a", "an", "the", "his", "her", "their", "it", "them", "to", "and", "with",
-              "while", "as", "in", "on", "at", "toward", "towards", "into", "from"}
+              "while", "as", "in", "on", "at", "toward", "towards", "into", "from",
+              "by", "off", "onto", "upon", "past", "across", "along", "around",
+              "through", "over", "under", "beside", "behind", "near", "per", "via"}
 
 
 def _held_props(text: str) -> list[tuple[int, str, str]]:
@@ -429,9 +435,13 @@ def clean_sound_mix(cues: list[dict], shots: list[dict],
     if weather:
         cleaned = [c for c in cleaned if c.get("sound") not in _WEATHER_SUPPRESSED
                    or re.search(r"\b" + c["sound"] + r"\b", brief_l)]
-    # Cap simultaneous beds at two, keeping the earliest/longest.
+    # Cap simultaneous beds at two.  Weather beds win over generic
+    # room/water beds (a stated rain bed must never be crowded out by
+    # a longer room tone), then earliest/longest.
+    _bed_priority = {"rain": 0, "thunder": 0, "wind": 1, "room": 2}
     beds = sorted((c for c in cleaned if c.get("sound") in _BEDS),
-                  key=lambda c: (float(c["start_seconds"]),
+                  key=lambda c: (_bed_priority.get(c.get("sound"), 3),
+                                 float(c["start_seconds"]),
                                  -(float(c["end_seconds"]) - float(c["start_seconds"]))))
     kept_beds = []
     for cue in beds:
@@ -628,6 +638,10 @@ _PROP_STOP = {
     # "with a ball, of these" -> the prop is the ball, not "ball of these".
     "of", "these", "those", "this", "that", "it", "them", "for", "about",
     "who", "which", "where", "when", "because", "so", "but", "or",
+    # Trailing prepositions are never part of the prop: "holding a red
+    # ball by the window" is the ball, not a "ball by".
+    "by", "off", "onto", "upon", "past", "across", "along", "around",
+    "through", "per", "via",
 }
 
 
@@ -891,25 +905,42 @@ def staging_for(members: list[dict], emotion: str, setting: str = "",
 
 def camera_for(index: int, total: int, members: list[dict],
                speaking: bool = False) -> str:
+    """Per-shot camera: an actual movement verb with start/end framing.
+
+    Framing labels alone ("medium shot") render as a static camera, so
+    every shot names its move (push-in, pan, track, arc, pull-back) and
+    the framing it starts and ends at.  A speaking/singing face stays
+    large and readable; static is never generated here -- it is used
+    only when the brief/settings explicitly request it.
+    """
     kinds = {m.get("kind") or cast_kind(m["name"], m.get("visual_identity", ""))
              for m in members}
     if index == 0:
-        return _CAMERA_PROGRESSION[0]
-    if index == total - 1 and total > 2:
-        return _CAMERA_PROGRESSION[-1]
-    slot = 1 + (index - 1) % 3
-    if slot == 2 and speaking and "human" in kinds:
-        return _CAMERA_PROGRESSION[2]
-    if slot == 3:
-        if "human" in kinds:
-            return _CAMERA_PROGRESSION[3]
-        if "animal" in kinds:
-            return ("Close reaction shot at the animal's height, holding on "
-                    "its head, ears, body and paws and any prop it is near.")
-        return ("Close shot on the subject and objects carrying the "
-                "action, setting recognisable behind them.")
-    return _CAMERA_PROGRESSION[1]
-
+        text = _CAMERA_PROGRESSION[0]
+    elif index == total - 1 and total > 2:
+        text = _CAMERA_PROGRESSION[-1]
+    else:
+        slot = 1 + (index - 1) % 3
+        if slot == 2 and speaking and "human" in kinds:
+            text = _CAMERA_PROGRESSION[2]
+        elif slot == 3 and "human" in kinds:
+            text = _CAMERA_PROGRESSION[3]
+        elif slot == 3 and "animal" in kinds:
+            text = ("Close reaction shot at the animal's height; the "
+                    "camera pushes in slowly from a medium view to a "
+                    "close view of its head, ears, body and paws and "
+                    "any prop it is near.")
+        elif slot == 3:
+            text = ("Close shot on the subject and objects carrying the "
+                    "action; the camera pushes in slowly from a medium "
+                    "view to a close view, setting recognisable behind "
+                    "them.")
+        else:
+            text = _CAMERA_PROGRESSION[1]
+    if speaking and "face" not in text.casefold():
+        text += (" The speaking face stays large, unobstructed and "
+                 "readable, mouth visible throughout.")
+    return text
 
 def phase_for(index: int, total: int, members: list[dict]) -> str:
     kinds = {m.get("kind") or cast_kind(m["name"], m.get("visual_identity", ""))
@@ -1177,6 +1208,17 @@ _PROP_VERBS = {
     "wants", "want", "takes", "take", "gives", "give", "puts", "put",
     "places", "place", "sets", "set", "lifts", "lift", "raises",
     "raise", "waves", "wave", "points", "point", "reaches", "reach",
+    "dropped", "held", "taken", "given", "seen", "made", "opened",
+    "closed", "picked", "put", "left", "kept",
+}
+
+
+# Food/drink mass nouns: contents, not countable props.  "A cup of tea"
+# stages the cup; tea itself never gets an exactly-one lock.
+_MASS_NOUNS = {
+    "tea", "coffee", "milk", "water", "juice", "oil", "rice", "flour",
+    "sugar", "salt", "soup", "food", "bread", "butter", "cheese",
+    "honey", "jam", "sauce", "porridge", "cereal",
 }
 
 
@@ -1197,6 +1239,9 @@ def _physical_prop(words) -> str:
             if cleaned:
                 break
             return ""
+        if word in _MASS_NOUNS and cleaned:
+            # "cup tea" / "plate bread": the container is the prop.
+            break
         if word.endswith(("ly", "ing")) and len(word) > 4:
             if cleaned:
                 break
@@ -1205,7 +1250,8 @@ def _physical_prop(words) -> str:
     if not cleaned:
         return ""
     head = cleaned[-1]
-    if head in _NONPHYSICAL or head in _PROP_VERBS or head in _TIME_WORDS:
+    if head in _NONPHYSICAL or head in _PROP_VERBS or head in _TIME_WORDS \
+            or head in _MASS_NOUNS:
         return ""
     return " ".join(cleaned[-2:])
 
@@ -1347,23 +1393,36 @@ _SETTING_CATEGORIES = {
               "city", "station", "platform", "mountain", "cave", "boat",
               "ship", "train", "school", "hospital", "restaurant",
               "cafe", "workshop", "room", "lighthouse", "tower", "bank",
-              "harbour", "harbor", "farm", "playground", "courtyard"},
+              "harbour", "harbor", "farm", "playground", "courtyard",
+              # Designed places from tara.scene_design.
+              "dining room", "study", "playroom", "nursery", "balcony",
+              "veranda", "clinic", "temple", "mosque", "church",
+              "gurudwara", "gurdwara", "place of worship", "prayer hall",
+              "city street", "neighbourhood", "neighborhood",
+              "urban neighbourhood", "urban neighborhood",
+              "semi-urban neighbourhood", "semi-urban neighborhood",
+              "mountains", "hills", "railway station"},
     "opening": {"window", "door", "gate", "doorway", "archway"},
     "large": {"bed", "sofa", "table", "desk", "counter", "stove",
-              "sink", "wardrobe", "stall", "bench", "cot", "crib"},
+              "sink", "wardrobe", "stall", "bench", "cot", "crib",
+              "sideboard", "low shelf", "toy storage", "small table"},
     "small": {"chair", "shelf", "bookshelf", "toy shelf", "bedside table",
               "lamp", "stool", "cabinet", "dresser", "blackboard",
-              "board", "crates", "crate", "fence", "tree", "trees"},
+              "board", "crates", "crate", "fence", "tree", "trees",
+              "railing", "awning", "pillar", "pillars", "lamps",
+              "towel rail", "mooring posts"},
     "floor": {"rug", "carpet", "path", "floor", "steps", "stairs"},
     "exterior": {"garden", "grass", "plants", "plant", "flowers",
                  "flower", "puddles", "puddle", "trees", "tree",
                  "bushes", "hedge", "lawn", "reeds", "rocks", "waves",
                  "water", "stream", "river", "lake", "pond", "sea",
                  "sky", "clouds", "hills", "mountains"},
-    "object": {"cup", "plate", "bread", "pan", "board", "book", "atlas",
+    # Countable objects only: food/drink mass nouns (tea, oil, bread)
+    # and bare plurals (oranges, toys) never get an exactly-one lock.
+    "object": {"cup", "plate", "pan", "board", "book", "atlas",
                "bag", "lantern", "ball", "kite", "umbrella", "basket",
-               "box", "bottle", "pot", "bowl", "glass", "toy", "toys",
-               "oranges", "onions", "oil", "tea", "dish", "key", "map",
+               "box", "bottle", "pot", "bowl", "glass", "toy",
+               "dish", "key", "map",
                "letter", "clock", "mirror", "picture", "curtain",
                "curtains", "blanket", "pillow", "towel", "bucket",
                "rope", "wheel", "sail", "oar", "anchor"},
@@ -1475,29 +1534,31 @@ def _element_category(element: str) -> str:
 # Standard designs inferred from the situation: a brief that names a
 # place but few furnishings still gets a complete, recognisable room.
 # Inferred items are ordinary for that place; brief-named items win.
-_STANDARD_LAYOUTS = {
-    "bedroom": ("bed", "bedside table", "lamp", "rug", "wardrobe",
-                "shelf", "window", "curtains"),
-    "kitchen": ("counter", "stove", "sink", "table", "chair",
-                "shelf", "window"),
-    "living room": ("sofa", "table", "rug", "lamp", "shelf", "window",
-                    "curtains"),
-    "classroom": ("desk", "chair", "board", "bookshelf", "window"),
-    "library": ("bookshelf", "table", "chair", "lamp", "window"),
-    "office": ("desk", "chair", "shelf", "lamp", "window"),
-    "workshop": ("bench", "shelf", "cabinet", "stool", "window"),
-    "bathroom": ("sink", "mirror", "cabinet", "window"),
-    "restaurant": ("table", "chair", "counter", "lamp", "window"),
-    "cafe": ("table", "chair", "counter", "shelf", "window"),
-    "shop": ("counter", "shelf", "stall", "window"),
+_STANDARD_LAYOUTS = {spec.name: spec.objects
+                     for spec in _PLACE_SPECS.values()}
+# Legacy generic interiors with no specific designed place.
+_STANDARD_LAYOUTS.update({
     "hall": ("table", "chair", "rug", "lamp", "window"),
     "room": ("table", "chair", "rug", "shelf", "lamp", "window",
              "curtains"),
+    "cafe": _STANDARD_LAYOUTS["restaurant"],
+})
+# Standard objects safe to complete a sparse layout with: singular
+# furnishings the layout sentences can place.  Architectural features
+# (pillars, courtyard, waterline) arrive via the design direction.
+_LAYOUT_COMPLETION = {
+    "bed", "bedside table", "lamp", "rug", "wardrobe", "shelf",
+    "window", "curtains", "counter", "stove", "sink", "table",
+    "chair", "sofa", "desk", "board", "bookshelf", "bench", "cabinet",
+    "stool", "mirror", "sideboard", "stall", "low shelf",
+    "toy storage", "small table", "railing", "awning",
 }
-_OUTDOOR_PLACES = {"garden", "park", "field", "forest", "beach",
-                   "shore", "street", "square", "market square",
-                   "playground", "courtyard", "farm", "village",
-                   "city", "mountain", "river", "lake", "pond"}
+_OUTDOOR_PLACES = ({spec.name for spec in _PLACE_SPECS.values()
+                    if spec.kind == "outdoor"}
+                   | {"square", "market square", "city", "mountain",
+                      "shore", "street"})
+_SEMI_OPEN_PLACES = {spec.name for spec in _PLACE_SPECS.values()
+                     if spec.kind == "semi_open"}
 
 
 def concrete_layout(elements: list[str], place: str = "",
@@ -1531,15 +1592,29 @@ def concrete_layout(elements: list[str], place: str = "",
                 and e not in places and e not in openings
                 and not (places and e == places[0])]
     objects = [e for e in elements if _element_category(e) == "object"]
-    indoor = bool(places and places[0] in {
-        "bedroom", "kitchen", "bathroom", "living room", "hall",
-        "hallway", "classroom", "library", "office", "shop", "room",
-        "restaurant", "cafe", "workshop", "school", "hospital"})
-    # Generous standard design: complete a sparse named room from
-    # what that kind of room ordinarily contains.
-    if indoor and places[0] in _STANDARD_LAYOUTS:
-        for item in _STANDARD_LAYOUTS[places[0]]:
-            if item not in elements:
+    # The designed place for this scene: the first named place, except
+    # that a named worship place wins over its generic sub-areas
+    # ("mosque courtyard" designs as a mosque).
+    spec = None
+    for candidate in places:
+        found = _detect_place(candidate)
+        if found is not None and (spec is None or found.worship):
+            spec = found
+        if spec is not None and spec.worship:
+            break
+    if spec is None and place.strip():
+        spec = _detect_place(place)
+    indoor = bool((spec is not None and spec.kind == "indoor") or
+                  (places and places[0] in {"hall", "room"}))
+    semi_open = bool(spec is not None and spec.kind == "semi_open")
+    # Generous standard design: complete a sparse named place from
+    # what that kind of place ordinarily contains (shared library in
+    # tara.scene_design; brief-named items already present win).
+    standard = (spec.objects if spec is not None else
+                _STANDARD_LAYOUTS.get(places[0], ()) if places else ())
+    if (indoor or semi_open) and standard:
+        for item in standard:
+            if item in _LAYOUT_COMPLETION and item not in elements:
                 elements.append(item)
         openings = [e for e in elements
                     if _element_category(e) == "opening"]
@@ -1562,6 +1637,9 @@ def concrete_layout(elements: list[str], place: str = "",
         if indoor and extra_place in _OUTDOOR_PLACES:
             parts.append(f"the {extra_place} is outside, beyond the "
                          f"window glass, never inside the room")
+        elif semi_open and extra_place in _OUTDOOR_PLACES:
+            parts.append(f"the {extra_place} lies beyond the covered "
+                         f"edge, outside the dry zone")
         else:
             parts.append(f"the {extra_place} lies in the background")
     sides = ["left", "right", "left", "right"]
@@ -1612,10 +1690,19 @@ def concrete_layout(elements: list[str], place: str = "",
             "the " + e if not e.endswith("s") else e
             for e in exterior[:6]) + " stay in fixed positions")
     if objects:
-        for item in [o for o in objects
-                     if o not in {"curtains", "curtain", "blanket",
-                                  "pillow", "towel", "picture",
-                                  "mirror", "clock"}][:6]:
+        # One exactly-one lock per physical object: "ball" and "red
+        # ball" are the same prop, and mass nouns never lock.
+        seen_heads, locked = set(), []
+        for item in objects:
+            head = item.split()[-1]
+            if (item in {"curtains", "curtain", "blanket", "pillow",
+                         "towel", "picture", "mirror", "clock"}
+                    or head in _MASS_NOUNS or head in _PROP_STOP
+                    or head in seen_heads):
+                continue
+            seen_heads.add(head)
+            locked.append(item)
+        for item in locked[:6]:
             parts.append(
                 f"exactly one {item} exists in the whole scene; if it "
                 f"is held it is only in the character's hand and not "
@@ -1625,15 +1712,22 @@ def concrete_layout(elements: list[str], place: str = "",
         parts.append("a clear foreground, midground and background "
                      "with every object in a fixed position")
     layout = parts[0] + " " + "; ".join(parts[1:]) + "."
-    layout += (" The layout itself is stable across shots - walls, "
-               "window, door and furniture keep their places, colours "
-               "and light direction - while the camera moves through "
-               "the space, so framing, parallax and subject size "
-               "change from shot to shot. Nothing appears, "
+    layout += (" The layout itself is stable across shots - fixed "
+               "features, furniture and objects keep their places, "
+               "colours and light direction - while the camera moves "
+               "through the space, so framing, parallax and subject "
+               "size change from shot to shot. Nothing appears, "
                "disappears or changes colour without a visible cause.")
-    if indoor and re.search(r"\b(rain|raining|rainy|snow|snowing|"
-                            r"storm|thunder|drizzle|shower)\b",
-                            str(brief or ""), re.I):
+    weather = bool(re.search(
+        r"\b(rain|raining|rainy|snow|snowing|storm|thunder|drizzle|"
+        r"shower|hail|sleet|downpour)\b", str(brief or ""), re.I))
+    if spec is not None:
+        # Standard design for the named place: anchors, count-stable
+        # objects, lighting/face clarity, weather boundary (indoor
+        # dry, semi-open covered zone dry, outdoor source/gravity),
+        # camera staging, closed cast and plain surfaces where public.
+        layout += " " + _place_design(spec, compact=True, weather=weather)
+    elif indoor and weather:
         layout += (" Weather stays outside the glass: rain and wet "
                    "ground are visible only beyond the window, and "
                    "the room interior, floor and furniture stay "
@@ -1818,15 +1912,21 @@ _PHASE_ACTIONS = (
     "the final position for the outro.",
 )
 _CAMERA_PROGRESSION = (
-    "Wide establishing shot at subject height, showing the full setting "
-    "and where everyone and everything is placed.",
-    "Medium shot at subject height; the subject and the objects being "
-    "handled stay clearly in frame.",
-    "Medium close-up at eye level on the speaker's face and upper body, "
-    "with the setting still recognisable behind them.",
-    "Close reaction shot at eye level, holding on the facial expression "
-    "and the hands handling any prop.",
-    "Wider medium shot pulling back slightly to show the result of the "
+    "Wide establishing shot at subject height showing the full setting "
+    "and where everyone and everything is placed; the camera pushes in "
+    "slowly, starting wide and ending at a medium-wide framing.",
+    "Medium shot at subject height; the camera tracks slowly alongside "
+    "the subject, starting at a medium framing and ending at a medium "
+    "close framing, subject and handled objects clearly in frame.",
+    "Medium close-up at eye level on the speaker's face and upper body; "
+    "the camera pushes in slowly, starting medium close and ending "
+    "close, face large and readable with the mouth unobstructed and "
+    "the setting recognisable behind them.",
+    "Close reaction shot at eye level; the camera arcs gently and "
+    "pushes in, starting close and ending tighter on the facial "
+    "expression and the hands handling any prop.",
+    "Wider medium shot; the camera pulls back slowly, starting at a "
+    "medium framing and ending wide enough to show the result of the "
     "action in the full setting.",
 )
 
@@ -2005,6 +2105,12 @@ def generic_sound_mix(brief: str, shots: list[dict], duration: float) -> list[di
         scene_text = " ".join(
             str(shot.get(key) or "") for shot in scene
             for key in ("scene_title", "action", "staging", "environment"))
+        # Negated mentions ground nothing: "no splash or puddle inside"
+        # in a weather-boundary sentence must not create a water bed
+        # that then crowds out the actual rain bed.
+        scene_text = re.sub(
+            r"\b(?:no|never|without|not)\b(?:\s+\w+){0,5}",
+            " ", scene_text, flags=re.I)
         speaking = any(shot.get("dialogue") for shot in scene)
         for sound, pattern, is_bed in _SOUND_PATTERNS:
             if not is_bed:
@@ -2231,6 +2337,31 @@ def _normalised(text: str) -> str:
     return re.sub(r"\W+", " ", str(text or "").casefold()).strip()
 
 
+_STATIC_CAMERA_RE = re.compile(
+    r"\b(static camera|locked[ -]off|locked camera|fixed camera|"
+    r"tripod( shot)?|camera (stays|remains|is) (still|fixed|static|locked)|"
+    r"no camera movement|without camera movement)\b", re.I)
+_INDOOR_PLACE_WORDS = (
+    "room|bedroom|kitchen|bathroom|living room|dining room|study|"
+    "playroom|nursery|hallway|classroom|library|office|workshop|shop|"
+    "restaurant|cafe|hospital|clinic|church|school")
+_INDOOR_WEATHER_RE = re.compile(
+    r"\b(rain|raining|snow|snowing|hail|drizzle|downpour|storm|"
+    r"splash\w*|puddles?|pooling water|water)\b[^.;]{0,50}"
+    r"\b(inside|indoors|in the (?:"
+    + _INDOOR_PLACE_WORDS + r")|on the (?:room )?floor)\b"
+    r"|\b(inside|indoors|in the (?:"
+    + _INDOOR_PLACE_WORDS + r"))\b[^.;]{0,50}"
+    r"\b(rain|raining|snow|snowing|hail|drizzle|downpour|"
+    r"splash\w*|puddles?)\b", re.I)
+_INDOOR_LIQUID_BRIEF_RE = re.compile(
+    r"\b(flood|flooding|leak|leaking|burst pipe|spill|spilled|"
+    r"mop|bucket|sink|bathtub|bath|aquarium|fish tank)\b", re.I)
+_DUPLICATE_PROP_RE = re.compile(
+    r"\b(another|second|duplicate|identical|two|three)\s+"
+    r"(?:identical\s+)?([a-z][\w-]*(?:\s+[a-z][\w-]*)?)\b", re.I)
+
+
 def plan_quality_issues(plan: dict, brief: str = "", *,
                         ambience: bool = False,
                         narration: bool | None = None,
@@ -2297,6 +2428,55 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
         if leaked:
             issues.append(f"shot {index + 1} contains meta-instruction text "
                           f"({leaked[0]!r}); describe only the scene itself")
+            break
+    # Camera movement, weather boundary and prop-count gates.  A
+    # static camera is allowed only when the brief explicitly asks
+    # for one (layout phrases like "fixed in every shot" are
+    # continuity, not a static request); weather/water indoors and
+    # duplicate-prop phrasing are rejected unless the brief itself
+    # states them (a stated flood, two stated chairs, ...).
+    brief_l_early = str(brief or "").casefold()
+    static_allowed = bool(_STATIC_CAMERA_RE.search(brief_l_early))
+    for index, shot in enumerate(shots):
+        camera_text = " ".join(str(shot.get(k) or "") for k in
+                               ("camera", "action", "staging"))
+        if not static_allowed and _STATIC_CAMERA_RE.search(camera_text):
+            issues.append(
+                f"shot {index + 1} asks for a static/locked camera "
+                "that the brief does not request; give the shot a "
+                "motivated camera move (push-in, pan, track or "
+                "pull-back) instead")
+        action_text = " ".join(str(shot.get(k) or "") for k in
+                               ("action", "staging"))
+        for sentence in re.split(r"(?<=[.;])\s+", action_text):
+            lowered = sentence.casefold()
+            if re.search(r"\b(outside|beyond|through the window|"
+                         r"no rain|never|stays dry|kept dry)\b", lowered):
+                continue
+            if _INDOOR_WEATHER_RE.search(sentence) and not (
+                    _INDOOR_LIQUID_BRIEF_RE.search(brief_l_early)
+                    and not re.search(r"\b(rain|snow|hail|drizzle|"
+                                      r"downpour|storm)\b", lowered)):
+                issues.append(
+                    f"shot {index + 1} puts weather or water indoors "
+                    f"({sentence.strip()[:80]!r}); weather stays "
+                    "outside the building and the interior stays dry")
+                break
+        for match in _DUPLICATE_PROP_RE.finditer(action_text):
+            phrase = match.group(0).casefold()
+            noun = match.group(2).casefold()
+            if phrase in brief_l_early:
+                continue
+            if not _physical_prop(noun.split()):
+                continue
+            if match.group(1).casefold() in {"two", "three"} \
+                    and re.search(r"\b" + re.escape(noun) + r"\b",
+                                  brief_l_early):
+                continue
+            issues.append(
+                f"shot {index + 1} describes a duplicate prop "
+                f"({phrase!r}) that the brief does not state; each "
+                "named prop exists exactly once")
             break
     if re.search(r"\([^)]*\b(?:of these|of those)\b[^)]*\)",
                  " ".join(str(s.get("environment") or "") for s in shots), re.I):

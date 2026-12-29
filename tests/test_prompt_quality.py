@@ -799,7 +799,10 @@ class ContinuityLayoutGateTests(unittest.TestCase):
             {"action": "Fresh bread rests on a plate on the wooden "
                        "table."}]}, kitchen, [], 10)
         env = raw["environments"][0]["description"]
-        self.assertIn("Layout of the kitchen", env)
+        self.assertIn("Environment of the kitchen", env)
+        # Mass nouns never get an exactly-one prop lock.
+        self.assertNotIn("exactly one tea", env)
+        self.assertNotIn("exactly one bread", env)
         self.assertIn("centre foreground", env)
         self.assertNotIn("steam rises from a cup of tea on a wooden "
                          "table, sunlight", env.casefold())
@@ -814,9 +817,9 @@ class ContinuityLayoutGateTests(unittest.TestCase):
             library, [{"name": "Tara", "visual_identity": "Tara "
                        "identity", "dialogue_style": ""}], 16, None,
             lip_synced=True, ambience=True)
-        self.assertIn("Layout of the library",
+        self.assertIn("Environment of the library",
                       beat["environments"][0]["description"])
-        self.assertIn("Layout of the market square",
+        self.assertIn("Environment of the market square",
                       beat["environments"][1]["description"])
         self.assertEqual(plan_quality_issues(
             {**beat, "duration_seconds": 16}, library, ambience=True), [])
@@ -932,7 +935,10 @@ class ContinuityLayoutGateTests(unittest.TestCase):
                                  sung_lines(self.VERSE),
                                  lip_synced=True, ambience=True)
         env = fixed["environments"][0]["description"]
-        self.assertIn("Layout of the bedroom", env)
+        self.assertIn("Environment of the bedroom", env)
+        # "holding a red ball by the window" is one ball, not "ball by".
+        self.assertNotIn("exactly one ball by", env)
+        self.assertEqual(env.count("exactly one ball exists"), 1)
         self.assertNotIn("(ball, care)", env)
         deliveries = [d["delivery"] for s in fixed["shots"]
                       for d in s["dialogue"]]

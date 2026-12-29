@@ -209,8 +209,9 @@ export function MediaCard({ item, onOpen, onAction, extraMenu, onDragStart, smar
   const shape = ratio < 0.8 ? 'portrait' : ratio > 1.3 ? 'landscape' : 'square'
   const frameAspect = shape === 'portrait' ? '9:16' : shape === 'square' ? '1:1' : '16:9'
   const position = useSmartFrame('media', item.id, frameAspect, smartFrame && item.kind === 'image' && inView)
-  const previewSource = item.kind === 'image' && /\.png$/i.test(item.filename) && shape === 'portrait'
-    ? item.url : item.thumbnail_url || (item.kind === 'image' ? item.url : undefined)
+  // Cards always preview the thumbnail when one exists (it preserves the
+  // aspect ratio); the original loads lazily only when opened.
+  const previewSource = item.thumbnail_url || (item.kind === 'image' ? item.url : undefined)
   const thumbnailUrl = useMediaObjectUrl(previewSource, inView, handlePreviewError, retry)
   const originalUrl = useMediaObjectUrl(item.url, loadOriginal) || (!item.thumbnail_url && item.kind === 'image' ? thumbnailUrl : undefined)
   const style = { '--media-ratio': shape === 'portrait' ? '9 / 16' : shape === 'square' ? '1 / 1' : '16 / 9' } as CSSProperties

@@ -18,6 +18,13 @@ from tara.video import (
 # Export gate fixture: review ran and burned-in text check clear.
 CLEAR_REVIEW = {"status": "passed", "pixel_text_check": {"status": "clear"}, "burned_subtitles_detected": False}
 
+
+def clear_review(path):
+    """CLEAR_REVIEW bound to the output it describes (export gate)."""
+    import time
+    return {**CLEAR_REVIEW, "single_file_export": str(path),
+            "checked_at": time.time()}
+
 class ModelRegistryTests(unittest.TestCase):
     def test_ltx25_pack_rejects_truncated_nonempty_weight(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -374,8 +381,8 @@ class VideoProjectsTests(unittest.TestCase):
 
     def test_record_video_segment_update_creates_new_version_and_keeps_original(self):
         project=self.projects.create(self.valid_data(),"/exports")
-        self.projects.record_video_export(project["id"],"/exports/original.mp4", dict(CLEAR_REVIEW))
-        updated=self.projects.record_video_segment_update(project["id"],0,"/exports/updated.mp4",1.0,3.0,"New shot", quality_review=dict(CLEAR_REVIEW))
+        self.projects.record_video_export(project["id"], "/exports/original.mp4", clear_review("/exports/original.mp4"))
+        updated=self.projects.record_video_segment_update(project["id"],0,"/exports/updated.mp4",1.0,3.0,"New shot", quality_review=clear_review("/exports/updated.mp4"))
         exports=updated["manifest"]["exports"]
         self.assertEqual(exports[0]["path"],"/exports/original.mp4")
         self.assertEqual(exports[1]["version_of"],0)
@@ -385,7 +392,7 @@ class VideoProjectsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"Saved projects"):
             self.projects.record_video_segment_update("missing",0,"/out.mp4",0,1,"Edit")
         project=self.projects.create(self.valid_data(),"/exports")
-        self.projects.record_video_export(project["id"],"/exports/source.mp4", dict(CLEAR_REVIEW))
+        self.projects.record_video_export(project["id"], "/exports/source.mp4", clear_review("/exports/source.mp4"))
         self.projects.db.execute("UPDATE video_projects SET manifest=? WHERE id=?",(json.dumps({**project["manifest"],"exports":[{"path":"/external.mp4","created_by":"external"}]}),project["id"]))
         self.projects.db.commit()
         with self.assertRaisesRegex(ValueError,"recorded by Tara"):
@@ -395,7 +402,7 @@ class VideoProjectsTests(unittest.TestCase):
         project=self.projects.create(self.valid_data(),"/exports")
         self.projects.db.execute("UPDATE video_projects SET status='generated', manifest=? WHERE id=?",(json.dumps({**project["manifest"],"exports":[{"path":"/exports/legacy.mp4"}]}),project["id"]))
         self.projects.db.commit()
-        updated=self.projects.record_video_segment_update(project["id"],0,"/exports/legacy-v2.mp4",0,1,"Edit", quality_review=dict(CLEAR_REVIEW))
+        updated=self.projects.record_video_segment_update(project["id"],0,"/exports/legacy-v2.mp4",0,1,"Edit", quality_review=clear_review("/exports/legacy-v2.mp4"))
         self.assertEqual(updated["manifest"]["exports"][1]["version_of"],0)
 
     def test_mode_validation(self):

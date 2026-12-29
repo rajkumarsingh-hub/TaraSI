@@ -3,14 +3,15 @@ import globals from 'globals'
 import reactHooks from 'eslint-plugin-react-hooks'
 import tseslint from 'typescript-eslint'
 
-// Baseline (2026-12-26): the rules set to 'warn' below have pre-existing
-// violations in src/ and tests/ (91 warnings total; `npm run lint` uses
-// --max-warnings as a ratchet so the count can only go down). Fix violations
+// Baseline (2026-12-26, ratchet lowered 2026-12-29): the rules set to 'warn'
+// below have pre-existing violations in src/ and tests/; `npm run lint` uses
+// --max-warnings as a ratchet so the count can only go down. Fix violations
 // in a file when you touch it, then promote the rule back to 'error' once
-// its count reaches zero. Largest groups: react-hooks/exhaustive-deps (28),
-// @typescript-eslint/no-unused-vars (22), @typescript-eslint/no-explicit-any
-// (10), no-useless-assignment (8), react-hooks/rules-of-hooks (6, all in
-// ImageStudio.tsx where plain callbacks are named useReference/useInVideo).
+// its count reaches zero. react-hooks/rules-of-hooks reached zero (the
+// ImageStudio useReference/useInVideo callbacks were renamed) and is now an
+// error. Largest remaining groups: react-hooks/exhaustive-deps,
+// @typescript-eslint/no-unused-vars, @typescript-eslint/no-explicit-any,
+// no-useless-assignment.
 // @typescript-eslint/ban-ts-comment (2) is the @ts-nocheck at the top of
 // workspaceController.ts and videoProjectController.ts; removing those
 // exposes 869 strict errors, so they are documented debt, not an oversight.
@@ -28,7 +29,7 @@ const baselineWarnings = {
   'no-useless-escape': 'warn',
   'prefer-const': 'warn',
   'react-hooks/exhaustive-deps': 'warn',
-  'react-hooks/rules-of-hooks': 'warn',
+  'react-hooks/rules-of-hooks': 'error',
 }
 
 export default tseslint.config(

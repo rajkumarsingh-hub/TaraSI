@@ -52,7 +52,7 @@ describe('React model discovery candidates', () => {
   })
 
   it('directly installs a reviewed GGUF with optional vision and requests a settings refresh', async () => {
-    const { mount, confirmation, toast, progress } = setup()
+    const { confirmation, toast, progress } = setup()
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ job_id: '0123456789abcdef0123456789abcdef', status: 'queued', phase: 'preflight', progress: 'Preparing', progress_percent: 2, resumable: false, model_id: 'owner--tiny-model-q4_k_m', model_name: 'owner/tiny-model · Q4_K_M' }) })
     vi.stubGlobal('fetch', fetchMock)
     let settingsRefreshed = false

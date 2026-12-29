@@ -7,6 +7,52 @@ import tara.service_dependencies as svc
 from tara import host_jobs
 from tara.atomic_io import atomic_write_json
 from tara.video import MAX_VIDEO_GENERATION_SECONDS
+from tara.video_export_gate import bind_review_to_output
+
+
+def degraded_subsystems(soundscape: dict | None,
+                        speech_review: dict | None) -> list[str]:
+    """Named degraded subsystems for the export/quality record.
+
+    These statuses downgrade quality to ``attention``; recording them
+    explicitly keeps "a subsystem was down" distinct from "review ran
+    and scored below threshold".
+    """
+    degraded = []
+    if (soundscape or {}).get("status") in {"unverified", "unavailable"}:
+        degraded.append(f"soundscape:{soundscape['status']}")
+    if (speech_review or {}).get("status") in {
+            "unavailable", "timing_mismatch", "duplicate", "extraneous"}:
+        degraded.append(f"speech_review:{speech_review['status']}")
+    return degraded
+
+
+def clean_frame_retry_command(command: list) -> list | None:
+    """Copy a render command with a fresh seed + clean-frame correction.
+
+    Returns None when the command carries no seed/prompt to change
+    (e.g. an opaque runtime template): re-running it unchanged could
+    reproduce the same burned-in text, so the caller must fail
+    directly instead of pretending to retry.
+    """
+    if not isinstance(command, list) or "--seed" not in command \
+            or "--prompt" not in command:
+        return None
+    updated = list(command)
+    try:
+        seed_index = updated.index("--seed") + 1
+        updated[seed_index] = str(int(updated[seed_index]) + 7919)
+    except (ValueError, IndexError):
+        return None
+    prompt_index = updated.index("--prompt") + 1
+    if prompt_index >= len(updated):
+        return None
+    updated[prompt_index] = (
+        str(updated[prompt_index])
+        + "\n\nClean frame correction: plain unmarked surfaces edge to "
+          "edge, no added lettering anywhere; clothing graphics only "
+          "exactly as designed and nothing repeated elsewhere.")
+    return updated
 
 
 class VideoServiceMixin:
@@ -40,15 +86,19 @@ class VideoServiceMixin:
                     # Fail closed: a recovered render is recorded only
                     # after the burned-in text check passes on the actual
                     # file. The receipt stays for a later retry otherwise.
-                    from tara.video_text_check import inspect_video_text
-                    text_check = inspect_video_text(path)
+                    from tara.video_text_check import (inspect_video_text,
+                                                       requested_apparel_text)
+                    text_check = inspect_video_text(
+                        path, allowed_apparel_text=requested_apparel_text(
+                            project.get("manifest") or {}))
                     if text_check.get("status") != "clear":
                         continue
                     from tara.generation_record import build_generation_record
                     self.video_projects.record_video_export(project_id, str(path),
-                        {"status": "not_requested", "export_note": "Recovered from the saved prompt; this is a new render. Visual review was skipped (Fast recovery); burned-in text check passed.",
-                         "pixel_text_check": text_check,
-                         "burned_subtitles_detected": False}, "", "",
+                        bind_review_to_output(
+                            {"status": "not_requested", "export_note": "Recovered from the saved prompt; this is a new render. Visual review was skipped (Fast recovery); burned-in text check passed.",
+                             "pixel_text_check": text_check,
+                             "burned_subtitles_detected": False}, str(path)), "", "",
                         execution_mode="fast",
                         generation_record=build_generation_record(
                             prompt=project.get("prompt"),
@@ -940,12 +990,14 @@ class VideoServiceMixin:
                 from tara.video_rules import requested_video_audio
                 tracks = svc.ensure_selectable_tracks(output, track or None, requested_video_audio(context.get("manifest") or {}))
                 from tara.video_tracks import verify_export_streams
-                from tara.video_text_check import require_text_free_video
+                from tara.video_text_check import (requested_apparel_text,
+                                                   require_text_free_video)
                 verify_export_streams(output, svc._project_subtitles_enabled(context))
                 review["pixel_text_check"] = require_text_free_video(
-                    output, lambda: self._check_video_cancelled(job_id))
+                    output, lambda: self._check_video_cancelled(job_id),
+                    requested_apparel_text(context.get("manifest") or {}))
                 review["burned_subtitles_detected"] = False
-                review["single_file_export"] = str(output)
+                bind_review_to_output(review, str(output))
                 review["audio_track_source"] = tracks["audio_source"]
                 self._begin_video_commit(job_id)
                 updated = self.video_projects.record_video_reanalysis(project["id"], index, str(output), review, track)
@@ -1067,12 +1119,14 @@ class VideoServiceMixin:
             track_result = svc.ensure_selectable_tracks(output_path, saved_track if svc._project_subtitles_enabled(project) else None,
                                                     requested_video_audio(project.get("manifest") or {}))
             from tara.video_tracks import verify_export_streams
-            from tara.video_text_check import require_text_free_video
+            from tara.video_text_check import (requested_apparel_text,
+                                               require_text_free_video)
             verify_export_streams(output_path, svc._project_subtitles_enabled(project))
             quality_review["pixel_text_check"] = require_text_free_video(
-                output_path, lambda: self._check_video_cancelled(job_id))
+                output_path, lambda: self._check_video_cancelled(job_id),
+                requested_apparel_text(project.get("manifest") or {}))
             quality_review["embedded_tracks"] = ["video"] + (["audio"] if track_result["audio_source"] in {"rendered", "silent_fallback"} else []) + (["subtitle"] if track_result["subtitle_source"] == "embedded" else [])
-            quality_review["single_file_export"] = str(output_path)
+            bind_review_to_output(quality_review, str(output_path))
             quality_review["burned_subtitles_detected"] = False
             quality_review["audio_track_source"] = track_result["audio_source"]
             self._begin_video_commit(job_id)
@@ -1646,6 +1700,8 @@ class VideoServiceMixin:
                 return
         render_succeeded = False
         export_verified = False
+        direct_single_clip = False
+        early_text_check = None
         # Measured character-speech duration. Authoritative for every
         # downstream step; the planned target_duration is only an estimate
         # and re-fetching the stored project must never resurrect it.
@@ -1795,6 +1851,7 @@ class VideoServiceMixin:
                 render_root = self._render_long_video(job_id, project, output_path)
                 return_code, tail = 0, []
             else:
+                direct_single_clip = True
                 return_code, tail = self._run_video_process_with_progress(job_id, command)
             if render_stage_started:
                 self._video_run_stage(job_id, "ltx_render", "finish", exit_code=return_code)
@@ -1804,6 +1861,66 @@ class VideoServiceMixin:
             if return_code != 0 or not output_path.is_file() or output_path.stat().st_size == 0:
                 raise RuntimeError("\n".join(tail[-4:]) or f"LTX-2.3 exited with status {return_code}.")
             render_succeeded = True
+            if direct_single_clip:
+                # Early pixel-text check on the single-clip path,
+                # immediately after render and before conform, visual
+                # review/retakes, speech, soundscape and mux. Text in
+                # the first seconds costs one re-render with a fresh
+                # seed + clean-frame correction, not a whole
+                # generation discovered at export. Conform/scale cannot
+                # introduce text, so checking the raw clip is sound;
+                # the final whole-file check remains as backstop.
+                from tara.video_text_check import (VideoTextCheckError,
+                                                   early_text_action,
+                                                   inspect_video_text,
+                                                   requested_apparel_text)
+                apparel = requested_apparel_text(project.get("manifest") or {})
+                self._set_video_progress(
+                    job_id, "render", 76,
+                    "Checking rendered frames for visible text…")
+                early_text_check = inspect_video_text(
+                    output_path,
+                    lambda: self._check_video_cancelled(job_id), apparel)
+                if early_text_action(early_text_check, 1) == "retry":
+                    retry_command = clean_frame_retry_command(command)
+                    seconds = float(early_text_check.get("seconds") or 0)
+                    if retry_command is None:
+                        raise VideoTextCheckError(
+                            f"Visible text detected near {seconds:.1f}s in "
+                            "the rendered clip and this render command "
+                            "cannot be retried with a fresh seed. The "
+                            "video was not saved.")
+                    self._set_video_progress(
+                        job_id, "render", 76,
+                        f"Visible text near {seconds:.1f}s; re-rendering "
+                        "the clip with a clean frame…")
+                    command = retry_command
+                    return_code, tail = self._run_video_process_with_progress(
+                        job_id, command)
+                    self._check_video_cancelled(job_id)
+                    if return_code != 0 or not output_path.is_file() \
+                            or output_path.stat().st_size == 0:
+                        raise RuntimeError(
+                            "\n".join(tail[-4:])
+                            or f"LTX exited with status {return_code} on "
+                               "the clean-frame re-render.")
+                    early_text_check = inspect_video_text(
+                        output_path,
+                        lambda: self._check_video_cancelled(job_id), apparel)
+                if early_text_action(early_text_check, 0) != "proceed":
+                    if early_text_check.get("status") == "text_detected":
+                        raise VideoTextCheckError(
+                            "Visible text detected near "
+                            f"{float(early_text_check.get('seconds') or 0):.1f}s "
+                            "in the rendered clip after a clean-frame "
+                            "re-render. The video was not saved; generate "
+                            "again to obtain a clean frame.")
+                    raise VideoTextCheckError(
+                        "Tara could not verify that the rendered clip is "
+                        "free of visible text "
+                        f"({early_text_check.get('reason') or 'checker unavailable'}). "
+                        "The video was not saved. Restore the local text "
+                        "checker and try again.")
             from tara.video_tracks import conform_video_length
             def run_conform(command):
                 with svc.tempfile.TemporaryFile() as errors:
@@ -2128,9 +2245,17 @@ class VideoServiceMixin:
                 if quality_review.get("status") in {"passed", "repaired"}:
                     quality_review["status"] = "attention"
             quality_review["embedded_tracks"] = ["video"] + (["audio"] if track_result["audio_source"] in {"rendered", "silent_fallback"} else []) + (["subtitle"] if track_result["subtitle_source"] == "embedded" else [])
-            quality_review["single_file_export"] = str(output_path)
             quality_review["burned_subtitles_detected"] = False if text_check.get("status") == "clear" else None
             quality_review["pixel_text_check"] = text_check
+            if early_text_check is not None:
+                quality_review["early_text_check"] = early_text_check
+            # Explicit degraded record: soundscape/speech subsystems
+            # that did not verify are named here and on the export
+            # gate decision, not hidden inside "attention".
+            quality_review["degraded"] = degraded_subsystems(
+                soundscape, speech_review)
+            audio_review["degraded"] = list(quality_review["degraded"])
+            bind_review_to_output(quality_review, str(output_path))
             if not fast and (text_check.get("status") != "clear" or text_check.get("stream_check", {}).get("status") != "clear"):
                 quality_review["status"] = "attention"
             subtitle_score = (svc.subtitle_track_score(project, subtitle_track)
@@ -2257,10 +2382,13 @@ class VideoServiceMixin:
                 # so carry that actual result into the gate; never record
                 # an unverified pixel-text status here.
                 verified_text_check = locals().get("text_check") or {}
-                review = {"status": "not_requested",
-                          "pixel_text_check": verified_text_check,
-                          "burned_subtitles_detected": False,
-                          "export_note": "Rendered video saved; postprocessing was incomplete: " + str(exc)[:300]}
+                review = bind_review_to_output(
+                    {"status": "not_requested",
+                     "pixel_text_check": verified_text_check,
+                     "burned_subtitles_detected": False,
+                     "degraded": ["postprocessing:incomplete"],
+                     "export_note": "Rendered video saved; postprocessing was incomplete: " + str(exc)[:300]},
+                    str(output_path))
                 try:
                     saved = self.video_projects.get(job["project_id"])
                     exports = (saved or {}).get("manifest", {}).get("exports", [])

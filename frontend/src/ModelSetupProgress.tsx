@@ -22,6 +22,7 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
   const [pending, setPending] = useState('')
   const [error, setError] = useState('')
   const [slot, setSlot] = useState<HTMLElement | null>(null)
+  const [slotChecked, setSlotChecked] = useState(false)
   useEffect(() => {
     mount.hidden = true
     const sync = (event: Event) => {
@@ -46,7 +47,7 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
   }, [mount])
 
   useEffect(() => {
-    if (!state) { setSlot(null); return }
+    if (!state) { setSlot(null); setSlotChecked(false); return }
     const normalize = (value: string) => value.toLowerCase().replace(/^(ollama:|llama\.cpp:)/, '')
     const id = normalize(state.model_id || '')
     const name = normalize(state.model_name || '')
@@ -60,6 +61,7 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
           Boolean(id && (id.startsWith(repo + '-') || id.startsWith('hf.co/' + key + ':')))
       }) || null
       setSlot(previous => previous === match ? previous : match)
+      setSlotChecked(true)
     }
     find()
     const observer = new MutationObserver(find)
@@ -122,7 +124,12 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
     }
   }
 
-  if (!state || !slot) return null
+  const host = slot ?? (slotChecked ? mount : null)
+  useEffect(() => { mount.hidden = !state || host !== mount }, [mount, state, host])
+  // Prefer the matching model card's slot; if that card is not on screen
+  // (filtered out / different list), fall back to the mount itself so the
+  // progress and its Cancel/Resume actions are never silently invisible.
+  if (!state || !host) return null
   const percent = Math.max(0, Math.min(100, Number(state.progress_percent || 0)))
   const currentIndex = phases.findIndex(([id]) => id === state.phase)
   const note = state.status === 'complete'
@@ -141,5 +148,5 @@ export default function ModelSetupProgress({ mount, initialState }: Props) {
     {error && <p role="alert">{error}</p>}
     {['queued', 'running'].includes(state.status) && state.kind !== 'ollama_uninstall' && <button type="button" className="memory-close" disabled={Boolean(pending)} onClick={() => void request('cancel')}>{pending === 'cancel' ? 'Cancelling…' : 'Cancel download'}</button>}
     {state.resumable && ['interrupted', 'failed', 'cancelled'].includes(state.status) && <button type="button" className="memory-close" disabled={Boolean(pending)} onClick={() => void request('resume')}>{pending === 'resume' ? 'Resuming…' : 'Resume download'}</button>}
-  </div>, slot)
+  </div>, host)
 }

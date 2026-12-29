@@ -56,7 +56,7 @@ def _describe_episode(provider, model, frames, times, directory):
             pass
     schema = {"type": "object", "properties": {key: {"type": "string"} for key in _VISUAL_FIELDS},
               "required": list(_VISUAL_FIELDS), "additionalProperties": False}
-    base = {"model": model, "stream": False, "think": False, "keep_alive": "10m",
+    base = {"model": model, "stream": False, "think": False, "keep_alive": "30s",  # unload before FLUX/LTX (24GB unified memory)
             "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 900}}
 
     def ask(image, prompt, fmt=None):
@@ -146,7 +146,7 @@ def analyze_brief_images(settings, ids: list[str], media_library=None, instructi
               "required": ["description"], "additionalProperties": False}
     descriptions = []
     for item_id, image in zip(ids, images):
-        result = provider.chat({"model": model, "stream": False, "think": False, "format": schema, "keep_alive": "10m",
+        result = provider.chat({"model": model, "stream": False, "think": False, "format": schema, "keep_alive": "30s",  # unload before FLUX/LTX (24GB unified memory)
             "options": {"temperature": 0, "num_ctx": 16384, "num_predict": 700},
             "messages": [{"role": "user", "content": instruction or (
                 "Describe this reference image for a video planner. Return a JSON object with a description string. "

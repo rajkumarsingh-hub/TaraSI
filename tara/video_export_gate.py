@@ -2,8 +2,11 @@
 
 An export may be recorded only when, at export time:
 
-* a visual quality review result is present and fresh (not missing, not
-  stale, not for a different output file), and its status shows the review
+* a visual quality review result is present and bound to this export:
+  it must carry a fresh timestamp (``checked_at`` / ``reviewed_at``)
+  and the output path it describes (``single_file_export``) matching
+  the file being recorded — a missing timestamp or path is not fresh
+  and blocks, it is never assumed current — and its status shows the review
   actually ran (``passed`` / ``repaired`` / ``attention``), or the user
   explicitly chose a flow that skips visual review (Fast mode) or passed an
   explicit ``user_override``;
@@ -46,6 +49,21 @@ def _review_timestamp(review: dict) -> float | None:
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
     return None
+
+
+def bind_review_to_output(review: dict, output_path: str,
+                          now: float | None = None) -> dict:
+    """Stamp a review record with the output it describes and when.
+
+    Callers invoke this at the moment the finished file has actually
+    been checked (pixel-text check done, tracks muxed), immediately
+    before recording the export. ``checked_at`` therefore means "this
+    record was verified against this file at this time"; it must not
+    be stamped earlier to make a stale review look fresh.
+    """
+    review["single_file_export"] = str(output_path)
+    review["checked_at"] = time.time() if now is None else float(now)
+    return review
 
 
 def evaluate_export_gate(quality_review, *, output_path: str = "",
@@ -91,23 +109,34 @@ def evaluate_export_gate(quality_review, *, output_path: str = "",
             "Export blocked: burned-in subtitles were detected.")
 
     # --- visual review: must have run, be fresh, and match this output ---
+    # Binding is required, not optional: a review record with no
+    # timestamp cannot be shown fresh, and one with no output path
+    # cannot be shown to describe this file. Neither Fast mode nor a
+    # user override waives provenance (they waive review quality only).
     reviewed_output = review.get("single_file_export")
-    if output_path and isinstance(reviewed_output, str) and reviewed_output \
-            and reviewed_output != output_path:
+    if not isinstance(reviewed_output, str) or not reviewed_output:
+        raise ExportGateError(
+            "Export blocked: quality review result is not bound to an "
+            "output file (missing single_file_export). Re-run review "
+            "for this export.")
+    if output_path and reviewed_output != output_path:
         raise ExportGateError(
             "Export blocked: quality review result is for a different "
             "file (stale review). Re-run review for this export.")
     stamp = _review_timestamp(review)
-    if stamp is not None:
-        age = checked_at - stamp
-        if age > MAX_REVIEW_AGE_SECONDS:
-            raise ExportGateError(
-                "Export blocked: quality review result is stale "
-                f"({age:.0f}s old). Re-run review before exporting.")
-        if age < -MAX_REVIEW_FUTURE_SKEW_SECONDS:
-            raise ExportGateError(
-                "Export blocked: quality review timestamp is in the "
-                "future. Re-run review before exporting.")
+    if stamp is None:
+        raise ExportGateError(
+            "Export blocked: quality review result has no timestamp, "
+            "so it cannot be shown fresh. Re-run review before exporting.")
+    age = checked_at - stamp
+    if age > MAX_REVIEW_AGE_SECONDS:
+        raise ExportGateError(
+            "Export blocked: quality review result is stale "
+            f"({age:.0f}s old). Re-run review before exporting.")
+    if age < -MAX_REVIEW_FUTURE_SKEW_SECONDS:
+        raise ExportGateError(
+            "Export blocked: quality review timestamp is in the "
+            "future. Re-run review before exporting.")
 
     status = str(review.get("status") or "")
     if status in _REVIEW_RAN_STATUSES:
@@ -137,13 +166,25 @@ def evaluate_export_gate(quality_review, *, output_path: str = "",
             f"{status or 'missing'!r}. Re-run review before exporting.")
 
     reasons.append("burned-in text check clear")
+    # Degraded subsystems (soundscape/speech unavailable etc.) are
+    # recorded explicitly on the decision, never folded silently into
+    # an "attention" status. Recording them does not block here; the
+    # callers that must fail closed on a subsystem do so before export.
+    raw_degraded = review.get("degraded")
+    degraded = ([str(item) for item in raw_degraded if str(item).strip()]
+                if isinstance(raw_degraded, (list, tuple)) else [])
+    if degraded:
+        reasons.append("degraded subsystems recorded: " + ", ".join(degraded))
     return {
         "decision": "allowed",
         "checked_at": checked_at,
+        "review_timestamp": stamp,
+        "output_path": reviewed_output,
         "review_status": status,
         "pixel_text_status": "clear",
         "execution_mode": execution_mode,
         "override_used": override_used,
+        "degraded": degraded,
         "reasons": reasons,
     }
 

@@ -801,7 +801,10 @@ def _ltx_scene_description(project: dict, manifest: dict) -> str | None:
     for character in plan.get("characters") or []:
         if isinstance(character, dict):
             parts.append(f"{character.get('name', '')} looks like this: {character.get('visual_identity', '')}.")
+    from tara.scene_world import static_camera_requested, world_constraints
+    from tara.visual_quality import camera_direction
     previous_scene = None
+    designed_scene = None
     for shot in plan["shots"]:
         if not isinstance(shot, dict):
             continue
@@ -820,8 +823,38 @@ def _ltx_scene_description(project: dict, manifest: dict) -> str | None:
                     description = description.replace(str(cue["text"]), "")
         if description:
             action = str(shot.get("action") or "").lower()
-            if "water" in action and "watering can" in description.lower() and any(word in action for word in ("plant", "flower")):
-                description += " Water visibly streams from the tipped watering can onto the soil."
+            # Generic liquid-transfer physics, derived from the action
+            # verbs only (no prop-specific special case): a visible
+            # source, a gravity stream, contact, then settle.
+            if re.search(r"\b(pour|pours|pouring|water|waters|watering|"
+                         r"spill|spills|spilling|splash|splashes|"
+                         r"splashing|drip|drips|dripping|sprinkle|"
+                         r"sprinkles|sprinkling|fill|fills|filling)\b",
+                         action):
+                description += (
+                    " Liquid transfer is physical: the liquid leaves a "
+                    "visible source in one continuous stream or "
+                    "droplets under gravity, lands on the target "
+                    "surface, splashes only at the point of contact in "
+                    "proportion to the amount, then settles, absorbs "
+                    "or drains away; no liquid appears from nowhere, "
+                    "floats, or spreads without a source.")
+            # Per-shot contract: place design (first shot of a scene),
+            # closed cast and physics, plus the camera move.  The
+            # direct path previously carried none of this per shot.
+            speaking = bool(manifest.get("lip_synced_requested") and
+                            (shot.get("dialogue") or plan.get("dialogues")))
+            contract = world_constraints(
+                shot, manifest, compact=True,
+                include_design=(scene_id != designed_scene))
+            camera_shot = shot
+            if static_camera_requested(shot, manifest):
+                camera_shot = {**shot, "camera": "static camera, "
+                               "locked off as requested"}
+            designed_scene = scene_id
+            description += (" Shot contract: " + contract + " "
+                            + camera_direction(camera_shot,
+                                               speaking=speaking))
             parts.append(f"From {shot.get('start_seconds', 0)} to {shot.get('end_seconds', '')} seconds: {description}")
     if not parts:
         return None
@@ -3608,7 +3641,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
     request = {
         "model": planner_name.removeprefix("ollama:"),
         "messages": messages, "stream": False, "format": "json",
-        "think": False, "keep_alive": "10m",
+        "think": False, "keep_alive": "30s",  # unload before FLUX/LTX (24GB unified memory)
         "options": {"temperature": 0.2, "num_predict": output_budget,
                     "num_ctx": context_budget},
     }

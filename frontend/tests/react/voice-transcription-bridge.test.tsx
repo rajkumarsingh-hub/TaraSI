@@ -45,7 +45,7 @@ function setup() {
 
 describe('voice transcription bridge capture lifecycle', () => {
   it('stops the microphone tracks when hands-free capture is stopped during an utterance', async () => {
-    const { mount, track, setLevel } = setup()
+    const { track, setLevel } = setup()
     const completed = vi.fn()
     document.addEventListener('tara:voice-recording-complete', completed)
     act(() => document.dispatchEvent(new CustomEvent('tara:voice-recording-toggle', { detail: { mode: 'handsfree' } })))
@@ -59,7 +59,7 @@ describe('voice transcription bridge capture lifecycle', () => {
   })
 
   it('clears a failed hands-free recorder so the next utterance can record', async () => {
-    const { mount, failNextStart, setLevel } = setup()
+    const { failNextStart, setLevel } = setup()
     const completed = vi.fn()
     document.addEventListener('tara:voice-recording-complete', completed)
     act(() => document.dispatchEvent(new CustomEvent('tara:voice-recording-toggle', { detail: { mode: 'handsfree' } })))

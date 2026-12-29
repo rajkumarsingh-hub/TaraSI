@@ -312,6 +312,26 @@ def _enroll_upload(body: bytes, content_type: str, service: ChatService, profile
         return service.enroll_voice_sample(wav, profile_id, language, token)
 
 
+def _validated_content_length(raw: str | None, limit: int) -> int:
+    """Parse a Content-Length header, failing as a client error.
+
+    Missing/invalid/negative values raise ValueError, which the POST
+    and DELETE handlers already map to HTTP 400 (never a 500, and a
+    negative length must never reach ``rfile.read(-1)`` = read to EOF).
+    """
+    if raw is None or not str(raw).strip():
+        raise ValueError("A Content-Length header is required.")
+    try:
+        length = int(str(raw).strip(), 10)
+    except ValueError:
+        raise ValueError("The Content-Length header is invalid.") from None
+    if length < 0:
+        raise ValueError("The Content-Length header is invalid.")
+    if length > limit:
+        raise ValueError("Request body is too large.")
+    return length
+
+
 def make_handler(service: ChatService, media_library: MediaLibrary | None = None, *, private_transport: bool = False):
     media_library = media_library or MediaLibrary(DATA_DIR / "media-library")
     service.media_library = media_library
@@ -377,9 +397,8 @@ def make_handler(service: ChatService, media_library: MediaLibrary | None = None
             self.wfile.write(payload)
 
         def _body(self, limit: int) -> bytes:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length > limit:
-                raise ValueError("Request body is too large.")
+            length = _validated_content_length(
+                self.headers.get("Content-Length"), limit)
             return self.rfile.read(length)
 
         def _static_file(self, path: Path, cache_control: str = "no-store") -> None:

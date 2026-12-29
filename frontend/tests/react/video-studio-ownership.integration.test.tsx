@@ -89,7 +89,7 @@ describe('React and legacy Video Studio ownership bridge', () => {
 
     expect(await screen.findByText('saved.png')).toBeTruthy()
     expect(await screen.findByText('Mina')).toBeTruthy()
-    expect(reactFetch.mock.calls.map(([url]) => url).sort()).toEqual(['/api/media?kind=bin', '/api/video/characters/bin'])
+    expect(reactFetch.mock.calls.map(([url]) => url).sort()).toEqual(['/api/media?kind=bin', '/api/storyboard', '/api/video/characters/bin'])
     expect(legacyFetch).not.toHaveBeenCalled()
   })
 

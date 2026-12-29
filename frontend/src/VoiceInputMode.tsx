@@ -41,7 +41,7 @@ export default function VoiceInputMode({ mount, initialState }: Props) {
       const settings = await settingsResponse.json()
       if (!settingsResponse.ok) throw new Error(settings.error || 'Could not reload voice settings.')
       const mode: Mode = result.voice_input_mode === 'open' ? 'open' : 'profiles'
-      const disabled = !Boolean(settings.admin?.configured)
+      const disabled = !settings.admin?.configured
       setState({
         mode,
         disabled,

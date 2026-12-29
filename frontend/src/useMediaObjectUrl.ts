@@ -65,9 +65,13 @@ export function releaseMediaObjectUrl(url: string): void {
 }
 
 export function mediaDownloadHref(resolvedUrl: string | undefined, sourceUrl?: string): string | undefined {
-  if (!resolvedUrl) return undefined
-  if (resolvedUrl.startsWith('blob:')) return resolvedUrl
-  return `${sourceUrl || resolvedUrl}${(sourceUrl || resolvedUrl).includes('?') ? '&' : '?'}download=1`
+  // A loaded blob original downloads directly; otherwise link to the source
+  // with download=1 so Download works before the original has been opened
+  // (in Tauri the click handler intercepts and streams it instead).
+  if (resolvedUrl?.startsWith('blob:')) return resolvedUrl
+  const target = sourceUrl || resolvedUrl
+  if (!target) return undefined
+  return `${target}${target.includes('?') ? '&' : '?'}download=1`
 }
 
 export async function downloadMediaFile(doc: Document, source: string, filename?: string): Promise<void> {

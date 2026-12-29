@@ -16,7 +16,9 @@ import uuid
 
 from tara.atomic_io import atomic_write_json
 from tara.config import DATA_DIR
-from tara.video import (resolve_character_references, selected_video_model, video_dimensions,
+from tara.character_video import is_gpu_memory_error
+from tara.video import (CLEAN_FRAME_NEGATIVE_PROMPT, resolve_character_references,
+                        selected_video_model, video_dimensions,
                         video_frame_count, video_output_frame_count)
 from tara.video_styles import style_direction
 
@@ -471,6 +473,80 @@ def run(command, stop=None, env=None):
 def check_stop(stop):
     if stop.is_set():
         raise InterruptedError("Production stopped.")
+
+
+CLEAN_FRAME_CORRECTION = (
+    "Clean frame only: plain unmarked surfaces edge to edge, no added "
+    "lettering anywhere; clothing graphics exactly as in the approved "
+    "image and nothing repeated elsewhere.")
+
+# Short-side render sizes for the scene OOM ladder, largest first. The
+# finish filter upscales back to the project size, so a smaller render
+# changes memory use, not delivered dimensions.
+_SCENE_RENDER_SHORT_SIDES = (576, 448, 384, 320)
+
+
+def scene_render_ladder(width: int, height: int) -> list[tuple[int, int]]:
+    """Aspect-preserving render sizes to try, largest first.
+
+    Starts at the project size (capped at a 576 short side, the size
+    scene production already targets) and shrinks only the short side
+    through 448/384/320, rounding to the LTX 64-pixel grid.
+    """
+    width, height = int(width), int(height)
+    short = min(width, height)
+    ladder: list[tuple[int, int]] = []
+    for target in _SCENE_RENDER_SHORT_SIDES:
+        if target > short and ladder:
+            continue
+        scale = min(1.0, target / short) if short else 1.0
+        dims = (max(64, round(width * scale / 64) * 64),
+                max(64, round(height * scale / 64) * 64))
+        if dims not in ladder:
+            ladder.append(dims)
+    return ladder or [(width, height)]
+
+
+def command_with_dimensions(command: list, width: int, height: int) -> list:
+    """Copy an LTX command with --width/--height replaced."""
+    updated = list(command)
+    for flag, value in (("--width", width), ("--height", height)):
+        if flag not in updated:
+            raise ValueError(f"Scene render command has no {flag}.")
+        updated[updated.index(flag) + 1] = str(value)
+    return updated
+
+
+def render_with_oom_ladder(command: list, width: int, height: int, runner):
+    """Render a scene, shrinking only on GPU-memory failure.
+
+    Returns ``(render_width, render_height, attempts)`` where attempts
+    records every size tried. Non-memory errors fail directly — a
+    smaller retry cannot fix a bad prompt or missing file and would
+    only waste minutes.
+    """
+    attempts = []
+    ladder = scene_render_ladder(width, height)
+    for index, (render_w, render_h) in enumerate(ladder):
+        attempts.append({"width": render_w, "height": render_h})
+        try:
+            runner(command_with_dimensions(command, render_w, render_h))
+            return render_w, render_h, attempts
+        except InterruptedError:
+            raise
+        except RuntimeError as exc:
+            if index == len(ladder) - 1 or not is_gpu_memory_error(str(exc)):
+                raise
+    raise RuntimeError("Scene render failed.")  # pragma: no cover
+
+
+def review_exception_result(exc: Exception) -> tuple[bool, str]:
+    """A reviewer exception is not a pass.
+
+    The scene stays ready for the human approval gate, explicitly
+    marked as needing manual review, instead of ``passed=True``.
+    """
+    return False, "Manual review needed: " + str(exc)[:250]
 
 
 def sample_frames(path, folder, stop=None, count=5):
@@ -1075,12 +1151,16 @@ class VideoProduction:
                     " A still need not show motion. " + style_direction(project["manifest"].get("visual_style")) +
                     " Shot: " + instruction, (*CHECKS, *WORLD_CHECKS))
                 scene["image_review"] = ("Passed: " if passed else "Review suggested: ") + reason
+                review_unavailable = False
             except InterruptedError:
                 raise
             except Exception as exc:
-                scene["image_review"] = "Manual review needed: " + str(exc)[:250]
-                passed = True
-            if not passed and retry:
+                # Not a pass: the human image-approval gate decides.
+                # Re-rendering cannot fix a down reviewer, so no retry.
+                passed, reason = review_exception_result(exc)
+                scene["image_review"] = reason
+                review_unavailable = True
+            if not passed and retry and not review_unavailable:
                 scene["image_correction"] = "Correct these visible issues: " + reason
                 self._images(project, root, state, [i], stop, retry=retry - 1)
                 state["status"] = "working"
@@ -1190,7 +1270,15 @@ class VideoProduction:
                            "--height", str(height), "--width", str(width), "--frames", str(frames),
                            "--frame-rate", str(fps), "--output", str(raw),
                            "--image", str(opening_image), "0", "1.0", "replace",
-                           "--prompt", prompt, "--seed", str(4100+i*137+scene.get("revision", 0)*7919)]
+                           "--prompt", prompt,
+                           # Negative prompt only on the generate path,
+                           # whose CLI accepts it with --distilled (as in
+                           # tara.video). Distilled a2v rejects CFG-family
+                           # flags; speaking scenes rely on the positive
+                           # clean-frame prompt + early pixel text check.
+                           *(["--negative-prompt", CLEAN_FRAME_NEGATIVE_PROMPT]
+                             if not guide else []),
+                           "--seed", str(4100+i*137+scene.get("revision", 0)*7919)]
                 if guide:
                     padded = tmp / "context.wav"
                     run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", guide, "-af", "apad",
@@ -1204,8 +1292,16 @@ class VideoProduction:
                     raise ValueError("The local GPU is busy. Resume when it is available.")
                 with slot:
                     env = render_environment(command, DATA_DIR)
-                    # Use the same local MLX environment as the main renderer.
-                    run(command, stop, {**os.environ, **env})
+                    # Use the same local MLX environment as the main
+                    # renderer. On GPU-memory failure only, retry this
+                    # scene smaller; the finish filter below upscales
+                    # back to the project size.
+                    render_w, render_h, render_attempts = render_with_oom_ladder(
+                        command, width, height,
+                        lambda cmd: run(cmd, stop, {**os.environ, **env}))
+                scene["render_size"] = {"width": render_w, "height": render_h,
+                                        "attempts": render_attempts}
+                scene.pop("degraded", None)
                 from tara.visual_quality import (camera_plan, finish_filter,
                                                  parse_mean_luma)
                 speaking = bool(local_manifest.get("lip_synced_requested")
@@ -1233,6 +1329,45 @@ class VideoProduction:
                          "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac",
                          "-t", str(duration), "-movflags", "+faststart", muxed], stop)
                     shutil.copyfile(muxed, target)
+                # Early pixel-text check, immediately after finish/mux
+                # and before lip diagnostic, soundscape, speech review
+                # and visual review: burned-in text costs one scene
+                # retry, not the whole downstream pipeline.
+                from tara.video_text_check import (early_text_action,
+                                                   inspect_video_text,
+                                                   requested_apparel_text)
+                text_check = inspect_video_text(
+                    target, lambda: check_stop(stop),
+                    requested_apparel_text(manifest))
+                scene["text_check"] = text_check
+                action = early_text_action(text_check, retry)
+                if action == "retry":
+                    scene["video_correction"] = CLEAN_FRAME_CORRECTION
+                    # Fresh seed: revision feeds the seed calculation.
+                    scene["revision"] = scene.get("revision", 0) + 1
+                    scene["video_status"] = "pending"
+                    state["message"] = (
+                        f"Visible text in scene {i+1}; regenerating "
+                        "that scene with a clean frame…")
+                    self._save(root, state)
+                    self._videos(project, root, state, [i], stop,
+                                 retry=retry - 1)
+                    continue
+                if action == "fail":
+                    scene["video_status"] = "pending"
+                    if text_check.get("status") == "text_detected":
+                        detail = (f"Visible text detected in scene {i+1} "
+                                  f"near {float(text_check.get('seconds') or 0):.1f}s "
+                                  "after clean-frame retries; the scene "
+                                  "was not approved.")
+                    else:
+                        detail = (f"Text check unavailable for scene {i+1}: "
+                                  f"{text_check.get('reason') or 'checker unavailable'}. "
+                                  "Restore the local text checker and "
+                                  "regenerate the scene; it was not approved.")
+                    scene["video_review"] = detail
+                    self._save(root, state)
+                    raise RuntimeError(detail)
                 if guide:
                     from tara.lip_sync import diagnose_lip_sync
                     lip_video = tmp / "lip-check.mp4"
@@ -1258,6 +1393,9 @@ class VideoProduction:
                     raise
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                     scene["soundscape"] = {"status": "unavailable", "reason": str(exc)[:250]}
+                    degraded = scene.setdefault("degraded", [])
+                    if "soundscape:unavailable" not in degraded:
+                        degraded.append("soundscape:unavailable")
             from tara.video_speech_review import review_video_speech
             check_stop(stop)
             state["message"] = f"Checking speech and visual continuity for scene {i+1}/{len(state['scenes'])}…"
@@ -1276,14 +1414,14 @@ class VideoProduction:
                 seed=4100 + i * 137 + scene.get("revision", 0) * 7919,
                 prompt=prompt, source="scene_production",
                 params={"scene_index": i, "width": width, "height": height,
+                        "render_width": scene.get("render_size", {}).get("width"),
+                        "render_height": scene.get("render_size", {}).get("height"),
                         "fps": fps, "duration_seconds": duration,
                         "revision": scene.get("revision", 0)})
             scene["video_status"] = "ready"
             scene["video_asset"] = asset_stamp(target)
-            from tara.video_text_check import inspect_video_text, requested_apparel_text
-            text_check = inspect_video_text(target, lambda: check_stop(stop),
-                                            requested_apparel_text(manifest))
-            scene["text_check"] = text_check
+            # scene["text_check"] was set by the early check right
+            # after finish/mux; a non-clear result never reaches here.
             try:
                 with tempfile.TemporaryDirectory(prefix="review-", dir=root) as tmp:
                     samples = sample_frames(target, Path(tmp), stop)
@@ -1316,11 +1454,15 @@ class VideoProduction:
                         passed = False
                         reason = "Identity or physical continuity needs attention: " + identity.get("reason", "") + ". " + reason
                     scene["video_review"] = ("Passed: " if passed else "Review suggested: ") + reason
+                review_unavailable = False
             except InterruptedError:
                 raise
             except Exception as exc:
-                scene["video_review"] = "Manual review needed: " + str(exc)[:250]
-                passed = True
+                # Not a pass: the human animation-approval gate
+                # decides. Re-rendering cannot fix a down reviewer.
+                passed, reason = review_exception_result(exc)
+                scene["video_review"] = reason
+                review_unavailable = True
             if scene.get("text_check", {}).get("status") == "text_detected":
                 # A pixel-level text detection is never waived by a
                 # failed/unavailable vision review.
@@ -1334,6 +1476,7 @@ class VideoProduction:
             if lip.get("status") == "visual_proxy" and not lip.get("compatible", True) and (
                     min(lip.get("mouth_motion", 100), lip.get("speaker_visibility", 100)) < 75):
                 passed = False
+                review_unavailable = False
                 reason = "Check the visible speaker and mouth motion: " + lip.get("reason", "")
                 scene["video_review"] = "Review suggested: " + reason
             if i and scene.get("boundary_review", {}).get("status") in {"reused", "separate_opening"}:
@@ -1349,7 +1492,7 @@ class VideoProduction:
                     raise
                 except Exception as exc:
                     scene["boundary_review"]["output_note"] = str(exc)[:250]
-            if not passed and retry:
+            if not passed and retry and not review_unavailable:
                 scene["video_correction"] = "Correct these visible issues: " + reason
                 # A correction retry must use a fresh seed; re-rendering
                 # the same seed reproduces the same defects.
@@ -1619,6 +1762,15 @@ class VideoProduction:
                 # already failed the pixel text check is regenerated
                 # alone now, instead of failing the whole export
                 # after assembly.
+                unverified = [i + 1 for i, s in enumerate(state["scenes"])
+                              if (s.get("text_check") or {}).get("status")
+                              not in {"clear", "text_detected"}]
+                if unverified:
+                    raise ValueError(
+                        "Text check unavailable for scene(s) "
+                        + ", ".join(str(i) for i in unverified)
+                        + ". Restore the local text checker and "
+                        "regenerate those scenes before approving.")
                 flagged = [i for i, s in enumerate(state["scenes"])
                            if (s.get("text_check") or {}).get("status")
                            == "text_detected"]

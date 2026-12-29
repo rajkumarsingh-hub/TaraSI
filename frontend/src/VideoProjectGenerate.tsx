@@ -1,7 +1,29 @@
-import { useEffect, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { dispatchBridgeEvent } from './bridgeEvent'
-import VideoGenerationPipeline, { type VideoFrameProgress, type VideoPipelineStep } from './VideoGenerationPipeline'
+import type { VideoPipelineStep } from './VideoGenerationPipeline'
+
+// Single-owner pipeline rule: the full snakeline belongs to the screen that
+// owns the job (New Video "Video" phase / character profile). A saved-project
+// list row only ever shows this compact one-line status, never a second
+// VideoGenerationPipeline panel.
+type CompactStatus = { message: string; percent: number | null }
+
+function compactStatus(job: {
+  status?: string
+  progress?: string
+  current_operation?: string
+  progress_percent?: number
+  pipeline_steps?: VideoPipelineStep[]
+}): CompactStatus {
+  const steps = Array.isArray(job.pipeline_steps) ? job.pipeline_steps : []
+  const stage = steps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.label
+  const message = job.progress || job.current_operation || 'Generating video locally…'
+  const percent = job.status === 'complete'
+    ? 100
+    : Number.isFinite(job.progress_percent) ? Math.max(0, Math.min(100, Math.round(Number(job.progress_percent)))) : null
+  return { message: stage && !message.includes(stage) ? `${stage}: ${message}` : message, percent }
+}
 
 export default function VideoProjectGenerate({ mount }: { mount: HTMLButtonElement }) {
   const initialJobId = mount.dataset.jobId || ''
@@ -16,21 +38,14 @@ export default function VideoProjectGenerate({ mount }: { mount: HTMLButtonEleme
   const [pending, setPending] = useState(Boolean(initialJobId))
   const [jobId, setJobId] = useState(initialJobId)
   const [label, setLabel] = useState(initialLabel)
-  const [pipeline, setPipeline] = useState<{ progress: string; percent: number; steps: VideoPipelineStep[]; elapsed?: number; remaining?: number | null; frames?: VideoFrameProgress | null; operation?: string; complete?: boolean; running?: boolean } | null>(null)
-  const defaultSteps: VideoPipelineStep[] = [
-    { id: 'prepare', label: 'Prepare project', status: 'active' },
-    { id: 'load_model', label: 'Load video model', status: 'waiting' },
-    { id: 'render', label: 'Generate video frames', status: 'waiting' },
-    { id: 'review', label: 'Review video', status: 'waiting' },
-    { id: 'export', label: 'Finalize export', status: 'waiting' },
-  ]
+  const [status, setCompactStatus] = useState<CompactStatus | null>(null)
 
-  const setStatus = (text: string) => {
-    const status = mount.closest('li')?.querySelector<HTMLElement>('[data-react-video-project-status="true"]')
-    if (!status) return
-    status.dataset.label = text
-    dispatchBridgeEvent(status, 'tara:video-project-status-text', { text })
-  }
+  const setStatus = useCallback((text: string) => {
+    const statusElement = mount.closest('li')?.querySelector<HTMLElement>('[data-react-video-project-status="true"]')
+    if (!statusElement) return
+    statusElement.dataset.label = text
+    dispatchBridgeEvent(statusElement, 'tara:video-project-status-text', { text })
+  }, [mount])
 
   useEffect(() => {
     const started = (event: Event) => {
@@ -39,7 +54,7 @@ export default function VideoProjectGenerate({ mount }: { mount: HTMLButtonEleme
       mount.dataset.jobId = id
       setPending(true)
       setJobId(id)
-      setPipeline({ progress: 'Queued local video generation…', percent: 2, steps: defaultSteps })
+      setCompactStatus({ message: 'Queued local video generation…', percent: 2 })
       const cancel = mount.parentElement?.querySelector<HTMLButtonElement>('[data-react-video-project-cancel="true"]')
       if (cancel) dispatchBridgeEvent(cancel, 'tara:video-cancel-state', { visible: true, jobId: id })
       setStatus('Starting local video generation…')
@@ -58,14 +73,14 @@ export default function VideoProjectGenerate({ mount }: { mount: HTMLButtonEleme
       mount.removeEventListener('tara:video-project-generation-started', started)
       mount.removeEventListener('tara:video-generation-finished', finished)
     }
-  }, [mount])
+  }, [mount, readyLabel, setStatus])
 
   useEffect(() => {
     if (!jobId) return
     let active = true
     let timer = 0
     const poll = async () => {
-      let job: { status?: string; output_path?: string; progress?: string; current_operation?: string; progress_percent?: number; pipeline_steps?: VideoPipelineStep[]; elapsed_seconds?: number; estimated_remaining_seconds?: number | null; frame_progress?: VideoFrameProgress | null }
+      let job: { status?: string; output_path?: string; progress?: string; current_operation?: string; progress_percent?: number; pipeline_steps?: VideoPipelineStep[] }
       try {
         const response = await fetch(`/api/video/jobs/${encodeURIComponent(jobId)}`, { cache: 'no-store' })
         job = await response.json()
@@ -78,12 +93,11 @@ export default function VideoProjectGenerate({ mount }: { mount: HTMLButtonEleme
         return
       }
       if (!active) return
-      const terminal = job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled'
-      setPipeline({ progress: job.progress || 'Generating video locally…', percent: Number(job.progress_percent || 0), steps: Array.isArray(job.pipeline_steps) ? job.pipeline_steps : defaultSteps, elapsed: job.elapsed_seconds, remaining: job.estimated_remaining_seconds, frames: job.frame_progress, operation: job.current_operation, complete: job.status === 'complete', running: !terminal })
+      setCompactStatus(compactStatus(job))
       setStatus(job.status === 'complete' ? `Video saved: ${job.output_path || ''}` : job.progress || 'Generating video locally…')
       if (job.status === 'complete' || job.status === 'failed' || job.status === 'cancelled') {
-        if (job.status === 'complete') setPipeline({ progress: job.progress || 'Video generated.', percent: 100, steps: (job.pipeline_steps || []).map(step => ({ ...step, status: step.status === 'skipped' ? 'skipped' : 'complete' })), elapsed: job.elapsed_seconds, remaining: 0, frames: job.frame_progress, operation: job.current_operation, complete: true, running: false })
-        window.setTimeout(() => setPipeline(null), 5000)
+        if (job.status === 'complete') setCompactStatus({ message: job.progress || 'Video generated.', percent: 100 })
+        window.setTimeout(() => setCompactStatus(null), 5000)
         if (job.status === 'complete' || job.status === 'cancelled') {
           const message = job.status === 'complete' ? `Video generated: ${job.output_path || ''}` : job.progress || 'Video generation cancelled; the draft is still saved.'
           const feedback = mount.ownerDocument.getElementById('videoSaveFeedback')
@@ -97,33 +111,46 @@ export default function VideoProjectGenerate({ mount }: { mount: HTMLButtonEleme
     }
     void poll()
     return () => { active = false; window.clearTimeout(timer) }
-  }, [mount, jobId])
+  }, [mount, jobId, setStatus])
 
   useEffect(() => {
     mount.disabled = pending || !generationEnabled || projectStatus !== 'draft' || duration > 30
     mount.title = unavailableReason
   }, [mount, pending, generationEnabled, projectStatus, duration, unavailableReason])
 
-  const generate = async (event: MouseEvent<HTMLButtonElement>) => {
-    event.preventDefault()
-    event.stopPropagation()
-    if (pending || !generationEnabled || projectStatus !== 'draft' || duration > 30) return
-    setPending(true)
-    setLabel('Generating…')
-    try {
-      const response = await fetch('/api/video/generate', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ project_id: mount.dataset.projectId }),
-      })
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.error || 'Generation could not start.')
-      dispatchBridgeEvent(mount, 'tara:video-project-generation-started', { jobId: result.job_id })
-    } catch (error) {
-      setPending(false)
-      setLabel(readyLabel)
-      dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+  // The mount itself is the real <button type="button"> created by
+  // VideoProjectsList / videoProjectController, so the click handler lives on
+  // it directly: native focus, Enter/Space activation and disabled semantics,
+  // with no nested interactive span/button inside it.
+  useEffect(() => {
+    mount.type = 'button'
+    const generate = async (event: Event) => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (pending || !generationEnabled || projectStatus !== 'draft' || duration > 30) return
+      setPending(true)
+      setLabel('Generating…')
+      try {
+        const response = await fetch('/api/video/generate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ project_id: mount.dataset.projectId }),
+        })
+        const result = await response.json()
+        if (!response.ok) throw new Error(result.error || 'Generation could not start.')
+        dispatchBridgeEvent(mount, 'tara:video-project-generation-started', { jobId: result.job_id })
+      } catch (error) {
+        setPending(false)
+        setLabel(readyLabel)
+        dispatchBridgeEvent(mount.ownerDocument.getElementById('toast') || mount, 'tara:toast-show', { message: error instanceof Error ? error.message : String(error) })
+      }
     }
-  }
+    const onClick = (event: Event) => { void generate(event) }
+    mount.addEventListener('click', onClick)
+    return () => mount.removeEventListener('click', onClick)
+  }, [mount, pending, generationEnabled, projectStatus, duration, readyLabel])
 
-  return <>{<span onClick={generate}>{label}</span>}{pipeline && mount.parentElement ? createPortal(<VideoGenerationPipeline progress={pipeline.progress} progressPercent={pipeline.percent} steps={pipeline.steps} frameProgress={pipeline.frames} currentOperation={pipeline.operation} elapsedSeconds={pipeline.elapsed} estimatedRemainingSeconds={pipeline.remaining} complete={pipeline.complete} running={pipeline.running} />, mount.parentElement) : null}</>
+  return <>{label}{status && mount.parentElement ? createPortal(
+    <small className="video-project-generation-status" role="status">
+      {status.message}{status.percent != null ? ` · ${status.percent}%` : ''}
+    </small>, mount.parentElement) : null}</>
 }

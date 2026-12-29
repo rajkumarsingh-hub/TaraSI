@@ -1,6 +1,9 @@
 import { useEffect, useState } from 'react'
 import { apiGet, type PipelineQueueItem, type PipelineQueueResponse } from './apiTypes'
 
+// Compact queue summary only (count + titles + waiting/active). The full
+// snakeline panel belongs to the screen that owns each job; this widget must
+// never render a second VideoGenerationPipeline on any tab/phase.
 export default function PipelineQueue() {
   const [pipelines, setPipelines] = useState<PipelineQueueItem[]>([])
   const [open, setOpen] = useState(false)
@@ -26,7 +29,9 @@ export default function PipelineQueue() {
   }, [open])
   if (pipelines.length < 2) return null
   return <div className="pipeline-queue-widget">
-    <button type="button" className="pipeline-queue-toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+    <button type="button" className="pipeline-queue-toggle" aria-expanded={open}
+      aria-label={`Pipeline queue, ${pipelines.length} jobs: ${pipelines.map(pipeline => pipeline.name).join(', ')}`}
+      onClick={() => setOpen(value => !value)}>
       Pipeline queue · {pipelines.length}
     </button>
     {open && <section className="pipeline-queue-panel" aria-label="Pipeline queue">

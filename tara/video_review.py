@@ -362,7 +362,7 @@ def _request_pairwise_review(host: str, model: str, prompt: str, frame_indices: 
         "stream": False,
         "think": False,
         "format": "json",
-        "keep_alive": "10m",
+        "keep_alive": "30s",  # unload before FLUX/LTX (24GB unified memory)
         # Ollama may otherwise allocate only 4096 tokens, including image tokens.
         "options": {"num_predict": 1536, "num_ctx": _context_window},
         "messages": [{"role": "user", "content": indexed_prompt, "images": images}],

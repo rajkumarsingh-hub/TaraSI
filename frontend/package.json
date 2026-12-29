@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
-    "lint": "eslint . --max-warnings=91",
+    "lint": "eslint . --max-warnings=75",
     "format": "prettier --write eslint.config.js .prettierrc.json package.json \"scripts/**/*.mjs\"",
     "format:check": "prettier --check eslint.config.js .prettierrc.json package.json \"scripts/**/*.mjs\"",
     "check:bundle": "node scripts/check-bundle-size.mjs",

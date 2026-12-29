@@ -47,8 +47,19 @@ def requested_apparel_text(manifest: dict | None) -> tuple[str, ...]:
 def _allowed_apparel_detection(result: dict, allowed_text: tuple[str, ...] | list[str]) -> str | None:
     text = re.sub(r"[^A-Z0-9]", "", str(result.get("text") or "").upper())
     allowed = {re.sub(r"[^A-Z0-9]", "", value.upper()) for value in allowed_text}
+    if not text or text not in allowed:
+        return None
     box = result.get("box")
-    if text not in allowed or not isinstance(box, dict):
+    if not isinstance(box, dict):
+        # No geometry to place the text on the torso. Allow it only when
+        # the detector actually read the exact requested apparel text
+        # (OCR): the words themselves are the evidence. A caption-layout
+        # detection carries no read text and describes a wide, thin,
+        # frame-fixed band, so it is never apparel, whatever text a
+        # caller attached to the record.
+        reason = str(result.get("reason") or result.get("detector") or "")
+        if "ocr" in reason.casefold() and "caption_layout" not in reason.casefold():
+            return str(result.get("text") or "")
         return None
     try:
         x, y = float(box["x"]), float(box["y"])
@@ -84,14 +95,24 @@ def inspect_video_text(path: Path, check_cancel=lambda: None,
         return {"status": "unavailable", "reason": str(exc)[:300]}
     deadline = time.monotonic() + 900
     try:
-        while process.poll() is None:
+        # Drain both pipes while waiting: polling without reading can
+        # deadlock against a checker that fills its stdout/stderr pipe
+        # buffer. communicate(timeout=...) keeps the cancel/deadline
+        # checks responsive between drains.
+        while True:
             check_cancel()
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return {"status": "unavailable", "reason": "Text inspection timed out."}
-            time.sleep(0.1)
-        stdout, _ = process.communicate()
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.25, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
         if process.returncode:
-            return {"status": "unavailable", "reason": "Text inspection failed."}
+            detail = stderr.decode(errors="replace").strip()[-300:]
+            return {"status": "unavailable",
+                    "reason": "Text inspection failed." + (f" {detail}" if detail else "")}
         try:
             result = json.loads(stdout)
         except (ValueError, TypeError):
@@ -107,7 +128,10 @@ def inspect_video_text(path: Path, check_cancel=lambda: None,
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait()
+            try:
+                process.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.wait()
 
 
 def save_video_text_evidence(path: Path, result: dict, project_id: str, job_id: str) -> Path | None:
@@ -152,10 +176,31 @@ class VideoTextCheckError(RuntimeError):
     """A video cannot be exported safely with respect to visible text."""
 
 
-def require_text_free_video(path: Path, check_cancel=lambda: None) -> dict:
-    result = inspect_video_text(path, check_cancel)
+def early_text_action(result: dict, retries_left: int) -> str:
+    """Decide what an early (per-scene / per-clip) text check means.
+
+    ``proceed`` only on an explicit clear; ``retry`` only the flagged
+    unit while a retry remains; anything else (detected with no retry
+    left, or checker unavailable) is ``fail`` — an unverified clip must
+    never drift downstream to speech/soundscape/review/approval and
+    fail, or worse pass, at export time.
+    """
+    status = (result or {}).get("status")
+    if status == "clear":
+        return "proceed"
+    if status == "text_detected" and retries_left > 0:
+        return "retry"
+    return "fail"
+
+
+def require_text_free_video(path: Path, check_cancel=lambda: None,
+                            allowed_apparel_text: tuple[str, ...] | list[str] = ()) -> dict:
+    result = inspect_video_text(path, check_cancel, allowed_apparel_text)
     if result["status"] == "text_detected":
-        seconds = result.get("seconds", 0)
+        try:
+            seconds = float(result.get("seconds") or 0)
+        except (TypeError, ValueError):
+            seconds = 0.0
         raise VideoTextCheckError(
             f"Visible text detected near {seconds:.1f}s. The video was not saved. "
             "Generate again to obtain a clean frame.")

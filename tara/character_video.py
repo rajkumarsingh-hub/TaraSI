@@ -17,9 +17,18 @@ from tara.config import DATA_DIR
 from tara.voice import say_executable, ffmpeg_executable
 
 DEFAULT_DIALOGUE = ""
+# No canned dialogue: guidance without a spoken line must fail in the
+# caller (dialogue_from_guidance returns "" and video_service raises
+# asking for a line), never speak an invented sentence.
 DEFAULT_GUIDANCE = ("Stand naturally facing the camera and speak clearly, "
-                    "keeping the same face, outfit and proportions throughout. "
-                    "Dialogue: Hello, nice to meet you.")
+                    "keeping the same face, outfit and proportions throughout.")
+# Mirrors tara.video.CLEAN_FRAME_NEGATIVE_PROMPT (kept local to avoid a
+# circular import).  Weak steering on distilled LTX, so it complements
+# -- never replaces -- the positive clean-frame prompt direction.
+CLEAN_FRAME_NEGATIVE_PROMPT = (
+    "subtitles, captions, on-screen text, lettering, signs, labels, logos, "
+    "watermarks, title cards, lower thirds, text strips, pseudo-writing, "
+    "text-like marks")
 
 # Distilled a2v is the measured-best default on memory-limited hosts;
 # dev remains behind A2V_PREFER_DEV.
@@ -27,7 +36,7 @@ A2V_PREFER_DEV = False
 A2V_STAGE1_STEPS = 20
 A2V_STAGE2_STEPS = 3
 A2V_CFG_SCALE = 3.0
-A2V_CACHE_VERSION = 9  # guidance-authoritative prompt  # memory-safe render ladder; full-res OOM segments invalid  # measured-best config; v3-v5 experiment segments invalid
+A2V_CACHE_VERSION = 10  # prompt makeup + clean-frame negative prompt  # guidance-authoritative prompt  # memory-safe render ladder; full-res OOM segments invalid  # measured-best config; v3-v5 experiment segments invalid
 # LipDub (LTX IC-LoRA) is the purpose-built lip re-sync pass: it takes a
 # reference clip and re-syncs lips to that clip's own audio track. It needs
 # a LipDub IC-LoRA file (2.3 packs; experimental, pre-1.0 LoRA) which may
@@ -90,7 +99,15 @@ def build_a2v_command(runtime_python, model, seed, width, height, frames, fps,
     for path, frame_index, strength, binding in images:
         command.extend(["--image", str(path), str(frame_index),
                         str(strength), binding])
-    command.extend(["--prompt", prompt, "--audio", str(audio)])
+    command.extend(["--prompt", prompt])
+    if use_dev:
+        # Negative prompt only where CFG actually runs. The distilled
+        # a2v CLI rejects CFG-family flags (see test_character_video_a2v)
+        # and at CFG 1 the negative channel is inert anyway; distilled
+        # text suppression is the positive clean-frame prompt + the
+        # per-segment pixel text check.
+        command.extend(["--negative-prompt", CLEAN_FRAME_NEGATIVE_PROMPT])
+    command.extend(["--audio", str(audio)])
     return command
 
 
@@ -102,14 +119,31 @@ def render_dimension_ladder(width,height,memory_bytes=0):
     """Render sizes to try, largest first, capped on <=24GB unified memory.
     Full 576x1024 a2v + Gemma encoding OOMs on 24GB (2026-12-27); start
     448x768 there and only shrink on GPU-memory failure. Final clip is
-    upscaled to project size, so output dimensions are unchanged."""
+    upscaled to project size, so output dimensions are unchanged.
+
+    Unknown memory (0/None, e.g. sysctl failed) fails safe: assume the
+    <=24GB cap rather than starting at full size on exactly the machine
+    the ladder protects.  Cap boxes are oriented to the frame aspect
+    and rounding derives the short side from the long side, so
+    landscape/square frames keep their aspect on the 64-pixel grid.
+    """
     caps=[(width,height),(448,768),(384,640),(320,576)]
-    if memory_bytes and memory_bytes <= 24*1024**3:
+    if not memory_bytes or memory_bytes <= 24*1024**3:
         caps=caps[1:]
     out=[]
     for mw,mh in caps:
+        if width > height:
+            mw, mh = mh, mw
         scale=min(1.0,mw/max(1,width),mh/max(1,height))
-        dims=(max(64,round(width*scale/64)*64),max(64,round(height*scale/64)*64))
+        ideal_w, ideal_h = width*scale, height*scale
+        if ideal_w >= ideal_h:
+            long_side=max(64,round(ideal_w/64)*64)
+            short_side=max(64,round(long_side*height/max(1,width)/64)*64)
+            dims=(long_side,short_side)
+        else:
+            long_side=max(64,round(ideal_h/64)*64)
+            short_side=max(64,round(long_side*width/max(1,height)/64)*64)
+            dims=(short_side,long_side)
         if dims not in out: out.append(dims)
     return out
 
@@ -254,38 +288,130 @@ def build_lipdub_command(runtime_python, model, seed, width, height,
     return command
 
 
-def build_lipdub_prompt(character):
-    """Short speaking prompt for lipdub; no dialogue text (subtitle rule)."""
+def _guidance_visual_text(guidance):
+    """Guidance with any spoken line removed (dialogue is audio only)."""
+    import re as _re
+    return _re.sub(r"\b(?:dialogue|spoken line)\s*:.*", "",
+                   str(guidance or ""), flags=_re.I | _re.S).strip()
+
+
+def build_lipdub_prompt(character, guidance=""):
+    """Speaking prompt for lipdub, derived from the saved guidance.
+
+    No dialogue text (subtitle rule) and no assumed direction: profile,
+    walking or singing guidance keeps that direction, guidance facing
+    the camera speaks to camera, other guidance preserves the head
+    direction/gaze and camera movement of the reference clip.  Only
+    with no guidance at all is the plain to-camera default used.
+    """
+    import re as _re
     from tara.prompt_conditioning import subject_line
-    return ("The character speaking naturally to camera, lips and jaw "
-            "moving in clear sync with the voice, mouth closing in "
-            "pauses and when speech ends. " + subject_line(character)[:600])
+    character = character if isinstance(character, dict) else {}
+    text = _guidance_visual_text(
+        guidance or character.get("video_guidance")
+        or character.get("image_guidance") or "")
+    if _re.search(r"\b(profile|side view|side-on|three-quarter)\b", text, _re.I):
+        direction = ("speaking naturally in profile, preserving the head "
+                     "direction and gaze of the reference clip")
+    elif _re.search(r"\b(walk|walking|stride|stroll)\b", text, _re.I):
+        direction = ("speaking naturally while walking, preserving the "
+                     "walking direction, gait and gaze of the reference clip")
+    elif _re.search(r"\b(sing|singing|sings|song|rhyme)\b", text, _re.I):
+        direction = ("singing naturally, mouth opening and closing on "
+                     "the syllables with a breath pause between lines, "
+                     "preserving the head direction of the reference clip")
+    elif not text or _re.search(
+            r"\b(facing the camera|to camera|toward the camera|"
+            r"towards the camera|looks at the camera)\b", text, _re.I):
+        direction = "speaking naturally to camera"
+    else:
+        direction = ("speaking naturally in the direction established by "
+                     "the reference clip, preserving its head direction "
+                     "and gaze")
+    return ("The character " + direction + ", lips and jaw moving in "
+            "clear sync with the voice, mouth closing in pauses and "
+            "when speech ends, preserving the reference clip's camera "
+            "movement and framing. " + subject_line(character)[:600])
 
 
 def build_character_prompt(style, character, guidance=""):
     """Visual prompt for the character segment.
 
     Guidance (saved UI text) is authoritative for action, setting and
-    camera. Walking/studio framing is used only when guidance asks for
-    it. Dialogue text never enters the visual prompt.
+    camera.  Generic prompt makeup is added around it -- a motivated
+    camera move, the standard design of any place the guidance names,
+    bright readable face lighting, exactly-one props with gravity and
+    contact, and a positive clean-frame directive -- because the
+    distilled video model does not infer those from sparse guidance.
+    Dialogue text never enters the visual prompt.
     """
-    from tara.prompt_conditioning import subject_line
     import re as _re
-    guidance_text = _re.sub(r"\b(?:dialogue|spoken line)\s*:.*", "", str(guidance or ""),
-                            flags=_re.I | _re.S).strip()
-    walking = bool(_re.search(r"\b(walk|walking|stride|stroll)\b", guidance_text, _re.I))
+    from tara.prompt_conditioning import subject_line
+    from tara.scene_design import detect_place, place_design_direction
+    guidance_text = _guidance_visual_text(guidance)
+    walking = bool(_re.search(r"\b(walk|walking|stride|stroll)\b",
+                              guidance_text, _re.I))
     if guidance_text:
         action = guidance_text[:1200]
-    elif walking:
-        action = "Walk continuously at a steady natural pace, full body visible."
+        if walking and not _re.search(
+                r"\b(full body|head to toe|whole body)\b",
+                guidance_text, _re.I):
+            action += " Full body visible at a steady natural pace."
     else:
         action = "Stand naturally facing the camera and speak clearly."
-    prompt = (style + " " + action + " Maintain the same face, skin complexion, "
-              "clothing and proportions throughout. " + subject_line(character)[:1800])
+    if _re.search(r"\b(static camera|locked[ -]off|locked camera|"
+                  r"fixed camera|tripod)\b", guidance_text, _re.I):
+        camera = ("Camera locked off as requested; the subject still "
+                  "moves naturally and the face stays readable.")
+    elif walking:
+        camera = ("Camera tracks smoothly alongside the subject at a "
+                  "steady distance, starting at a medium-wide framing "
+                  "and ending at a medium framing, face readable "
+                  "throughout.")
+    elif _re.search(r"\b(push[ -]?in|pull[ -]?back|pan|pans|panning|"
+                    r"track|tracking|dolly|zoom|arc)\b",
+                    guidance_text, _re.I):
+        camera = ("Follow the camera movement in the guidance in one "
+                  "smooth move, ending at a visibly different framing "
+                  "than it starts, face readable throughout.")
+    else:
+        camera = ("Camera makes one slow, smooth push-in, starting at "
+                  "a medium framing and ending at a medium close "
+                  "framing, face large, unobstructed and readable "
+                  "throughout.")
+    spec = detect_place(guidance_text)
+    design = ""
+    if spec is not None:
+        design = place_design_direction(
+            spec, compact=True,
+            weather=bool(_re.search(
+                r"\b(rain|raining|rainy|snow|snowing|storm|thunder|"
+                r"drizzle|shower|hail|sleet|downpour)\b",
+                guidance_text, _re.I))) + " "
+    if _re.search(r"\b(night|midnight|dark|dim|dusk|evening|"
+                  r"candle|moonlight)\b", guidance_text, _re.I):
+        lighting = ("Lighting matches the stated time of day from the "
+                    "practical sources in the setting, with the face "
+                    "clearly readable and no crushed-black shadow.")
+    else:
+        lighting = ("Bright, even, readable exposure: the face and "
+                    "clothing colours are clearly lit from the camera "
+                    "side, never murky or underexposed.")
+    makeup = (
+        camera + " " + design + lighting + " "
+        "Each named prop exists exactly once, held in a visible hand "
+        "or resting on a supporting surface with a contact shadow; "
+        "props obey gravity, never float or stick to walls or "
+        "windows, and doors or windows change state only by a visible "
+        "hand. Clean cinematic frame, edge to edge: only the scene, "
+        "the character and their props on plain unmarked surfaces and "
+        "clothing, speech heard in the audio only and never shown.")
+    prompt = (style + " " + action + " " + makeup + " Maintain the "
+              "same face, skin complexion, clothing and proportions "
+              "throughout. " + subject_line(character)[:1800])
     if character.get("skin_tone_hex"):
         prompt += " Preserve the base skin complexion " + str(character["skin_tone_hex"]) + "."
     return prompt
-
 
 def dialogue_from_guidance(guidance):
     """Dialogue only from saved guidance: 'Dialogue: ...' or a quoted line.
@@ -371,12 +497,39 @@ def _file_sha256(path):
     return digest.hexdigest()
 
 
+def _character_cache_root(character_id):
+    """Validated approved-scene cache directory for one character.
+
+    The id comes from manifest/profile/project data and this directory
+    is later recursively deleted on identity change, so it must never
+    be trusted as a path: only a UUID or strict slug is accepted, the
+    resolved directory must sit directly under the cache parent, and
+    a symlinked cache directory is rejected outright.
+    """
+    import re
+    value = str(character_id or "")
+    if not (re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                         r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", value)
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value)):
+        raise ValueError(
+            "A saved character profile is required to reuse approved "
+            "scenes.")
+    parent = DATA_DIR / "approved-video-scenes"
+    root = parent / value
+    if root.is_symlink():
+        raise ValueError(
+            "The approved-scene cache path is a symbolic link; "
+            "refusing to use or delete it.")
+    if root.resolve().parent != parent.resolve():
+        raise ValueError(
+            "The approved-scene cache path escapes its cache "
+            "directory; refusing to use or delete it.")
+    return root
+
+
 def _approved_segment_cache(character_id, index):
     """Return the durable clip and metadata paths for a checked scene segment."""
-    import re
-    if not re.fullmatch(r"[0-9a-fA-F-]{36}", str(character_id)):
-        raise ValueError("A saved character profile is required to reuse approved scenes.")
-    root = DATA_DIR / "approved-video-scenes" / str(character_id)
+    root = _character_cache_root(character_id)
     return root / f"scene-{index + 1}.mp4", root / f"scene-{index + 1}.json"
 
 
@@ -396,7 +549,7 @@ def render_character_video(project, model, output, run, progress, duration_ready
     character_id = character_ids[0] if character_ids else character.get("id")
     if not character_id:
         character_id = project["id"]
-    cache_root = DATA_DIR / "approved-video-scenes" / str(character_id)
+    cache_root = _character_cache_root(character_id)
     # Voice-only edits must not wipe the approved-scene cache: segment cache
     # keys already include the synthesized audio hash.
     identity_profile = {k: v for k, v in character.items()
@@ -573,7 +726,10 @@ def render_character_video(project, model, output, run, progress, duration_ready
                 cache_parent = DATA_DIR / "approved-video-scenes"
                 for candidate_meta in cache_parent.glob(f"*/scene-{index + 1}.json"):
                     candidate_clip = candidate_meta.with_suffix(".mp4")
-                    if candidate_clip == cache_clip or not candidate_clip.is_file():
+                    if (candidate_clip == cache_clip
+                            or candidate_meta.is_symlink()
+                            or candidate_clip.is_symlink()
+                            or not candidate_clip.is_file()):
                         continue
                     try:
                         candidate = json.loads(candidate_meta.read_text(encoding="utf-8"))
@@ -725,12 +881,19 @@ def render_character_video(project, model, output, run, progress, duration_ready
         # original voice because lipdub output audio is a degraded VAE
         # reconstruction. Absent LoRA or a failed pass keeps the a2v
         # result and says so in progress -- never a silent fallback.
+        # Recorded in the returned generation records whatever happens,
+        # so a kept-a2v export never looks like lip-sync refinement
+        # succeeded.  Return shape (a list of records) is unchanged.
+        lipdub_status = {"status": "absent", "attempts": 0,
+                         "reason": "LipDub LoRA / LTX-2.3 pack not installed"}
         lora = lipdub_lora_path(model) if LIPDUB_PREFER else None
         lipdub_pack, lipdub_gemma = lipdub_model_pack(model) if lora else (None, None)
         if lora is not None and lipdub_pack is None:
             progress("LipDub LoRA found but no LTX-2.3 pack + Gemma 3 "
                      "installed for it; keeping the audio-driven "
                      "animation.", 0.99)
+            lipdub_status["reason"] = ("LipDub LoRA found but no LTX-2.3 "
+                                       "pack + Gemma 3 installed")
             lora = None
         lipdubbed = None
         if lora is not None:
@@ -752,6 +915,7 @@ def render_character_video(project, model, output, run, progress, duration_ready
                 attempts = attempts[:1]
             last_error = None
             for attempt_index, (try_w, try_h, low_ram) in enumerate(attempts):
+                lipdub_status["attempts"] = attempt_index + 1
                 lipdub_ref = root / f"lipdub-reference-{attempt_index}.mp4"
                 try:
                     run([ffmpeg, "-nostdin", "-v", "error", "-y",
@@ -769,40 +933,53 @@ def render_character_video(project, model, output, run, progress, duration_ready
                     run(build_lipdub_command(
                         runtime_python, model, seed=4100, width=try_w,
                         height=try_h, output=candidate,
-                        prompt=build_lipdub_prompt(character),
+                        prompt=build_lipdub_prompt(character, guidance),
                         reference_video=lipdub_ref, lora=lora,
                         pack=lipdub_pack, gemma=lipdub_gemma,
                         low_ram=low_ram))
                 except Exception as exc:
                     last_error = exc
+                    # Retry smaller only on GPU-memory errors; any
+                    # other failure (missing file, bad prompt, CLI
+                    # error) fails fast instead of wasting minutes
+                    # repeating it at a smaller size.
+                    retry = (attempt_index + 1 < len(attempts)
+                             and is_gpu_memory_error(error_summary(exc)))
                     progress(
                         f"LipDub attempt {attempt_index + 1} at "
                         f"{try_w}x{try_h} failed ({error_summary(exc)})."
-                        + (" Retrying smaller…" if attempt_index + 1 < len(attempts)
+                        + (" Retrying smaller…" if retry
                            else " Keeping the audio-driven animation."),
                         0.99)
-                    continue
+                    if retry:
+                        continue
+                    break
                 if candidate.is_file() and candidate.stat().st_size > 0:
                     lipdubbed = candidate
                     from tara.generation_record import build_generation_record
                     generation_records.append(build_generation_record(
                         model=model, seed=4100,
-                        prompt=build_lipdub_prompt(character),
+                        prompt=build_lipdub_prompt(character, guidance),
                         source="character_video_lipdub",
                         params={"lora": str(lora),
                                 "reference_strength": LIPDUB_REFERENCE_STRENGTH,
                                 "width": try_w, "height": try_h,
                                 "low_ram": low_ram,
                                 "fps": fps, "frames": padded}))
+                    lipdub_status.update(
+                        status="complete", reason="", width=try_w,
+                        height=try_h)
                     progress(
                         f"LipDub refinement complete at {try_w}x{try_h}.",
                         0.99)
                     break
                 last_error = RuntimeError("LipDub produced no output")
                 progress("LipDub produced no output; "
-                         + ("retrying smaller…" if attempt_index + 1 < len(attempts)
-                            else "keeping the audio-driven animation."), 0.99)
+                         "keeping the audio-driven animation.", 0.99)
+                break
             if lipdubbed is None and last_error is not None:
+                lipdub_status.update(
+                    status="failed", reason=error_summary(last_error))
                 progress(f"LipDub refinement failed "
                          f"({error_summary(last_error)}); keeping the "
                          "audio-driven animation.", 0.99)
@@ -818,6 +995,9 @@ def render_character_video(project, model, output, run, progress, duration_ready
             check = inspect_video_text(lipdubbed, cancel_check or (lambda: None),
                                        requested_apparel_text(manifest))
             if check.get("status") != "clear":
+                lipdub_status.update(
+                    status="text_rejected",
+                    reason=str(check.get("status") or "text check"))
                 progress("LipDub output failed the visible-text check; "
                          "keeping the audio-driven animation.", 0.99)
                 final_video = reference
@@ -839,6 +1019,16 @@ def render_character_video(project, model, output, run, progress, duration_ready
                  "-c:v", "copy", "-c:a", "aac", "-frames:v", str(total),
                  "-t", f"{duration:.6f}", "-movflags", "+faststart",
                  str(output)])
+        from tara.generation_record import build_generation_record
+        generation_records.append(build_generation_record(
+            model=model, seed=4100,
+            prompt=build_lipdub_prompt(character, guidance),
+            source="character_video_lipdub_status",
+            params={"lipdub_status": lipdub_status["status"],
+                    "lipdub_reason": lipdub_status["reason"],
+                    "lipdub_attempts": lipdub_status["attempts"],
+                    "width": lipdub_status.get("width", width),
+                    "height": lipdub_status.get("height", height)}))
         # Advisory only: measure mouth-vs-voice offset so a bad render is
         # visible in the log; never block the finished video on it.
         try:

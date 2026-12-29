@@ -18,6 +18,7 @@ import VideoSceneReview from './VideoSceneReview'
 import SceneProductionProgress, { type ScenePipeline } from './SceneProductionProgress'
 import { beginStudioActivity, trackVideoActivity } from './studioActivity'
 import VideoStyleIcon from './VideoStyleIcon'
+import { LoadingState } from './StateViews'
 import cartoonThumbnail from './assets/video-styles/cartoon-3d.jpg'
 import cinematicThumbnail from './assets/video-styles/stylized-3d.png'
 import photoThumbnail from './assets/video-styles/photorealistic-3d.jpg'
@@ -147,7 +148,7 @@ function CharacterMappingPanel({ story, mapping, library, activeRole, setActiveR
           jobId = ''
         }
         if (!stopped) setPreviewStatus('')
-      } catch (error) {
+      } catch {
         if (!stopped) {
           setPreviewStatus('Style previews unavailable. Saved character images are shown where available.')
         }
@@ -1428,7 +1429,7 @@ export default function NewVideoPage({ mount }: Props) {
         </section>
   )
 
-  if (storyboard) return <Suspense fallback={null}><StoryboardStudio key={storyboardId} document={mount.ownerDocument} initialId={storyboardId}
+  if (storyboard) return <Suspense fallback={<LoadingState message="Loading storyboard…" />}><StoryboardStudio key={storyboardId} document={mount.ownerDocument} initialId={storyboardId}
     initialStyle={visualStyle === 'cinematic_cartoon_3d' ? 'cartoon' : visualStyle === 'photorealistic_3d' ? 'realistic' : 'cinematic'}
     onBack={() => { setStoryboard(false); setStoryboardId('') }} /></Suspense>
 
@@ -1443,11 +1444,11 @@ export default function NewVideoPage({ mount }: Props) {
       <div className="cat-video-header-badge"><span className="cat-video-badge-icon">✦</span><span><strong>{styleLabel}</strong><small>Selected visual style</small></span></div>
     </header>
 
-    <div className="cat-video-stepbar" aria-label="Creation steps">
-      <button type="button" className={phase === 'brief' ? 'active' : plan ? 'complete' : ''} aria-current={phase === 'brief' ? 'step' : undefined} onClick={() => setPhase('brief')} disabled={busy && !plan}><i>1</i> {directInput ? 'Video Prompt' : 'Brief & cast'}</button><b aria-hidden="true">—</b>
-      {!directInput && <><button type="button" className={phase === 'review' ? 'active' : phase === 'complete' ? 'complete' : ''} aria-current={phase === 'review' ? 'step' : undefined} onClick={() => setPhase('review')} disabled={!plan}><i>2</i> Prompt review</button><b aria-hidden="true">—</b></>}
-      <button type="button" className={phase === 'complete' ? 'active' : ''} aria-current={phase === 'complete' ? 'step' : undefined} onClick={() => setPhase('complete')} disabled={directInput ? !projectId : !plan}><i>{directInput ? 2 : 3}</i> Video</button>
-    </div>
+    <ol className="cat-video-stepbar" aria-label="Creation steps">
+      <li><button type="button" className={phase === 'brief' ? 'active' : plan ? 'complete' : ''} aria-current={phase === 'brief' ? 'step' : undefined} onClick={() => setPhase('brief')} disabled={busy && !plan}><i>1</i> {directInput ? 'Video Prompt' : 'Brief & cast'}</button><b aria-hidden="true">—</b></li>
+      {!directInput && <li><button type="button" className={phase === 'review' ? 'active' : phase === 'complete' ? 'complete' : ''} aria-current={phase === 'review' ? 'step' : undefined} onClick={() => setPhase('review')} disabled={!plan}><i>2</i> Prompt review</button><b aria-hidden="true">—</b></li>}
+      <li><button type="button" className={phase === 'complete' ? 'active' : ''} aria-current={phase === 'complete' ? 'step' : undefined} onClick={() => setPhase('complete')} disabled={directInput ? !projectId : !plan}><i>{directInput ? 2 : 3}</i> Video</button></li>
+    </ol>
     {activityError && <p role="alert" className="cat-video-error">Could not check generation status. Retrying automatically. {activityError}</p>}
     {phase === 'complete' && generationStatus === 'idle' && scenePipeline && <SceneProductionProgress pipeline={scenePipeline} />}
 

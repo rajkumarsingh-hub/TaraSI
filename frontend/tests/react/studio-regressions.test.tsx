@@ -63,8 +63,8 @@ describe('studio navigation and recovery', () => {
     expect(heading).toHaveBeenCalledWith(expect.objectContaining({ detail: { text: 'Video Studio - Videos' } }))
     fireEvent.click(screen.getByRole('button', { name: 'Characters' }))
     expect(characters.hidden).toBe(false)
-    fireEvent.click(screen.getByRole('button', { name: 'Category Videos' }))
-    expect(document.getElementById('videoSidebarCategoryVideos')?.getAttribute('aria-current')).toBe('page')
+    fireEvent.click(screen.getByRole('button', { name: 'New Video' }))
+    expect(document.getElementById('videoSidebarNewVideo')?.getAttribute('aria-current')).toBe('page')
     fireEvent.click(screen.getByRole('button', { name: 'Studio Settings' }))
     act(() => document.dispatchEvent(new CustomEvent('tara:open-video-studio', { detail: { view: 'library', section: 'bin' } })))
     expect(bin.hidden).toBe(false)
@@ -83,12 +83,12 @@ describe('studio navigation and recovery', () => {
     }))
     render(<VideoCharacterDetails mount={root} />, { container: root })
     act(() => root.dispatchEvent(new CustomEvent('tara:video-character-display', { detail: { character } })))
-    fireEvent.click(screen.getByRole('button', { name: 'Generate Character' }))
-    await waitFor(() => expect(screen.getByRole('status').textContent).toBe('Character video generated.'), { timeout: 3000 })
+    fireEvent.click(screen.getByRole('button', { name: 'Generate video' }))
+    await waitFor(() => expect([...document.querySelectorAll('.video-feedback')].some(el => el.textContent === 'Character video generated.')).toBe(true), { timeout: 3000 })
     expect(calls).toContain('/api/video/jobs/job')
     vi.stubGlobal('fetch', vi.fn(async () => reply({ error: 'Model unavailable' }, false)))
-    fireEvent.click(screen.getByRole('button', { name: 'Generate Character' }))
-    await waitFor(() => expect(screen.getByRole('status').textContent).toContain('Model unavailable'))
+    fireEvent.click(screen.getByRole('button', { name: 'Generate video' }))
+    await waitFor(() => expect([...document.querySelectorAll('.video-feedback')].some(el => el.textContent?.includes('Model unavailable'))).toBe(true))
   })
 
   it('cleans up newly uploaded references on cancel and keeps existing references', async () => {
@@ -129,7 +129,8 @@ describe('studio navigation and recovery', () => {
     const root = mount('bin')
     const item = { id: 'v1', title: 'Video chat', kind: 'video' as const, deleted_at: 1 }
     writeVideoConversationBin(document, [item])
-    vi.stubGlobal('fetch', vi.fn(async () => reply({ error: 'Locked' }, false)))
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/conversations'
+      ? reply({ conversations: [] }) : reply({ projects: [] })))
     render(<VideoStudioBin mount={root} />, { container: root })
     expect(screen.getByText('Video chat')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Restore' }))

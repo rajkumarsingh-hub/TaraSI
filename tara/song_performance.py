@@ -383,6 +383,31 @@ def _failed_lines(alignment, cues):
             or alignment["unmatched_lines"][i]]
 
 
+def full_take_interval_problems(alignment, min_gap=0.35):
+    """Overlap/too-close problems in an accepted full take's lines.
+
+    A full take can score well while ACE-Step overlaps lines or leaves
+    no breath pause between them (the "not poem-like, overlapping
+    lines" defect).  Such a take is not accepted as a whole: it goes
+    through per-line repair/assembly, which re-places verified line
+    clips with the minimum phrase gap instead of overlapping them.
+    """
+    if not alignment:
+        return ["no alignment"]
+    intervals = alignment.get("intervals") or []
+    if not intervals:
+        return ["no line intervals"]
+    from tara.visual_quality import validate_intervals
+    return validate_intervals(
+        [(float(begin), float(end)) for begin, end in intervals],
+        min_gap=min_gap)
+
+
+def _full_take_accepted(alignment):
+    return bool(alignment and alignment.get("accepted")
+                and not full_take_interval_problems(alignment))
+
+
 def align_lyrics(cues, words):
     """Return lyric intervals, rejecting a missing or wrong line."""
     result = align_lyrics_scored(cues, words)
@@ -844,7 +869,8 @@ def prepare_song(project, root, settings, stop, progress=None):
                          "unmatched": attempt_best["unmatched"] if attempt_best else [],
                          "transcript": attempt_best["transcript"] if attempt_best else "",
                          "pass": attempt_best.get("pass") if attempt_best else None,
-                         "accepted": bool(attempt_best and attempt_best["accepted"])}
+                         "interval_problems": full_take_interval_problems(attempt_best),
+                         "accepted": _full_take_accepted(attempt_best)}
                 if line_index is not None:
                     entry["line"] = line_index
                 log_attempt(entry)
@@ -959,8 +985,15 @@ def prepare_song(project, root, settings, stop, progress=None):
                                    f"{attempt_best['score']:.2f} lines "
                                    f"{attempt_best['line_scores']} · elapsed "
                                    f"{_elapsed_text(elapsed())}")
-                        if attempt_best is not None and attempt_best["accepted"]:
+                        if _full_take_accepted(attempt_best):
                             break
+                        if (attempt_best is not None
+                                and attempt_best["accepted"]):
+                            report(f"Singing · batch {attempt_index + 1} "
+                                   "lines overlap or lack a phrase gap "
+                                   f"({'; '.join(full_take_interval_problems(attempt_best))}); "
+                                   "not accepting the full take, "
+                                   "repairing per line instead")
                         # A close take with only a minority of lines
                         # failing is repaired per-line immediately;
                         # another full batch would regenerate the lines
@@ -969,7 +1002,7 @@ def prepare_song(project, root, settings, stop, progress=None):
                                 _failed_lines(best[2], cues)) <= max(
                                 1, len(cues) // 2):
                             break
-                if best is not None and best[2]["accepted"]:
+                if best is not None and _full_take_accepted(best[2]):
                     _, result, alignment, _attempt = best
                     intervals = alignment["intervals"]
                     trim_start = max(0.0, alignment["first_word_at"] - 0.25)

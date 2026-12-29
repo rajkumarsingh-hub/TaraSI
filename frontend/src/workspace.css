@@ -680,7 +680,8 @@
     .cat-video-input-mode legend { font-size:11px; color:var(--muted); padding:0 4px; }
     .cat-video-input-mode label { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--ink); cursor:pointer; }
     .cat-video-input-mode input { accent-color:var(--accent); }
-    .cat-video-stepbar { display:flex; align-items:center; gap:12px; margin:0 0 18px; padding:11px 15px; border:1px solid var(--line); border-radius:11px; background:var(--paper); color:var(--muted); }
+    .cat-video-stepbar { list-style:none; display:flex; align-items:center; gap:12px; margin:0 0 18px; padding:11px 15px; border:1px solid var(--line); border-radius:11px; background:var(--paper); color:var(--muted); }
+    .cat-video-stepbar li { display:flex; align-items:center; gap:12px; }
     .cat-video-stepbar button { display:flex; align-items:center; gap:8px; padding:0; border:0; background:transparent; color:var(--muted); font:inherit; font-size:11px; font-weight:600; cursor:pointer; }
     .cat-video-stepbar button:disabled { cursor:not-allowed; opacity:.62; }
     .cat-video-stepbar i { display:grid; width:21px; height:21px; place-items:center; border:1px solid var(--line); border-radius:50%; font-size:10px; font-style:normal; }
@@ -958,6 +959,7 @@
     .video-project-delete-confirm-button:disabled { opacity:.55; cursor:wait; }
     .video-project-generate { margin-left:7px; border:1px solid var(--fixed-blue-200); border-radius:7px; padding:4px 8px; background:#edf3ff; color:var(--fixed-blue-700); font:inherit; font-size:11px; cursor:pointer; }
     .video-project-generate:disabled { opacity:.5; cursor:not-allowed; }
+    .video-project-generation-status { display:block; margin-top:5px; color:var(--muted); font-size:11px; }
     .video-generation-pipeline { width:100%; margin:18px 0 10px; color:var(--ink); text-align:left; }
     .video-generation-progress-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; color:var(--muted); font-size:12px; line-height:1.45; }
     .video-generation-progress-heading span { overflow-wrap:anywhere; }
@@ -1676,6 +1678,8 @@
 /* Textarea focus inside the composer is shown on the composer shell
    (the textarea itself has no outline; see .composer textarea above). */
 .composer:focus-within {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
   border-color: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 35%, transparent), var(--shadow);
 }

@@ -30,10 +30,14 @@ from tara.video_export_gate import (
 
 
 def clear_review(**overrides):
+    # A legitimate review record is bound to its output file with a
+    # fresh timestamp; the gate blocks unbound records.
     review = {"status": "passed", "score": 98,
               "pixel_text_check": {"status": "clear",
                                    "stream_check": {"status": "clear"}},
-              "burned_subtitles_detected": False}
+              "burned_subtitles_detected": False,
+              "single_file_export": "/exports/a.mp4",
+              "checked_at": time.time()}
     review.update(overrides)
     return review
 

@@ -135,6 +135,9 @@ export default function VideoGenerationPipeline({
     if (!element) return
     const update = () => setPipelineColumns(Math.min(5, Math.max(1, Math.floor(element.clientWidth / 145))))
     update()
+    // ResizeObserver is absent in some webviews/jsdom; the initial column
+    // count above still applies, resizing just won't reflow the snakeline.
+    if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(update)
     observer.observe(element)
     return () => observer.disconnect()

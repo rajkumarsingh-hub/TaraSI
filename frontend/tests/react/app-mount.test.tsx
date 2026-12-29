@@ -20,9 +20,8 @@ describe('React workspace', () => {
   it('renders the workspace and studio navigation without a legacy frame', async () => {
     const { container } = render(<App />)
     expect(container.querySelector('iframe')).toBeNull()
-    await waitFor(() => expect(container.querySelector('#studioSidebarImages')?.textContent).toBe('Images'))
-    await waitFor(() => expect(container.querySelector('#studioSidebarVideos')?.textContent).toBe('Videos'))
-    expect(container.querySelector('#studioSidebarCharacters')?.textContent).toBe('Characters')
+    await waitFor(() => expect(container.querySelector('#studioSidebarVideos')?.textContent).toContain('Videos'))
+    expect(container.querySelector('#studioSidebarCharacters')?.textContent).toContain('Characters')
     const tabs = container.querySelector('.video-tabs') as HTMLElement
     act(() => {
       tabs.dataset.activePane = 'library'
@@ -38,6 +37,6 @@ describe('React workspace', () => {
     await waitFor(() => expect(container.querySelector('#navVideo svg')).not.toBeNull())
     fireEvent.click(container.querySelector('#navVideo')!)
     await waitFor(() => expect(container.querySelector('#videoDialog')?.classList.contains('hidden')).toBe(false))
-    expect(container.querySelector('#videoDialog')?.classList.contains('category-videos-mode')).toBe(true)
+    expect(container.querySelector('#videoDialog')?.classList.contains('new-video-mode')).toBe(true)
   })
 })

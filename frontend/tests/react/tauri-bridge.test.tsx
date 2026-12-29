@@ -95,7 +95,7 @@ describe('Tauri fetch bridge', () => {
   })
 
   it('sends multipart uploads in bounded chunks and finishes the upload', async () => {
-    vi.mocked(invoke).mockImplementation(async (command, args) => {
+    vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === 'legacy_api_upload_begin') return 'upload-1' as never
       if (command === 'legacy_api_upload_finish') return {
         status: 201,

@@ -43,12 +43,12 @@ function formatText(source: string, depth: number): ReactNode[] {
   const pushElement = (element: ReactNode) => result.push(<span key={`rich-${depth}-${key++}`}>{element}</span>)
   const plain = (length: number) => {
     if (length <= 0) return
-    pushText(text.slice(0, length).replace(/\\([\\`*_{}\[\]()#+.!<>~-])/g, '$1'))
+    pushText(text.slice(0, length).replace(/\\([\\`*_{}[\]()#+.!<>~-])/g, '$1'))
     text = text.slice(length)
   }
 
   while (text) {
-    const escaped = text.match(/^\\([\\`*_{}\[\]()#+.!<>~-])/)
+    const escaped = text.match(/^\\([\\`*_{}[\]()#+.!<>~-])/)
     if (escaped) { pushText(escaped[1]); text = text.slice(escaped[0].length); continue }
 
     const htmlOpen = text.match(/^<(b|strong|i|em|u|s|del|sub|sup|mark|span)(?:\s+style\s*=\s*["']color\s*:\s*(#[0-9a-fA-F]{3,8})["'])?\s*>/i)

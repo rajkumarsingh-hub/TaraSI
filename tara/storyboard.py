@@ -1416,12 +1416,14 @@ class StoryboardService:
             text_check = require_text_free_video(staged)
             from tara.generation_record import (
                 append_generation_record, build_generation_record)
-            from tara.video_export_gate import evaluate_export_gate
+            from tara.video_export_gate import (bind_review_to_output,
+                                               evaluate_export_gate)
             manual = [i + 1 for i, entry in enumerate(p["shots"])
                       if (entry.get("animation_review") or {}).get("status") == "approved"]
             gate = evaluate_export_gate(
-                {"status": "passed", "pixel_text_check": text_check,
-                 "burned_subtitles_detected": False},
+                bind_review_to_output(
+                    {"status": "passed", "pixel_text_check": text_check,
+                     "burned_subtitles_detected": False}, str(final)),
                 output_path=str(final))
             if manual:
                 gate["override_used"] = True

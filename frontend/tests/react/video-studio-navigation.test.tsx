@@ -76,9 +76,9 @@ describe('Video Studio pane selection', () => {
     document.body.append(mount)
     render(<VideoSidebarNav mount={mount} />, { container: mount })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Images' }))
-    expect(titleText).toBe('Video Studio - Images')
-    expect(subtitleText).toBe('Manage images in the studio library')
+    // Images moved to the separate Image Studio rail; the video sidebar
+    // library is Videos / Characters (Bin is on the utility rail).
+    expect(screen.queryByRole('button', { name: 'Images' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: 'Videos' }))
     expect(titleText).toBe('Video Studio - Videos')
     expect(subtitleText).toBe('Manage videos in the studio library')
