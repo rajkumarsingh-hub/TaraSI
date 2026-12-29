@@ -272,7 +272,7 @@ def scene_pipeline(state, project=None):
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v"}
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aiff", ".aif", ".flac", ".ogg"}
-CHECKS = ("style", "identity", "location", "props", "interaction", "no_duplicates", "no_text")
+CHECKS = ("style", "identity", "location", "props", "interaction", "no_duplicates", "no_text", "hand_anatomy", "prop_contact")
 
 
 def root_for(project_id):
@@ -1394,6 +1394,15 @@ class VideoProduction:
                 scene["image_correction"] = "Correct these visible issues: " + reason
                 self._images(project, root, state, [i], stop, retry=retry - 1)
                 state["status"] = "working"
+            elif not passed and not review_unavailable:
+                # Retries exhausted: fail directly with the defect named.
+                # A defective image is never sent to approval as usable.
+                scene["image_status"] = "failed"
+                scene["image_review"] = "Failed review: " + reason
+                self._save(root, state)
+                raise RuntimeError(
+                    f"Scene {i + 1} image failed visual review after "
+                    f"retries and was not approved: {reason}")
             elif is_still_narration(project["manifest"]):
                 # Pixel text gate on the still itself: lettering costs
                 # one scene retry, never the whole video at export.

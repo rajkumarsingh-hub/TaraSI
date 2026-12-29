@@ -45,7 +45,16 @@ def still_image_direction(style) -> str:
         "natural closed or gently expressive mouths, no lip-sync pose, "
         "no narrator figure. Readable pose and emotion, bright readable "
         "faces, exactly the named cast and props, weather only outside "
-        "the building, interior dry."
+        "the building, interior dry. Hand anatomy is exact: every "
+        "character has exactly two arms and two hands, five separate "
+        "fingers on each visible hand, no extra, missing or merged "
+        "fingers and no extra limbs. When the action says a character "
+        "holds, carries or grips a prop, that character's hand "
+        "visibly wraps its handle or body with fingers in contact; "
+        "the prop never floats beside or above the hand. The other "
+        "hand's state is stated by the action (empty at the side, "
+        "holding its named prop, or resting on a surface); simplify "
+        "the pose rather than inventing limbs to fill the frame."
     )
 
 
@@ -56,7 +65,13 @@ def still_review_criteria() -> str:
         "Reject a substitute character whose face, hair, age, clothing "
         "or palette differs from the reference design. Reject wrong "
         "prop count or colour, duplicated characters/props, rain or "
-        "water inside the room, and unrequested background figures."
+        "water inside the room, and unrequested background figures. "
+        "Count hands and arms on every character: reject extra or "
+        "missing arms/hands and missing, merged or extra fingers on "
+        "any visible hand. Reject a prop the action says is held, "
+        "carried or gripped when no hand visibly grips its handle or "
+        "body, when the hand is not in contact with it, or when the "
+        "prop floats beside or above the character."
     )
 
 

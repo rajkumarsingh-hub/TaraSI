@@ -23,6 +23,8 @@ VISUAL_CHECKS = (
     "openable_state",
     "gravity_contact",
     "camera_movement",
+    "hand_anatomy",
+    "prop_contact",
     "face_readable",
     "exposure",
     "room_detail",
@@ -243,6 +245,17 @@ def physics_direction(shot, manifest=None, staging=None, speaking=False):
             f"rests it is not also in a hand, and no second copy, "
             f"duplicate or look-alike appears anywhere in the frame.")
     rules.append(
+        "Hand anatomy is exact for every character: exactly two arms "
+        "and two hands per character, five separate fingers on each "
+        "visible hand, never an extra or missing arm, hand or finger "
+        "and never merged fingers. When the action says a character "
+        "holds, carries or grips a prop, that character's hand "
+        "visibly wraps the prop's handle or body with fingers in "
+        "contact and the prop's weight supported by that grip; a held "
+        "prop never floats beside or above the hand and is never "
+        "held by nobody. The other hand does only what the action "
+        "states; simplify the pose rather than inventing limbs.")
+    rules.append(
         "Every prop obeys gravity and contact: it rests on a supporting "
         "surface with a contact shadow, is held in a visible hand, or "
         "moves along a continuous physical path after a visible push, "
@@ -363,7 +376,13 @@ def review_instruction(shot, manifest=None, staging=None, speaking=False):
         "a room, or unrequested animals/figures; a "
         "door, gate or window opening by itself, swinging both ways, "
         "changing hinge side, or changing open/closed state without a "
-        "visible hand causing it; a prop floating, flying, hovering or "
+        "visible hand causing it; extra or missing arms or hands on "
+        "any character (count them), or missing, merged or extra "
+        "fingers on any visible hand; a prop the action says is held, "
+        "carried or gripped when no hand visibly grips its handle or "
+        "body, the hand is not in contact with it, or it floats beside "
+        "or above the character held by nobody; a prop floating, "
+        "flying, hovering or "
         "stuck to a wall/window/ceiling without a visible cause; a "
         "static camera when a move was planned, or a subject so small "
         "that the face and mouth cannot be read during speech; a dark, "

@@ -107,8 +107,14 @@ class StillNarrationModeTests(unittest.TestCase):
             self.assertIn(phrase, direction)
         criteria = still_review_criteria()
         for phrase in ("panel", "speech", "substitute character",
-                       "wrong prop", "rain or water inside"):
+                       "wrong prop", "rain or water inside",
+                       "extra or missing arms/hands",
+                       "missing, merged or extra fingers",
+                       "no hand visibly grips", "floats beside"):
             self.assertIn(phrase, criteria)
+        for phrase in ("exactly two arms and two hands",
+                       "five separate fingers", "visibly wraps"):
+            self.assertIn(phrase, direction)
 
     def test_still_rules_have_no_lipsync_direction(self):
         from tara.prompt_quality import STILL_RULES

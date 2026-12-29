@@ -87,6 +87,20 @@ class VisualQualityTests(unittest.TestCase):
         assert "stays closed" in physics_direction(WORKSHOP)
 
 
+    def test_hand_anatomy_and_prop_contact(self):
+        from tara.visual_quality import VISUAL_CHECKS, review_instruction
+        assert "hand_anatomy" in VISUAL_CHECKS
+        assert "prop_contact" in VISUAL_CHECKS
+        for shot in (BEDROOM_SONG, KITCHEN, GARDEN, WORKSHOP):
+            text = physics_direction(shot)
+            assert "exactly two arms" in text
+            assert "five separate fingers" in text
+            assert "visibly wraps" in text
+            review = review_instruction(shot)
+            assert "extra or missing arms or hands" in review
+            assert "missing, merged or extra fingers" in review
+            assert "no hand visibly grips" in review
+
     def test_gravity_and_contact(self):
         for shot in (BEDROOM_SONG, KITCHEN, GARDEN, WORKSHOP, NIGHT_STREET):
             text = physics_direction(shot)
