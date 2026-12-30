@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { licenceBadge, monetisedOutputWarning, type LicenceEntry } from './modelLicences'
+import { licenceBadge, monetisedOutputWarning, type LicenceEntry } from './modelLicenceData'
 
 type Catalog = { models: LicenceEntry[]; disclaimer?: string }
 

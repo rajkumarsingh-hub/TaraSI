@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { dispatchBridgeEvent } from './bridgeEvent'
 import ModelLicences from './ModelLicences'
-import { licenceBadge, monetisedOutputWarning, type LicenceEntry } from './modelLicences'
+import { licenceBadge, monetisedOutputWarning, type LicenceEntry } from './modelLicenceData'
 
 type Model = { id: string; name: string; provider: string; licence?: LicenceEntry }
 type Capability = {
