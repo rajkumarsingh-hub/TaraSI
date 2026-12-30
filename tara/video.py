@@ -3,6 +3,7 @@
 from __future__ import annotations
 from tara.video_styles import video_style, style_direction
 from tara.still_narration import is_still_narration, zoom_direction as _zoom_direction
+from tara.stick_figure import cast_mode as _stick_cast_mode, is_stick_figure
 from tara.image_model import normalize_image_mode as _image_mode
 
 from tara.diagnostics import log_event, log_exception
@@ -1484,8 +1485,9 @@ class VideoProjects:
             "character_ids": list(data.get("character_ids", [])),
             "character_profiles": list(data.get("character_profiles", [])),
             "video_languages": list(data.get("video_languages", [])),
-            "narration_requested": bool(data.get("narration", False)) or (is_still_narration(video_style(data.get("visual_style"))) and not data.get("character_video")),
+            "narration_requested": bool(data.get("narration", False)) or ((is_still_narration(video_style(data.get("visual_style"))) or is_stick_figure(video_style(data.get("visual_style")))) and not data.get("character_video")),
             "zoom_direction": _zoom_direction(data.get("zoom_direction")),
+            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")),
         "image_mode": _image_mode(data.get("image_mode")),
             "image_mode": _image_mode(data.get("image_mode")),
             "narration_volume": normalize_volume(data.get("narration_volume"), "Narration volume"),
@@ -1493,7 +1495,7 @@ class VideoProjects:
             "ambience_requested": bool(data.get("ambience", False)),
             "ambience_volume": normalize_volume(data.get("ambience_volume"), "Ambience volume"),
             "subtitles_requested": data.get("subtitles") is True and not data.get("character_video", False),
-            "lip_synced_requested": bool(data.get("lip_synced", False)) and not (is_still_narration(video_style(data.get("visual_style"))) and not data.get("character_video")),
+            "lip_synced_requested": bool(data.get("lip_synced", False)) and not ((is_still_narration(video_style(data.get("visual_style"))) or is_stick_figure(video_style(data.get("visual_style")))) and not data.get("character_video")),
             "resolution": str(data.get("resolution", "320p")),
         }
         reference_paths = manifest["reference_image_paths"]
@@ -3497,12 +3499,13 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "aspect_ratio": data.get("aspect_ratio", "16:9"),
         "frame_rate": data.get("frame_rate", 24),
         "resolution": data.get("resolution", "320p"),
-        "narration_requested": bool(data.get("narration", False)) or is_still_narration(selected_style),
+        "narration_requested": bool(data.get("narration", False)) or (is_still_narration(selected_style) or is_stick_figure(selected_style)),
         "zoom_direction": _zoom_direction(data.get("zoom_direction")),
+        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")),
         "voice_style": voice_choice(data.get("voice_style")),
         "ambience_requested": bool(data.get("ambience", False)),
         "subtitles_requested": bool(data.get("subtitles", False)),
-        "lip_synced_requested": bool(data.get("lip_synced", False)) and not is_still_narration(selected_style),
+        "lip_synced_requested": bool(data.get("lip_synced", False)) and not (is_still_narration(selected_style) or is_stick_figure(selected_style)),
         "video_languages": _normalize_video_languages(settings, data.get("video_languages", [])),
     }
     video_language_names = ", ".join(item["name"] for item in details["video_languages"])
@@ -3619,7 +3622,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "element the brief names (room objects, window view, garden) "
         "in a concrete fixed layout; name only physical props, never "
         "abstractions like care, a line or an expression as props. "
-        + (STILL_RULES if is_still_narration(selected_style) else CONCISE_RULES) + " "
+        + (STILL_RULES if (is_still_narration(selected_style) or is_stick_figure(selected_style)) else CONCISE_RULES) + " "
         + truncate_sentence(style_direction(selected_style), 300)
         + f" Format: {details['video_format']}, category "
         f"{details['category']}, {aspect}, {details['resolution']}, "

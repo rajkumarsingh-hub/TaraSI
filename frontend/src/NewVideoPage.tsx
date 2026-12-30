@@ -29,7 +29,7 @@ import lineThumbnail from './assets/video-styles/line-art.jpg'
 import whiteboardThumbnail from './assets/video-styles/whiteboard.jpg'
 import handwritingThumbnail from './assets/video-styles/handwriting.jpg'
 import explainerThumbnail from './assets/video-styles/animated-explainer.jpg'
-import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection } from './stillNarration'
+import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection, stickCastModes, readStickCastMode, isStickFigureStyle, type StickCastMode } from './stillNarration'
 
 const visualStyles = [
   { id: 'cinematic_cartoon_3d', label: 'Cartoon', description: 'Playful shapes and exaggerated expressions.' },
@@ -347,6 +347,7 @@ export default function NewVideoPage({ mount }: Props) {
   // hybrid (Z-Image master location reference + Klein scenes). Both
   // models are Apache-2.0 per the licence registry.
   const [imageMode, setImageMode] = useState<'klein' | 'z' | 'hybrid'>('klein')
+  const [stickCastMode, setStickCastMode] = useState<StickCastMode>('single')
   // Still-image styles (comic book, line art, animated explainer) are
   // narrated stills with a zoom move: narration is required and lip-sync
   // never applies, whatever stale state another style left behind.
@@ -1057,7 +1058,7 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const buildRequest = () => ({
-    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
+    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
     episode_source_id: episodeSourceId,
     brief_reference_video_ids: referenceVideoIds,
     brief_reference_image_ids: referenceImageIds,
@@ -1184,7 +1185,7 @@ export default function NewVideoPage({ mount }: Props) {
     const mappedIds = storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
-      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, title: derivedTitle,
+      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, title: derivedTitle,
       use_selected_settings: inputMode === 'video_prompt',
       prompt: directInput ? suppliedScript : (storyPlan ? finalPrompt.trim() : effectiveBrief),
       source_brief: directInput ? '' : effectiveBrief,
@@ -1588,7 +1589,7 @@ export default function NewVideoPage({ mount }: Props) {
             <label><input type="checkbox" checked={effectiveNarration} disabled={stillNarration} onChange={event => { setNarrationEnabled(event.target.checked); resetGenerated() }} />Narration</label>
             <label><input type="checkbox" checked={ambientSoundEnabled} onChange={event => { setAmbientSoundEnabled(event.target.checked); resetGenerated() }} />Ambient sound</label>
           </div>
-          {stillNarration && <p className="cat-video-privacy-note">{selectedStyle.label} stills use narration — no lip-sync needed. Each scene is a still image with a slow zoom while the narrator speaks.</p>}
+          {stillNarration && <p className="cat-video-privacy-note">{isStickFigureStyle(visualStyle) ? 'Stick figures are drawn deterministically with narration — no gallery character, no lip-sync, no LTX.' : `${selectedStyle.label} stills use narration — no lip-sync needed. Each scene is a still image with a slow zoom while the narrator speaks.`}</p>}
           <div style={{ display: 'grid', gap: 6, marginTop: 8 }}>
             <label>Narration volume {Math.round(narrationVolume * 100)}%
               <input type="range" min={0} max={150} step={5} value={Math.round(narrationVolume * 100)} disabled={!effectiveNarration} aria-label="Narration volume" onChange={event => { setNarrationVolume(Number(event.target.value) / 100); setDraftSaved(false) }} />
@@ -1613,6 +1614,13 @@ export default function NewVideoPage({ mount }: Props) {
               {zoomDirections.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
             <small>Slow zoom/parallax movement applied to each still scene.</small>
+          </div>}
+          {isStickFigureStyle(visualStyle) && <div className="cat-video-field">
+            <label htmlFor="cat-video-stick-cast">Stick figure cast</label>
+            <select id="cat-video-stick-cast" value={stickCastMode} onChange={event => { setStickCastMode(readStickCastMode(event.target.value)); resetGenerated() }}>
+              {stickCastModes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <small>Multiple figures get distinct colours and accessories. No character gallery selection needed.</small>
           </div>}
           <div className="cat-video-field">
             <label htmlFor="cat-video-image-mode">Image model</label>

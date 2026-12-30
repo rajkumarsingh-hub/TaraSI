@@ -2,7 +2,17 @@
 // (comic panels, line art, explainer illustrations) with a narrator voice
 // and a slow zoom/parallax move per scene. There is no character animation,
 // so narration is always on and lip-sync/singing never apply.
-export const stillNarrationStyles = ['comic_book', 'line_art', 'animated_explainer'] as const
+export const stillNarrationStyles = ['comic_book', 'line_art', 'animated_explainer', 'stick_figure'] as const
+
+export const stickCastModes = [
+  ['single', 'One stick figure character'],
+  ['multiple', 'Multiple stick figure characters'],
+] as const
+export type StickCastMode = typeof stickCastModes[number][0]
+export function readStickCastMode(value: unknown): StickCastMode {
+  return value === 'multiple' ? 'multiple' : 'single'
+}
+export function isStickFigureStyle(style: string): boolean { return style === 'stick_figure' }
 
 export function isStillNarrationStyle(style: string): boolean {
   return (stillNarrationStyles as readonly string[]).includes(style)

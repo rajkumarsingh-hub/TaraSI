@@ -22,6 +22,7 @@ from tara.video import (CLEAN_FRAME_NEGATIVE_PROMPT, resolve_character_reference
                         video_frame_count, video_output_frame_count)
 from tara.video_styles import style_direction
 from tara.still_narration import is_still_narration
+from tara.stick_figure import STICK_STAGES, is_stick_figure
 
 ROOT = DATA_DIR / "video-production"
 
@@ -138,14 +139,17 @@ def pipeline_requirements(project=None, state=None):
             or any(shot.get("environment") or shot.get("location") or shot.get("props")
                    for shot in shots + plan_shots))
         still = is_still_narration(manifest)
+        stick = is_stick_figure(manifest)
         requirements = {
-            "dialogue": dialogue and not still,
-            "narration": narration or still,
-            "speech": speech or still,
-            "audio": audio or still,
-            "lip_sync": bool(manifest.get("lip_synced_requested")) and dialogue and not still,
-            "references": references, "reference_review": references,
-            "still_narration": still, "animated": not still,
+            "dialogue": dialogue and not still and not stick,
+            "narration": narration or still or stick,
+            "speech": speech or still or stick,
+            "audio": audio or still or stick,
+            "lip_sync": bool(manifest.get("lip_synced_requested")) and dialogue and not still and not stick,
+            "references": references and not stick,
+            "reference_review": references and not stick,
+            "still_narration": still, "animated": not still and not stick,
+            "stick_figure": stick,
         }
     # Once designs are known, reference approval exists only if there is
     # something to approve; no designs also means no references stage.
@@ -168,6 +172,8 @@ STILL_STAGE_LABELS = {
 
 def applicable_pipeline_steps(requirements):
     """The snakeline stages for this generation, in pipeline order."""
+    if requirements.get("stick_figure"):
+        return list(STICK_STAGES)
     still = bool(requirements.get("still_narration"))
     steps = []
     for key, label in PIPELINE_STEPS:
@@ -293,7 +299,7 @@ def fingerprint(project):
             "source_brief", "character_profiles", "character_mapping_previews", "reference_characters",
             "brief_reference_image_ids", "brief_reference_video_ids", "lip_synced_requested",
             "narration_requested", "ambience_requested", "narration_volume", "ambience_volume",
-            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode")
+            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode", "stick_cast_mode")
     value = [project.get(k) for k in ("prompt", "target_duration", "aspect_ratio", "frame_rate")]
     value.append({k: manifest.get(k) for k in keys})
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
