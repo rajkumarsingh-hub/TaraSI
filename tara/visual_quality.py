@@ -665,3 +665,39 @@ def review_contradictions(reason, instruction=""):
             found.append(label)
             break
     return found
+
+
+def reference_copy_reason(scene_path, reference_paths, threshold=14.0):
+    """Deterministic near-duplicate check: scene vs each reference.
+
+    A scene that merely re-renders a reference sheet (same pose,
+    composition and plain/black background) has a very small mean
+    absolute pixel difference from that reference at thumbnail
+    scale, whatever a vision reviewer claims. Returns a named
+    defect string, or "" when no reference is near-duplicated.
+    Generic: no character, story or prop is assumed.
+    """
+    try:
+        from PIL import Image
+    except Exception:
+        return ""
+    def thumb(path):
+        with Image.open(path) as image:
+            return list(image.convert("L").resize((32, 32)).getdata())
+    try:
+        scene = thumb(scene_path)
+    except Exception:
+        return ""
+    for reference in reference_paths or []:
+        try:
+            other = thumb(reference)
+        except Exception:
+            continue
+        diff = sum(abs(a - b) for a, b in zip(scene, other)) / len(scene)
+        if diff < threshold:
+            return ("reference-copy defect: scene is a near-duplicate "
+                    "of a reference image (same pose/composition/"
+                    f"background, mean pixel diff {diff:.1f}); a new "
+                    "pose, action, setting and framing are required, "
+                    "with the named location and props visible")
+    return ""

@@ -272,7 +272,11 @@ def scene_pipeline(state, project=None):
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".mov", ".webm", ".m4v"}
 AUDIO_SUFFIXES = {".wav", ".mp3", ".m4a", ".aiff", ".aif", ".flac", ".ogg"}
-CHECKS = ("style", "identity", "location", "props", "interaction", "no_duplicates", "no_text", "hand_anatomy", "prop_contact", "location_continuity")
+class _ReferenceCopy(Exception):
+    """Scene near-duplicates a reference sheet; retry, never approve."""
+
+
+CHECKS = ("style", "identity", "location", "props", "interaction", "no_duplicates", "no_text", "hand_anatomy", "prop_contact", "location_continuity", "scene_not_reference_copy")
 
 
 def root_for(project_id):
@@ -1447,6 +1451,10 @@ class VideoProduction:
             state["message"] = f"Checking scene image {i+1}/{len(state['scenes'])}…"
             self._save(root, state)
             try:
+                from tara.visual_quality import reference_copy_reason
+                copy_reason = reference_copy_reason(target, paths[:4])
+                if copy_reason:
+                    raise _ReferenceCopy(copy_reason)
                 previous = root / f"scene-{i-1}.png" if i else None
                 review_refs = ([previous] if previous and previous.is_file() else []) + paths[:4]
                 passed, reason = visual_review(self.storyboards, [target, *review_refs],
@@ -1454,7 +1462,7 @@ class VideoProduction:
                     "whole scene for the requested style, identity, location, props, physical interaction, "
                     "and absence of added text. Reject subtitles, captions, lyrics, labels, signs or watermarks; "
                     "allow only explicitly specified graphics that belong to clothing. "
-                    "Reject duplicated props or characters. Reject unrequested background figures, implausible relative sizes, "
+                    "Reject duplicated props or characters. Reject a reference-copy: the scene must not repeat a reference image pose, composition or plain/black background, and must visibly show the named setting, action and props in a complete environment; a character alone on a plain background is a failure even if identity matches. Reject unrequested background figures, implausible relative sizes, "
                     + (still_review_criteria() + " "
                        if is_still_narration(project["manifest"]) else "") +
                     "furniture unsuitable for the room, changes to fixed layout and ungrounded objects. "
@@ -1484,6 +1492,10 @@ class VideoProduction:
                 review_unavailable = False
             except InterruptedError:
                 raise
+            except _ReferenceCopy as exc:
+                passed, reason = False, str(exc)
+                scene["image_review"] = "Review suggested: " + reason
+                review_unavailable = False
             except Exception as exc:
                 # Not a pass: the human image-approval gate decides.
                 # Re-rendering cannot fix a down reviewer, so no retry.

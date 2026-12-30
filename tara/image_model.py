@@ -135,31 +135,30 @@ def render_master_reference(prompt, output, width, height, cancel,
         prompt, [], output, width, height, cancel, progress)
 
 
+SCENE_NOT_REFERENCE = (
+    "NEW SCENE, NOT A REFERENCE COPY: invent a new pose, action, "
+    "setting, framing and background for this shot. Any reference "
+    "supplies identity and clothing design only; never copy a "
+    "reference pose, composition, plain or black background, or "
+    "reference-sheet layout. The named location, action and props "
+    "must be visibly present in a complete environment. ")
+
+
 def render_scene_image(mode, prompt, references, output, width, height,
                        cancel, progress):
     """Scene render by mode. Hybrid scenes are Klein multi-reference
-    edits (master + character + prop); Z-only scenes are Z img2img from
-    the first reference (character) or text-to-image, accepting the
-    weaker anchoring that mode implies. Returns (model_name, result).
+    edits (master + character + prop). Z-only scenes are Z
+    text-to-image: img2img from the character sheet copied its
+    standing pose and black background into scenes (verified on
+    Mac, scene 2), so references are identity guidance in the
+    prompt text only, never an img2img base. Returns
+    (model_name, result).
     """
     mode = normalize_image_mode(mode)
     if mode == "z":
-        reference = None
-        if references:
-            raw = base64.b64decode(references[0], validate=True)
-            suffix = (".png" if raw.startswith(b"\x89PNG\r\n\x1a\n")
-                      else ".jpg")
-            handle = tempfile.NamedTemporaryFile(
-                prefix="tara-z-reference-", suffix=suffix, delete=False)
-            handle.write(raw)
-            handle.close()
-            reference = handle.name
-        try:
-            return "z-image-turbo", render_z_image(
-                prompt, output, width, height, cancel, progress,
-                reference=reference)
-        finally:
-            if reference:
-                Path(reference).unlink(missing_ok=True)
+        return "z-image-turbo", render_z_image(
+            SCENE_NOT_REFERENCE + prompt, output, width, height,
+            cancel, progress, reference=None)
     return "flux2-klein-4b", render_local_image(
-        prompt, references, output, width, height, cancel, progress)
+        SCENE_NOT_REFERENCE + prompt, references, output, width,
+        height, cancel, progress)

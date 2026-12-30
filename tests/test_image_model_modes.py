@@ -35,7 +35,9 @@ class ImageModeTests(unittest.TestCase):
             self.assertEqual((name, result), ("flux2-klein-4b", "ok"))
             klein.assert_called_once()
 
-    def test_z_scene_uses_single_reference_img2img(self):
+    def test_z_scene_is_text_to_image_never_reference_copy(self):
+        # Img2img from the character sheet copied its pose and black
+        # background into scenes; Z scenes must not use it as a base.
         import base64
         ref = base64.b64encode(b"\x89PNG\r\n\x1a\nrest").decode()
         with mock.patch.object(image_model, "render_z_image",
@@ -43,7 +45,23 @@ class ImageModeTests(unittest.TestCase):
             name, _ = image_model.render_scene_image(
                 "z", "scene", [ref, ref], "out.png", 576, 1024, None, None)
             self.assertEqual(name, "z-image-turbo")
-            self.assertTrue(z.call_args.kwargs["reference"].endswith(".png"))
+            self.assertIsNone(z.call_args.kwargs["reference"])
+            self.assertIn("NOT A REFERENCE COPY", z.call_args.args[0])
+
+    def test_reference_copy_pixel_check(self):
+        import tempfile
+        from pathlib import Path
+        from PIL import Image
+        from tara.visual_quality import reference_copy_reason
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            ref = root / "ref.png"; scene = root / "scene.png"
+            other = root / "other.png"
+            Image.new("RGB", (64, 64), (0, 0, 0)).save(ref)
+            Image.new("RGB", (64, 64), (4, 4, 4)).save(scene)
+            Image.new("RGB", (64, 64), (240, 240, 240)).save(other)
+            self.assertIn("reference-copy", reference_copy_reason(scene, [ref]))
+            self.assertEqual("", reference_copy_reason(other, [ref]))
 
 
 if __name__ == "__main__":
