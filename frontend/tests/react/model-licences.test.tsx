@@ -1,7 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import ModelLicences from '../../src/ModelLicences'
-import { licenceBadge, monetisedOutputWarning, type LicenceEntry } from '../../src/modelLicences'
+import { licenceBadge, monetisedOutputWarning, type LicenceEntry } from '../../src/modelLicenceData'
 
 const base: LicenceEntry = {
   id: 'flux2-klein-9b', name: 'FLUX.2 Klein 9B',

@@ -1616,7 +1616,7 @@ export default function NewVideoPage({ mount }: Props) {
           </div>}
           <div className="cat-video-field">
             <label htmlFor="cat-video-image-mode">Image model</label>
-            <select id="cat-video-image-mode" value={imageMode} onChange={event => { setImageMode(event.target.value as 'klein' | 'z' | 'hybrid'); resetGenerated() }}>
+            <select id="cat-video-image-mode" value={imageMode} onChange={event => { setImageMode(event.target.value as 'klein' | 'z' | 'hybrid'); setDraftSaved(false) }}>
               <option value="klein">Klein 4B only · Apache-2.0</option>
               <option value="hybrid">Hybrid: Z-Image master + Klein scenes · Apache-2.0</option>
               <option value="z">Z-Image-Turbo only · Apache-2.0</option>
