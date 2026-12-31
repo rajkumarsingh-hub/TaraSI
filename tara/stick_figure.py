@@ -68,13 +68,18 @@ def is_stick_figure(manifest_or_style) -> bool:
 
 
 def render_mode(value) -> str:
-    """Canonical stick render mode: 'depth' (cinematic) or 'doodle'."""
-    return "depth" if str(value or "").strip().lower() in {
+    """Canonical stick render mode: depth3d, depth, or doodle."""
+    value = str(value or "").strip().lower()
+    if value in {"depth3d", "threejs", "three_js", "real_3d"}:
+        return "depth3d"
+    return "depth" if value in {
         "depth", "cinematic", "3d", "cinematic_depth"} else "doodle"
 
 
 def render_mode_label(value) -> str:
-    return ("3D cinematic depth stick" if render_mode(value) == "depth"
+    mode = render_mode(value)
+    return ("Real 3D stick set (three.js)" if mode == "depth3d"
+            else "3D cinematic depth stick" if mode == "depth"
             else "Tile-doodle stick")
 
 
@@ -1233,7 +1238,7 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
     ``progress`` (0..1 through the scene) drives the parallax camera pan;
     ``zoom`` is the camera zoom factor.
     """
-    if getattr(scene, "render_style", "doodle") == "depth":
+    if getattr(scene, "render_style", "doodle") in ("depth", "depth3d"):
         # Cinematic depth: bean-head billboard character in a 3D set.
         from tara.stick_cinematic import render_cinematic_frame
         return render_cinematic_frame(

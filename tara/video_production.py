@@ -2250,7 +2250,7 @@ class VideoProduction:
             manifest["stick_render_mode"] = stick_scene.render_style
             manifest["stick_captions"] = bool(manifest.get("stick_captions"))
             mode_label = render_mode_label(stick_scene.render_style)
-            if stick_scene.render_style == "depth" and palette == "black_white":
+            if stick_scene.render_style in ("depth", "depth3d") and palette == "black_white":
                 # Cinematic depth is a colour technique (white bean
                 # head, outfit colour); black & white is the doodle
                 # palette and would flatten it to grey.
@@ -2259,7 +2259,7 @@ class VideoProduction:
             stick_scene.captions = bool(manifest.get("stick_captions"))
             # Captions show the narration line only, never shot metadata.
             stick_scene.narration = " ".join(lines)
-            stick_scene.camera = "dolly" if stick_scene.render_style=="depth" else "pan"
+            stick_scene.camera = "dolly" if stick_scene.render_style in ("depth", "depth3d") else "pan"
             # Cross-scene continuity (each scene is planned alone): a
             # required prop / place / story time persists until the
             # story releases or changes it.

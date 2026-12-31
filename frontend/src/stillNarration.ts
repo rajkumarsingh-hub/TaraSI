@@ -79,8 +79,9 @@ export function readVoicePreset(value: unknown): VoicePreset {
 export const stickRenderModes = [
   ['doodle', '2D tile doodle'],
   ['depth', '3D cinematic depth — bean character in a 3D set, colour'],
+  ['depth3d', 'Real 3D set (three.js) — camera, depth of field, shadows'],
 ] as const
 export type StickRenderMode = typeof stickRenderModes[number][0]
 export function readStickRenderMode(value: unknown): StickRenderMode {
-  return value === 'depth' ? 'depth' : 'doodle'
+  return value === 'depth3d' ? 'depth3d' : value === 'depth' ? 'depth' : 'doodle'
 }
