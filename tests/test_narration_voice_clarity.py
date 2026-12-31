@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest import mock
 
 from tara.audio_mix import clarity_filter
-from tara.character_references import qwen_lang_code, speech_language
+from tara.character_references import qwen_lang_code, speech_language, verify_spoken_dialogue
 
 
 class ClarityChainTests(unittest.TestCase):
@@ -45,6 +45,29 @@ class NarrationReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact transcript"):
             narration_reference.import_reference(
                 "deep_narrator", __file__, "too short")
+
+
+class VerifySpokenDialogueTests(unittest.TestCase):
+    def _verify(self, heard_text, diagnostics):
+        segment = mock.Mock(text=heard_text)
+        model = mock.Mock()
+        model.transcribe.return_value = ([segment], None)
+        completed = mock.Mock(stdout=b"\x00\x00\x80?")
+        with mock.patch("tara.video_speech_review.speech_model", return_value=model), \
+                mock.patch("tara.character_references.ffmpeg_executable", return_value="ffmpeg"), \
+                mock.patch("tara.character_references.subprocess.run", return_value=completed):
+            return verify_spoken_dialogue(
+                Path("sample.wav"), "every small seed carries a big dream",
+                diagnostics=diagnostics)
+
+    def test_asr_verification_with_diagnostics(self):
+        diagnostics = []
+        self.assertTrue(self._verify("every small seed carries a big dream", diagnostics))
+        self.assertEqual(diagnostics[0]["wer"], 0.0)
+
+    def test_near_match_without_diagnostics(self):
+        # Regression: ratio was only assigned inside diagnostics branch.
+        self.assertTrue(self._verify("every small seed carries big dream", None))
 
 
 if __name__ == "__main__":

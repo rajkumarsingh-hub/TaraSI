@@ -245,11 +245,11 @@ def verify_spoken_dialogue(path, expected, speaker_name=None, progress=None, dia
         segments, _ = model.transcribe(samples, language=code, beam_size=beam, temperature=0,
                                         condition_on_previous_text=False, vad_filter=False)
         actual = " ".join(s.text.strip() for s in segments).strip()
+        heard = _words(actual).split()
+        ratio = difflib.SequenceMatcher(None, wanted, heard).ratio() if wanted else 0.0
         if diagnostics is not None:
-            ratio = difflib.SequenceMatcher(None, wanted, heard).ratio() if wanted else 0.0
             diagnostics.append({"beam": beam, "heard": actual[:400],
                                 "wer": round(1 - ratio, 3)})
-        heard = _words(actual).split()
         if len(wanted) == len(heard) and wanted and all(
                 a == b or (a in names and _name_sound(a) == _name_sound(b))
                 for a, b in zip(wanted, heard)):
