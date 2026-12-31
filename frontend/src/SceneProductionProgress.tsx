@@ -2,7 +2,7 @@ import VideoGenerationPipeline, { type VideoPipelineStep } from './VideoGenerati
 
 export type ScenePipeline = {
   stage: string; status?: string; message?: string; total: number; images: number; animations: number
-  steps?: Array<{ id: string; label: string; status: string; count?: number | null; total?: number | null }>
+  steps?: Array<{ id: string; label: string; status: string; count?: number | null; total?: number | null; progress?: number | null }>
   log?: Array<{ stage: string; message: string; at?: number }>
 }
 
@@ -30,8 +30,10 @@ export default function SceneProductionProgress({ pipeline }: { pipeline: SceneP
   const completed = steps.filter(step => step.status === 'complete').length
   const activeStep = steps.find(step => ['active', 'review', 'ready'].includes(step.status))
   const activeFraction = activeStep
-    ? (activeStep.total != null && activeStep.total > 0 && activeStep.count != null
-      ? Math.min(1, activeStep.count / activeStep.total) : 0.5)
+    ? (activeStep.progress != null
+      ? Math.min(1, Math.max(0, activeStep.progress))
+      : activeStep.total != null && activeStep.total > 0 && activeStep.count != null
+        ? Math.min(1, activeStep.count / activeStep.total) : 0.5)
     : 0
   const percent = steps.length
     ? Math.min(100, (completed + activeFraction) / steps.length * 100) : 0

@@ -62,11 +62,11 @@ PIPELINE_STAGE_IDS = [key for key, _ in PIPELINE_STEPS]
 # every scene production. Approvals are inherent gates in this workflow;
 # reference approval additionally needs reference designs to approve.
 _CONDITIONAL_STAGES = {
-    "narration_script": "still_narration",
+    "narration_script": ("still_narration", "stick_figure"),
     "zoom": "still_narration",
     "model": "animated",
-    "animations": "animated",
-    "video_review": "animated",
+    "animations": ("animated", "stick_figure"),
+    "video_review": ("animated", "stick_figure"),
     "voice": "speech",
     "references": "references",
     "reference_review": "reference_review",
@@ -99,7 +99,7 @@ def pipeline_requirements(project=None, state=None):
         requirements = {key: bool(stored.get(key, True)) for key in
                         ("dialogue", "narration", "speech", "audio",
                          "lip_sync", "references", "reference_review",
-                         "still_narration", "animated")}
+                         "still_narration", "animated", "stick_figure")}
     elif project is None:
         # Scenes alone cannot prove a stage is unneeded (audio/lip-sync
         # live in the manifest), so keep every stage; only settled
@@ -148,7 +148,7 @@ def pipeline_requirements(project=None, state=None):
             "lip_sync": bool(manifest.get("lip_synced_requested")) and dialogue and not still and not stick,
             "references": references and not stick,
             "reference_review": references and not stick,
-            "still_narration": still or stick, "animated": not still,
+            "still_narration": still, "animated": not still and not stick,
             "stick_figure": stick,
         }
     # Once designs are known, reference approval exists only if there is
@@ -170,6 +170,12 @@ STILL_STAGE_LABELS = {
 }
 
 
+def _requirement_met(requirements, key):
+    if isinstance(key, tuple):
+        return any(bool(requirements.get(k)) for k in key)
+    return bool(requirements.get(key, True))
+
+
 def applicable_pipeline_steps(requirements):
     """The snakeline stages for this generation, in pipeline order."""
     if requirements.get("stick_figure"):
@@ -177,7 +183,7 @@ def applicable_pipeline_steps(requirements):
     still = bool(requirements.get("still_narration"))
     steps = []
     for key, label in PIPELINE_STEPS:
-        if not requirements.get(_CONDITIONAL_STAGES.get(key, ""), True):
+        if not _requirement_met(requirements, _CONDITIONAL_STAGES.get(key, "")):
             continue
         if still and key in {"sync", "lipdub", "lip_check"}:
             continue
@@ -189,10 +195,10 @@ def _stage_applicable(state, stage):
     requirements = (state or {}).get("pipeline_requirements")
     if not isinstance(requirements, dict) or not requirements:
         return True
-    return bool(requirements.get(_CONDITIONAL_STAGES.get(stage, ""), True))
+    return _requirement_met(requirements, _CONDITIONAL_STAGES.get(stage, ""))
 
 
-def record_pipeline_stage(state, stage, message):
+def record_pipeline_stage(state, stage, message, progress=None):
     """Move the unified pipeline to a stage and log the transition.
 
     Stages that do not apply to this generation are neither shown nor
@@ -202,6 +208,10 @@ def record_pipeline_stage(state, stage, message):
         return None
     state["pipeline_stage"] = stage
     state["message"] = message
+    if progress is not None:
+        state["stage_progress"] = {"stage": stage,
+                                   "fraction": max(0.0, min(1.0, float(progress))),
+                                   "at": time.time()}
     log = state.setdefault("pipeline_log", [])
     entry = {"stage": stage, "message": message, "at": time.time()}
     if not log or log[-1].get("stage") != stage or log[-1].get("message") != message:
@@ -263,8 +273,13 @@ def scene_pipeline(state, project=None):
                     else "ready" if status == "ready"
                     else "review" if status in {"reference_review", "image_review", "video_review"}
                     else "active")
+        fraction = None
+        sp = state.get("stage_progress") or {}
+        if mode == "active" and sp.get("stage") == key:
+            fraction = sp.get("fraction")
         result.append({"id": key, "label": label, "status": mode,
-                       "count": counts.get(key), "total": total if key in counts else None})
+                       "count": counts.get(key), "total": total if key in counts else None,
+                       "progress": fraction})
     log = [entry for entry in state.get("pipeline_log") or []
            if entry.get("stage") in step_ids]
     return {"stage": stage, "status": status, "message": message, "total": total,
@@ -489,15 +504,21 @@ def speech_manifest(project):
                                       "dialogues": dialogues, "narration": narration}}
 
 
-def run(command, stop=None, env=None):
+def run(command, stop=None, env=None, timeout=None):
     import tempfile
     with tempfile.TemporaryFile() as errors:
         process = subprocess.Popen([str(x) for x in command], stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=errors, start_new_session=True, env=env)
         try:
+            started = time.monotonic()
             while process.poll() is None:
                 if stop and stop.is_set():
                     raise InterruptedError("Production stopped.")
+                if timeout and time.monotonic() - started > timeout:
+                    raise TimeoutError(
+                        f"Local media operation timed out after {timeout:.0f}s "
+                        f"({command[0]}); it was stopped instead of spinning. "
+                        "Resume to retry this scene.")
                 time.sleep(.2)
             if process.returncode:
                 errors.seek(0)
@@ -917,8 +938,8 @@ class VideoProduction:
         with self.lock:
             write_state(root, state)
 
-    def _stage(self, root, state, stage, message):
-        record_pipeline_stage(state, stage, message)
+    def _stage(self, root, state, stage, message, progress=None):
+        record_pipeline_stage(state, stage, message, progress=progress)
         self._save(root, state)
 
     def _reconcile(self, root, state):
@@ -1840,7 +1861,7 @@ class VideoProduction:
                 choice = (self.service.settings.data.get("model_capabilities") or {}).get("ambient_audio", "")
                 try:
                     scene["soundscape"] = mix_soundscape(target, sound_manifest, duration,
-                        run_command=lambda cmd: run(cmd, stop), check_cancel=lambda: check_stop(stop),
+                        run_command=lambda cmd: run(cmd, stop, timeout=120), check_cancel=lambda: check_stop(stop),
                         use_stable_audio=choice == "stable_audio_3_small_sfx" and stable_audio.ready())
                 except InterruptedError:
                     raise
@@ -2047,7 +2068,7 @@ class VideoProduction:
                     try:
                         scene["soundscape"] = mix_soundscape(
                             target, sound_manifest, duration + extra / fps,
-                            run_command=lambda cmd: run(cmd, stop),
+                            run_command=lambda cmd: run(cmd, stop, timeout=120),
                             check_cancel=lambda: check_stop(stop),
                             use_stable_audio=False)  # stick: procedural bed, no per-scene model reload
                     except InterruptedError:
@@ -2156,34 +2177,42 @@ class VideoProduction:
             render_frame(cast, stick_scene, 0.5, width, height,
                          palette=palette,
                          previous_direction=prev_direction).save(poster)
+            mix = root / "speech" / "mix.wav"
+            if not mix.is_file():
+                raise ValueError(
+                    "Narration audio is missing. Prepare the scenes "
+                    "again so narration is measured and mixed.")
             with tempfile.TemporaryDirectory(prefix="stick-", dir=root) as tmp:
                 tmp = Path(tmp)
-                silent = tmp / "silent.mp4"
-                render_video(cast, [stick_scene], silent, width=width,
-                             height=height, fps=fps, palette=palette)
-                mix = root / "speech" / "mix.wav"
-                if not mix.is_file():
-                    raise ValueError(
-                        "Narration audio is missing. Prepare the scenes "
-                        "again so narration is measured and mixed.")
-                # Extract the narration slice first: seeking inside a
-                # two-input mux with -frames:v/-r made ffmpeg spin at
-                # 100% CPU on Mac (clip stuck at 48 bytes).
+                # Single-pass render+mux: extract the exact narration
+                # slice, then encode frames and narration in ONE ffmpeg.
+                # The old silent.mp4 + second mux spun Mac ffmpeg at
+                # 100% CPU for minutes (clip stuck at 48 bytes, 0/7).
                 narration_slice = tmp / "narration.wav"
                 run(["ffmpeg", "-nostdin", "-v", "error", "-y",
                      "-ss", str(start), "-i", mix,
                      "-t", f"{duration + extra / fps:.6f}",
-                     narration_slice], stop)
-                # Re-encode (veryfast) with explicit duration: stream
-                # copy + faststart spins at 100% CPU in Mac ffmpeg.
-                run(["ffmpeg", "-nostdin", "-v", "error", "-y",
-                     "-i", silent, "-i", narration_slice,
-                     "-map", "0:v", "-map", "1:a",
-                     "-c:v", "libx264", "-preset", "veryfast",
-                     "-crf", "18", "-pix_fmt", "yuv420p",
-                     "-c:a", "aac", "-b:a", "192k",
-                     "-t", f"{duration + extra / fps:.6f}",
-                     target], stop)
+                     narration_slice], stop, timeout=60)
+                scene_started = time.monotonic()
+                last_report = [0.0]
+                total_scenes = len(state["scenes"])
+                def _progress(done, total_frames, _i=i):
+                    now = time.monotonic()
+                    if now - last_report[0] < 0.5 and done < total_frames:
+                        return
+                    last_report[0] = now
+                    pct = round(100 * done / max(1, total_frames))
+                    self._stage(
+                        root, state, "animations",
+                        f"Render Stick Animation · Scene {_i + 1} of "
+                        f"{total_scenes} · frame {done}/{total_frames} "
+                        f"({pct}%) · {now - scene_started:.0f}s",
+                        progress=(_i + done / max(1, total_frames))
+                        / max(1, total_scenes))
+                render_video(cast, [stick_scene], target, width=width,
+                             height=height, fps=fps, palette=palette,
+                             audio_path=narration_slice,
+                             progress=_progress, timeout=180)
             prev_direction = stick_scene.direction
             scene["image_status"] = "approved"
             scene["image_asset"] = asset_stamp(poster)
@@ -2212,7 +2241,7 @@ class VideoProduction:
                     try:
                         scene["soundscape"] = mix_soundscape(
                             target, sound_manifest, duration + extra / fps,
-                            run_command=lambda cmd: run(cmd, stop),
+                            run_command=lambda cmd: run(cmd, stop, timeout=120),
                             check_cancel=lambda: check_stop(stop),
                             use_stable_audio=False)  # stick: procedural bed, no per-scene model reload
                     except InterruptedError:

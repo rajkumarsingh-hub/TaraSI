@@ -111,3 +111,27 @@ class UnifiedPipelineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StickPipelineRegressionTests(unittest.TestCase):
+    def test_activity_poll_keeps_stick_stages_no_ltx(self):
+        # video_service polls scene_pipeline(state) with no project; the
+        # stored requirements must retain stick_figure or the UI falls
+        # back to Load video model / Animate and check scenes.
+        project = {"manifest": {"visual_style": "stick_figure",
+                                "narration_requested": True,
+                                "ambience_requested": True}}
+        state = {"status": "working", "scenes": [{"shot": {}}] * 7}
+        state["pipeline_requirements"] = pipeline_requirements(project, state)
+        self.assertFalse(state["pipeline_requirements"]["animated"])
+        record_pipeline_stage(state, "animations",
+                              "Render Stick Animation · Scene 1 of 7",
+                              progress=0.01)
+        pipe = scene_pipeline(state)  # no project: activity poll path
+        labels = [s["label"] for s in pipe["steps"]]
+        self.assertIn("Render Stick Animation", labels)
+        self.assertNotIn("Load video model", labels)
+        self.assertNotIn("Animate and check scenes", labels)
+        active = [s for s in pipe["steps"] if s["status"] == "active"]
+        self.assertEqual(active[0]["id"], "animations")
+        self.assertEqual(active[0]["progress"], 0.01)

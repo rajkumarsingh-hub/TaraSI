@@ -54,7 +54,8 @@ def proportion_report(character_px=210.0):
 STICK_STAGES = [
     ("planning", "Plan Story"), ("narration_script", "Narration Script"),
     ("voice", "Prepare Voice"), ("timing", "Measure Narration"),
-    ("animations", "Render Stick Animation"), ("assembly", "Join Scenes"),
+    ("animations", "Render Stick Animation"),
+    ("video_review", "Approve Scenes"), ("assembly", "Join Scenes"),
     ("sound", "Mix Audio"), ("quality", "Verify Video/Audio"),
     ("export", "Save to Library"), ("complete", "Video Ready"),
 ]
@@ -1203,7 +1204,8 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
 
 
 def render_video(cast, scenes, output, width=576, height=1024, fps=24,
-                 labels=False, narration_audio=None, palette=None):
+                 labels=False, narration_audio=None, palette=None,
+                 audio_path=None, progress=None, timeout=None):
     """Encode scenes + narration audio (list of wav paths or None).
 
     Without narration files, a silent track keeps A/V structure; the
@@ -1222,9 +1224,17 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
             if path:
                 cmd += ["-i", str(path)]
                 audio_inputs.append(len(audio_inputs) + 1)
-    cmd += ["-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
-    silence_idx = 1 + len(audio_inputs)
-    if audio_inputs:
+    if audio_path:
+        # Single-pass: exact narration slice muxed while frames render.
+        # No silent intermediate + second mux (that spun Mac ffmpeg).
+        cmd += ["-i", str(audio_path)]
+        silence_idx = None
+    else:
+        cmd += ["-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        silence_idx = 1 + len(audio_inputs)
+    if audio_path:
+        cmd += ["-map", "0:v", "-map", "1:a"]
+    elif audio_inputs:
         parts, labels_out = [], []
         for n, (idx, dur) in enumerate(zip(audio_inputs, durations)):
             start = sum(durations[:n]) + LEAD_SECONDS
@@ -1236,8 +1246,9 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
         cmd += ["-filter_complex", filt, "-map", "0:v", "-map", "[aout]"]
     else:
         cmd += ["-map", "0:v", "-map", f"{silence_idx}:a"]
-    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-r", str(fps),
-            "-c:a", "aac", "-shortest", str(output)]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p", "-r", str(fps),
+            "-c:a", "aac", "-b:a", "192k", "-t", f"{total:.3f}", str(output)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     import threading
@@ -1245,18 +1256,22 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
     drain = threading.Thread(
         target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
     drain.start()
+    import time as _time
+    _started = _time.monotonic()
+    _total_frames = sum(int(round(d * fps)) for d in durations)
+    _done = 0
     try:
         fade = 0.35
         for si, (scene, dur) in enumerate(zip(scenes, durations)):
             frames = int(round(dur * fps))
             for f in range(frames):
                 t = f / fps
-                progress = t / dur if dur else 0.0
-                zoom = 1.0 + 0.08 * (progress if si % 2 == 0 else 1 - progress)
+                frame_progress = t / dur if dur else 0.0
+                zoom = 1.0 + 0.08 * (frame_progress if si % 2 == 0 else 1 - frame_progress)
                 prev_dir = (getattr(scenes[si - 1], "direction", 1)
                             if si else None)
                 img = render_frame(cast, scene, t, width, height, labels,
-                                   zoom, progress, palette=palette,
+                                   zoom, frame_progress, palette=palette,
                                    previous_direction=prev_dir)
                 if si + 1 < len(scenes) and t > dur - fade:
                     nxt = render_frame(cast, scenes[si + 1], 0, width, height,
@@ -1265,10 +1280,25 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
                     from PIL import Image
                     img = Image.blend(img, nxt, (t - (dur - fade)) / fade)
                 proc.stdin.write(img.tobytes())
+                _done += 1
+                if progress:
+                    progress(_done, _total_frames)
+                if timeout and _time.monotonic() - _started > timeout:
+                    proc.kill()
+                    raise TimeoutError(
+                        f"Stick render timed out after {timeout:.0f}s at frame "
+                        f"{_done}/{_total_frames}; stopped instead of spinning. "
+                        "Resume to retry this scene.")
         proc.stdin.close()
         drain.join(timeout=30)
         err = (err_chunks[0] if err_chunks else b"").decode(errors="replace")
-        if proc.wait() != 0:
+        try:
+            returncode = proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill(); proc.wait()
+            raise TimeoutError("Stick render encoder did not finish within 60s "
+                               "after the last frame; stopped instead of spinning.")
+        if returncode != 0:
             raise RuntimeError(f"FFmpeg stick render failed: {err[-500:]}")
     except BrokenPipeError:
         raise RuntimeError("FFmpeg stick render failed (broken pipe).")
