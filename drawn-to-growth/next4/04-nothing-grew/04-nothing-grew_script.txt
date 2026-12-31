@@ -1,0 +1,70 @@
+Drawn to Growth — Next4 Video #4
+Title: Nothing Grew. Why Keep Watering?
+Format: captions + music (wordless, no narration) · 37s · 1080x1920 · 30fps
+Theme: patience / unseen growth. Prop: two seeds in a split soil cross-section.
+Counter: DAY 1 -> 7 -> 14 -> 21 (HUD pill, drawn after camera).
+Cast: DIGGING = grey figure, grey cap (digs his seed up to check).
+      WATERING = glowing white figure, pale headband (waters a little daily).
+Accent colour: green only (shoot, leaves, flower, moral keyword) — the only
+saturated colour in the video; it appears first at the Day-21 shoot.
+Tagline: Tiny Stories. Big Motivation.
+
+STORYBOARD
+0.0-2.0s  Hook: split soil cross-section, two seeds underground, plots labelled
+          DIGGING / WATERING. Grey is already digging his up (shovel contacts
+          soil, clump scoops). Caption: "Two seeds." DAY 1.
+2.0-4.2s  Day one. Hero kneels and pours a small cup of water (droplet arc,
+          splash rings, percolation dots). Grey keeps digging.
+4.2-5.7s  Close-up: grey holds his seed up, squints at it. "He dug his up..."
+5.7-7.0s  Grey shrugs, seed in hand. Caption: "Growing yet?"
+7.0-9.5s  Grey reburies the seed and pats the soil; hero pours again, calm.
+9.5-12.5s Day jump: sun arc + sky tint shifts, counter ticks DAY 1 -> 7.
+          Surface bare both sides. Underground push-in: a thin white root
+          curls from the hero's seed — viewer only. "Day seven. Nothing."
+12.5-15.0s Grey digs again (close-up), holds up a smaller, drier seed,
+          shakes his head. "He dug again."
+15.0-18.5s Grey reburies; hero just waters. Root network spreads underground
+          (draw-on branching, glowing tips). "The other just watered."
+18.5-20.3s DAY 14. Surface still bare both sides. Hero waters calm.
+          "Day fourteen. Still nothing."
+20.3-23.2s Grey points at the hero's empty patch and laughs (body shake,
+          head bob, straight pointing arm). Music dips. Hero's head dips,
+          then he calmly waters again. "They laughed at him."
+23.2-25.7s Grey digs a third time; the seed crumbles in his hand. He slumps,
+          then sits by his empty hole, seed gone.
+25.0-28.4s "But underground... something was happening." Counter ticks to
+          DAY 21; underground push-in: full root system under a bare surface.
+28.6s     Reversal close-up: green shoot pops through the surface (soil
+          clumps fly), unfurls two leaves, bud forms.
+31.6-33.0s Flower opens (green family only), pollen sparkles, grey lifts his
+          head and watches. Music bloom swell.
+33.0-37.0s Moral tableau: hero kneels by the flower; grey quietly plants a
+          new seed and waters it — a first white root curls underground.
+          Moral revealed word by word, tagline + DRAWN TO GROWTH held.
+
+CAPTIONS (exact, burned in, headline style; accent word muted until reveal)
+[0.0s] Two seeds.
+[2.0s] Day one.
+[4.0s] He dug his up...
+[6.5s] "Growing yet?"
+[9.5s] Day seven. Nothing.
+[12.5s] He dug again.
+[15.5s] The other just watered.
+[18.5s] Day fourteen. Still nothing.
+[22.0s] They laughed at him.
+[25.0s] But underground...
+[28.0s] something was happening.
+[33.0s] MORAL: Roots grow before results show.
+
+MUSIC (Raj rule: chosen by scenario activeness + theme)
+Patience theme, low activeness = slow, calm, sparse. Original procedural
+score, no samples: patient piano at 72 BPM (Am-F-C-G), one note per beat,
+gentle repetition mirroring the daily watering ritual; soft pad + low bass.
+Slight mocking dip under the laughter/digging beats (20.3-23.2s); soft
+layers and intensity build as roots grow underground (9.5-27.8s); held
+breath before the shoot, then a hopeful bloom swell in major (C-G-Am-F)
+at the shoot/flower (28.6-33s); calm resolve on the moral tableau.
+Synced SFX only: shovel dig/scrape on each stroke, water pours, soil pats,
+seed crumble, shoot pop, flower/moral chimes, soft chuckle bursts.
+Master loudnorm -14 LUFS, TP -1. No narration: the frame carries the
+story muted.

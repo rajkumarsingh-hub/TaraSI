@@ -1,0 +1,66 @@
+{
+ "voice": "en-US-GuyNeural",
+ "rate": "-12%",
+ "chunks": [
+  {
+   "i": 0,
+   "text": "Both wanted to reach home before dark.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk0.mp3",
+   "dur": 3.384
+  },
+  {
+   "i": 1,
+   "text": "The proud one threw away the map.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk1.mp3",
+   "dur": 3.12
+  },
+  {
+   "i": 2,
+   "text": "I know the way.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk2.mp3",
+   "dur": 2.16
+  },
+  {
+   "i": 3,
+   "text": "He ignored the first sign.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk3.mp3",
+   "dur": 2.76
+  },
+  {
+   "i": 4,
+   "text": "Then the second.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk4.mp3",
+   "dur": 2.28
+  },
+  {
+   "i": 5,
+   "text": "The quiet one stopped, asked, and listened.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk5.mp3",
+   "dur": 3.96
+  },
+  {
+   "i": 6,
+   "text": "One wrong step... and pride was stuck in the mud.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk6.mp3",
+   "dur": 4.056
+  },
+  {
+   "i": 7,
+   "text": "Then a hand reached down.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk7.mp3",
+   "dur": 2.712
+  },
+  {
+   "i": 8,
+   "text": "Not to mock. To help.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk8.mp3",
+   "dur": 3.96
+  },
+  {
+   "i": 9,
+   "text": "Ego falls alone. Learning reaches back.",
+   "file": "/home/hatch/workspace/drawn-to-growth/next4/03-threw-the-map/work/chunk9.mp3",
+   "dur": 4.92
+  }
+ ]
+}

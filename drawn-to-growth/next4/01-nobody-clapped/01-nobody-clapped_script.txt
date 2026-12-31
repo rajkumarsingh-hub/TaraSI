@@ -1,0 +1,57 @@
+Drawn to Growth — Nobody Clapped
+Title: Nobody Clapped. Why Did He Stay?
+Format: captions + music (WORDLESS, no narration) · 36s · 1080x1920 · 30fps
+Theme: discipline unseen (motivation quits, quiet discipline stays).
+Prop: one gold alarm clock (5:00) + worn running shoes.
+Cast: MOTIVATION = grey figure, grey cap (loud starter, snoozes Day 3).
+      DISCIPLINE = glowing white figure, gold headband (same run every dawn).
+Accent colour: gold (alarm / dawn / worn shoe / DAY counter / moral keywords).
+Counter: DAY 1 -> 2 -> 3 -> 7 -> 14 -> 21 -> 30, big top HUD.
+Poster text: DAY 30. STILL HERE.
+Tagline: Tiny Stories. Big Motivation.
+
+STORYBOARD
+0.0-2.3s  Hook: darkness, gold alarm huge centre frame, bells shaking,
+          sound arcs, DAY 1. Grey in bed slams SNOOZE (1.55s); hero
+          already kneeling, tying his shoe in window dawn light.
+2.3-6.9s  Dawn street, both run. Grey sprints ahead, arms high (4.5s),
+          celebrating for nobody. Hero steady behind. Counter DAY 2.
+6.9-10.3s Day 3: alarm again. Grey blanket over head, Zzz, clean shoes
+          dusty on floor. Hero's bed made and empty, gold footprints out.
+10.3-14.6s Empty dawn street. Hero runs alone past dark window (Zzz).
+          No crowd, no applause. Counter DAY 7.
+14.6-19.9s Rain: hero alone, puddles, splashes, same route. Counter
+          DAY 7 -> DAY 14. Shoes wearing.
+19.9-24.9s Fog / grey dawn: hero slower but upright, breath puffs, lamps.
+          Counter DAY 21 -> DAY 30. Nobody watching.
+24.9-29.2s Reversal close-up: two shoes by two doors — CLEAN. DUSTY. vs
+          WORN THIN. (thin sole, toe patch, scuffs). Push-in on worn shoe.
+29.2-36.0s Moral tableau: hero ties worn shoe at dawn, stands, looks at
+          camera, runs out of frame. Moral word by word, tagline held.
+          Final frame: alarm clock rises, 5:00 — loop back to hook.
+
+CAPTIONS (exact, burned in, headline style, accent word in gold)
+[0.0s] Day one.
+[2.3s] Both promised.
+[4.5s] He ran loud.
+[7.0s] Day three: snooze.
+[10.3s] No crowd.
+[12.5s] No applause.
+[14.7s] Rain came.
+[17.3s] He showed up.
+[20.5s] Day thirty.
+[23.0s] Nobody watching.
+[29.7s] MORAL: Nobody claps on day thirty. Keep going.
+
+MUSIC DESIGN (Raj rule: choose music by scenario activeness + theme)
+Discipline theme = steady determined pulse that builds over days.
+Original procedural, A minor, 96 BPM, piano arpeggio + pad + bass.
+Energy follows scene activeness: sparse dawn piano Day 1 (bedroom),
+pulse builds through the loud run, energy dip at Day 3 snooze and the
+empty street, driving pulse (bass 8ths + kick + hats) through the rain
+and fog repetitions, peak at Day 30 / worn-shoe close-up, then calm
+C-major resolve with payoff chime on the moral. Sparse synced SFX:
+alarm bells (hook, Day 3, loop), snooze clicks, hero footfalls on
+gait strikes, rain bed + splashes, dawn bird chirps, moral chime.
+Master -14 LUFS, TP -1 (two-pass loudnorm). No narration: the frame
+carries the story muted.

@@ -1,0 +1,32 @@
+{
+ "accent": "warm amber (house light / map route / counter)",
+ "ai_disclosure": "Yes (altered/synthetic content)",
+ "description": "He threw away the map. Pride got stuck. Learning reached back. Send this to someone who never asks for help.\n\nDrawn to Growth — Tiny Stories. Big Motivation.\nMotivation Unlocked - 10:30 AM & 7:30 PM IST. Subscribe and tap the bell.\n\n#shorts #ego #motivation #lifelessons #mindset",
+ "duration_s": 39.0,
+ "files": {
+  "master": "03-threw-the-map_master.mp4",
+  "metadata_json": "03-threw-the-map_metadata.json",
+  "metadata_txt": "03-threw-the-map_metadata.txt",
+  "poster": "03-threw-the-map_poster.png",
+  "review540": "03-threw-the-map_review540.mp4",
+  "script": "03-threw-the-map_script.txt"
+ },
+ "format": "narration + captions + music",
+ "fps": 30,
+ "language": "English",
+ "made_for_kids": false,
+ "moral": "Ego falls alone. Learning reaches back.",
+ "music": "Original procedural, chosen by scenario activeness/theme: confident/brash striding march at map throw and sign ignores, minor tension through bushes, quiet listening pluck + owl, humbling near-silence in mud, warmth at hand reach, hopeful lift walking home, calm resolve on moral. Ducked under narration throughout.",
+ "narration": "Both wanted to reach home before dark. The proud one threw away the map. I know the way. He ignored the first sign. Then the second. The quiet one stopped, asked, and listened. One wrong step... and pride was stuck in the mud. Then a hand reached down. Not to mock. To help. Ego falls alone. Learning reaches back.",
+ "number": 3,
+ "playlist": "Daily Lessons",
+ "poster_text": "ASK. LISTEN. ARRIVE.",
+ "resolution": "1080x1920",
+ "series": "Drawn to Growth",
+ "slot_ist": "2027-01-02T19:30:00+05:30",
+ "slot_status": "proposed — publish only with Raj's approval; nothing uploaded",
+ "slug": "03-threw-the-map",
+ "tagline": "Tiny Stories. Big Motivation.",
+ "title": "He Threw the Map. Who Reached Home?",
+ "voice": "edge-tts en-US-GuyNeural, rate -12%"
+}

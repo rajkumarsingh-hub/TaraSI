@@ -1,0 +1,65 @@
+Drawn to Growth — #3 Threw the Map (ego vs learning)
+Title: He Threw the Map. Who Reached Home?
+Format: narration + captions + music · 39s · 1080x1920 · 30fps
+Slot: 2 Jan 2027, 7:30 PM IST (proposed — publish only with Raj's approval; nothing uploaded)
+Playlist: Daily Lessons
+Poster text: ASK. LISTEN. ARRIVE.
+Cast: PROUD = grey figure, grey cap (lost in the bushes). QUIET = glowing white figure, amber headband.
+Accent colour: warm amber (house light, map route, SIGNS IGNORED counter, moral keyword).
+Tagline: Tiny Stories. Big Motivation.
+Moral: Ego falls alone. Learning reaches back.
+Voice: edge-tts en-US-GuyNeural, rate -12%, generated per sentence chunk, trimmed,
+placed at the times below; captions sync to chunk starts. Music ducked under narration.
+
+NARRATION (exact) + STORYBOARD
+[0.6s]  "Both wanted to reach home before dark."
+        Hook: fork in a dusk forest, distant amber house light. Grey holds the
+        map open; quiet hero beside him. White stepping stones mark the right path.
+[3.6s]  "The proud one threw away the map."
+        Grey crumples the map, throws it over his shoulder; hero reaches up, catches it.
+[6.4s]  "I know the way."
+        Grey: chest out, hands on hips, chin up, strides into the dark fork.
+        Hero unfolds the map right-side up and studies the dotted route.
+[8.9s]  "He ignored the first sign."
+        Signpost 1 (arrow to home): grey strides past. HUD: SIGNS IGNORED 1.
+        Hero follows the white stones, map in hand.
+[11.9s] "Then the second."
+        Signpost 2 waved away (counter 2); thorny bushes scratch him, cap flies off.
+[14.9s] "The quiet one stopped, asked, and listened."
+        Hero stops at signpost 1, cups his ear to an owl on the post, nods,
+        points along the stones, hurries on.
+[19.3s] "One wrong step... and pride was stuck in the mud."
+        Signpost 3 half-buried, stepped over (counter 3). Grey sinks to his
+        knees in mud (figure lowers, ripples spread), flails, then goes still.
+[23.9s] "Then a hand reached down."
+        Close-up: hero at the mud's edge reaches down. Grey's hand rises, hesitates.
+[26.9s] "Not to mock. To help."
+        Hands meet exactly; hero pulls him out onto the stones.
+[30.6s] "Ego falls alone. Learning reaches back."
+        Tableau: both on the white stones, house light ahead, grey now holding
+        the map. Moral reveals word by word with the narration.
+[34.6s] TINY STORIES. BIG MOTIVATION. / DRAWN TO GROWTH — held tableau to 39.0s.
+
+CAPTIONS (burned in, headline style, accent word in amber, synced to narration)
+[0.6s] Both wanted to reach home before dark.
+[3.6s] The proud one threw away the map.
+[6.4s] I know the way.
+[8.9s] He ignored the first sign.
+[11.9s] Then the second.
+[14.9s] The quiet one stopped, asked, and listened.
+[19.3s] One wrong step... and pride was stuck in the mud.
+[23.9s] Then a hand reached down.
+[26.9s] Not to mock. To help.
+[30.6s] MORAL: Ego falls alone. Learning reaches back.
+
+AUDIO — music chosen by scenario activeness/theme (Raj rule), original procedural:
+0-8s confident/brash striding march (brass stabs, marching kick, D major) for the
+map throw and "I know the way"; 8-14.5s striding continues while minor-key tension
+strings build through sign 2 and the bushes; 14.5-19s quiet listening (sparse pluck,
+owl hoots); 19-23.5s humbling dip — music falls to near-silence in the mud (one lone
+piano note); 23.5-29s warmth enters at the hand reach (major pad, soft piano);
+29-34.5s hopeful lift walking home; 34.5-39s calm resolve on the moral.
+Ducked under narration throughout (~14 dB below voice in pauses, deeper under speech).
+Sparse SFX: paper crumple, throw whoosh, catch, map unfold, sign creaks (x3), bush
+scratch, hat flop, owl, mud squelch/splash, hand clasp, pull release, moral chime.
+Master loudnorm -14 LUFS, TP -1.

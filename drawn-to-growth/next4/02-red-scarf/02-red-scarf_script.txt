@@ -1,0 +1,61 @@
+Drawn to Growth — Next4 Video 2
+Title: Who Returned the Red Scarf?
+Format: MUSIC ONLY, near-textless (no narration, no captions; moral text at end only)
+        38s · 1080x1920 · 30fps
+Theme: kindness returned. Prop: one red scarf — the only saturated colour in a
+       blue-grey winter world.
+Cast: HERO = glowing white figure (gives his scarf away).
+      SMALL = pale figure, ~0.62x height, shivering on the bench; returns taller.
+      PASSER-BY = grey figure in a tight coat (walks past, twice).
+Tagline: Tiny Stories. Big Motivation.
+
+STORYBOARD
+0.0-2.0s   Hook CU: snow, small figure shivering on a bench, breath puffs,
+           shiver lines. Lamp glow, bare tree.
+2.0-4.4s   Wide: hero enters from the left, red scarf fluttering — the only
+           colour in the frame. He slows as he sees the small figure.
+4.4-6.9s   Grey passer-by walks past, coat pulled tight, arms crossed, eyes
+           forward. Exits. Small figure's shiver grows.
+6.9-9.2s   Hero stops, looks, walks to the bench and stands beside the small
+           figure.
+9.2-13.2s  CU: hero unwinds his scarf slowly (tail shrinks, ribbon arcs across),
+           wraps it twice around the small figure's neck. Music softens.
+13.2-14.6s Shivering stops. Small smile. He stands.
+14.6-16.3s Small figure runs off warm, scarf fluttering behind him.
+16.3-18.8s Hero walks on, arms crossed, now shivering himself. Exits.
+18.8-23.4s Seasons pass on the empty bench (no text): snow stops, sky lightens,
+           first pale leaves on the tree, leaves drift, then snow and dark
+           winter return.
+23.4-26.7s Hero returns, older posture (hunched, slower), no scarf, shivering.
+           Sits on the bench where the small figure sat.
+26.7-29.2s CU: alone, colder, breath puffs, shiver lines.
+29.2-31.6s Reversal CU: from behind, the red scarf settles around the hero's
+           neck. Hands place it. Shivering stops; he straightens.
+31.6-33.6s Pull back: the small figure, now taller, stands behind the bench.
+           Two steaming cups wait on the bench; he picks them up, offers one,
+           hero takes it. He sits beside the hero.
+33.6-38.0s Moral tableau: bench shared, one scarf shared between them (sagging
+           ribbon + both neck bands), cups raised in a toast (clink 34.55s).
+           Grey passer-by crosses in the background, alone and cold.
+           Moral word by word from 34.15s: "Kindness always finds its way back."
+           (Kindness in scarf red.) Tagline 36.15s: TINY STORIES. BIG MOTIVATION.
+           / DRAWN TO GROWTH. Held final frame mirrors the hook bench.
+
+TEXT ON SCREEN
+None until the moral. [34.15s] MORAL: Kindness always finds its way back.
+
+AUDIO — music chosen by scenario activeness + theme (Raj's rule)
+Activeness is LOW and the theme is tenderness, so there is NO driving beat:
+warm, gentle, slow piano + pad at 72 BPM, original procedural composition
+(no samples), A minor winter harmony (Am-F-C-G) lifting toward C major at
+the return. Arc synced to the story: cold sparse opening (few piano notes,
+wind audible) -> softening as the scarf is given (9.6-13.4s) -> brief warmth
+as the small figure runs off -> quiet lonely dip while the hero shivers and
+the seasons pass (16.2-29.2s) -> held breath, then an emotional swell with
+chime arpeggio as the scarf settles back and the cups are shared
+(29.7-33.6s) -> calm warm resolve under the moral.
+Sparse synced SFX only: winter wind (gusting, calms in spring and at the
+tableau), soft snow footsteps, fabric whoosh on the unwind, soft chime when
+the shivering stops, cup pickup and toast clink, moral chime.
+Master loudnorm -14 LUFS, true peak -1 dB. No narration: the story reads
+muted, worldwide.
