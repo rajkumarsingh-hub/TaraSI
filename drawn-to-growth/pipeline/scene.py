@@ -65,10 +65,16 @@ def _integrate(speed_fn):
         t = i / FPS
         v = speed_fn(t - 0.5 / FPS)
         d[i] = d[i-1] + v / FPS
-        ph[i] = ph[i-1] + (v / 3.55) / FPS   # stride length ~3.55 m
+        ph[i] = ph[i-1] + (v / 7.6) / FPS    # cycle length 7.6 m -> ~1.5 Hz
     return d, ph
 D_RED, PH_RED = _integrate(_speed_red)
 D_TEAL, PH_TEAL = _integrate(_speed_teal)
+def _dash(speed_fn):
+    off = np.zeros(NFR)
+    for i in range(1, NFR):
+        off[i] = off[i-1] + 72.0 * speed_fn(i/FPS - 0.5/FPS) / FPS
+    return off
+DASH_RED, DASH_TEAL = _dash(_speed_red), _dash(_speed_teal)
 CAM = np.zeros(NFR)
 for i in range(NFR):
     w_t = 0.5 + 0.22 * min(1.0, max(0.0, (i/FPS - 24.0) / 4.0))
@@ -129,7 +135,7 @@ def stumble_pose(t, phase):
 def knee_pose():
     p = Pose(); p.hip_h = 0.30; p.lean = 0.16; p.head_dx = 0.02; p.gaze = -0.6
     p.feet = [(-0.06, 0.30), (0.30, 0.30)]       # one knee down, one foot planted
-    p.knee_bend = [-1, 1]
+    p.knee_bend = [-1, -1]
     p.hands = [(0.34, 0.26), (-0.10, 0.10)]      # hand braced on ground
     p.elbow_bend = [1, -1]
     return p
@@ -161,14 +167,14 @@ def watcher_pose(t):
         return blend(run, stumble_pose(t, ph), k)
     if 13.0 <= t < 16.8:
         # copying: exaggerated long stride, arms stiff, synced wrong
-        cp = gait_pose(at(PH_TEAL, t) + 0.5, 1.05, stride=1.45, arm_amp=0.35)
-        cp.gaze = -1.0; cp.lean = 0.10
+        cp = gait_pose(at(PH_TEAL, t) + 0.5, 1.05, stride=1.28, arm_amp=0.35)
+        cp.gaze = -1.0; cp.lean = 0.055
         return blend(run, cp, pulse(t, 13.0, 13.7, 16.2, 16.8))
     if 17.2 <= t < 19.2:
         return blend(run, knee_pose(), pulse(t, 17.2, 17.65, 18.55, 19.2))
     if 23.1 <= t < 24.3:                          # cone hop
         hp = gait_pose(ph, 0.5); hp.hip_h += 0.10 * math.sin(seg(t, 23.1, 24.0) * math.pi)
-        hp.lean = -0.04; hp.gaze = -1.0
+        hp.lean = 0.02; hp.gaze = -1.0
         hp.hands = [(-0.30, -0.28), (0.32, -0.34)]
         return blend(run, hp, pulse(t, 23.1, 23.35, 23.95, 24.3))
     if t >= 28.3:
@@ -234,17 +240,16 @@ def floodlights(ctx, t):
                     ctx.ellipse([fx-22+i*17, lane_y-574, fx-10+i*17, lane_y-560],
                                 fill=(235, 244, 255, 235))
 
-def track(ctx, t, cam_d, lane_y, accent_line, minimal=False):
+def track(ctx, t, cam_d, lane_y, accent_line, minimal=False, dash_off=0.0):
     # ground plane + sheen
     ctx.rect([0, lane_y, W, lane_y+150], fill=(11, 14, 24, 255))
     ctx.rect([0, lane_y, W, lane_y+3], fill=accent_line+(190,))
-    # scrolling lane dashes (every 4 m)
-    start_m = math.floor(cam_d - 34)
-    for m in range(start_m, start_m + 72):
-        x = CENTER_X + (m * 4 - cam_d) * PX_M
-        if -80 < x < W + 80:
-            ctx.rect([x, lane_y+36, x+34, lane_y+40], fill=(120, 134, 160, 62))
-            ctx.rect([x, lane_y+88, x+34, lane_y+92], fill=(120, 134, 160, 32))
+    # lane dashes scroll at stance-foot ground speed (no skating/dragging)
+    base = -(dash_off % 190)
+    for k in range(-1, 8):
+        x = base + k * 190
+        ctx.rect([x, lane_y+36, x+64, lane_y+41], fill=(130, 144, 170, 78))
+        ctx.rect([x+95, lane_y+88, x+159, lane_y+93], fill=(130, 144, 170, 40))
     # distance boards every 50 m
     for m in (range(50, 351, 50) if not minimal else []):
         x = CENTER_X + (m - cam_d) * PX_M
@@ -400,7 +405,7 @@ def frame(t):
     backdrop(ctx, t, cam_d, warm)
     floodlights(ctx, t)
     # lanes
-    track(ctx, t, cam_d, LANE1_Y, (150, 70, 66), minimal=tableau>0.5)
+    track(ctx, t, cam_d, LANE1_Y, (150, 70, 66), minimal=tableau>0.5, dash_off=at(DASH_RED, t))
     # divider band with edge light
     for (cxr, cyr, s_) in CROWD[::2]:  # dim crowd heads in divider band
         x = ((cxr - cam_d*0.004 + 0.37) % 1.0) * W
@@ -408,7 +413,7 @@ def frame(t):
         r = 6.5*s_
         ctx.ellipse([x-r, y-r, x+r, y+r], fill=(22, 28, 44, 110))
     ctx.rect([0, LANE1_Y+150, W, LANE1_Y+153], fill=(70, 82, 110, 160))
-    track(ctx, t, cam_d, LANE2_Y, (52, 140, 134), minimal=tableau>0.5)
+    track(ctx, t, cam_d, LANE2_Y, (52, 140, 134), minimal=tableau>0.5, dash_off=at(DASH_TEAL, t))
     if tableau < 0.5:
         finish_line(ctx, t, cam_d)
 
@@ -439,7 +444,7 @@ def frame(t):
         wp = blend(wp, stand, seg(t, 32.2, 32.8))
         wx = lerp(wx, 452, rise)
         # forward: turned back (facing -1), walks, extends hand, then stands beside
-        walk = gait_pose(t * 1.5, 0.42)
+        walk = gait_pose(t * 0.85, 0.42)
         walk.gaze = 1.0
         offer = stand_pose(lean=0.12, hands=[(0.44, 0.02), (-0.16, 0.18)],
                            feet=[(0.20, 0.54), (-0.20, 0.54)])

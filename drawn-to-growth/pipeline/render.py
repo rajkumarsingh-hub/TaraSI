@@ -6,7 +6,7 @@ import io, os, subprocess, sys, wave
 import numpy as np
 from multiprocessing import Pool
 
-ROOT = os.path.expanduser("~/workspace/drawn-to-growth/focus1")
+ROOT = os.path.expanduser("~/workspace/drawn-to-growth/focus1-v2")
 WORK = os.path.join(ROOT, "work")
 sys.path.insert(0, WORK)
 SLUG = "02-looking-sideways"
@@ -72,7 +72,7 @@ def main(outdir):
     # --- poster: hook frame + poster text ---
     from PIL import Image, ImageDraw
     import engine
-    img = scene.frame(0.3)
+    img = scene.frame(6.9)
     d = ImageDraw.Draw(img, "RGBA")
     d.rectangle([0, 0, 1080, 400], fill=(4, 6, 12, 238))
     f1 = engine.font(118, "ExtraBold"); f2 = engine.font(118, "ExtraBold")

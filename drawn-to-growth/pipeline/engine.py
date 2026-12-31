@@ -159,27 +159,66 @@ class Pose:
         self.gaze = 1.0        # +1 forward, -1 looking back (cap brim + eye)
         self.feet = [(-0.10, 0.54), (0.12, 0.54)]   # rel hip, y down to ground
         self.hands = [(-0.16, 0.18), (0.18, 0.16)]
-        self.knee_bend = [1, 1]; self.elbow_bend = [-1, -1]
+        # IK bend sign: mid-joint offset = (-uy, ux)*h*bend. For a limb
+        # pointing down, bend=-1 puts the joint FORWARD (+x, knee) and
+        # bend=+1 puts it BACK (-x, elbow). v1 had both reversed, which
+        # made knees bend backwards and read as "dragged by a rope".
+        self.knee_bend = [-1, -1]; self.elbow_bend = [1, 1]
         self.alpha = 1.0
 
+# Sprint cycle keyframes per leg, u = leg phase 0..1.
+# u=0 foot strike (ahead of hip), 0..STANCE stance (foot travels back at
+# constant speed = ground speed, no skating), toe-off, heel recovery,
+# knee drive, extension, paw-back into next strike. Flight phase occurs
+# when neither leg is in stance (stance 0.38 < 0.5).
+STANCE = 0.38
+_SWING_KEYS = [  # (u, x/A, lift/h at full speed)
+    (0.38, -1.00, 0.015),   # toe-off, leg extended behind
+    (0.47, -0.74, 0.20),    # heel recovery: shin folds, foot tucks up
+    (0.58, -0.12, 0.295),   # knee driving forward/up
+    (0.70,  0.46, 0.30),    # thigh up, foot under knee
+    (0.84,  0.88, 0.175),   # shin extends forward
+    (0.94,  1.03, 0.055),   # reach, starting paw-back
+    (1.00,  1.00, 0.0),     # strike
+]
+def _foot_traj(u, amp, lift_scale):
+    u = u % 1.0
+    if u < STANCE:
+        # stance: linear backward travel, foot planted on ground
+        return amp * (1.0 - 2.0 * u / STANCE), 0.0
+    for (u0, x0, l0), (u1, x1, l1) in zip(_SWING_KEYS, _SWING_KEYS[1:]):
+        if u0 <= u <= u1:
+            k = (u - u0) / (u1 - u0)
+            k = k * k * (3 - 2 * k)
+            return amp * lerp(x0, x1, k), lerp(l0, l1, k) * lift_scale
+    return amp, 0.0
+
 def gait_pose(phase, speed=1.0, lean=None, arm_amp=1.0, stride=1.0):
-    """Run cycle. phase in cycles. speed 0..1.3 scales amplitude."""
+    """Sprint cycle. phase in cycles (2 steps). speed 0..1.3 scales
+    stride/lift/lean. Body drives FORWARD: ~10deg lean, head leading."""
     p = Pose()
     s = clamp(speed, 0, 1.3)
-    p.lean = (0.02 + 0.055*s) if lean is None else lean
-    p.hip_h = 0.525 - 0.012*s + 0.016*abs(math.sin(phase*2*math.pi))*s
-    p.head_dx = 0.03 + 0.02*s
-    amp = (0.13 + 0.17*s) * stride
+    # shoulder dx for ~7-12deg forward lean over shoulder_dy=0.26
+    p.lean = (0.026 + 0.030*s) if lean is None else lean
+    # bob: dip at each strike (phase 0, 0.5), rise through flight
+    p.hip_h = 0.532 - 0.008*(1-s) - 0.015*s*math.cos(phase*4*math.pi)
+    p.hip_dx = 0.006*math.sin(phase*2*math.pi)      # slight pelvis sway
+    p.head_dx = 0.022 + 0.016*s                     # head leads the lean
+    p.head_dy = -0.004*math.cos(phase*4*math.pi)    # head stays level-ish
+    amp = (0.155 + 0.115*s) * stride                # half stride length / h
+    lift_scale = 0.45 + 0.55*s
+    arm_a = (0.105 + 0.065*s) * arm_amp
     for i in range(2):
-        ph = phase + i*0.5
-        swing = math.sin(ph*2*math.pi)
-        lift = max(0.0, math.sin(ph*2*math.pi + 0.9)) * (0.04 + 0.10*s)
-        # foot: forward swing, lift during recovery; y rel hip (ground = hip_h)
-        p.feet[i] = (swing*amp + 0.02, p.hip_h - lift)
-        # arms opposite to same-side leg, elbows bent, hands at waist/chest height
-        asw = math.sin((ph+0.5)*2*math.pi) * (0.11 + 0.13*s) * arm_amp
-        p.hands[i] = (asw + 0.04, -0.01 - 0.03*s + 0.03*math.cos(ph*2*math.pi))
-        p.elbow_bend[i] = -1
+        u = (phase + i*0.5) % 1.0
+        fx, lift = _foot_traj(u, amp, lift_scale)
+        p.feet[i] = (fx, p.hip_h - lift)
+        p.knee_bend[i] = -1                          # knee forward, always
+        # arm opposite to same-side leg: leg strikes fwd -> arm back.
+        # Hand cheek (front, high) to pocket (back, low), elbow ~90deg back.
+        hx = -arm_a * math.cos(u*2*math.pi) + 0.015
+        hy = 0.105 - 0.075*(hx/arm_a if arm_a else 0) - 0.02*s
+        p.hands[i] = (hx, hy)
+        p.elbow_bend[i] = 1                          # elbow points back
     return p
 
 def stand_pose(lean=0.02, hands=None, feet=None, hip_h=0.54):
@@ -195,14 +234,14 @@ def draw_figure(layer_draw, x, gy, h, color, pose, facing=1, token=None,
     d = layer_draw
     hip = (x + pose.hip_dx*h*facing, gy - pose.hip_h*h)
     shoulder = (hip[0] + pose.lean*h*facing, hip[1] - pose.shoulder_dy*h)
-    head_r = h/10.2
+    head_r = h/9.1
     head = (shoulder[0] + (pose.head_dx*h + 0.015*h)*facing,
             shoulder[1] - 0.055*h - head_r + pose.head_dy*h)
     col = color + (int(255*pose.alpha),) if len(color) == 3 else color
-    torso_w = h*0.098; limb_w = h*0.070; shin_w = h*0.054
+    torso_w = h*0.092; limb_w = h*0.063; shin_w = h*0.047
     thigh = shin = 0.285*h; upper = 0.175*h; fore = 0.165*h
     # far limbs slightly darker for depth
-    far = mix(color[:3], (10, 12, 20), 0.28) + (col[3],)
+    far = mix(color[:3], (10, 12, 20), 0.40) + (col[3],)
     joints = {}
     for i in (0, 1):
         foot = (hip[0] + pose.feet[i][0]*h*facing, hip[1] + pose.feet[i][1]*h)
@@ -227,7 +266,7 @@ def draw_figure(layer_draw, x, gy, h, color, pose, facing=1, token=None,
     # hands (mitten) + shoes
     for i in (0, 1):
         hx, hy = joints[("arm", i)][1]
-        r = h*0.034
+        r = h*0.030
         d.ellipse([(hx-r)*SS, (hy-r)*SS, (hx+r)*SS, (hy+r)*SS], fill=col if i else far)
         fx, fy = joints[("leg", i)][1]
         sc = (shoe + (col[3],)) if shoe else (col if i else far)
