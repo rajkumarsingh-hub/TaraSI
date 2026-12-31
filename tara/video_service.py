@@ -1928,6 +1928,33 @@ class VideoServiceMixin:
                         f"({early_text_check.get('reason') or 'checker unavailable'}). "
                         "The video was not saved. Restore the local text "
                         "checker and try again.")
+            def apply_measured_scene_duration(proj):
+                """Narration-measured scene timeline wins over planned target.
+
+                Stick/comic timelines are measured from TTS (e.g. 31.13s
+                for a 10s plan). Conforming/speech-reviewing against the
+                plan truncated narration and blocked export with missing
+                lines, so every downstream step uses the measured scene
+                duration when approved scenes exist.
+                """
+                if not scene_approved or not production:
+                    return proj
+                try:
+                    _root, _state = production.approved(proj)
+                except Exception:
+                    return proj
+                fps_local = int(proj["frame_rate"])
+                measured = float(_state.get("duration") or 0)
+                ends = [int(sc.get("end") or 0) for sc in _state.get("scenes") or []]
+                if ends:
+                    measured = max(measured, max(ends) / fps_local)
+                timing = (proj.get("manifest") or {}).get("production_timing") or {}
+                timing_ends = [int(sc.get("end") or 0) for sc in timing.get("scenes") or []]
+                if timing_ends:
+                    measured = max(measured, max(timing_ends) / fps_local)
+                if measured > float(proj["target_duration"]):
+                    proj["target_duration"] = measured
+                return proj
             from tara.video_tracks import conform_video_length
             def run_conform(command):
                 with svc.tempfile.TemporaryFile() as errors:
@@ -1950,6 +1977,7 @@ class VideoServiceMixin:
                 project = self.video_projects.get(self.video_jobs[job_id]["project_id"])
             if project is None:
                 raise RuntimeError("That saved project was not found after rendering.")
+            apply_measured_scene_duration(project)
             if character_video:
                 # Never conform a character clip to the planned estimate:
                 # conform clones the last frame and pads silence to reach
@@ -1994,6 +2022,7 @@ class VideoServiceMixin:
             project = self.video_projects.get(project_id)
             if project is None:
                 raise RuntimeError("That saved project was not found after rendering.")
+            apply_measured_scene_duration(project)
             if character_video:
                 # Soundscape, speech review, tracks and the export record
                 # below all read target_duration from this re-fetched copy.
