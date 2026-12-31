@@ -2779,10 +2779,14 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
         staged_text = " ".join(
             str(shot.get(k) or "") for shot in shots
             for k in ("action", "staging")).casefold()
+        synonyms = {"home": ("home", "house"), "house": ("house", "home"),
+                    "shop": ("shop", "store"), "store": ("store", "shop"),
+                    "path": ("path", "trail"), "trail": ("trail", "path")}
         for element in brief_setting_elements(brief):
             head = element.split()[-1]
-            if not re.search(r"\b" + re.escape(element) + r"\b|\b" +
-                             re.escape(head) + r"s?\b", staged_text):
+            names = synonyms.get(head, (element, head))
+            if not any(re.search(r"\b" + re.escape(name) + r"s?\b",
+                                 staged_text) for name in names):
                 issues.append(
                     f"brief setting element {element!r} is never "
                     "staged in any shot; place it visibly in the "

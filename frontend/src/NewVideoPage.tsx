@@ -10,7 +10,7 @@ import VideoBriefReferences from './VideoBriefReferences'
 import ParallelRecovery from './ParallelRecovery'
 import MediaVideoPlayer from './MediaVideoPlayer'
 import MediaThumbnail from './MediaThumbnail'
-import { autoMapCast, castLocksMarker, castReplacements, mappedCastPrompt, mappedStory, replaceCastText, type Character, type CharacterMapping, type StoryPlan } from './videoCastMapping'
+import { autoMapCast, castLocksMarker, castReplacements, genderMismatch, mappedCastPrompt, mappedStory, replaceCastText, type Character, type CharacterMapping, type StoryPlan } from './videoCastMapping'
 
 // Code-split: only loaded when the user opens the storyboard studio.
 const StoryboardStudio = lazy(() => import('./StoryboardStudio'))
@@ -1068,7 +1068,7 @@ export default function NewVideoPage({ mount }: Props) {
     frame_rate: Number(fps), resolution,
     narration: effectiveNarration, ambience: ambientSoundEnabled, subtitles: false,
     narration_volume: narrationVolume, ambience_volume: ambienceVolume,
-    lip_synced: effectiveLipSync, character_ids: selectedIds,
+    lip_synced: effectiveLipSync, character_ids: isStickFigureStyle(visualStyle) ? [] : selectedIds,
     video_languages: selectedVideoLanguages.map(code => ({ code, name: videoLanguageLabel(code) })),
   })
 
@@ -1184,7 +1184,7 @@ export default function NewVideoPage({ mount }: Props) {
 
   const makeProjectPayload = (linkedConversationId = conversationId, storyPlan = plan, originalPrompt = generatedPrompt, promptText = editablePrompt, mapping = characterMapping) => {
     const derivedTitle = projectTitle()
-    const mappedIds = isStickFigureStyle(visualStyle) ? selectedIds : storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
+    const mappedIds = isStickFigureStyle(visualStyle) ? [] : storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
       mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, title: derivedTitle,
@@ -1197,7 +1197,7 @@ export default function NewVideoPage({ mount }: Props) {
       reference_characters: directInput ? {} : Object.fromEntries(Object.entries(referenceCharacters).filter(([image, character]) => referenceImageIds.includes(image) && mappedIds.includes(character))),
       story_plan: directInput || !storyPlan ? null : mappedStory(storyPlan, mapping, characters), story_plan_prompt_original: directInput ? '' : originalPrompt,
       character_mapping: !directInput && storyPlan ? mapping : undefined,
-      brief_character_ids: !directInput && storyPlan ? selectedIds : undefined,
+      brief_character_ids: !directInput && storyPlan && !isStickFigureStyle(visualStyle) ? selectedIds : undefined,
       character_mapping_previews: !directInput && storyPlan ? mappingPreviews : undefined,
       character_mapping_source_plan: !directInput ? storyPlan : undefined,
       character_mapping_source_prompt: !directInput && storyPlan ? promptText : undefined,
@@ -1208,7 +1208,7 @@ export default function NewVideoPage({ mount }: Props) {
       narration_volume: narrationVolume, ambience_volume: ambienceVolume,
       generation_flow: 'auto',
       auto_duration: true, fit_length_to_script: true,
-      character_ids: directInput ? selectedIds : mappedIds,
+      character_ids: isStickFigureStyle(visualStyle) ? [] : directInput ? selectedIds : mappedIds,
       video_languages: selectedVideoLanguages.map(code => ({ code, name: videoLanguageLabel(code) })),
     }
   }
@@ -1455,9 +1455,15 @@ export default function NewVideoPage({ mount }: Props) {
     view: 'library', section: 'videos', filename: videoPath.split(/[\\/]/).pop() || '',
   })
 
-  const castSection = (
+  const genderWarning = isStickFigureStyle(visualStyle) ? null : genderMismatch(brief, selectedCharacters, characters)
+  const castSection = isStickFigureStyle(visualStyle) ? (
+        <section className="cat-video-card cat-video-cast-section">
+          <div className="cat-video-section-head"><span className="cat-video-step-number">05</span><div><h2>Video Cast</h2><p>Stick figure stories use no gallery character — the stick cast comes from your brief.</p></div></div>
+        </section>
+  ) : (
         <section className="cat-video-card cat-video-cast-section">
           <div className="cat-video-section-head"><span className="cat-video-step-number">05</span><div><h2>Video Cast</h2><p>Select up to 2 saved characters.</p></div></div>
+          {genderWarning && <p role="alert" className="cat-video-inline-error">Your story character looks {genderWarning.wanted}, but {genderWarning.selected.name} is {genderWarning.chosen}.{genderWarning.suggestion ? <> Use {genderWarning.suggestion.name} instead? <button type="button" className="cat-video-text-button" onClick={() => setSelectedIds([genderWarning.suggestion!.id])}>Select {genderWarning.suggestion.name}</button></> : ' Choose a matching gallery character.'}</p>}
           {charactersLoading ? <div className="cat-video-inline-state">Loading saved characters…</div> : charactersError ? <div className="cat-video-inline-error">{charactersError}<button type="button" className="cat-video-text-button" onClick={() => dispatchBridgeEvent(mount.ownerDocument, 'tara:video-character-list-refresh-request')}>Try again</button></div> : characters.length ? <div className="cat-video-character-grid">{characters.map(character => <button type="button" className="cat-video-character-card" aria-pressed={selectedIds.includes(character.id)} key={character.id} title={character.description} onClick={() => toggleCharacter(character)}><span className="cat-video-cast-frame">
             {(character.character_image_id || character.generated_media_id)
               ? <MediaThumbnail className="cat-video-cast-preview" id={character.character_image_id || character.generated_media_id!} kind={character.character_image_id ? 'image' : 'video'} alt={`${character.name} preview`} />
@@ -1627,7 +1633,7 @@ export default function NewVideoPage({ mount }: Props) {
             <select id="cat-video-stick-palette" value={stickPalette} onChange={event => { setStickPalette(readStickPalette(event.target.value)); resetGenerated() }}>
               {stickPalettes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
-            <small>Rich detailed scenery in the palette you choose — colour, black &amp; white, sepia, pastel or night. A palette named in your prompt is honoured too.</small>
+            <small>Bold outline doodle on paper, like the stick figure tile — black &amp; white, colour, sepia, pastel or night. A palette named in your prompt is honoured too.</small>
           </div>}
           <div className="cat-video-field">
             <label htmlFor="cat-video-image-mode">Image model</label>
@@ -1746,7 +1752,7 @@ export default function NewVideoPage({ mount }: Props) {
             </div>}
           </div>}
           {isStickFigureStyle(visualStyle)
-            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple doodle stick figures' : 'One doodle stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette. No gallery character is needed on screen; a selected saved character only lends its narration voice.</p></div>
+            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple doodle stick figures' : 'One doodle stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette. No gallery character is used at all — the stick cast comes from your brief and these settings.</p></div>
             : <CharacterMappingPanel story={plan} mapping={characterMapping} library={characters} activeRole={mappingRole}
             setActiveRole={setMappingRole} change={changeMapping} styleLabel={styleLabel} styleId={requestStyle}
             previews={mappingPreviews} onPreview={(key, id) => { setMappingPreviews(current => ({ ...current, [key]: id })); setDraftSaved(false) }}

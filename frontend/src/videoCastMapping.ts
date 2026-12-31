@@ -159,3 +159,25 @@ export function mappedCastPrompt(text: string, story: StoryPlan, mapping: Charac
     '- ' + character.name + ': ' + character.description + (character.dialogue_style ? '\n  Dialogue style: ' + character.dialogue_style : '')).join('\n'))
 }
 
+
+export type GenderCue = 'female' | 'male' | null
+export function genderCue(text: string): GenderCue {
+  const t = ` ${String(text || '').toLowerCase()} `
+  const female = /\b(female|woman|women|girl|girls|lady|mother|mom|sister|daughter|wife|she|her|hers|actress|heroine|queen|princess)\b/.test(t)
+  const male = /\b(male|man|men|boy|boys|father|dad|brother|son|husband|he|him|his|actor|hero|king|prince)\b/.test(t)
+  if (female === male) return null
+  return female ? 'female' : 'male'
+}
+export function characterGender(character: Character): GenderCue {
+  return genderCue(`${character.name} ${character.description || ''} ${character.dialogue_style || ''}`)
+}
+// A female story must not silently use a male gallery character (or the
+// reverse): report the mismatch and the matching gallery character.
+export function genderMismatch(brief: string, selected: Character[], all: Character[]) {
+  const wanted = genderCue(brief)
+  if (!wanted || selected.length !== 1) return null
+  const chosen = characterGender(selected[0])
+  if (!chosen || chosen === wanted) return null
+  const suggestion = all.find(c => c.id !== selected[0].id && characterGender(c) === wanted) || null
+  return { wanted, chosen, selected: selected[0], suggestion }
+}

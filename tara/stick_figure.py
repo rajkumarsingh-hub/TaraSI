@@ -124,8 +124,30 @@ class Scene:
     backwards: bool = False        # only when the brief explicitly asks
 
 
-def build_cast(mode, names=None, count=None):
-    """Cast from settings/brief names. Single forces exactly one figure."""
+_FEMALE_CUES = ("she", "her", "girl", "woman", "female", "lady",
+                "mother", "sister", "daughter")
+_MALE_CUES = ("he", "him", "his", "boy", "man", "male", "father",
+              "brother", "son")
+
+
+def figure_gender(text):
+    """'female'/'male'/None from explicit brief cues only."""
+    import re as _re
+    words = set(_re.findall(r"[a-z]+", str(text or "").casefold()))
+    female = bool(words & set(_FEMALE_CUES))
+    male = bool(words & set(_MALE_CUES))
+    if female == male:
+        return None
+    return "female" if female else "male"
+
+
+def build_cast(mode, names=None, count=None, brief=""):
+    """Cast from settings/brief names. Single forces exactly one figure.
+
+    A female lead (explicit she/her/girl cues in the brief) keeps one
+    consistent bow + skirt outline in every scene; no gallery character
+    is ever mapped into stick figure.
+    """
     mode = cast_mode(mode)
     names = [str(n).strip() for n in (names or []) if str(n).strip()]
     if mode == "single":
@@ -133,8 +155,11 @@ def build_cast(mode, names=None, count=None):
     else:
         wanted = count or max(2, len(names))
         names = (names + [f"Friend {i}" for i in range(1, wanted + 1)])[:wanted]
+    female_lead = figure_gender(brief) == "female"
     return [Figure(name=n, color=PALETTE[i % len(PALETTE)],
-                   accessory=ACCESSORIES[i % len(ACCESSORIES)] if i else "",
+                   accessory=("bow" if i == 0 and female_lead else
+                              ACCESSORIES[i % len(ACCESSORIES)] if i else ""),
+                   skirt=bool(i == 0 and female_lead),
                    scale=1.0 if i == 0 else 0.94,
                    skin=SKIN[i % len(SKIN)], hair=HAIR[i % len(HAIR)])
             for i, n in enumerate(names)]

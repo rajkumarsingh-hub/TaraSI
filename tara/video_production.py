@@ -2120,7 +2120,8 @@ class VideoProduction:
         names = [str(c.get("name")) for c in plan.get("characters", [])
                  if isinstance(c, dict) and c.get("name")]
         cast = build_cast(mode, names[:1] if mode == "single" else names,
-                          count=3 if mode == "multiple" else None)
+                          count=3 if mode == "multiple" else None,
+                          brief=str(manifest.get("source_brief") or ""))
         speech = {**project, "manifest": speech_manifest(project)}
         from tara.soundscape import planned_cues
         sounds = (planned_cues(speech["manifest"],
