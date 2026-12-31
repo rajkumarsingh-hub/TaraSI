@@ -44,7 +44,14 @@ STILL_RULES = (
     "Plausible contact and gravity; no floating, clipping, morphing or distorted anatomy. "
     "One clear subject per scene. Narration is off-screen audio only: no visible narrator, "
     "no character dialogue, no lip-sync, natural closed or gently expressive mouths. "
-    "No panels, speech bubbles, subtitles, captions, lettering, watermarks or text overlays."
+    "No panels, speech bubbles, subtitles, captions, lettering, watermarks or text overlays. "
+    "Proportionate world (character height = 1 unit): door 1.16 tall, house wall 1.52, "
+    "roof peak 2.28, mature tree 2.62 with layered canopy, umbrella canopy 0.92 wide with "
+    "ribs and scalloped edge gripped by its curved handle; never draw the character taller "
+    "than a door or shrink houses/trees to toy size. Layered scenery: background sky/hills, "
+    "mid-ground detailed buildings and trees, foreground path/grass/flowers; subject on a "
+    "rule-of-thirds focal point. Story arc hook, problem, effort, turn, resolution; emotion "
+    "and action match each beat."
 )
 
 
@@ -814,9 +821,22 @@ def derive_cast(topic: str, selected=None, model_cast=None):
         cast.append({"name": name, "kind": cast_kind(name, identity),
                      "visual_identity": meaningful_identity(name, identity, topic),
                      "dialogue_style": str(item.get("dialogue_style") or "")})
+    selected_cast = bool(cast)
     if not cast:
         cast = _brief_subjects(topic)
     by_key = {c["name"].casefold(): c for c in cast}
+    if selected_cast:
+        # The gallery selection is authoritative. A different proper
+        # name in the brief is the story role the user is recasting,
+        # not a hard-coded character: map it to the sole selected
+        # character so plan text, shots and dialogue follow the switch.
+        # With several selected characters, only an exact selected name
+        # is grounded; other brief names are dropped for user mapping.
+        for subject in _brief_subjects(topic):
+            key = subject["name"].casefold()
+            if key in by_key or subject["name"].casefold().startswith("the "):
+                continue
+            name_map[key] = cast[0]["name"] if len(cast) == 1 else None
     for item in model_cast or []:
         if not isinstance(item, dict):
             continue
@@ -829,8 +849,12 @@ def derive_cast(topic: str, selected=None, model_cast=None):
             continue
         if name.casefold() in by_key:
             member = by_key[name.casefold()]
-            if _thin_identity(member["name"], member["visual_identity"]) or \
-                    not _thin_identity(name, identity):
+            # A selected gallery identity is authoritative: planner
+            # prose must never overwrite its age/build/face/clothing.
+            # Only a brief-derived cast member may be enriched.
+            if not selected_cast and (
+                    _thin_identity(member["name"], member["visual_identity"]) or
+                    not _thin_identity(name, identity)):
                 member["visual_identity"] = meaningful_identity(
                     member["name"], identity or member["visual_identity"], topic)
             name_map[name.casefold()] = member["name"]
@@ -842,7 +866,11 @@ def derive_cast(topic: str, selected=None, model_cast=None):
         if subject is not None:
             name_map[name.casefold()] = subject["name"]
             continue
-        if re.search(r"\b" + re.escape(name) + r"\b", str(topic or ""), re.I) \
+        if selected_cast and len(cast) == 1 and re.search(
+                r"\b" + re.escape(name) + r"\b", str(topic or ""), re.I):
+            # Brief role recast to the sole selected gallery character.
+            name_map[name.casefold()] = cast[0]["name"]
+        elif re.search(r"\b" + re.escape(name) + r"\b", str(topic or ""), re.I) \
                 and not selected:
             member = {"name": name, "kind": cast_kind(name, identity),
                       "visual_identity": meaningful_identity(name, identity, topic),

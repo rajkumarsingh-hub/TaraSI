@@ -3,7 +3,7 @@ import { dispatchBridgeEvent } from './bridgeEvent'
 import VideoGenerationPipeline, { type VideoFrameProgress, type VideoOperationEvent, type VideoPipelineStep } from './VideoGenerationPipeline'
 import MediaVideoPlayer from './MediaVideoPlayer'
 import MediaThumbnail from './MediaThumbnail'
-import { copyCharacterText, emptyIdentity, identityBrief, identityDefaults, identityLabels, resolveIdentity, type IdentityFields, type IdentityKey } from './characterIdentity'
+import { copyCharacterText, emptyIdentity, identityBrief, identityPlaceholders, identityLabels, resolveIdentity, type IdentityFields, type IdentityKey } from './characterIdentity'
 import CharacterVisualStylePicker, { characterVisualStyle } from './CharacterVisualStylePicker'
 import ImageGenerationPipeline, { type ImagePipelineState } from './ImageGenerationPipeline'
 import './character-review.css'
@@ -474,6 +474,7 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
 
   const saveCharacter = async (generate: boolean, replaceId?: string) => {
     if (saving || uploading || readOnly) return
+    if (structured && (!resolveIdentity(identity).name || !identityBrief(identity))) { setFeedback('Enter this character’s name and at least one identity detail. Empty fields are not filled from another character.'); return }
     setSaving(true)
     setConflict(null)
     setFeedback('Saving character configuration…')
@@ -611,13 +612,13 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
       <fieldset disabled={readOnly} className="character-spec-fields">
       {(reviewTab === 'appearance' || reviewTab === 'wardrobe' || reviewTab === 'performance') && (structured ? <>
         <section className="character-form-section">
-        {reviewTab === 'appearance' && <p className="character-default-note">* Empty fields use the displayed defaults.</p>}
+        {reviewTab === 'appearance' && <p className="character-default-note">Empty fields stay unspecified; placeholders are examples only and are never saved.</p>}
         {identityGroups.filter((_, index) => index === (reviewTab === 'appearance' ? 0 : reviewTab === 'wardrobe' ? 1 : 2)).map(group => <div className="character-field-group" key={group.title}>
           <h3>{group.title}</h3><div className="character-identity-grid">
         {group.keys.map(key => <div key={key}>
           <label>{identityLabels[key]}{key === 'name'
-            ? <input ref={nameInput} maxLength={80} placeholder={identityDefaults[key]} value={identity[key]} onChange={e => setIdentity(current => ({ ...current, [key]: e.target.value }))} />
-            : <textarea rows={4} maxLength={280} placeholder={identityDefaults[key]} value={identity[key]} onChange={e => setIdentity(current => ({ ...current, [key]: e.target.value }))} />}</label>
+            ? <input ref={nameInput} maxLength={80} placeholder={identityPlaceholders[key]} required value={identity[key]} onChange={e => setIdentity(current => ({ ...current, [key]: e.target.value }))} />
+            : <textarea rows={4} maxLength={280} placeholder={identityPlaceholders[key]} value={identity[key]} onChange={e => setIdentity(current => ({ ...current, [key]: e.target.value }))} />}</label>
         </div>)}
         </div></div>)}</section>
       </> : reviewTab === 'appearance' ? <>
@@ -629,7 +630,7 @@ export function VideoCharacterEditor({ mount, reviewCharacter, editing = false, 
       {reviewTab === 'voice' && <section className="character-form-section"><strong>Voice and dialogue</strong>
       <p className="character-default-note">Age, species, gender, language and direction guide the local voice. A child (12 or under) automatically gets a young voice (Junior/Princess) instead of an adult voice; Hindi has no child voice on macOS, so a reference recording is needed for a true Hindi child voice. Preview the saved result above.</p>
       {video && inference !== 'video' && <p className="character-default-note">Voice source: reference video audio. Tara uses this reference for voice preview and character dialogue.</p>}
-      {video && inference !== 'video' && <p className="character-default-note">Voice reference video is used to condition Aryan’s voice. The words spoken in a character video always come from Video → Video guidance.</p>}
+      {video && inference !== 'video' && <p className="character-default-note">Voice reference video is used to condition the character’s voice. The words spoken in a character video always come from Video → Video guidance.</p>}
       <div className="character-identity-grid">
       <label>Species<input maxLength={60} placeholder="Human, animal, robot…" value={voiceTraits.species || ''}
         onChange={e => setVoiceTraits(current => ({ ...current, species: e.target.value }))} /></label>

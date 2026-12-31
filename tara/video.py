@@ -3,7 +3,7 @@
 from __future__ import annotations
 from tara.video_styles import video_style, style_direction
 from tara.still_narration import is_still_narration, zoom_direction as _zoom_direction
-from tara.stick_figure import cast_mode as _stick_cast_mode, is_stick_figure
+from tara.stick_figure import cast_mode as _stick_cast_mode, is_stick_figure, palette_mode as _stick_palette
 from tara.image_model import normalize_image_mode as _image_mode
 
 from tara.diagnostics import log_event, log_exception
@@ -1487,7 +1487,7 @@ class VideoProjects:
             "video_languages": list(data.get("video_languages", [])),
             "narration_requested": bool(data.get("narration", False)) or ((is_still_narration(video_style(data.get("visual_style"))) or is_stick_figure(video_style(data.get("visual_style")))) and not data.get("character_video")),
             "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")),
+            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")),
         "image_mode": _image_mode(data.get("image_mode")),
             "image_mode": _image_mode(data.get("image_mode")),
             "narration_volume": normalize_volume(data.get("narration_volume"), "Narration volume"),
@@ -3501,7 +3501,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "resolution": data.get("resolution", "320p"),
         "narration_requested": bool(data.get("narration", False)) or (is_still_narration(selected_style) or is_stick_figure(selected_style)),
         "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")),
+        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")),
         "voice_style": voice_choice(data.get("voice_style")),
         "ambience_requested": bool(data.get("ambience", False)),
         "subtitles_requested": bool(data.get("subtitles", False)),

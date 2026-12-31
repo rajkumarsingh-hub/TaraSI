@@ -29,7 +29,7 @@ import lineThumbnail from './assets/video-styles/line-art.jpg'
 import whiteboardThumbnail from './assets/video-styles/whiteboard.jpg'
 import handwritingThumbnail from './assets/video-styles/handwriting.jpg'
 import explainerThumbnail from './assets/video-styles/animated-explainer.jpg'
-import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection, stickCastModes, readStickCastMode, isStickFigureStyle, type StickCastMode } from './stillNarration'
+import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection, stickCastModes, readStickCastMode, isStickFigureStyle, type StickCastMode, stickPalettes, readStickPalette, type StickPalette } from './stillNarration'
 
 const visualStyles = [
   { id: 'cinematic_cartoon_3d', label: 'Cartoon', description: 'Playful shapes and exaggerated expressions.' },
@@ -37,7 +37,7 @@ const visualStyles = [
   { id: 'photorealistic_3d', label: 'Photorealistic', description: 'Natural materials and camera realism.' },
   { id: 'claymation', label: 'Claymation', description: 'Hand sculpted clay figures and textures.' },
   { id: 'comic_book', label: 'Comic book', description: 'Bold ink outlines and comic shading.' },
-  { id: 'stick_figure', label: 'Stick figure animation', description: 'Simple figures made from lines and circles.' },
+  { id: 'stick_figure', label: 'Stick figure animation', description: 'Expressive stick characters in a detailed, proportionate illustrated world.' },
   { id: 'line_art', label: 'Line art animation', description: 'Clean outlines with minimal shading.' },
   { id: 'whiteboard', label: 'Whiteboard animation', description: 'Drawings and notes revealed on a whiteboard.' },
   { id: 'handwriting', label: 'Handwriting animation', description: 'Handwritten strokes appearing on the page.' },
@@ -171,14 +171,14 @@ function CharacterMappingPanel({ story, mapping, library, activeRole, setActiveR
   return <section className="cat-video-card cat-video-mapping">
     <h3>Character mapping</h3>
     {story.characters.length ? <>
-      <p>Match each story character to a saved character.</p>
+      <p>Match each story character to a saved character. Click a portrait to choose a different gallery character; the plan, references and voice update to that character.</p>
       <div className="cat-video-mapping-list">{story.characters.map(role => {
         const character = library.find(item => item.id === mapping[role.name])
         return <div className="cat-video-mapping-row" key={role.name}>
           <strong>{role.name}</strong><span className="cat-video-mapping-arrow" aria-hidden="true">→</span>
           <div className="cat-video-mapping-tile">
             {character ? <>
-              <span className="cat-video-mapping-portrait" title={character.name}><CharacterPortrait character={character} preview={previews[styleId + ':' + character.id]} /></span>
+              <button type="button" className="cat-video-mapping-portrait" title={'Change ' + character.name} aria-label={'Change character for ' + role.name + ' (currently ' + character.name + ')'} onClick={() => setActiveRole(role.name)}><CharacterPortrait character={character} preview={previews[styleId + ':' + character.id]} /></button>
               <button type="button" className="cat-video-mapping-remove" aria-label={'Remove ' + character.name + ' mapping'} onClick={() => change(role.name, null)}>×</button>
             </> : <button type="button" className="cat-video-mapping-question" aria-label={'Choose character for ' + role.name} onClick={() => setActiveRole(role.name)}>?</button>}
           </div>
@@ -348,6 +348,7 @@ export default function NewVideoPage({ mount }: Props) {
   // models are Apache-2.0 per the licence registry.
   const [imageMode, setImageMode] = useState<'klein' | 'z' | 'hybrid'>('klein')
   const [stickCastMode, setStickCastMode] = useState<StickCastMode>('single')
+  const [stickPalette, setStickPalette] = useState<StickPalette>('colour')
   // Still-image styles (comic book, line art, animated explainer) are
   // narrated stills with a zoom move: narration is required and lip-sync
   // never applies, whatever stale state another style left behind.
@@ -760,7 +761,7 @@ export default function NewVideoPage({ mount }: Props) {
       setNarrationEnabled(restoredAudio.narration)
       setVoiceStyle(restoredAudio.voice_style)
       setZoomDirection(readZoomDirection(manifest.zoom_direction))
-      setImageMode(manifest.image_mode === 'z' || manifest.image_mode === 'hybrid' ? manifest.image_mode : 'klein')
+      setImageMode(manifest.image_mode === 'hybrid' || (manifest.image_mode === 'z' && !(Array.isArray(briefIds) && briefIds.length)) ? manifest.image_mode : manifest.image_mode === 'z' ? 'hybrid' : 'klein')
       setAmbientSoundEnabled(Boolean(manifest.ambience_requested))
       setNarrationVolume(readVolume(manifest.narration_volume))
       setAmbienceVolume(readVolume(manifest.ambience_volume))
@@ -1047,6 +1048,7 @@ export default function NewVideoPage({ mount }: Props) {
     if (next.length > 2) { setError('Choose up to 2 saved characters.'); return }
     setError('')
     setSelectedIds(next)
+    if (next.length && imageMode === 'z') { setImageMode('hybrid'); setNotice('Image model changed to Hybrid: Z-Image only cannot condition a saved character identity.') }
     if (inputMode === 'topic' && selecting && next.length === 1 && character.video_specs) {
       const nextAspect = requestedFormat.aspect || character.video_specs.aspect_ratio || '16:9'
       setAspect(nextAspect)
@@ -1058,7 +1060,7 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const buildRequest = () => ({
-    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
+    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
     episode_source_id: episodeSourceId,
     brief_reference_video_ids: referenceVideoIds,
     brief_reference_image_ids: referenceImageIds,
@@ -1185,7 +1187,7 @@ export default function NewVideoPage({ mount }: Props) {
     const mappedIds = storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
-      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, title: derivedTitle,
+      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, title: derivedTitle,
       use_selected_settings: inputMode === 'video_prompt',
       prompt: directInput ? suppliedScript : (storyPlan ? finalPrompt.trim() : effectiveBrief),
       source_brief: directInput ? '' : effectiveBrief,
@@ -1620,16 +1622,21 @@ export default function NewVideoPage({ mount }: Props) {
             <select id="cat-video-stick-cast" value={stickCastMode} onChange={event => { setStickCastMode(readStickCastMode(event.target.value)); resetGenerated() }}>
               {stickCastModes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
-            <small>Multiple figures get distinct colours and accessories. No character gallery selection needed.</small>
+            <small>Multiple figures get distinct line colours and accessories. No character gallery selection needed.</small>
+            <label htmlFor="cat-video-stick-palette">Stick figure palette</label>
+            <select id="cat-video-stick-palette" value={stickPalette} onChange={event => { setStickPalette(readStickPalette(event.target.value)); resetGenerated() }}>
+              {stickPalettes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <small>Rich detailed scenery in the palette you choose — colour, black &amp; white, sepia, pastel or night. A palette named in your prompt is honoured too.</small>
           </div>}
           <div className="cat-video-field">
             <label htmlFor="cat-video-image-mode">Image model</label>
             <select id="cat-video-image-mode" value={imageMode} onChange={event => { setImageMode(event.target.value as 'klein' | 'z' | 'hybrid'); setDraftSaved(false) }}>
               <option value="klein">Klein 4B only · Apache-2.0</option>
               <option value="hybrid">Hybrid: Z-Image master + Klein scenes · Apache-2.0</option>
-              <option value="z">Z-Image-Turbo only · Apache-2.0</option>
+              <option value="z" disabled={selectedIds.length > 0}>Z-Image-Turbo only · Apache-2.0{selectedIds.length ? ' (not for saved characters)' : ''}</option>
             </select>
-            <small>Hybrid: Z-Image makes one master location reference; Klein generates scenes from master + character + prop references.</small>
+            <small>{selectedIds.length ? 'Saved-character scenes use Klein or Hybrid so the chosen character reference conditions every scene. Z-Image only is text-to-image and can substitute a different character.' : 'Hybrid: Z-Image makes one master location reference; Klein generates scenes from master + character + prop references.'}</small>
           </div>
           <fieldset className="cat-video-language-settings">
             <legend>Languages</legend>

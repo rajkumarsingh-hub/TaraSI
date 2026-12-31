@@ -299,7 +299,7 @@ def fingerprint(project):
             "source_brief", "character_profiles", "character_mapping_previews", "reference_characters",
             "brief_reference_image_ids", "brief_reference_video_ids", "lip_synced_requested",
             "narration_requested", "ambience_requested", "narration_volume", "ambience_volume",
-            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode", "stick_cast_mode")
+            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode", "stick_cast_mode", "stick_palette")
     value = [project.get(k) for k in ("prompt", "target_duration", "aspect_ratio", "frame_rate")]
     value.append({k: manifest.get(k) for k in keys})
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
@@ -638,6 +638,38 @@ def visual_review(storyboards, images, instruction, checks):
             return False, (reason + " Review evidence contradicts its pass: "
                            + ", ".join(contradictions) + ".")[:600]
     return passed, reason
+
+
+def identity_review(storyboards, target, character_refs, identities):
+    """Focused selected-character identity gate.
+
+    Whole-frame review has passed adult substitutes while describing
+    them as the chosen child character. This pass compares only the
+    scene character(s) with the character reference(s)/identity text:
+    age/build/proportions, face/hair, clothing colours/design and
+    accessories. A substitute, wrong clothing, duplicate or uncertain
+    identity is a failure; reviewer error is not a pass.
+    """
+    if not identities:
+        return True, "No named character identity to check."
+    try:
+        return visual_review(
+            storyboards, [target, *list(character_refs)[:4]],
+            "First image is the proposed scene; remaining images, when "
+            "present, are the authoritative selected-character "
+            "reference(s). Check ONLY character identity. State the "
+            "observed age/build, hair, face and clothing colours for "
+            "each visible character in the reason, then compare with: "
+            + "; ".join(identities) + ". Reject a different person, an "
+            "adult/teen substitute for a child or a child substitute "
+            "for an adult, wrong proportions, wrong hair/face, wrong "
+            "clothing colours or design, missing signature accessories, "
+            "a duplicated character, or any identity you are uncertain "
+            "about. Do not repeat the intended identity as evidence; "
+            "describe what is actually visible. Mark uncertain false.",
+            ("identity",))
+    except Exception as exc:
+        return False, f"identity check unavailable ({exc})"
 
 
 def hand_crop_review(storyboards, target, instruction):
@@ -1327,6 +1359,16 @@ class VideoProduction:
         from tara.scene_world import world_constraints, continuity_direction, WORLD_CHECKS
         from tara.scene_speech import visual_only_prompt
         from tara.still_narration import still_review_criteria
+        if image_mode == "z" and (project.get("manifest") or {}).get("character_profiles"):
+            # Z-Image only is text-to-image in mflux: it cannot condition
+            # on the selected character reference and verified scenes
+            # substituted different adult characters. Fail directly
+            # instead of generating the wrong character.
+            raise ValueError(
+                "Z-Image-Turbo only cannot preserve a saved character: "
+                "choose Hybrid (Z-Image master + Klein scenes) or Klein "
+                "only so the selected character reference conditions "
+                "every scene.")
         width, height = video_dimensions(project)
         # FLUX works best at a full scene resolution, independent of preview size.
         iw, ih = (576, 1024) if height > width else (1024, 576)
@@ -1369,11 +1411,16 @@ class VideoProduction:
                                     ("scene_title", "location", "environment", "action", "staging", "camera", "lighting", "props", "characters"))
             plan = project["manifest"].get("story_plan") or {}
             visible = {str(n).casefold() for n in shot.get("characters", []) if isinstance(n, str)}
-            identities = [str(c.get("name")) + ": " + str(c.get("visual_identity") or "")
+            # Saved gallery profiles outrank planner identity prose.
+            profile_identities = {
+                str(c.get("name", "")).casefold():
+                str(c.get("name")) + ": " + str(c.get("description") or c.get("visual_identity") or "")
+                for c in project["manifest"].get("character_profiles", []) if c.get("name")}
+            identities = [profile_identities.get(str(c.get("name", "")).casefold(),
+                          str(c.get("name")) + ": " + str(c.get("visual_identity") or ""))
                           for c in plan.get("characters", []) if str(c.get("name", "")).casefold() in visible]
             if "characters" not in shot:
-                identities.extend(str(c.get("name")) + ": " + str(c.get("description") or "")
-                                  for c in project["manifest"].get("character_profiles", []))
+                identities = list(profile_identities.values()) or identities
             environments = [str(e.get("description") or "") for e in plan.get("environments", [])
                             if e.get("scene_id") == shot.get("scene_id")]
             instruction += "\nCharacter designs: " + "; ".join(identities) + "\nSetting: " + "; ".join(environments)
@@ -1483,6 +1530,14 @@ class VideoProduction:
                     " Compare the scene with the intended world: " + world_constraints(shot, project["manifest"]) +
                     " A still need not show motion. " + style_direction(project["manifest"].get("visual_style")) +
                     " Shot: " + instruction, (*CHECKS, *WORLD_CHECKS))
+                if passed and identities:
+                    character_refs = [p for p, label in zip(paths, labels)
+                                      if label.casefold() in visible]
+                    id_passed, id_reason = identity_review(
+                        self.storyboards, target, character_refs, identities)
+                    if not id_passed:
+                        passed = False
+                        reason = "Character identity check failed: " + id_reason
                 if passed:
                     # Focused second pass on an enlarged character crop:
                     # whole-frame review has passed floating umbrellas,

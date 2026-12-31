@@ -1,20 +1,21 @@
-// Editable defaults for the character creation form. Each field is also its placeholder.
-export const identityDefaults = {
-  name: 'Krish',
-  scope: 'Preserve the boy shown in the supplied references. Ignore source backgrounds and decorations.',
-  proportions: 'Around three years old; compact toddler build, short limbs, soft rounded silhouette and a relatively large head.',
-  face: 'Soft rounded cheeks, warm medium-brown skin, small nose, expressive brows and a broad friendly smile.',
-  eyes: 'Very large, round, dark-brown eyes with bright catchlights and an open, attentive expression.',
-  hair: 'Dense dark brown to black tight curls, voluminous over the crown, with short curls framing the forehead and sides.',
-  forehead: 'Clear forehead with no centered black dot.',
-  clothing: 'Short-sleeved color-block T-shirt: navy on the character’s right, mustard yellow on his left, multicolored umbrella graphic and large ENJOY lettering. Bright red-orange shorts with turned-up hems.',
-  accessories: 'Thin red-and-dark neck thread with a small gold-colored pendant, slim metallic wrist bangle and ankle bands, light gray clogs with bright blue straps and small colorful decorations.',
-  palette: 'Dark curls and eyes, warm skin, navy and mustard shirt, red-orange shorts and blue footwear accents.',
-  expression: 'Cheerful, curious and welcoming. Observed greeting: looks toward the viewer, smiles, waves and opens both arms. Vary expressions and poses to suit each scene.',
-  continuity: 'Keep face shape, eye size and color, curl silhouette, outfit colors and graphic placement, accessories and toddler proportions consistent. Omit the forehead dot. Do not infer nationality, religion, family history or other background.',
-  pose: 'Choose a natural pose based on the character’s features and scene. References establish identity, not a required pose. Show the full body for the character reference.',
+// Generic form placeholders only. A placeholder is an example of what to
+// type; it is never saved as, or substituted into, a character identity.
+export const identityPlaceholders = {
+  name: 'Character name',
+  scope: 'What the supplied references establish, and what to ignore.',
+  proportions: 'Age, build, limb proportions and silhouette.',
+  face: 'Face shape, skin tone, nose, brows and smile.',
+  eyes: 'Eye size, shape, colour and expression.',
+  hair: 'Hair colour, texture, length and silhouette.',
+  forehead: 'Forehead details to preserve or omit.',
+  clothing: 'Exact clothing, colours, graphics and footwear.',
+  accessories: 'Jewellery, bands, carried items and other accessories.',
+  palette: 'The character colour palette.',
+  expression: 'Personality and typical expressions.',
+  continuity: 'Details that must stay consistent, and details to exclude.',
+  pose: 'Pose guidance. References establish identity, not a required pose.',
 }
-export type IdentityKey = keyof typeof identityDefaults
+export type IdentityKey = keyof typeof identityPlaceholders
 export type IdentityFields = Record<IdentityKey, string>
 export const identityLabels: Record<IdentityKey, string> = {
   name: 'Character name', scope: 'Reference scope', proportions: 'Age and proportions',
@@ -23,14 +24,17 @@ export const identityLabels: Record<IdentityKey, string> = {
   expression: 'Personality and expressions', continuity: 'Continuity and exclusions', pose: 'Pose guidance',
 }
 export const emptyIdentity = (): IdentityFields => Object.fromEntries(
-  Object.keys(identityDefaults).map(key => [key, ''])
+  Object.keys(identityPlaceholders).map(key => [key, ''])
 ) as IdentityFields
+// Blank means unspecified. It must never inherit another character's
+// name, age, face, hair, clothing or accessories.
 export const resolveIdentity = (fields: IdentityFields): IdentityFields => Object.fromEntries(
-  Object.entries(identityDefaults).map(([key, fallback]) => [key, fields[key as IdentityKey].trim() || fallback])
+  (Object.keys(identityPlaceholders) as IdentityKey[]).map(key => [key, String(fields[key] || '').trim()])
 ) as IdentityFields
 export function identityBrief(fields: IdentityFields) {
   const resolved = resolveIdentity(fields)
-  return (Object.keys(identityLabels) as IdentityKey[]).filter(key => key !== 'name')
+  return (Object.keys(identityLabels) as IdentityKey[])
+    .filter(key => key !== 'name' && resolved[key])
     .map(key => `${identityLabels[key]}: ${resolved[key]}`).join('\n')
 }
 export async function copyCharacterText(text: string) {

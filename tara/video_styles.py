@@ -32,7 +32,7 @@ VIDEO_STYLES = {
 VIDEO_STYLES.update({
     "claymation": ("Claymation", "Hand sculpted clay figures and sets, tactile fingerprints, stop motion poses, matte clay surfaces and miniature lighting."),
     "comic_book": ("Comic book", "Bold ink contours, graphic shadows, halftone shading, vivid limited colors and expressive comic illustration. One single full-frame illustration only: absolutely no panels, panel borders, speech bubbles, thought bubbles, captions, lettering, signage or labels. Characters are not speaking to camera; natural closed or gently expressive mouths."),
-    "stick_figure": ("Stick figure animation", "Simple readable stick people made of circles and lines on a clean background. Preserve consistent line weight and animate expressive poses."),
+    "stick_figure": ("Stick figure animation", "Polished stick-figure story animation in a proportionate illustrated world: detailed houses, trees and scenery, expressive characters, meaningful walk and gesture animation, narration only."),
     "line_art": ("Line art animation", "Clean hand drawn outlines, restrained monochrome line work, minimal shading and coherent illustrated forms. Animate contours and poses consistently."),
     "animated_explainer": ("Animated explainer", "Clear designed illustrations, simple geometric shapes, coordinated colors, visual metaphors and smoothly animated diagrams. Keep the composition readable without generated lettering."),
     "culinary_stylized_3d": (

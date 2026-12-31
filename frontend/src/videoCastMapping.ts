@@ -54,15 +54,27 @@ export function replaceCastText(text: string, replacements: Array<[string, strin
 export function autoMapCast(story: StoryPlan, selected: Character[]): CharacterMapping {
   const mapping: CharacterMapping = Object.fromEntries(story.characters.map(role => [role.name, null]))
   const remaining = new Set(selected.map(character => character.id))
-  const words = (text: string) => new Set(text.toLowerCase().match(/[a-z]{3,}/g) || [])
+  // A sole selected gallery character is authoritative for a sole story
+  // role, even when the brief/planner named that role differently. This
+  // is what lets the user switch the gallery character for a story.
+  if (story.characters.length === 1 && selected.length === 1) {
+    mapping[story.characters[0].name] = selected[0].id
+    return mapping
+  }
+  const stop = new Set(['the','and','with','from','that','this','character','wears','wearing','keep','same','every','shot','scene','voice','style'])
+  const words = (text: string) => new Set((text.toLowerCase().match(/[a-z]{3,}/g) || []).filter(word => !stop.has(word)))
   const pairs = story.characters.flatMap((role, index) => selected.map((character, order) => {
     const a = words(role.visual_identity + ' ' + (role.dialogue_style || ''))
     const b = words(character.description + ' ' + (character.dialogue_style || ''))
     const overlap = [...a].filter(word => b.has(word)).length
-    return { role: role.name, id: character.id, index, order, score: (role.name.toLowerCase() === character.name.toLowerCase() ? 1000 : 0) + overlap }
+    const exact = role.name.toLowerCase() === character.name.toLowerCase()
+    return { role: role.name, id: character.id, index, order, exact, overlap, score: (exact ? 1000 : 0) + overlap }
   })).sort((a, b) => b.score - a.score || a.index - b.index || a.order - b.order)
   for (const pair of pairs) {
-    if (!mapping[pair.role] && remaining.has(pair.id)) {
+    // Never greedily assign an unrelated gallery character to a role:
+    // exact name or a real identity overlap only. Anything else stays
+    // unmapped for the user to choose in the mapping picker.
+    if ((pair.exact || pair.overlap > 0) && !mapping[pair.role] && remaining.has(pair.id)) {
       mapping[pair.role] = pair.id
       remaining.delete(pair.id)
     }

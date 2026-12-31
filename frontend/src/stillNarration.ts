@@ -52,3 +52,15 @@ export type ZoomDirection = typeof zoomDirections[number][0]
 export function readZoomDirection(value: unknown): ZoomDirection {
   return zoomDirections.find(([id]) => id === value)?.[0] || 'alternate'
 }
+
+export const stickPalettes = [
+  ['colour', 'Colour'],
+  ['black_white', 'Black & white'],
+  ['sepia', 'Sepia'],
+  ['pastel', 'Pastel'],
+  ['night', 'Night'],
+] as const
+export type StickPalette = typeof stickPalettes[number][0]
+export function readStickPalette(value: unknown): StickPalette {
+  return stickPalettes.find(([id]) => id === value)?.[0] || 'colour'
+}

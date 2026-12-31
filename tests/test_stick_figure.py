@@ -24,7 +24,7 @@ class StickFigureTests(unittest.TestCase):
             "Asha walks to the village in the rain holding an umbrella. "
             "She waves happily at the market.", "single")
         self.assertEqual(len(cast), 1)
-        self.assertEqual(scenes[0].action, "walk")
+        self.assertEqual(scenes[0].action, "hold")  # walking under umbrella
         self.assertEqual(scenes[0].prop, "umbrella")
         self.assertEqual(scenes[0].weather, "rain")
         self.assertEqual(scenes[1].action, "wave")
@@ -77,3 +77,147 @@ class StickFigureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StickQualityTests(unittest.TestCase):
+    def test_world_proportions(self):
+        from tara.stick_figure import WORLD, proportion_report
+        self.assertGreater(WORLD["door_height"], WORLD["character"])
+        self.assertLess(WORLD["door_height"], 1.35)
+        self.assertGreater(WORLD["house_peak_height"], 2.0)
+        self.assertGreater(WORLD["tree_height"], 2.3)
+        self.assertLess(WORLD["tree_height"], 3.0)
+        self.assertGreater(WORLD["umbrella_canopy_width"],
+                           1.6 * WORLD["shoulder_width"])
+        report = proportion_report(210)
+        self.assertAlmostEqual(report["character"], 210)
+        self.assertGreater(report["house_width"], report["character"])
+
+    def test_walk_cycle_contact_and_lift(self):
+        ground = 900
+        lifts = []
+        for i in range(24):
+            j = skeleton("walk", i / 24, 288, ground, 230)
+            lifts.append([ground - f[1] for f in j["feet"]])
+        # each foot lifts during swing and contacts ground during stance
+        for foot in (0, 1):
+            self.assertGreater(max(l[foot] for l in lifts), 5)
+            self.assertLess(min(l[foot] for l in lifts), 2)
+        # feet alternate: never both at maximum lift together
+        self.assertTrue(all(not (l[0] > 12 and l[1] > 12) for l in lifts))
+
+    def test_pose_transition_is_eased(self):
+        a = skeleton("wave", 0.0, 288, 900, 230)["hands"][1]
+        b = skeleton("wave", 0.35, 288, 900, 230)["hands"][1]
+        c = skeleton("wave", 0.7, 288, 900, 230)["hands"][1]
+        self.assertLess(a[1], 900)          # starts near rest
+        self.assertLess(c[1], b[1])         # hand rises through transition
+        self.assertLess(b[1], a[1])
+
+    def test_demo_story_arc(self):
+        from tara.stick_figure import demo_story
+        cast, scenes = demo_story()
+        self.assertEqual(len(cast), 1)
+        self.assertEqual(len(scenes), 6)
+        self.assertEqual(scenes[1].weather, "rain")
+        self.assertEqual(scenes[1].prop, "umbrella")
+        self.assertEqual(scenes[-1].time_of_day, "sunset")
+        self.assertTrue(all(s.narration and s.duration > 0 for s in scenes))
+
+
+class StickFigureV3Tests(unittest.TestCase):
+    def test_biped_walk_upright_knees_forward(self):
+        ground, H = 900, 300
+        for i in range(30):
+            j = skeleton("walk", i / 30, 288, ground, H)
+            # upright torso: shoulder almost above hip (no dog-like lean)
+            self.assertLess(abs(j["shoulder"][0] - j["hip"][0]), H * 0.03)
+            self.assertLess(abs(j["head"][0] - j["hip"][0]), H * 0.05)
+            # knees never behind the hip-ankle line (forward bend only)
+            for knee, foot in zip(j["knees"], j["feet"]):
+                line_x = j["hip"][0] + (foot[0] - j["hip"][0]) * (
+                    (knee[1] - j["hip"][1]) / max(1.0, foot[1] - j["hip"][1]))
+                self.assertGreaterEqual(knee[0], line_x - 2)
+
+    def test_walk_stance_contact_and_swing_lift(self):
+        ground = 900
+        for foot in (0, 1):
+            lifts = [ground - skeleton("walk", i / 60, 288, ground, 300)["feet"][foot][1]
+                     for i in range(60)]
+            self.assertLess(min(lifts), 1.5)          # planted in stance
+            self.assertGreater(max(lifts), 12)        # lifts in swing
+            planted = sum(1 for lift in lifts if lift < 1.5)
+            self.assertGreater(planted, 20)           # long stance phase
+
+    def test_run_distinct_from_walk(self):
+        walk = [skeleton("walk", i / 30, 288, 900, 300)["feet"] for i in range(30)]
+        run = [skeleton("run", i / 30, 288, 900, 300)["feet"] for i in range(30)]
+        self.assertNotEqual(walk, run)
+        run_lift = max(900 - f[1] for feet in run for f in feet)
+        walk_lift = max(900 - f[1] for feet in walk for f in feet)
+        self.assertGreater(run_lift, walk_lift)
+
+    def test_facing_mirrors_and_turn_transition(self):
+        from tara.stick_figure import facing_factor
+        right = skeleton("point", 1.0, 288, 900, 300, facing=1)
+        left = skeleton("point", 1.0, 288, 900, 300, facing=-1)
+        self.assertGreater(right["hands"][1][0], 288)
+        self.assertLess(left["hands"][1][0], 288)
+        self.assertEqual(facing_factor(0.5, 1, 1), 1.0)
+        self.assertAlmostEqual(facing_factor(0.0, -1, 1), 1.0)   # starts old way
+        self.assertAlmostEqual(facing_factor(0.09, -1, 1), 0.0, places=5)  # side-on
+        self.assertAlmostEqual(facing_factor(0.5, -1, 1), -1.0)  # faces new way
+
+    def test_direction_from_brief_and_backwards_only_explicit(self):
+        _cast, scenes = plan_scenes(
+            "Asha walks to the market. She returned home in the evening. "
+            "He walks backwards for fun.", "single")
+        self.assertEqual(scenes[0].direction, 1)
+        self.assertEqual(scenes[1].direction, -1)
+        self.assertFalse(scenes[0].backwards)
+        self.assertTrue(scenes[2].backwards)
+
+    def test_no_shirt_fill_true_stick(self):
+        cast, scenes = plan_scenes("Asha stands in the village.", "single")
+        img = render_frame(cast, scenes[0], 0.5)
+        # Torso centre beside the line must be scenery, not shirt colour.
+        j = skeleton("stand", 0.5, 576 * 0.52, 1024 * 0.845 + 1024 * 0.222 * 0.16,
+                     1024 * 0.222)
+        mid_y = int((j["shoulder"][1] + j["hip"][1]) / 2)
+        beside = img.getpixel((int(j["hip"][0]) + 26, mid_y))
+        self.assertNotEqual(beside, cast[0].color)
+
+    def test_umbrella_opaque(self):
+        cast, scenes = plan_scenes("Asha holds an umbrella in the rain.", "single")
+        img = render_frame(cast, scenes[0], 0.5)
+        # Sample the canopy dome: solid red shades, never sky blue/grey.
+        reds = 0
+        for y in range(300, 560, 6):
+            for x in range(120, 470, 6):
+                r, g, b = img.getpixel((x, y))
+                if r > 120 and r > g * 1.7 and r > b * 1.7:
+                    reds += 1
+        self.assertGreater(reds, 60)
+
+    def test_palette_modes_from_prompt_and_setting(self):
+        from tara.stick_figure import detect_palette, palette_mode
+        self.assertEqual(detect_palette("A black and white village story"), "black_white")
+        self.assertEqual(detect_palette("sepia memories"), "sepia")
+        self.assertEqual(detect_palette("colourful", "pastel"), "pastel")
+        self.assertEqual(palette_mode("bogus"), "colour")
+        _cast, scenes = plan_scenes("A black & white story. Asha walks home.", "single")
+        self.assertEqual(scenes[0].palette, "black_white")
+
+    def test_black_white_render_is_monochrome_but_rich(self):
+        cast, scenes = plan_scenes("Asha holds an umbrella in the rain.", "single")
+        colour = render_frame(cast, scenes[0], 0.5, palette="colour")
+        bw = render_frame(cast, scenes[0], 0.5, palette="black_white")
+        for x in range(0, 576, 37):
+            for y in range(0, 1024, 53):
+                r, g, b = bw.getpixel((x, y))
+                self.assertLess(max(r, g, b) - min(r, g, b), 3)
+        # Rich shading survives: many distinct grey levels.
+        greys = {bw.getpixel((x, y))[0] for x in range(0, 576, 7)
+                 for y in range(0, 1024, 7)}
+        self.assertGreater(len(greys), 40)
+        self.assertNotEqual(colour.tobytes(), bw.tobytes())
