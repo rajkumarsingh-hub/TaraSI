@@ -16,7 +16,7 @@ TALL_H = 438           # grown
 GREY_H = 472
 GROUND = 1440
 BENCH_X = 620          # bench centre; small sits here, hero later same spot
-SEAT_Y = 1246
+SEAT_Y = 1286   # seat height 154px ~ shin length: seated knees ~90deg, feet flat
 SCARF = (216, 38, 44)  # THE accent
 SCARF_D = (168, 26, 34)
 SCARF_TXT = (238, 84, 88)
@@ -45,6 +45,12 @@ def blend(p1, p2, t):
     p.hands = [(lerp(p1.hands[i][0], p2.hands[i][0], t), lerp(p1.hands[i][1], p2.hands[i][1], t)) for i in range(2)]
     p.shoulder_dx = [lerp(p1.shoulder_dx[i], p2.shoulder_dx[i], t) for i in range(2)]
     p.shoulder_dy_i = [lerp(p1.shoulder_dy_i[i], p2.shoulder_dy_i[i], t) for i in range(2)]
+    if getattr(p1, 'knees', None) and getattr(p2, 'knees', None):
+        p.knees = [(lerp(p1.knees[i][0], p2.knees[i][0], t), lerp(p1.knees[i][1], p2.knees[i][1], t)) for i in range(2)]
+    elif getattr(p2, 'knees', None) and t > 0.5:
+        p.knees = p2.knees
+    elif getattr(p1, 'knees', None) and t <= 0.5:
+        p.knees = p1.knees
     p.knee_bend = p2.knee_bend if t > 0.5 else p1.knee_bend
     p.elbow_bend = p2.elbow_bend if t > 0.5 else p1.elbow_bend
     return p
@@ -62,7 +68,10 @@ def crossed(p, amt=1.0):
 def sit_pose(hands=None, lean=0.06, gaze=1.0, hip_h=0.405, head_dy=0.0):
     p = Pose(); p.hip_h = hip_h; p.lean = lean; p.gaze = gaze; p.head_dy = head_dy
     p.shoulder_dy = 0.255
-    p.feet = [(0.13, hip_h), (0.34, hip_h)]     # knees forward, shins down to ground
+    # hips on seat, thighs horizontal on seat, knees ~90deg, shins vertical,
+    # feet flat under knees (far leg slightly tucked for depth)
+    p.knees = [(0.235, 0.015), (0.285, 0.0)]
+    p.feet = [(0.235, hip_h), (0.285, hip_h)]
     p.knee_bend = [-1, -1]
     p.hands = hands if hands else [(0.10, 0.30), (0.20, 0.29)]
     p.elbow_bend = [1, 1]
@@ -271,7 +280,9 @@ def bench(ctx, front=True):
         for xx in (x0 + 16, x1 - 30):
             ctx.rect([xx, SEAT_Y - 172, xx + 14, SEAT_Y + 6], fill=col_d)
         return
-    # seat slats + legs + armrests (in front of sitters' hips)
+    # seat slats + legs + armrests: drawn BEFORE all figures, so seat sits
+    # UNDER thighs/buttocks and bench legs behind shins; standing figures
+    # are fully in front of the bench (no slat crosses torso/legs)
     ctx.rect([x0 - 8, SEAT_Y, x1 + 8, SEAT_Y + 26], fill=col)
     ctx.rect([x0 - 8, SEAT_Y, x1 + 8, SEAT_Y + 8], fill=(220, 231, 245, 205))
     for xx in (x0 + 26, x1 - 44):
@@ -443,7 +454,14 @@ def frame(t, hud_on=True):
 
     hx, gx, sx, tx_ = hero_x(t), grey_x(t), small_x(t), tall_x(t)
 
-    # ---- grey passer-by, background pass in tableau (behind bench) ----
+    bench(ctx, front=False)
+    bench(ctx, front=True)   # seat/legs/armrests UNDER sitters, behind standers
+    # seat contact shadow/compression under seated hips
+    for _sx, _on in ((BENCH_X, t < 14.6), (578, t > 26.2), (822, t > 33.0)):
+        if _on:
+            ctx.ellipse([_sx - 86, SEAT_Y - 4, _sx + 96, SEAT_Y + 16],
+                        fill=(10, 14, 24, 110))
+    # ---- grey passer-by in tableau: in front of bench, behind seated pair ----
     if t >= 33.6 and gx > -160:
         p = crossed(walk_pose(t, 0.52, 0.20, 0.3)); p.gaze = 1.0; p.lean += 0.05
         layer, ld = figure_layer()
@@ -451,9 +469,8 @@ def frame(t, hud_on=True):
         coat(ld, gx, 1362, 372, p, 1)
         composite_figure(ctx, layer, 1362, glow=0.05, reflect=0.10, shadow_x=[(gx, 80)])
 
-    bench(ctx, front=False)
 
-    # ---- taller figure behind bench (reversal), drawn before bench front ----
+    # ---- taller figure (reversal): fully in front of bench ----
     tall_head = None; tall_hands = None
     if t >= 28.9:
         sit_k = seg(t, 32.7, 33.5)
@@ -469,9 +486,9 @@ def frame(t, hud_on=True):
             stand.hands = [(lerp(stand.hands[0][0], 0.36, k2), lerp(stand.hands[0][1], 0.04, k2)),
                            stand.hands[1]]
         stand.gaze = 1.0
-        seated = sit_pose(hands=[(0.12, 0.26), (0.28, 0.03)], lean=0.05, gaze=-0.7)
+        seated = sit_pose(hands=[(0.12, 0.26), (0.28, 0.03)], lean=0.05, gaze=-0.7, hip_h=0.352)
         p = blend(stand, seated, sit_k)
-        gy = lerp(GROUND, SEAT_Y + 0.405 * TALL_H, sit_k)
+        gy = GROUND
         layer, ld = figure_layer()
         tall_head, _, joints = draw_figure(ld, tx_, gy, TALL_H, PALE, p, facing=-1)
         tall_hands = [joints[("arm", 0)][1], joints[("arm", 1)][1]]
@@ -550,15 +567,15 @@ def frame(t, hud_on=True):
             sit_k = seg(t, 25.9, 26.7)
             if sit_k > 0:
                 sp = sit_pose(hands=[(0.14, 0.22), (0.04, 0.26)], lean=0.15,
-                              gaze=0.35, head_dy=0.05)
+                              gaze=0.35, head_dy=0.05, hip_h=0.319)
                 sp = crossed(sp, 0.9)
                 p = blend(p, sp, sit_k)
-            gy = lerp(GROUND, SEAT_Y + 0.405 * FIG_H, sit_k); shiv = 1.0
+            gy = GROUND; shiv = 1.0
         else:
             # seated; scarf arrives, hands uncross, takes cup, toast
             uncross = seg(t, 29.9, 30.9)
             p = sit_pose(hands=[(0.14, 0.22), (0.04, 0.26)], lean=0.15,
-                         gaze=0.35, head_dy=0.05)
+                         gaze=0.35, head_dy=0.05, hip_h=0.319)
             p = crossed(p, 0.9 * (1 - uncross))
             p.lean = lerp(0.15, 0.06, seg(t, 30.2, 31.4))
             p.head_dy = lerp(0.05, 0.0, seg(t, 30.2, 31.4))
@@ -569,7 +586,7 @@ def frame(t, hud_on=True):
                      (lerp(p.hands[1][0], 0.34, take), lerp(p.hands[1][1], 0.06, take))]
             hands[1] = (lerp(hands[1][0], 0.31, toast), lerp(hands[1][1], 0.0, toast))
             p.hands = hands
-            gy = SEAT_Y + 0.405 * FIG_H
+            gy = GROUND
             shiv = 1.0 - seg(t, 29.9, 31.2)
         xx = hx + shiver(t, shiv * (0.55 if t < 15.8 else 1.0))
         layer, ld = figure_layer()
@@ -618,8 +635,6 @@ def frame(t, hud_on=True):
         coat(ld, gx, GROUND, GREY_H, p, 1)
         composite_figure(ctx, layer, GROUND, glow=0.14, reflect=0.20, shadow_x=[(gx, 100)])
         breath(ctx, gh[0], gh[1], 1, t, strength=0.55, phase=0.1)
-
-    bench(ctx, front=True)
 
     # ---- shared scarf between hero and taller (tableau) ----
     if t >= 33.4 and hero_head is not None and tall_head is not None:

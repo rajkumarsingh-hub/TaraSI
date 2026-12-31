@@ -168,6 +168,7 @@ class Pose:
         # bend=+1 puts it BACK (-x, elbow). v1 had both reversed, which
         # made knees bend backwards and read as "dragged by a rope".
         self.knee_bend = [-1, -1]; self.elbow_bend = [1, 1]
+        self.knees = None  # explicit knee targets rel hip (seated pose)
         self.alpha = 1.0
 
 # Sprint cycle keyframes per leg, u = leg phase 0..1.
@@ -279,7 +280,11 @@ def draw_figure(layer_draw, x, gy, h, color, pose, facing=1, token=None,
     joints = {}
     for i in (0, 1):
         foot = (hip[0] + pose.feet[i][0]*h*facing, hip[1] + pose.feet[i][1]*h)
-        knee, foot2 = ik(hip, foot, thigh, shin, bend=pose.knee_bend[i]*facing)
+        if getattr(pose, 'knees', None):
+            knee = (hip[0] + pose.knees[i][0]*h*facing, hip[1] + pose.knees[i][1]*h)
+            foot2 = foot
+        else:
+            knee, foot2 = ik(hip, foot, thigh, shin, bend=pose.knee_bend[i]*facing)
         joints[("leg", i)] = (knee, foot2)
     # per-arm shoulder points (counter-rotation offsets from gait_pose)
     shoulders = [(shoulder[0] + pose.shoulder_dx[i]*h*facing,
