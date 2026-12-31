@@ -14,8 +14,8 @@ class UnifiedPipelineTests(unittest.TestCase):
 
     def test_character_stages_mixed_in_order(self):
         ids = PIPELINE_STAGE_IDS
-        self.assertLess(ids.index("timing"), ids.index("voice"))
-        self.assertLess(ids.index("voice"), ids.index("references"))
+        self.assertLess(ids.index("voice"), ids.index("timing"))  # synthesize, then measure
+        self.assertLess(ids.index("timing"), ids.index("references"))
         self.assertLess(ids.index("image_review"), ids.index("model"))
         self.assertLess(ids.index("model"), ids.index("animations"))
         self.assertLess(ids.index("sound"), ids.index("sync"))

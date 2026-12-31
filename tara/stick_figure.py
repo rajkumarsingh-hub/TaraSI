@@ -121,7 +121,9 @@ class Scene:
     arc_role: str = "hook"
     direction: int = 1             # movement/facing: +1 right, -1 left
     palette: str = "black_white"
-    render_style: str = "doodle"  # tile doodle default; "detailed" = shaded world
+    render_style: str = "doodle"  # doodle=tile 2D; depth=cinematic parallax world
+    camera: str = "dolly"  # dolly|pan|zoom_in|zoom_out|static
+    captions: bool = False
     backwards: bool = False        # only when the brief explicitly asks
 
 
@@ -328,7 +330,8 @@ def _pose(action, t, x, ground, size, facing=1):
         bob = (0.5 - 0.5 * math.cos(phase * 2)) * H * 0.014 * ramp
         lean = H * (0.035 if action == "run" else 0.008) * ramp
     elif action == "jump":
-        jump = abs(math.sin(t * math.pi * 1.4)) * H * 0.20
+        cyc = (t * 0.7) % 1.0
+        jump = (math.sin(math.pi * min(1.0, max(0.0,(cyc-0.18)/0.64))) * H * 0.22) if 0.18 < cyc < 0.82 else -H*0.035*math.sin(math.pi*min(1.0,cyc/0.18))  # anticipation crouch
     elif action == "stand":
         bob = math.sin(t * 1.6) * H * 0.004     # breathing
     hip_y = ground - H * (0.38 if action == "sit" else 0.50) - bob - jump
@@ -1144,11 +1147,21 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
     ``progress`` (0..1 through the scene) drives the parallax camera pan;
     ``zoom`` is the camera zoom factor.
     """
+    if getattr(scene, "render_style", "doodle") == "depth":
+        # Cinematic depth: bean-head billboard character in a 3D set.
+        from tara.stick_cinematic import render_cinematic_frame
+        return render_cinematic_frame(
+            cast, scene, t, width, height, labels, zoom, progress,
+            palette=palette, previous_direction=previous_direction)
     if getattr(scene, "render_style", "doodle") == "doodle":
         from tara.stick_doodle import render_doodle_frame
-        return render_doodle_frame(cast, scene, t, width, height, labels,
-                                   zoom, progress, palette=palette,
-                                   previous_direction=previous_direction)
+        img = render_doodle_frame(cast, scene, t, width, height, labels,
+                                  zoom, progress, palette=palette,
+                                  previous_direction=previous_direction)
+        if getattr(scene, "captions", False):
+            from tara.stick_cinematic import _caption_pill
+            img = _caption_pill(img, scene.narration, progress)
+        return img
     from PIL import Image, ImageDraw
     ss = SUPERSAMPLE
     W, Hh = width * ss, height * ss
@@ -1279,7 +1292,11 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
             for f in range(frames):
                 t = f / fps
                 frame_progress = t / dur if dur else 0.0
-                zoom = 1.0 + 0.08 * (frame_progress if si % 2 == 0 else 1 - frame_progress)
+                cam_mode=getattr(scene,"camera","dolly")
+                if cam_mode=="zoom_out": zoom=1.14-0.14*frame_progress
+                elif cam_mode=="static": zoom=1.0
+                elif cam_mode=="pan": zoom=1.06
+                else: zoom=1.0+0.14*_smoothstep(frame_progress)  # dolly-in
                 prev_dir = (getattr(scenes[si - 1], "direction", 1)
                             if si else None)
                 img = render_frame(cast, scene, t, width, height, labels,

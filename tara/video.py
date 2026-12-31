@@ -30,6 +30,7 @@ from tara.generation_record import append_generation_record, build_generation_re
 from tara.video_export_gate import evaluate_export_gate
 from tara.video_rules import applicable_rules, enforce_rule_block, prompt_rules, requested_video_audio, rule_type_for_manifest, strip_managed_rules
 from tara.vocal_performance import VOICE_STYLES, performance_direction, voice_choice
+from tara.voice_presets import preset_id as _voice_preset_id
 from tara.soundscape import SOUNDS, LEVELS, complete_soundscape, normalize_cues
 from tara.audio_mix import normalize_volume
 
@@ -1487,17 +1488,24 @@ class VideoProjects:
             "video_languages": list(data.get("video_languages", [])),
             "narration_requested": bool(data.get("narration", False)) or ((is_still_narration(video_style(data.get("visual_style"))) or is_stick_figure(video_style(data.get("visual_style")))) and not data.get("character_video")),
             "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")),
+            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": "depth" if data.get("stick_render_mode")=="depth" else "doodle", "stick_captions": bool(data.get("stick_captions")),
         "image_mode": _image_mode(data.get("image_mode")),
             "image_mode": _image_mode(data.get("image_mode")),
             "narration_volume": normalize_volume(data.get("narration_volume"), "Narration volume"),
-            "voice_style": voice_choice(data.get("voice_style")),
+            "voice_style": voice_choice(data.get("voice_style")), "voice_preset": _voice_preset_id(data.get("voice_preset")),
             "ambience_requested": bool(data.get("ambience", False)),
             "ambience_volume": normalize_volume(data.get("ambience_volume"), "Ambience volume"),
             "subtitles_requested": data.get("subtitles") is True and not data.get("character_video", False),
             "lip_synced_requested": bool(data.get("lip_synced", False)) and not ((is_still_narration(video_style(data.get("visual_style"))) or is_stick_figure(video_style(data.get("visual_style")))) and not data.get("character_video")),
             "resolution": str(data.get("resolution", "320p")),
         }
+        if is_stick_figure(manifest["visual_style"]):
+            # No gallery stick: a stick-figure story's cast comes from
+            # the brief, never from a saved gallery character. Clear
+            # any stale selection however the project was created.
+            manifest.update(character_ids=[], character_profiles=[],
+                            brief_character_ids=[], character_mapping={},
+                            reference_characters={})
         reference_paths = manifest["reference_image_paths"]
         if not isinstance(reference_paths, list) or len(reference_paths) > 32:
             raise ValueError("Choose no more than 32 reference stills.")
@@ -2243,6 +2251,10 @@ def permanently_delete_video_character(settings, character_id: str) -> None:
 
 
 def _attach_video_character_profiles(settings, data: dict) -> dict:
+    if is_stick_figure(video_style(data.get("visual_style"))):
+        # No gallery stick (see _draft_values).
+        return {**data, "character_ids": [], "character_profiles": [],
+                "brief_character_ids": [], "character_mapping": {}}
     character_ids = data.get("character_ids", [])
     if not isinstance(character_ids, list) or any(not isinstance(value, str) for value in character_ids):
         raise ValueError("Choose valid configured characters.")
@@ -3501,8 +3513,8 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "resolution": data.get("resolution", "320p"),
         "narration_requested": bool(data.get("narration", False)) or (is_still_narration(selected_style) or is_stick_figure(selected_style)),
         "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")),
-        "voice_style": voice_choice(data.get("voice_style")),
+        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": "depth" if data.get("stick_render_mode")=="depth" else "doodle", "stick_captions": bool(data.get("stick_captions")),
+        "voice_style": voice_choice(data.get("voice_style")), "voice_preset": _voice_preset_id(data.get("voice_preset")),
         "ambience_requested": bool(data.get("ambience", False)),
         "subtitles_requested": bool(data.get("subtitles", False)),
         "lip_synced_requested": bool(data.get("lip_synced", False)) and not (is_still_narration(selected_style) or is_stick_figure(selected_style)),
@@ -3536,6 +3548,8 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         raise ValueError("A selected character configuration is unavailable. Reload the character list.")
     else:
         selected_characters = [configured_characters[value] for value in raw_character_ids]
+    if is_stick_figure(selected_style):
+        selected_characters = []
     details["configured_characters"] = selected_characters
     if data.get("episode_reference"):
         details["episode_reference"] = data["episode_reference"]

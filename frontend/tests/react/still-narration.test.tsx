@@ -8,7 +8,8 @@ import CharacterVisualStylePicker, { characterVisualStyle } from '../../src/Char
 import NewVideoPage from '../../src/NewVideoPage'
 import SceneProductionProgress from '../../src/SceneProductionProgress'
 import VideoGenerationPipeline from '../../src/VideoGenerationPipeline'
-import { effectiveAudioOptions, isStillNarrationStyle, readZoomDirection } from '../../src/stillNarration'
+import { effectiveAudioOptions, isStillNarrationStyle, readStickRenderMode, readVoicePreset, readZoomDirection } from '../../src/stillNarration'
+import { genderMismatch } from '../../src/videoCastMapping'
 
 afterEach(() => { cleanup(); document.body.replaceChildren(); vi.unstubAllGlobals() })
 
@@ -150,5 +151,45 @@ describe('New Video still-narration controls and payloads', () => {
         voice_style: 'narration', zoom_direction: 'zoom_in',
       })
     }
+  })
+})
+
+describe('stick depth, captions and voice presets', () => {
+  it('normalises render mode and voice preset with no silent default', () => {
+    expect(readStickRenderMode('depth')).toBe('depth')
+    expect(readStickRenderMode('bogus')).toBe('doodle')
+    expect(readVoicePreset('deep_narrator')).toBe('deep_narrator')
+    expect(readVoicePreset('energetic_hindi')).toBe('energetic_hindi')
+    expect(readVoicePreset(undefined)).toBe('')
+    expect(readVoicePreset('bogus')).toBe('')
+  })
+
+  it('female comic story suggests the matching gallery character', () => {
+    const krish = { id: 'k', name: 'Krish', description: 'A young man, he wears a blue shirt' }
+    const navya = { id: 'n', name: 'Navya', description: 'A young woman, she wears a red dress' }
+    const mismatch = genderMismatch(
+      'A girl finds a lost key and she runs home', [krish], [krish, navya])
+    expect(mismatch?.wanted).toBe('female')
+    expect(mismatch?.suggestion?.name).toBe('Navya')
+    expect(genderMismatch('A girl finds a lost key', [navya], [krish, navya])).toBeNull()
+  })
+
+  it('scene progress shows elapsed, ETA and preflight estimate', () => {
+    render(<SceneProductionProgress pipeline={{
+      stage: 'animations', message: 'Render Stick Animation', total: 7,
+      images: 0, animations: 2, elapsed_seconds: 42, eta_seconds: 18,
+      preflight: { scenes: 7, frames: 720, estimated_seconds: 60, warnings: [] },
+      steps: [
+        { id: 'voice', label: 'Prepare Voice', status: 'complete' },
+        { id: 'timing', label: 'Measure Narration', status: 'complete' },
+        { id: 'animations', label: 'Render Stick Animation', status: 'active', progress: 0.3 },
+        { id: 'export', label: 'Save to Library', status: 'waiting' },
+      ],
+    }} />)
+    expect(screen.getByText(/42s elapsed/)).toBeTruthy()
+    expect(screen.getByText(/~18s left/)).toBeTruthy()
+    expect(screen.getByText(/preflight ~60s render/)).toBeTruthy()
+    expect(screen.queryByText(/Load video model/i)).toBeNull()
+    expect(screen.queryByText(/character voice/i)).toBeNull()
   })
 })

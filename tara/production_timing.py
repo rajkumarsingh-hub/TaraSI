@@ -59,13 +59,26 @@ def prepare_timing(project, root, settings, stop, progress=None):
             files[key], lengths[key] = audio, seconds
             done += 1
             if progress:
+                # Voice synthesis is the real long work: it belongs to
+                # the voice stage (narration voice for stick/still,
+                # character voices for dialogue), with real line counts,
+                # elapsed and ETA. Measuring/allocating afterwards is
+                # the fast timing stage.
                 elapsed = _time.monotonic() - started
                 eta = elapsed / done * (len(unique) - done) if done else 0
                 progress(
-                    f"Preparing narration voice… line {done}/{len(unique)} "
+                    f"Preparing {'narration' if still else 'character'} "
+                    f"voice… line {done}/{len(unique)} "
                     f"({round(100 * done / len(unique))}%, "
-                    f"~{eta:.0f}s left)")
+                    f"{elapsed:.0f}s elapsed, ~{eta:.0f}s left)",
+                    stage="voice", fraction=done / len(unique))
     fps = int(project["frame_rate"])
+    if progress:
+        progress(
+            "Measuring narration and allocating scene time…"
+            if still else
+            "Measuring dialogue and allocating scene time…",
+            stage="timing", fraction=0.5)
     groups = [[] for _ in scenes]
     for cue, visible in cues:
         at = float(cue["time_seconds"])

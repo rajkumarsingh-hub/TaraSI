@@ -33,8 +33,8 @@ class StillNarrationModeTests(unittest.TestCase):
                           "character_profiles": [{"name": "Asha"}]}}, {})
         labels = [label for _key, label in applicable_pipeline_steps(req)]
         self.assertEqual(labels, [
-            "Plan Story", "Narration Script", "Measure Narration",
-            "Prepare Voice", "References", "Approve References",
+            "Plan Story", "Narration Script", "Prepare Voice",
+            "Measure Narration", "References", "Approve References",
             "Scene Images", "Approve Images", "Zoom Animation",
             "Join Scenes", "Mix Audio", "Verify Video/Audio",
             "Save to Library", "Video Ready"])

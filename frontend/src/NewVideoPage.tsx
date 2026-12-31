@@ -29,7 +29,7 @@ import lineThumbnail from './assets/video-styles/line-art.jpg'
 import whiteboardThumbnail from './assets/video-styles/whiteboard.jpg'
 import handwritingThumbnail from './assets/video-styles/handwriting.jpg'
 import explainerThumbnail from './assets/video-styles/animated-explainer.jpg'
-import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection, stickCastModes, readStickCastMode, isStickFigureStyle, type StickCastMode, stickPalettes, readStickPalette, type StickPalette } from './stillNarration'
+import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection, stickCastModes, readStickCastMode, isStickFigureStyle, type StickCastMode, stickPalettes, readStickPalette, type StickPalette, voicePresets, readVoicePreset, type VoicePreset, stickRenderModes, readStickRenderMode, type StickRenderMode } from './stillNarration'
 
 const visualStyles = [
   { id: 'cinematic_cartoon_3d', label: 'Cartoon', description: 'Playful shapes and exaggerated expressions.' },
@@ -349,6 +349,9 @@ export default function NewVideoPage({ mount }: Props) {
   const [imageMode, setImageMode] = useState<'klein' | 'z' | 'hybrid'>('klein')
   const [stickCastMode, setStickCastMode] = useState<StickCastMode>('single')
   const [stickPalette, setStickPalette] = useState<StickPalette>('black_white')
+  const [stickRenderMode, setStickRenderMode] = useState<StickRenderMode>('doodle')
+  const [voicePreset, setVoicePreset] = useState<VoicePreset>('')
+  const [stickCaptions, setStickCaptions] = useState(false)
   // Still-image styles (comic book, line art, animated explainer) are
   // narrated stills with a zoom move: narration is required and lip-sync
   // never applies, whatever stale state another style left behind.
@@ -393,6 +396,13 @@ export default function NewVideoPage({ mount }: Props) {
   const [progress, setProgress] = useState('')
   const [progressPercent, setProgressPercent] = useState(0)
   const [pipelineSteps, setPipelineSteps] = useState<VideoPipelineStep[]>([])
+  // One progress contract: still/stick generations show only the
+  // backend's unified applicable stages. A legacy coarse list
+  // (prepare/load_model/render/review/export, e.g. from an old saved
+  // job) is never shown for them -- empty unified steps win instead.
+  const legacyPipeline = pipelineSteps.some(step => step.id === 'load_model')
+  const unifiedPipelineSteps = stillNarration
+    ? (legacyPipeline ? [] : pipelineSteps) : undefined
   const [operationLog, setOperationLog] = useState<VideoOperationEvent[]>([])
   const [currentOperation, setCurrentOperation] = useState('')
   const [resourceSnapshot, setResourceSnapshot] = useState<VideoResourceSnapshot | null>(null)
@@ -745,8 +755,14 @@ export default function NewVideoPage({ mount }: Props) {
       setVisualStyle(readVisualStyle(manifest.visual_style))
       setVideoFormat(readVideoFormat(manifest.video_format, savedCulinary))
       setVoiceStyle(readVoiceStyle(manifest.voice_style))
+      setVoicePreset(readVoicePreset(manifest.voice_preset))
+      setStickCastMode(readStickCastMode(manifest.stick_cast_mode))
+      setStickPalette(readStickPalette(manifest.stick_palette))
+      setStickRenderMode(readStickRenderMode(manifest.stick_render_mode))
+      setStickCaptions(Boolean(manifest.stick_captions))
       const briefIds = manifest.brief_character_ids || manifest.character_ids
-      setSelectedIds(Array.isArray(briefIds) ? briefIds.filter((value: unknown): value is string => typeof value === 'string') : [])
+      setSelectedIds(isStickFigureStyle(readVisualStyle(manifest.visual_style)) ? []
+        : Array.isArray(briefIds) ? briefIds.filter((value: unknown): value is string => typeof value === 'string') : [])
       setDuration(String(project.target_duration || 15))
       setAspect(String(project.aspect_ratio || '16:9'))
       setFps(String(project.frame_rate || 24))
@@ -769,7 +785,8 @@ export default function NewVideoPage({ mount }: Props) {
       const originalPrompt = String(manifest.story_plan_prompt_original || (storyPlan ? project.prompt || '' : ''))
       setPlan(storyPlan)
       const savedProfiles: Character[] = Array.isArray(manifest.character_profiles) ? manifest.character_profiles : []
-      setCharacterMapping(manifest.character_mapping && typeof manifest.character_mapping === 'object'
+      setCharacterMapping(isStickFigureStyle(readVisualStyle(manifest.visual_style)) ? {}
+        : manifest.character_mapping && typeof manifest.character_mapping === 'object'
         ? manifest.character_mapping : storyPlan ? autoMapCast(storyPlan, savedProfiles) : {})
       setMappingRole(null)
       setMappingPreviews(manifest.character_mapping_previews || {})
@@ -1020,9 +1037,19 @@ export default function NewVideoPage({ mount }: Props) {
     setLipSyncEnabled(false)
     setVoiceStyle(current => effectiveVoiceStyle(next, current))
   }
+  const clearGalleryForStick = (next: VisualStyle) => {
+    // No gallery stick: switching to stick figure clears the saved
+    // character selection and mapping, so no gallery identity (or a
+    // stale gender-mismatched pick) can leak into the stick cast.
+    if (!isStickFigureStyle(next)) return
+    setSelectedIds([])
+    setCharacterMapping({})
+    setReferenceCharacters({})
+  }
   const chooseStyle = (next: VisualStyle) => {
     if (next === visualStyle) return
     setVisualStyle(next)
+    clearGalleryForStick(next)
     applyStillNarrationDefaults(next)
     resetGenerated()
   }
@@ -1036,6 +1063,7 @@ export default function NewVideoPage({ mount }: Props) {
     if (!formatStyles[next].includes(visualStyle)) {
       const nextStyle = formatStyles[next].find(supportedStyle) || formatStyles[next][0]
       setVisualStyle(nextStyle)
+      clearGalleryForStick(nextStyle)
       applyStillNarrationDefaults(nextStyle)
     }
     setVoiceStyle('auto')
@@ -1060,7 +1088,7 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const buildRequest = () => ({
-    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
+    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, stick_render_mode: stickRenderMode, stick_captions: stickCaptions, voice_preset: voicePreset, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
     episode_source_id: episodeSourceId,
     brief_reference_video_ids: referenceVideoIds,
     brief_reference_image_ids: referenceImageIds,
@@ -1187,7 +1215,7 @@ export default function NewVideoPage({ mount }: Props) {
     const mappedIds = isStickFigureStyle(visualStyle) ? [] : storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
-      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, title: derivedTitle,
+      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, stick_render_mode: stickRenderMode, stick_captions: stickCaptions, voice_preset: voicePreset, title: derivedTitle,
       use_selected_settings: inputMode === 'video_prompt',
       prompt: directInput ? suppliedScript : (storyPlan ? finalPrompt.trim() : effectiveBrief),
       source_brief: directInput ? '' : effectiveBrief,
@@ -1422,8 +1450,8 @@ export default function NewVideoPage({ mount }: Props) {
   const prepareShortSample = () => {
     const sampleTitle = `${title || projectTitle()} · 10s comparison`.slice(0, 120)
     const sampleBrief = `Create a ten second excerpt with a clear visual action and continuous objects from this story: ${brief || title || projectTitle()}`
-    const settings = { visualStyle, selectedIds, aspect, fps, resolution, narrationEnabled, ambientSoundEnabled,
-      narrationVolume, ambienceVolume, lipSyncEnabled, selectedVideoLanguages, zoomDirection }
+    const settings = { visualStyle, selectedIds: isStickFigureStyle(visualStyle) ? [] : selectedIds, aspect, fps, resolution, narrationEnabled, ambientSoundEnabled,
+      narrationVolume, ambienceVolume, lipSyncEnabled, selectedVideoLanguages, zoomDirection, stickCastMode, stickPalette, stickRenderMode, stickCaptions, voicePreset }
     resetToNewProject()
     setTitle(sampleTitle); setBrief(sampleBrief); setDuration('10')
     setVisualStyle(settings.visualStyle); setSelectedIds(settings.selectedIds); setAspect(settings.aspect)
@@ -1431,6 +1459,7 @@ export default function NewVideoPage({ mount }: Props) {
     setAmbientSoundEnabled(settings.ambientSoundEnabled)
     setNarrationVolume(settings.narrationVolume); setAmbienceVolume(settings.ambienceVolume)
     setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages); setZoomDirection(settings.zoomDirection)
+    setStickCastMode(settings.stickCastMode); setStickPalette(settings.stickPalette); setStickRenderMode(settings.stickRenderMode); setStickCaptions(settings.stickCaptions); setVoicePreset(settings.voicePreset)
     publishProjectHeader(sampleTitle)
     setNotice('Review this 10 second brief, then generate its prompt. Use the same saved sample for both flows.')
   }
@@ -1616,6 +1645,13 @@ export default function NewVideoPage({ mount }: Props) {
             </select>
             {stillNarration && <small>Narration voices only — singing styles do not apply to still images.</small>}
           </div>
+          {(stillNarration || effectiveNarration) && <div className="cat-video-field">
+            <label htmlFor="cat-video-voice-preset">Narration voice preset</label>
+            <select id="cat-video-voice-preset" value={voicePreset} onChange={event => { setVoicePreset(readVoicePreset(event.target.value)); resetGenerated() }}>
+              {voicePresets.map(([id, label]) => <option key={id || 'auto'} value={id}>{label}</option>)}
+            </select>
+            <small>Shapes narration pace and pitch. Auto keeps the current narrator or character voice.</small>
+          </div>}
           {stillNarration && <div className="cat-video-field">
             <label htmlFor="cat-video-zoom-direction">Zoom direction</label>
             <select id="cat-video-zoom-direction" value={zoomDirection} onChange={event => { setZoomDirection(readZoomDirection(event.target.value)); resetGenerated() }}>
@@ -1634,6 +1670,11 @@ export default function NewVideoPage({ mount }: Props) {
               {stickPalettes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
             <small>Bold outline doodle on paper, like the stick figure tile — black &amp; white, colour, sepia, pastel or night. A palette named in your prompt is honoured too.</small>
+            <label htmlFor="cat-video-stick-render">Stick figure depth</label>
+            <select id="cat-video-stick-render" value={stickRenderMode} onChange={event => { setStickRenderMode(readStickRenderMode(event.target.value)); resetGenerated() }}>
+              {stickRenderModes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+            <label><input type="checkbox" checked={stickCaptions} onChange={event => { setStickCaptions(event.target.checked); resetGenerated() }} /> Captions (narration line)</label>
           </div>}
           <div className="cat-video-field">
             <label htmlFor="cat-video-image-mode">Image model</label>
@@ -1752,7 +1793,7 @@ export default function NewVideoPage({ mount }: Props) {
             </div>}
           </div>}
           {isStickFigureStyle(visualStyle)
-            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple doodle stick figures' : 'One doodle stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette. No gallery character is used at all — the stick cast comes from your brief and these settings.</p></div>
+            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple stick figures' : 'One stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette · {stickRenderModes.find(([id]) => id === stickRenderMode)?.[1]}{stickCaptions ? ' · captions on' : ''}{voicePreset ? ` · ${voicePresets.find(([id]) => id === voicePreset)?.[1]}` : ''}. No gallery character is used at all — the stick cast comes from your brief and these settings.</p></div>
             : <CharacterMappingPanel story={plan} mapping={characterMapping} library={characters} activeRole={mappingRole}
             setActiveRole={setMappingRole} change={changeMapping} styleLabel={styleLabel} styleId={requestStyle}
             previews={mappingPreviews} onPreview={(key, id) => { setMappingPreviews(current => ({ ...current, [key]: id })); setDraftSaved(false) }}
@@ -1763,7 +1804,7 @@ export default function NewVideoPage({ mount }: Props) {
     </div>}
 
     {phase === 'complete' && !comparisonStarted && generationStatus === 'idle' && projectId && <VideoSceneReview key={projectId} projectId={projectId} busy={generationLocked} plannedDuration={plan?.duration_seconds} onDuration={setDuration} onFresh={startFresh} onExport={() => void exportApprovedScenes()} />}
-    {phase === 'complete' && !comparisonStarted && generationStatus !== 'complete' && generationStatus !== 'idle' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={pipelineSteps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.id || ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={effectiveNarration || effectiveLipSync} audioRequested={effectiveNarration || effectiveLipSync || ambientSoundEnabled} unifiedSteps={stillNarration ? pipelineSteps : undefined} assemblyNeeded={assemblyNeeded} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={generationLocked || qualifying || !(directInput ? suppliedScript.trim() : editablePrompt.trim())}>Resume generation</button>}<button className="cat-video-secondary" type="button" disabled={generationLocked || qualifying} onClick={startFresh}>Start fresh</button></div></section>}
+    {phase === 'complete' && !comparisonStarted && generationStatus !== 'complete' && generationStatus !== 'idle' && <section className="cat-video-progress-card"><span className="cat-video-progress-orbit"><i/><i/><i/></span><p className="cat-video-eyebrow">VIDEO PIPELINE</p><h2>{generationStatus === 'running' ? 'Bringing your story to life' : generationStatus === 'cancelled' ? 'Generation cancelled' : generationStatus === 'interrupted' ? 'Generation interrupted' : 'Generation needs attention'}</h2><VideoGenerationPipeline progress={progress || 'The pipeline has not started yet.'} progressPercent={progressPercent} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} estimatedRemainingSeconds={estimatedRemainingSeconds} running={generationStatus === 'running'} phase={pipelineSteps.find(step => ['active', 'failed', 'cancelled'].includes(step.status))?.id || ''} currentOperation={currentOperation} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={effectiveNarration || effectiveLipSync} audioRequested={effectiveNarration || effectiveLipSync || ambientSoundEnabled} unifiedSteps={unifiedPipelineSteps} assemblyNeeded={assemblyNeeded} /><div className="cat-video-progress-actions">{generationStatus === 'running' ? <button className="cat-video-secondary" type="button" onClick={() => void cancelGeneration()} disabled={!jobId}>Cancel generation</button> : <button className="cat-video-primary" type="button" onClick={() => void generateVideo()} disabled={generationLocked || qualifying || !(directInput ? suppliedScript.trim() : editablePrompt.trim())}>Resume generation</button>}<button className="cat-video-secondary" type="button" disabled={generationLocked || qualifying} onClick={startFresh}>Start fresh</button></div></section>}
 
     {phase === 'complete' && generationStatus === 'failed' && currentOperation === 'Could not start generation' && error &&
       <div className="cat-video-error" role="alert">{error}</div>}
@@ -1776,7 +1817,7 @@ export default function NewVideoPage({ mount }: Props) {
 
     {phase === 'complete' && generationStatus === 'complete' && <section className="cat-video-video-result">
       <header><div><p className="cat-video-eyebrow">VIDEO</p><h2>{title || projectTitle()}</h2><p>Your generated video and project settings are saved in Recent.</p></div><button className="cat-video-secondary" type="button" onClick={() => setPhase(directInput ? 'brief' : 'review')}>{culinary ? '← Culinary script' : directInput ? '← Video Prompt' : '← Prompt review'}</button><button className="cat-video-secondary" type="button" disabled={generationLocked} onClick={startFresh}>Start fresh</button></header>
-      <VideoGenerationPipeline progress={progress || 'Video generation and export completed.'} progressPercent={100} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} actualDurationSeconds={actualDurationSeconds} estimatedRemainingSeconds={0} complete currentOperation={currentOperation || 'Generation complete'} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={effectiveNarration || effectiveLipSync} audioRequested={effectiveNarration || effectiveLipSync || ambientSoundEnabled} unifiedSteps={stillNarration ? pipelineSteps : undefined} assemblyNeeded={assemblyNeeded} />
+      <VideoGenerationPipeline progress={progress || 'Video generation and export completed.'} progressPercent={100} steps={pipelineSteps} frameProgress={frameProgress} elapsedSeconds={elapsedSeconds} actualDurationSeconds={actualDurationSeconds} estimatedRemainingSeconds={0} complete currentOperation={currentOperation || 'Generation complete'} operationLog={operationLog} resourceSnapshot={resourceSnapshot} reviewSummary={reviewSummary} runMetrics={runMetrics} processing={processing} itemId={projectId} activity="video" sceneProduction={sceneProductionRun} narrationRequested={effectiveNarration || effectiveLipSync} audioRequested={effectiveNarration || effectiveLipSync || ambientSoundEnabled} unifiedSteps={unifiedPipelineSteps} assemblyNeeded={assemblyNeeded} />
       {videoUrl ? <MediaVideoPlayer className="cat-video-result-player" source={videoUrl} label={title || 'Generated video'} /> : <div className="cat-video-result-unavailable">{videoPath ? 'Video generated: ' + videoPath : progress}</div>}
       {savedExports.at(-1)?.quality_review?.audio_review?.soundscape && <p role="status">
         {(() => {

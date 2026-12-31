@@ -137,10 +137,17 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
     text = str(cue["text"])
     if language == "hi":
         text = hindi_for_speech(text, settings)
+    # Narration voice preset (deep narrator / energetic Hindi): shapes
+    # pace and pitch of narration only, never character dialogue.
+    from tara.voice_presets import manifest_preset, narration_profile, preset_id
+    voice_preset = None if visible else manifest_preset(manifest)
+    if voice_preset:
+        profile = narration_profile(manifest, profile)
     reference = profile.get("voice_reference_video_id")
     cache_key = hashlib.sha256(
         (text + "\0" + str(reference or profile.get("voice_name")
-                            or default_voice) + "\0" + language).encode()
+                            or default_voice) + "\0" + language + "\0"
+         + (preset_id(manifest.get("voice_preset")) if not visible else "")).encode()
     ).hexdigest()[:16]
     if reference:
         from tara.character_references import synthesize_reference_voice
@@ -151,8 +158,11 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
                     return audio, True
             except (OSError, ValueError, subprocess.SubprocessError):
                 audio.unlink(missing_ok=True)
-        synthesize_reference_voice(text, reference, audio, run, cue.get("speaker"),
-                                   character_profile=profile if visible else None)
+        synthesize_reference_voice(
+            text, reference, audio, run, cue.get("speaker"),
+            # Narration with a preset may fall back to the preset design
+            # profile; plain narration keeps the previous behaviour.
+            character_profile=profile if (visible or voice_preset) else None)
     else:
         audio = folder / f"line-{index}-{cache_key}.aiff"
         if audio.is_file() and audio.stat().st_size:
@@ -164,6 +174,8 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
         source = folder / f"line-{index}-{cache_key}.txt"
         source.write_text(text, encoding="utf-8")
         _, rate = voice_modulation(profile)
+        if voice_preset:
+            rate = int(voice_preset["rate_wpm"])
         run([say, "-v", profile.get("voice_name") or default_voice, "-r", str(rate),
              "-f", str(source), "-o", str(audio)])
     return audio, bool(reference)
@@ -304,6 +316,8 @@ def scene_speech(manifest, duration, folder, run, settings):
                             if isinstance(p, dict)
                         and p.get("voice_reference_video_id")), profile)
         reference = profile.get("voice_reference_video_id")
+        from tara.voice_presets import manifest_preset as _preset_of
+        voice_preset = None if visible else _preset_of(manifest)
         prepared = (manifest.get("prepared_speech_files") or {}).get(_cue_key(cue, visible))
         if prepared and Path(prepared).is_file():
             audio = Path(prepared)
@@ -314,7 +328,12 @@ def scene_speech(manifest, duration, folder, run, settings):
         if speed > 1.35:
             raise ValueError("A spoken line is too long for its scene. Shorten it or increase the duration.")
         files += ["-i", str(audio)]
-        modulation = "aresample=48000" if reference else modulation_filter(profile)
+        if voice_preset and voice_preset.get("pitch_semitones"):
+            _ratio = 2 ** (float(voice_preset["pitch_semitones"]) / 12)
+            modulation = (f"aresample=48000,asetrate={round(48000 * _ratio)},"
+                          f"aresample=48000,atempo={1 / _ratio:.6f}")
+        else:
+            modulation = "aresample=48000" if reference else modulation_filter(profile)
         gain = "" if visible else f",{volume_filter(narration_gain)}"
         filters.append(f"[{i}:a]{modulation},atempo={speed:.6f}{gain},adelay={round(start * 1000)}:all=1[a{i}]")
         all_labels.append(f"[a{i}]")

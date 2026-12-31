@@ -2,12 +2,14 @@ import VideoGenerationPipeline, { type VideoPipelineStep } from './VideoGenerati
 
 export type ScenePipeline = {
   stage: string; status?: string; message?: string; total: number; images: number; animations: number
-  steps?: Array<{ id: string; label: string; status: string; count?: number | null; total?: number | null; progress?: number | null }>
+  steps?: Array<{ id: string; label: string; status: string; count?: number | null; total?: number | null; progress?: number | null; elapsed_seconds?: number | null; eta_seconds?: number | null }>
   log?: Array<{ stage: string; message: string; at?: number }>
+  elapsed_seconds?: number | null; eta_seconds?: number | null
+  preflight?: { scenes?: number; frames?: number; estimated_seconds?: number; warnings?: string[]; draft?: { width: number; height: number } } | null
 }
 
 const shortLabels: Record<string, string> = {
-  planning: 'Plan Story', timing: 'Measure Dialogue', voice: 'Prepare Voices',
+  planning: 'Plan Story', timing: 'Measure Timing', voice: 'Prepare Voice',
   references: 'References', reference_review: 'Approve References',
   images: 'Scene Images', image_review: 'Approve Images', model: 'Load Video Model',
   animations: 'Animate Scenes', video_review: 'Approve Animations',
@@ -56,7 +58,12 @@ export default function SceneProductionProgress({ pipeline }: { pipeline: SceneP
   }))
   return <section className="cat-video-card cat-scene-pipeline" aria-label="Video production pipeline">
     <strong>Video production pipeline</strong>
-    <small>{completed} of {steps.length} checkpoints complete</small>
+    <small>{completed} of {steps.length} checkpoints complete
+      {pipeline.elapsed_seconds != null ? ` · ${Math.round(pipeline.elapsed_seconds)}s elapsed` : ''}
+      {pipeline.eta_seconds != null && running ? ` · ~${Math.round(pipeline.eta_seconds)}s left` : ''}
+      {pipeline.preflight?.estimated_seconds != null ? ` · preflight ~${Math.round(pipeline.preflight.estimated_seconds)}s render` : ''}
+    </small>
+    {(pipeline.preflight?.warnings || []).map(warning => <small key={warning} role="status">{warning}</small>)}
     <VideoGenerationPipeline
       progress={pipeline.message || 'Preparing video production…'}
       progressPercent={percent}

@@ -64,3 +64,23 @@ export type StickPalette = typeof stickPalettes[number][0]
 export function readStickPalette(value: unknown): StickPalette {
   return stickPalettes.find(([id]) => id === value)?.[0] || 'black_white'
 }
+
+// Narration voice presets (Raj-approved YouTube styles). No preset is
+// the default until A/B samples are approved on the Mac.
+export const voicePresets = [
+  ['', 'Auto / character voice'],
+  ['deep_narrator', 'Deep narrator (Kahaniyon style)'],
+  ['energetic_hindi', 'Energetic Hindi (ApneKaamKaAI style)'],
+] as const
+export type VoicePreset = typeof voicePresets[number][0]
+export function readVoicePreset(value: unknown): VoicePreset {
+  return voicePresets.find(([id]) => id === value)?.[0] || ''
+}
+export const stickRenderModes = [
+  ['doodle', '2D tile doodle'],
+  ['depth', '3D cinematic depth — bean character in a 3D set, colour'],
+] as const
+export type StickRenderMode = typeof stickRenderModes[number][0]
+export function readStickRenderMode(value: unknown): StickRenderMode {
+  return value === 'depth' ? 'depth' : 'doodle'
+}

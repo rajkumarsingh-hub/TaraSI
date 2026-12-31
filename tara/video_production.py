@@ -35,8 +35,8 @@ ROOT = DATA_DIR / "video-production"
 PIPELINE_STEPS = [
     ("planning", "Plan story and prompt"),
     ("narration_script", "Narration script"),
+    ("voice", "Prepare character voices"),
     ("timing", "Measure dialogue and timing"),
-    ("voice", "Prepare character voices and animation audio"),
     ("references", "Prepare character, location and prop references"),
     ("reference_review", "Approve reference sheets"),
     ("images", "Generate and check scene images"),
@@ -198,20 +198,41 @@ def _stage_applicable(state, stage):
     return _requirement_met(requirements, _CONDITIONAL_STAGES.get(stage, ""))
 
 
+# Stages a stick-figure generation can never enter: no gallery
+# references, no scene images, no video model, no voice sync/LipDub.
+_STICK_FORBIDDEN_STAGES = frozenset({
+    "references", "reference_review", "images", "image_review",
+    "model", "zoom", "sync", "lipdub", "lip_check"})
+
+
 def record_pipeline_stage(state, stage, message, progress=None):
     """Move the unified pipeline to a stage and log the transition.
 
+    One progress contract: this is the only owner of stage state.
     Stages that do not apply to this generation are neither shown nor
     logged, so progress counts and the operation log stay truthful.
+    Stick-figure generations additionally can never record a model,
+    reference, image or lip-sync stage.
     """
+    requirements = (state or {}).get("pipeline_requirements") or {}
+    if requirements.get("stick_figure") and stage in _STICK_FORBIDDEN_STAGES:
+        return None
     if not _stage_applicable(state, stage):
         return None
     state["pipeline_stage"] = stage
     state["message"] = message
-    if progress is not None:
-        state["stage_progress"] = {"stage": stage,
-                                   "fraction": max(0.0, min(1.0, float(progress))),
-                                   "at": time.time()}
+    previous = state.get("stage_progress") or {}
+    started_at = (previous.get("started_at")
+                  if previous.get("stage") == stage else None) or time.time()
+    fraction = (max(0.0, min(1.0, float(progress)))
+                if progress is not None else previous.get("fraction")
+                if previous.get("stage") == stage else None)
+    from tara.production_contract import elapsed_eta
+    elapsed, eta = elapsed_eta(started_at, fraction)
+    state["stage_progress"] = {"stage": stage, "fraction": fraction,
+                               "at": time.time(), "started_at": started_at,
+                               "elapsed_seconds": elapsed,
+                               "eta_seconds": eta}
     log = state.setdefault("pipeline_log", [])
     entry = {"stage": stage, "message": message, "at": time.time()}
     if not log or log[-1].get("stage") != stage or log[-1].get("message") != message:
@@ -279,12 +300,20 @@ def scene_pipeline(state, project=None):
             fraction = sp.get("fraction")
         result.append({"id": key, "label": label, "status": mode,
                        "count": counts.get(key), "total": total if key in counts else None,
-                       "progress": fraction})
+                       "progress": fraction,
+                       "elapsed_seconds": (sp.get("elapsed_seconds")
+                                           if mode == "active" and sp.get("stage") == key else None),
+                       "eta_seconds": (sp.get("eta_seconds")
+                                       if mode == "active" and sp.get("stage") == key else None)})
     log = [entry for entry in state.get("pipeline_log") or []
            if entry.get("stage") in step_ids]
+    active_progress = state.get("stage_progress") or {}
     return {"stage": stage, "status": status, "message": message, "total": total,
             "images": images, "animations": animations, "steps": result,
             "requirements": requirements,
+            "preflight": state.get("preflight"),
+            "elapsed_seconds": active_progress.get("elapsed_seconds"),
+            "eta_seconds": active_progress.get("eta_seconds"),
             "stage_total": len(steps),
             "stage_completed": sum(s["status"] == "complete" for s in result),
             "log": log[-50:]}
@@ -314,7 +343,7 @@ def fingerprint(project):
             "source_brief", "character_profiles", "character_mapping_previews", "reference_characters",
             "brief_reference_image_ids", "brief_reference_video_ids", "lip_synced_requested",
             "narration_requested", "ambience_requested", "narration_volume", "ambience_volume",
-            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode", "stick_cast_mode", "stick_palette")
+            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode", "stick_cast_mode", "stick_palette", "stick_render_mode", "stick_captions", "voice_preset")
     value = [project.get(k) for k in ("prompt", "target_duration", "aspect_ratio", "frame_rate")]
     value.append({k: manifest.get(k) for k in keys})
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
@@ -931,7 +960,7 @@ class VideoProduction:
     def _public(self, state, project=None):
         if not state:
             return {"status": "empty", "scenes": []}
-        return {**{k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration")},
+        return {**{k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration", "preflight", "retake_plan")},
                 "pipeline": scene_pipeline(state, project)}
 
     def _save(self, root, state):
@@ -1208,28 +1237,44 @@ class VideoProduction:
         from tara.production_timing import prepare_timing
         state["pipeline_requirements"] = pipeline_requirements(project, state)
         stick = is_stick_figure(project.get("manifest") or {})
+        narrated = is_still_narration(project.get("manifest") or {}) or stick
         if not state.get("timing_ready"):
-            if is_still_narration(project.get("manifest") or {}) or stick:
+            # Stage semantics reflect the real work, in order:
+            # narration script (check) -> voice (synthesize lines, the
+            # long part, reported per line) -> timing (measure the
+            # synthesized lines and allocate scene frames, fast).
+            # Narration-only styles never show character-voice wording.
+            if narrated:
                 self._stage(root, state, "narration_script",
-                            "Narration script ready. Preparing narrator voice…")
-                self._stage(root, state, "voice", "Prepare Voice…")
-            self._stage(root, state, "timing",
-                        "Measuring narration and allocating scene time…"
-                        if is_still_narration(project.get("manifest") or {}) or stick
-                        else "Measuring dialogue and allocating scene time…")
+                            "Narration script ready.")
+            self._stage(root, state, "voice",
+                        "Preparing narration voice…"
+                        if narrated else "Preparing character voices…",
+                        progress=0.0)
             prepared, timeline, measured = prepare_timing(
                 project, root, self.service.settings, stop,
-                progress=lambda message: self._stage(root, state, "timing", message))
+                progress=lambda message, stage="voice", fraction=None:
+                    self._stage(root, state, stage, message,
+                                progress=fraction))
             check_stop(stop)
             if measured:
                 project = self.service.video_projects.save_production_timing(
                     project, prepared["target_duration"], prepared["manifest"], prepared["prompt"])
             state.update(fingerprint=fingerprint(project), scenes=timeline, timing_ready=True,
                          duration=project["target_duration"])
-            self._stage(root, state, "voice",
-                        "Narrator voice ready."
-                        if is_still_narration(project.get("manifest") or {}) or stick
-                        else "Character voices ready. Preparing animation audio…")
+            self._stage(root, state, "timing",
+                        f"Scene timing ready · {float(project['target_duration']):.1f}s measured."
+                        if measured else
+                        "Scene timing ready (no speech to measure).",
+                        progress=1.0)
+            # Production-contract preflight on the measured timeline:
+            # frames/time estimate, draft size and fit warnings are
+            # recorded before any scene rendering starts.
+            from tara.production_contract import preflight
+            width, height = video_dimensions(project)
+            state["preflight"] = preflight(
+                timeline, width, height, fps=int(project["frame_rate"]))
+            self._save(root, state)
         else:
             project = self._project(project["id"])
         if stick:
@@ -1642,6 +1687,13 @@ class VideoProduction:
                      else "Review the scene images before animation.")
 
     def _videos(self, project, root, state, indices, stop, retry=2):
+        # LTX guard: deterministic styles never enter the model route.
+        from tara.production_contract import guard_model_route
+        guard_model_route(project.get("manifest") or {}, "ltx")
+        if is_still_narration(project.get("manifest") or {}):
+            raise ValueError(
+                "Still-image narration styles use zoom animation, "
+                "not the LTX video model.")
         record_pipeline_stage(state, "model", "Load video model…")
         from tara.scene_speech import scene_speech
         from tara.character_video import _A2V_WITH_AUDIO_CONTEXT
@@ -2148,6 +2200,10 @@ class VideoProduction:
                   if manifest.get("ambience_requested") else [])
         narration = (speech["manifest"].get("story_plan") or {}).get(
             "narration", [])
+        if not state.get("preflight"):
+            from tara.production_contract import preflight
+            state["preflight"] = preflight(
+                state["scenes"], width, height, fps=fps)
         prev_direction = None
         for i in indices:
             check_stop(stop)
@@ -2170,6 +2226,17 @@ class VideoProduction:
             stick_scene = planned[0]
             stick_scene.figures = list(range(len(cast)))
             stick_scene.palette = palette
+            stick_scene.render_style = "depth" if manifest.get("stick_render_mode")=="depth" else "doodle"
+            if stick_scene.render_style == "depth" and palette == "black_white":
+                # Cinematic depth is a colour technique (white bean
+                # head, outfit colour); black & white is the doodle
+                # palette and would flatten it to grey.
+                palette = "colour"
+                stick_scene.palette = palette
+            stick_scene.captions = bool(manifest.get("stick_captions"))
+            # Captions show the narration line only, never shot metadata.
+            stick_scene.narration = " ".join(lines)
+            stick_scene.camera = "dolly" if stick_scene.render_style=="depth" else "pan"
             stick_scene.duration = max(
                 0.1, (frames + extra) / fps - 0.9)
             target = root / f"clip-{i}.mp4"
@@ -2197,17 +2264,26 @@ class VideoProduction:
                 scene_started = time.monotonic()
                 last_report = [0.0]
                 total_scenes = len(state["scenes"])
+                from tara.production_contract import Progress
+                # Total frames are known only when rendering starts;
+                # Progress is re-based on the first frame report.
+                frame_progress = Progress(1, stage="animations")
                 def _progress(done, total_frames, _i=i):
                     now = time.monotonic()
                     if now - last_report[0] < 0.5 and done < total_frames:
                         return
                     last_report[0] = now
-                    pct = round(100 * done / max(1, total_frames))
+                    frame_progress.total = max(1, total_frames)
+                    frame_progress.t0 = scene_started
+                    report = frame_progress.update(done)
+                    eta = report["eta_seconds"]
                     self._stage(
                         root, state, "animations",
                         f"Render Stick Animation · Scene {_i + 1} of "
                         f"{total_scenes} · frame {done}/{total_frames} "
-                        f"({pct}%) · {now - scene_started:.0f}s",
+                        f"({report['percent']:.0f}%) · "
+                        f"{report['elapsed_seconds']:.0f}s elapsed"
+                        + (f", ~{eta:.0f}s left" if eta is not None else ""),
                         progress=(_i + done / max(1, total_frames))
                         / max(1, total_scenes))
                 render_video(cast, [stick_scene], target, width=width,
@@ -2219,7 +2295,10 @@ class VideoProduction:
             scene["image_asset"] = asset_stamp(poster)
             scene["image_review"] = "Tile-doodle stick frame (deterministic)."
             scene["text_check"] = {"status": "clear",
-                                   "reason": "deterministic doodle, no text drawn",
+                                   "reason": ("deterministic stick frame; "
+                                              "captions are the narration line"
+                                              if stick_scene.captions else
+                                              "deterministic doodle, no text drawn"),
                                    "detector": "stick_doodle"}
             scene.pop("degraded", None)
             if manifest.get("ambience_requested") and sounds:
@@ -2271,13 +2350,18 @@ class VideoProduction:
             scene["generation_record"] = build_generation_record(
                 model={"id": "stick_doodle", "name": "Stick doodle (tile style)"},
                 seed=7300 + i * 137 + scene.get("revision", 0) * 7919,
-                prompt=f"Stick doodle scene, {stick_scene.action}, "
+                prompt=f"Stick scene, {stick_scene.action}, "
                        f"{stick_scene.place}, palette {palette}, "
-                       "narration, no lip-sync, no text.",
+                       f"render {stick_scene.render_style}, "
+                       "narration, no lip-sync"
+                       + (", captions on." if stick_scene.captions
+                          else ", no text."),
                 source="scene_production_stick",
                 params={"scene_index": i, "width": width, "height": height,
                         "fps": fps, "duration_seconds": duration,
                         "cast_mode": mode, "palette": palette,
+                        "render_mode": stick_scene.render_style,
+                        "captions": stick_scene.captions,
                         "action": stick_scene.action,
                         "place": stick_scene.place,
                         "prop": stick_scene.prop,
@@ -2483,6 +2567,21 @@ class VideoProduction:
                 if not note and not validated:
                     raise ValueError("Describe the improvement or attach a reference.")
                 indices = list(range(len(state["scenes"]))) if data.get("all_scenes") else [i]
+                # Production contract: a single-scene revise is a retake
+                # (keep every other scene). Extending a scene changes
+                # measured narration timing, so it must re-time rather
+                # than silently stretching the timeline.
+                if data.get("extend_seconds"):
+                    raise ValueError(
+                        "Extending a scene needs narration re-timing. "
+                        "Prepare the scenes again so timing is measured, "
+                        "then retake the scene.")
+                if not data.get("all_scenes"):
+                    from tara.production_contract import retake_plan
+                    plan = retake_plan(state["scenes"], i)
+                    state["retake_plan"] = {
+                        "retake": plan["retake"], "keep": plan["keep"],
+                        "extend_seconds": plan["extend_seconds"]}
                 propagated = []
                 if stage == "image" and not data.get("all_scenes") and data.get("carry_continuity", True):
                     scene_id = state["scenes"][i]["shot"].get("scene_id")
@@ -2860,6 +2959,8 @@ class VideoProduction:
                        frames, fps, width, height, checked):
         """Character-pipeline LipDub finish for New Video assembly."""
         manifest = project.get("manifest") or {}
+        from tara.production_contract import guard_model_route
+        guard_model_route(manifest, "lipdub")
         if not pipeline_requirements(project, state)["lip_sync"]:
             # Not a speaking/lip-sync generation: no LipDub stage in the
             # snakeline or the operation log.

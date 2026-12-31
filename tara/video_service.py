@@ -710,6 +710,21 @@ class VideoServiceMixin:
         production = getattr(self, "video_production", None)
         scene_approved = bool(production and production.approved(render_project)) and not comparison
         from tara.still_narration import is_still_narration
+        from tara.stick_figure import is_stick_figure
+        if is_stick_figure(render_manifest):
+            # LTX guard, fail direct: stick scenes are drawn
+            # deterministically; there is no model fallback route.
+            if render_manifest.get("character_video") or comparison or fast:
+                raise ValueError(
+                    "Stick figure animation is drawn deterministically "
+                    "with narration; it never uses LTX, LipDub, Fast or "
+                    "comparison model flows. Prepare and approve the "
+                    "stick scenes, then export.")
+            if not scene_approved:
+                raise ValueError(
+                    "Stick figure scenes are not approved yet. Prepare "
+                    "the stick scenes, approve them, then export the "
+                    "video. Tara will not fall back to LTX.")
         if is_still_narration(render_manifest) and not scene_approved:
             raise ValueError(
                 "This visual style uses still images with narration and "
@@ -782,7 +797,25 @@ class VideoServiceMixin:
             baseline = (render_estimate, max(30.0, render_estimate * 0.12))
         if fast and baseline:
             baseline = (baseline[0], min(baseline[1], 5.0))
-        job = {"job_id": job_id, "project_id": project_id, "kind": "generation", "execution_mode": execution_mode, "character_id": character_id, "character_video": bool(project["manifest"].get("character_video")), "scene_production": bool(scene_approved), "needs_assembly": needs_assembly, "model_name": selected_model["name"], "cancel_requested": False, "status": "queued", "phase": "prepare", "current_operation": "Preparing project", "progress_percent": 2, "pipeline_steps": svc._video_pipeline_state("prepare", 2, fast), "operation_log": [], "progress": f"Queued local {selected_model['name']} generation.", "output_path": str(output_path), "started_at": started_at, "elapsed_seconds": 0.0, "estimated_remaining_seconds": baseline[0] + baseline[1] if baseline else None, "frame_count": frame_count}
+        # One progress contract: scene-production export reports the
+        # unified applicable stages (scene_pipeline), never the legacy
+        # prepare/load-model/render/review/export list. Stick export in
+        # particular must never show "Load video model".
+        unified_steps = None
+        preflight_estimate = None
+        if scene_approved and production:
+            approved_state = production.approved(render_project)
+            if approved_state:
+                from tara.video_production import scene_pipeline
+                pipe = scene_pipeline(approved_state[1], render_project)
+                unified_steps = [
+                    {"id": step["id"], "label": step["label"],
+                     "status": "active" if step["status"] in
+                     {"active", "review", "ready"} else step["status"]}
+                    for step in pipe["steps"]]
+                preflight_estimate = (pipe.get("preflight") or {}).get(
+                    "estimated_seconds")
+        job = {"job_id": job_id, "project_id": project_id, "kind": "generation", "execution_mode": execution_mode, "character_id": character_id, "character_video": bool(project["manifest"].get("character_video")), "scene_production": bool(scene_approved), "needs_assembly": needs_assembly, "model_name": selected_model["name"], "cancel_requested": False, "status": "queued", "phase": "prepare", "current_operation": "Preparing project", "progress_percent": 2, "pipeline_steps": unified_steps if unified_steps is not None else svc._video_pipeline_state("prepare", 2, fast), "operation_log": [], "progress": "Queued approved-scene assembly and export." if scene_approved else f"Queued local {selected_model['name']} generation.", "output_path": str(output_path), "started_at": started_at, "elapsed_seconds": 0.0, "estimated_remaining_seconds": (preflight_estimate if preflight_estimate else max(30.0, float(project["target_duration"]) * 2)) if scene_approved else (baseline[0] + baseline[1] if baseline else None), "frame_count": frame_count}
         with self.lock:
             if any(item["project_id"] == project_id and item["status"] in {"queued", "running", "cancelling", "finalizing"} for item in self.video_jobs.values()):
                 raise ValueError("This project already has a video generation job in progress.")
@@ -1339,6 +1372,8 @@ class VideoServiceMixin:
             self._set_video_progress(job_id, "render", 20, "Assembling approved scene animations…")
             production.assemble(project, output_path, lambda: self._check_video_cancelled(job_id), self.settings)
             return None
+        from tara.production_contract import guard_model_route
+        guard_model_route(project.get("manifest") or {}, "ltx")
         from tara.video_tracks import conform_video_length
 
         fps = int(project["frame_rate"])
@@ -1770,11 +1805,17 @@ class VideoServiceMixin:
             character_video = bool(project["manifest"].get("character_video"))
             if character_video:
                 self._set_video_progress(job_id, "prepare", 5, "Prepare character image for animation…")
+            elif scene_approved:
+                # Approved scenes only need assembly/export; no video
+                # model is loaded on this route (stick or otherwise).
+                self._set_video_progress(job_id, "render", 5, "Assembling approved scenes…")
             else:
+                from tara.production_contract import guard_model_route
+                guard_model_route(project["manifest"], "load_model")
                 self._video_run_stage(job_id, "load_model", "start")
                 self._set_video_progress(job_id, "load_model", 5, f"Loading local {job.get('model_name', 'LTX')} model weights…")
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            render_stage_started = not character_video
+            render_stage_started = not character_video and not scene_approved
             if render_stage_started:
                 self._video_run_stage(job_id, "ltx_render", "start")
             from tara.video_segments import needs_scene_render
@@ -2390,7 +2431,7 @@ class VideoServiceMixin:
                 metrics["finished_wall"] = svc.time.time()
                 elapsed_seconds = round(max(0, metrics["finished_wall"] - metrics["started_wall"]), 3)
                 total_frames = int(self._video_run_metrics[job_id].get("frame_count", 0))
-                self.video_jobs[job_id].update(status="complete", phase="complete", current_operation="Generation complete", progress_percent=100, pipeline_steps=svc._video_pipeline_state("complete", 100, fast), progress=f"Video generated in {svc._format_elapsed(elapsed_seconds)}. {status_text}", output_path=str(output_path), quality_review=quality_review, elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=0, frame_progress={"kind": "rendered", "completed": total_frames, "total": total_frames})
+                self.video_jobs[job_id].update(status="complete", phase="complete", current_operation="Generation complete", progress_percent=100, pipeline_steps=self._job_pipeline_steps(self.video_jobs[job_id], "complete", 100, fast), progress=f"Video generated in {svc._format_elapsed(elapsed_seconds)}. {status_text}", output_path=str(output_path), quality_review=quality_review, elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=0, frame_progress={"kind": "rendered", "completed": total_frames, "total": total_frames})
                 self._video_run_event(job_id, "generation_complete", quality_status=quality_review.get("status"), score=quality_review.get("score"), prompt_match_score=quality_review.get("prompt_match_score"), audio_score=quality_review.get("audio_score"), subtitle_score=quality_review.get("subtitle_score"), subtitle_free_review_status=quality_review.get("subtitle_free_review_status"), prompt_match_threshold=approval_percent, transitions_checked=quality_review.get("transitions_checked", 0), repair_attempts=quality_review.get("repair_attempts", 0))
             self._persist_video_pipeline_state(job_id, force=True)
             if scene_approved:
@@ -2450,7 +2491,7 @@ class VideoServiceMixin:
                                progress_percent=100, output_path=str(output_path), quality_review=review,
                                progress="Video saved. Optional postprocessing needs attention.",
                                elapsed_seconds=elapsed, generation_duration_seconds=elapsed, estimated_remaining_seconds=0,
-                               pipeline_steps=svc._video_pipeline_state("complete", 100, True))
+                               pipeline_steps=self._job_pipeline_steps(job, "complete", 100, True))
                 self._video_run_event(job_id, "generation_complete", quality_status="attention")
                 self._persist_video_pipeline_state(job_id, force=True)
                 if scene_approved:
@@ -2479,7 +2520,7 @@ class VideoServiceMixin:
                 if job_id in self.video_jobs:
                     metrics = self._video_run_metrics.get(job_id, {})
                     elapsed_seconds = round(max(0, svc.time.time() - metrics["started_wall"]), 3) if metrics.get("started_wall") else float(self.video_jobs[job_id].get("elapsed_seconds", 0))
-                    self.video_jobs[job_id].update(status="failed", phase="failed", current_operation="Generation failed", pipeline_steps=svc._video_pipeline_state("failed", float(self.video_jobs[job_id].get("progress_percent", 0)), self.video_jobs[job_id].get("execution_mode") == "fast"), progress=f"Generation failed after {svc._format_elapsed(elapsed_seconds)}. {exc}", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
+                    self.video_jobs[job_id].update(status="failed", phase="failed", current_operation="Generation failed", pipeline_steps=self._job_pipeline_steps(self.video_jobs[job_id], "failed", float(self.video_jobs[job_id].get("progress_percent", 0)), self.video_jobs[job_id].get("execution_mode") == "fast"), progress=f"Generation failed after {svc._format_elapsed(elapsed_seconds)}. {exc}", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
             self._video_run_close_open_stages(job_id)
             self._video_run_event(job_id, "generation_failed", error_type=type(exc).__name__, failure_detail=str(exc))
             self._persist_video_pipeline_state(job_id, force=True)
@@ -2489,6 +2530,49 @@ class VideoServiceMixin:
             job = self.video_jobs.get(job_id)
             if job is not None:
                 job["current_operation"] = str(operation)[:160]
+
+    def _scene_pipeline_steps(self, job):
+        """Unified applicable stages for a scene-production job.
+
+        Returns None when no production state is readable; callers then
+        keep the job's existing unified steps instead of falling back to
+        the legacy load-model list.
+        """
+        production = getattr(self, "video_production", None)
+        if not production or not job.get("project_id"):
+            return None
+        try:
+            from tara.video_production import read_state, root_for, scene_pipeline
+            state = read_state(root_for(job["project_id"]))
+            if not state:
+                return None
+            project = self.video_projects.get(job["project_id"])
+            pipe = scene_pipeline(state, project)
+            return [{"id": step["id"], "label": step["label"],
+                     "status": "active" if step["status"] in
+                     {"active", "review", "ready"} else step["status"]}
+                    for step in pipe["steps"]]
+        except Exception:
+            return None
+
+    def _job_pipeline_steps(self, job, phase, percent=0, fast=False):
+        """The one pipeline-step owner for a job.
+
+        Scene-production jobs always report unified applicable stages;
+        only direct model generations use the legacy coarse list.
+        """
+        if job.get("scene_production"):
+            steps = self._scene_pipeline_steps(job) or [
+                step for step in job.get("pipeline_steps") or []
+                if step.get("id") != "load_model"]
+            if phase == "complete":
+                return [{**step, "status": "complete"} for step in steps]
+            if phase in {"failed", "cancelled"}:
+                return [{**step, "status": phase
+                         if step.get("status") == "active" else step.get("status")}
+                        for step in steps]
+            return steps
+        return svc._video_pipeline_state(phase, int(percent), fast)
 
     def _set_video_progress(self, job_id: str, phase: str, percent: float | None, message: str) -> None:
         with self.lock:
@@ -2515,7 +2599,14 @@ class VideoServiceMixin:
             elif metrics and phase == "export":
                 metrics.setdefault("export_started_clock", svc.time.monotonic())
             lowered = message.casefold()
-            if job.get("character_video"):
+            if job.get("scene_production"):
+                # One progress contract: assembly/export of approved
+                # scenes has no load-model stage, and the operation is
+                # the production message itself, not a legacy label.
+                if phase == "load_model":
+                    phase = "render"
+                operation = message[:160]
+            elif job.get("character_video"):
                 operation = message[:160]
             elif phase == "render":
                 if job.get("character_id") and "animate scenes" in lowered:
@@ -2546,7 +2637,9 @@ class VideoServiceMixin:
                 operation = "Preparing project"
             else:
                 operation = message[:160]
-            job.update(phase=phase, current_operation=operation, progress_percent=percent, pipeline_steps=svc._video_pipeline_state(phase, int(percent), job.get("execution_mode") == "fast"), progress=message[:500])
+            steps = self._job_pipeline_steps(
+                job, phase, percent, job.get("execution_mode") == "fast")
+            job.update(phase=phase, current_operation=operation, progress_percent=percent, pipeline_steps=steps, progress=message[:500])
         self._video_run_event(job_id, "progress", operation=operation, progress_percent=percent, stage=phase)
         self._persist_video_pipeline_state(job_id)
 
@@ -2942,7 +3035,7 @@ class VideoServiceMixin:
                         remaining_render = render_elapsed * (1 - fraction) / fraction
                     if postprocessing:
                         job["progress_percent"] = max(float(job.get("progress_percent", 75)), 75.0)
-                        job["pipeline_steps"] = svc._video_pipeline_state("render", int(job["progress_percent"]), job.get("execution_mode") == "fast")
+                        job["pipeline_steps"] = self._job_pipeline_steps(job, "render", int(job["progress_percent"]), job.get("execution_mode") == "fast")
                         job["estimated_remaining_seconds"] = max(5.0, float(metrics.get("baseline_post_render_seconds") or 15.0))
                     elif remaining_render is not None:
                         estimated_post = float(metrics.get("baseline_post_render_seconds") or 0)
@@ -2956,7 +3049,7 @@ class VideoServiceMixin:
                         # completed work. Advance the bar only on renderer evidence.
                         if metrics.get("render_progress_observed"):
                             job["progress_percent"] = max(float(job.get("progress_percent", 12)), min(74.0, 12 + observed_fraction * 64))
-                        job["pipeline_steps"] = svc._video_pipeline_state("render", int(job["progress_percent"]), job.get("execution_mode") == "fast")
+                        job["pipeline_steps"] = self._job_pipeline_steps(job, "render", int(job["progress_percent"]), job.get("execution_mode") == "fast")
                         job["estimated_remaining_seconds"] = remaining_render + estimated_post
                 elif phase == "review":
                     review_elapsed = max(0.0, svc.time.monotonic() - float(metrics.get("review_started_clock", svc.time.monotonic())))
@@ -2969,14 +3062,14 @@ class VideoServiceMixin:
                         frames_total = int(metrics["review_frames_total"])
                         review_fraction = min(1.0, frames_done / max(1, frames_total))
                         job["progress_percent"] = max(float(job.get("progress_percent", 78)), min(91.0, 78 + review_fraction * 13))
-                        job["pipeline_steps"] = svc._video_pipeline_state("review", int(job["progress_percent"]), job.get("execution_mode") == "fast")
+                        job["pipeline_steps"] = self._job_pipeline_steps(job, "review", int(job["progress_percent"]), job.get("execution_mode") == "fast")
                         job["frame_progress"] = job.get("unit_progress") or {"kind": "review", "completed": frames_done, "total": frames_total}
                 elif phase == "export":
                     export_elapsed = max(0.0, svc.time.monotonic() - float(metrics.get("export_started_clock", svc.time.monotonic())))
                     post = max(1.0, float(metrics.get("baseline_post_render_seconds") or metrics.get("estimated_post_render_seconds") or 60.0))
                     fraction = min(0.95, export_elapsed / post)
                     job["progress_percent"] = max(float(job.get("progress_percent", 92)), min(98.0, 92 + fraction * 6))
-                    job["pipeline_steps"] = svc._video_pipeline_state("export", job["progress_percent"], job.get("execution_mode") == "fast")
+                    job["pipeline_steps"] = self._job_pipeline_steps(job, "export", job["progress_percent"], job.get("execution_mode") == "fast")
                     job["estimated_remaining_seconds"] = max(5.0, post - export_elapsed, export_elapsed * 0.15)
                 snapshot["elapsed_seconds"] = round(elapsed, 1)
                 snapshot["estimated_remaining_seconds"] = job.get("estimated_remaining_seconds")
@@ -3113,7 +3206,7 @@ class VideoServiceMixin:
                 metrics = self._video_run_metrics.get(job_id, {})
                 elapsed_seconds = round(max(0, svc.time.time() - metrics["started_wall"]), 3) if metrics.get("started_wall") else float(self.video_jobs[job_id].get("elapsed_seconds", 0))
                 current = self.video_jobs[job_id]
-                current.update(status="cancelled", phase="cancelled", current_operation="Generation cancelled", pipeline_steps=svc._video_pipeline_state("cancelled", float(current.get("progress_percent", 0)), current.get("execution_mode") == "fast"), progress=f"{note} Elapsed {svc._format_elapsed(elapsed_seconds)}.", output_path="", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
+                current.update(status="cancelled", phase="cancelled", current_operation="Generation cancelled", pipeline_steps=self._job_pipeline_steps(current, "cancelled", float(current.get("progress_percent", 0)), current.get("execution_mode") == "fast"), progress=f"{note} Elapsed {svc._format_elapsed(elapsed_seconds)}.", output_path="", elapsed_seconds=elapsed_seconds, generation_duration_seconds=elapsed_seconds, estimated_remaining_seconds=None)
         if kind == "generation":
             self._video_run_close_open_stages(job_id)
             self._video_run_event(job_id, "generation_cancelled")

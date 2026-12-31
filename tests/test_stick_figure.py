@@ -1,6 +1,6 @@
 import unittest
 
-from tara.stick_figure import (ACTIONS, STICK_STAGES, build_cast, cast_mode,
+from tara.stick_figure import (ACTIONS, demo_story, STICK_STAGES, build_cast, cast_mode,
                                plan_scenes, render_frame, scene_seconds, skeleton)
 from tara.video_production import applicable_pipeline_steps, pipeline_requirements
 
@@ -275,3 +275,71 @@ class StickDoodleTileTests(unittest.TestCase):
         from tara import production_timing
         src = inspect.getsource(production_timing.prepare_timing)
         self.assertIn("is_stick_figure", src)
+
+class StickDepthTests(unittest.TestCase):
+    def test_depth_render_and_captions(self):
+        cast, scenes = demo_story()
+        sc = scenes[1]; sc.render_style="depth"; sc.palette="colour"; sc.captions=True; sc.camera="dolly"
+        img = render_frame(cast, sc, 1.0, 288, 512, progress=0.5)
+        self.assertEqual(img.size,(288,512))
+        # caption pill sits at ~70% frame height
+        px = img.load(); dark=sum(1 for x in range(20,268,8) if sum(px[x,358])<240); self.assertGreater(dark,5)
+        # cinematic criteria: pure-white bean head + outfit colour torso
+        colours = img.getcolors(maxcolors=1000000)
+        present = {c for _n, c in colours}
+        self.assertIn((255, 255, 255), present)
+        self.assertTrue(any(r > 150 and g < 90 and b < 90 for r, g, b in present))
+
+
+class StickCaptionModeTests(unittest.TestCase):
+    def test_captions_render_in_doodle_and_depth(self):
+        cast, scenes = demo_story()
+        for mode in ("doodle", "depth"):
+            scene = scenes[1]
+            scene.render_style = mode
+            scene.palette = "colour"
+            scene.captions = True
+            scene.narration = "Asha opened her red umbrella and hurried on."
+            img = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
+            px = img.load()
+            dark = sum(1 for x in range(20, 268, 8) if sum(px[x, 358]) < 240)
+            self.assertGreater(dark, 5, mode)
+            scene.captions = False
+            plain = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
+            self.assertNotEqual(list(img.getdata()), list(plain.getdata()), mode)
+
+
+class StickCinematicTests(unittest.TestCase):
+    def test_expressions_and_caption_font_scripts(self):
+        from tara.stick_cinematic import EXPRESSIONS, caption_font, expression_for
+        self.assertEqual(len(EXPRESSIONS), 12)
+        cast, scenes = demo_story()
+        scene = scenes[0]
+        seen = set()
+        for expr in EXPRESSIONS:
+            scene.expression = expr
+            scene.action = "stand"
+            seen.add(expression_for(scene, 0.1))
+        self.assertTrue({"happy", "sad", "angry", "scared"} <= seen)
+        _font, devanagari = caption_font(32, "आशा बाज़ार गई")
+        # Devanagari font when the system provides one; flagged otherwise.
+        self.assertIsInstance(devanagari, bool)
+        _font, devanagari = caption_font(32, "Asha left her")
+        self.assertFalse(devanagari)
+
+    def test_camera_never_static_and_character_framing(self):
+        cast, scenes = demo_story()
+        scene = scenes[0]
+        scene.render_style = "depth"
+        scene.palette = "colour"
+        scene.captions = False
+        a = render_frame(cast, scene, 0.2, 288, 512, progress=0.05)
+        b = render_frame(cast, scene, 1.4, 288, 512, progress=0.55)
+        self.assertNotEqual(list(a.getdata()), list(b.getdata()))
+        # White bean head occupies the upper-middle frame (35-60% height
+        # character): white pixels exist well above the caption band.
+        px = b.load()
+        white_rows = [y for y in range(512)
+                      if any(sum(px[x, y]) > 740 for x in range(90, 200, 6))]
+        self.assertTrue(white_rows)
+        self.assertLess(min(white_rows), 512 * 0.45)
