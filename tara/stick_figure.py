@@ -1233,7 +1233,11 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
         cmd += ["-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
         silence_idx = 1 + len(audio_inputs)
     if audio_path:
-        cmd += ["-map", "0:v", "-map", "1:a"]
+        # Force stereo 48kHz: mono narration WAV makes Mac ffmpeg 9.1
+        # spin at 100% CPU in the mp4 muxer (frame 1, clip 48 bytes);
+        # stereo resample completes in <1s. Verified on Raj's Mac.
+        cmd += ["-map", "0:v", "-map", "1:a",
+                "-af", "aformat=channel_layouts=stereo,aresample=48000"]
     elif audio_inputs:
         parts, labels_out = [], []
         for n, (idx, dur) in enumerate(zip(audio_inputs, durations)):
@@ -1258,6 +1262,14 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
     drain.start()
     import time as _time
     _started = _time.monotonic()
+    _watchdog = None
+    if timeout:
+        def _kill():
+            if proc.poll() is None:
+                proc.kill()
+        _watchdog = threading.Timer(timeout, _kill)
+        _watchdog.daemon = True
+        _watchdog.start()
     _total_frames = sum(int(round(d * fps)) for d in durations)
     _done = 0
     try:
@@ -1301,6 +1313,13 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
         if returncode != 0:
             raise RuntimeError(f"FFmpeg stick render failed: {err[-500:]}")
     except BrokenPipeError:
+        if timeout and _time.monotonic() - _started > timeout:
+            raise TimeoutError(
+                f"Stick render timed out after {timeout:.0f}s; encoder "
+                "was stopped instead of spinning. Resume to retry.")
         raise RuntimeError("FFmpeg stick render failed (broken pipe).")
+    finally:
+        if _watchdog:
+            _watchdog.cancel()
     return {"output": str(output), "duration": total, "scenes": len(scenes),
             "cast": [f.name for f in cast], "method": "deterministic_vector_no_ltx"}

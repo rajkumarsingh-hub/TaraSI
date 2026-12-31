@@ -2192,6 +2192,7 @@ class VideoProduction:
                 run(["ffmpeg", "-nostdin", "-v", "error", "-y",
                      "-ss", str(start), "-i", mix,
                      "-t", f"{duration + extra / fps:.6f}",
+                     "-ac", "2", "-ar", "48000",
                      narration_slice], stop, timeout=60)
                 scene_started = time.monotonic()
                 last_report = [0.0]
