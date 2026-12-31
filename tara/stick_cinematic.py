@@ -95,6 +95,44 @@ def _font_covers(font, text):
         return False
 
 
+_dylibs_preloaded = False
+
+
+def preload_caption_dylibs():
+    """Load Pillow's own FreeType/HarfBuzz before any other package's.
+
+    Several bundled packages ship a ``libharfbuzz.0.dylib`` (PyAV's is
+    older and lacks ``hb_ft_font_create_referenced``). macOS dyld binds
+    by install name, so whichever copy loads first wins for every later
+    library: if PyAV imports before captions render, Pillow's
+    ``_imagingft`` fails to dlopen with a missing-symbol error even
+    though Pillow's own HarfBuzz is present. Preloading Pillow's copies
+    by full path, with RTLD_GLOBAL, makes the newer pair the one dyld
+    reuses. Generic: no-op where Pillow ships no ``.dylibs`` folder.
+    """
+    global _dylibs_preloaded
+    if _dylibs_preloaded:
+        return
+    _dylibs_preloaded = True
+    try:
+        import ctypes
+        import glob
+        import importlib.util
+
+        spec = importlib.util.find_spec("PIL")
+        if spec is None or not spec.origin:
+            return
+        dylib_dir = os.path.join(os.path.dirname(spec.origin), ".dylibs")
+        for pattern in ("libfreetype*.dylib", "libharfbuzz*.dylib"):
+            for path in sorted(glob.glob(os.path.join(dylib_dir, pattern))):
+                try:
+                    ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
 def caption_font(size, text=""):
     """(font, devanagari_available) for caption text at ``size`` px.
 
@@ -104,6 +142,7 @@ def caption_font(size, text=""):
     (latin-1 only, no ``size`` attribute) is never returned for text
     it cannot encode: that fallback is what broke captions on Mac.
     """
+    preload_caption_dylibs()
     from PIL import ImageFont
     size = max(8, int(size))
     devanagari_text = any("\u0900" <= ch <= "\u097f" for ch in str(text))

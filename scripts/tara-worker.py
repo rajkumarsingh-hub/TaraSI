@@ -518,6 +518,15 @@ def _run_control_request(request_id: str, operation: str, request: dict) -> None
 
 
 def main() -> int:
+    # Pillow's FreeType/HarfBuzz must load before PyAV's older HarfBuzz,
+    # or caption rendering fails in the packaged worker (dyld binds by
+    # install name; see tara.stick_cinematic.preload_caption_dylibs).
+    try:
+        from tara.stick_cinematic import preload_caption_dylibs
+
+        preload_caption_dylibs()
+    except Exception:
+        pass
     if "--check-imports" in sys.argv:
         # Exercise the imports used by the desktop API in the packaged worker.
         # The protocol hello alone does not initialize the service.
@@ -525,6 +534,18 @@ def main() -> int:
         import tara.story_planner
         import tara.storyboard
         import tara.webapp
+        # Reproduce the packaged caption path in the order that broke it:
+        # PyAV (via faster-whisper) loads its HarfBuzz first, then a
+        # Devanagari caption font must still load and draw.
+        try:
+            import av  # noqa: F401
+        except Exception:
+            pass
+        from tara.stick_cinematic import caption_font
+
+        font, _devanagari = caption_font(40, "दीपक")
+        if font.getlength("दीपक") <= 0:
+            raise RuntimeError("Caption font cannot draw Devanagari text")
         print("tara-worker-imports-ready", flush=True)
         return 0
     def thread_exception(args):

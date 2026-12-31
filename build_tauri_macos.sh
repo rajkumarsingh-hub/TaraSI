@@ -38,6 +38,7 @@ PYTHON=${TARA_PYTHON:-.venv/bin/python}
   --add-binary "../src-tauri/binaries/tara-face-guide:tara_tools" \
   --collect-data certifi \
   --collect-data faster_whisper \
+  --collect-binaries PIL \
   --collect-binaries ctranslate2 \
   --collect-binaries av \
   --collect-binaries onnxruntime \
