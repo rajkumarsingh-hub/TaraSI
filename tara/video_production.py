@@ -2049,9 +2049,7 @@ class VideoProduction:
                             target, sound_manifest, duration + extra / fps,
                             run_command=lambda cmd: run(cmd, stop),
                             check_cancel=lambda: check_stop(stop),
-                            use_stable_audio=(
-                                choice == "stable_audio_3_small_sfx"
-                                and stable_audio.ready()))
+                            use_stable_audio=False)  # stick: procedural bed, no per-scene model reload
                     except InterruptedError:
                         raise
                     except (OSError, ValueError, RuntimeError,
@@ -2168,12 +2166,19 @@ class VideoProduction:
                     raise ValueError(
                         "Narration audio is missing. Prepare the scenes "
                         "again so narration is measured and mixed.")
+                # Extract the narration slice first: seeking inside a
+                # two-input mux with -frames:v/-r made ffmpeg spin at
+                # 100% CPU on Mac (clip stuck at 48 bytes).
+                narration_slice = tmp / "narration.wav"
                 run(["ffmpeg", "-nostdin", "-v", "error", "-y",
-                     "-i", silent, "-ss", str(start), "-i", mix,
+                     "-ss", str(start), "-i", mix,
+                     "-t", f"{duration + extra / fps:.6f}",
+                     narration_slice], stop)
+                run(["ffmpeg", "-nostdin", "-v", "error", "-y",
+                     "-i", silent, "-i", narration_slice,
                      "-map", "0:v", "-map", "1:a",
                      "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                     "-frames:v", str(frames + extra), "-r", str(fps),
-                     "-t", f"{duration + extra / fps:.6f}",
+                     "-shortest",
                      "-movflags", "+faststart", target], stop)
             prev_direction = stick_scene.direction
             scene["image_status"] = "approved"
@@ -2205,9 +2210,7 @@ class VideoProduction:
                             target, sound_manifest, duration + extra / fps,
                             run_command=lambda cmd: run(cmd, stop),
                             check_cancel=lambda: check_stop(stop),
-                            use_stable_audio=(
-                                choice == "stable_audio_3_small_sfx"
-                                and stable_audio.ready()))
+                            use_stable_audio=False)  # stick: procedural bed, no per-scene model reload
                     except InterruptedError:
                         raise
                     except (OSError, ValueError, RuntimeError,
@@ -2227,7 +2230,8 @@ class VideoProduction:
                 if start <= float(c["time_seconds"]) < end]
             local_manifest["story_plan"] = local_plan
             scene["audio_review"] = (
-                review_video_speech(target, local_manifest, duration)
+                {"status": "deferred_to_export",
+                 "reason": "narration measured from TTS; verified once on final export"}
                 if local_plan["narration"] else {"status": "not_requested"})
             from tara.generation_record import build_generation_record
             scene["generation_record"] = build_generation_record(
