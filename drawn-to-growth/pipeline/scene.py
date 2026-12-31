@@ -114,6 +114,8 @@ def blend(p1, p2, t):
     p.shoulder_dy = lerp(p1.shoulder_dy, p2.shoulder_dy, t)
     p.feet = [(lerp(p1.feet[i][0], p2.feet[i][0], t), lerp(p1.feet[i][1], p2.feet[i][1], t)) for i in range(2)]
     p.hands = [(lerp(p1.hands[i][0], p2.hands[i][0], t), lerp(p1.hands[i][1], p2.hands[i][1], t)) for i in range(2)]
+    p.shoulder_dx = [lerp(p1.shoulder_dx[i], p2.shoulder_dx[i], t) for i in range(2)]
+    p.shoulder_dy_i = [lerp(p1.shoulder_dy_i[i], p2.shoulder_dy_i[i], t) for i in range(2)]
     p.knee_bend = p2.knee_bend if t > 0.5 else p1.knee_bend
     p.elbow_bend = p2.elbow_bend if t > 0.5 else p1.elbow_bend
     return p

@@ -159,6 +159,10 @@ class Pose:
         self.gaze = 1.0        # +1 forward, -1 looking back (cap brim + eye)
         self.feet = [(-0.10, 0.54), (0.12, 0.54)]   # rel hip, y down to ground
         self.hands = [(-0.16, 0.18), (0.18, 0.16)]
+        # per-arm shoulder offsets (counter-rotation): [far, near], rel
+        # centre shoulder, units of h. Forward arm's shoulder protracts.
+        self.shoulder_dx = [0.0, 0.0]
+        self.shoulder_dy_i = [0.0, 0.0]
         # IK bend sign: mid-joint offset = (-uy, ux)*h*bend. For a limb
         # pointing down, bend=-1 puts the joint FORWARD (+x, knee) and
         # bend=+1 puts it BACK (-x, elbow). v1 had both reversed, which
@@ -209,17 +213,45 @@ def gait_pose(phase, speed=1.0, lean=None, arm_amp=1.0, stride=1.0):
     p.head_dy = -0.004*math.cos(phase*4*math.pi)    # head stays level-ish
     amp = (0.155 + 0.115*s) * stride                # half stride length / h
     lift_scale = 0.45 + 0.55*s
-    arm_a = (0.135 + 0.085*s) * arm_amp             # v3: visible cheek-to-pocket swing
+    # ---- v4 arm action: forward kinematics, not a hand target ----
+    # v3 placed the hand on a shallow line past the chest, so at mid-swing
+    # the hand passed ~0.09h from the shoulder and the elbow collapsed to
+    # ~35deg (tucked/chicken-wing). Real sprint arm action is driven from
+    # the shoulder: upper arm swings in the sagittal plane, elbow held
+    # ~90deg (closing slightly in front, opening slightly behind), hand
+    # travels cheek-to-pocket on an arc at near-constant radius.
+    # FK here, then IK in draw_figure recovers the same elbow.
+    upper, fore = 0.175, 0.165                      # segment lengths / h
+    # shoulder swing amplitude scales with speed and arm_amp (copying
+    # beat uses arm_amp=0.35 for stiff arms; watcher slows -> shorter)
+    alpha_amp = math.radians(27 + 17*s) * clamp(arm_amp, 0, 1.2)
+    alpha_mid = math.radians(-10)                   # back bias: elbow drives back
     for i in range(2):
         u = (phase + i*0.5) % 1.0
         fx, lift = _foot_traj(u, amp, lift_scale)
         p.feet[i] = (fx, p.hip_h - lift)
         p.knee_bend[i] = -1                          # knee forward, always
-        # arm opposite to same-side leg: leg strikes fwd -> arm back.
-        # Hand cheek (front, high) to pocket (back, low), elbow ~90deg back.
-        hx = -arm_a * math.cos(u*2*math.pi) + 0.015
-        hy = 0.100 - 0.105*(hx/arm_a if arm_a else 0) - 0.02*s
-        p.hands[i] = (hx, hy)
+        # Arm opposite to same-side leg, phase-locked: same-side leg
+        # strikes forward (u=0) -> this arm at back extreme (w=-1);
+        # opposite leg strikes (u=0.5) -> this hand at cheek (w=+1).
+        # tanh shaping: dwell at the extremes, accelerate through
+        # mid-swing — no robotic linear swing.
+        w = math.tanh(1.35 * -math.cos(u*2*math.pi)) / math.tanh(1.35)
+        alpha = alpha_mid + alpha_amp * w           # upper arm from vertical
+        elbow_ang = math.radians(95 - 14*w)         # 81deg front, 109deg back
+        # elbow rel. its own shoulder (x fwd, y down)
+        ex, ey = upper*math.sin(alpha), upper*math.cos(alpha)
+        # forearm rotated forward from upper arm by (180 - elbow angle)
+        beta = alpha + (math.pi - elbow_ang)
+        hx = ex + fore*math.sin(beta)
+        hy = ey + fore*math.cos(beta)
+        # shoulder counter-rotation against the pelvis: forward arm's
+        # shoulder protracts forward and dips slightly, other retracts
+        rot = 0.024 * (0.35 + 0.65*s) * clamp(arm_amp, 0, 1.2)
+        # constant depth offset so near/far arms separate when passing
+        p.shoulder_dx[i] = (0.014 if i else -0.014) + rot * w
+        p.shoulder_dy_i[i] = 0.008 * w
+        p.hands[i] = (p.shoulder_dx[i] + hx, p.shoulder_dy_i[i] + hy)
         p.elbow_bend[i] = 1                          # elbow points back
     return p
 
@@ -249,27 +281,56 @@ def draw_figure(layer_draw, x, gy, h, color, pose, facing=1, token=None,
         foot = (hip[0] + pose.feet[i][0]*h*facing, hip[1] + pose.feet[i][1]*h)
         knee, foot2 = ik(hip, foot, thigh, shin, bend=pose.knee_bend[i]*facing)
         joints[("leg", i)] = (knee, foot2)
+    # per-arm shoulder points (counter-rotation offsets from gait_pose)
+    shoulders = [(shoulder[0] + pose.shoulder_dx[i]*h*facing,
+                  shoulder[1] + pose.shoulder_dy_i[i]*h) for i in (0, 1)]
     for i in (0, 1):
         hand = (shoulder[0] + pose.hands[i][0]*h*facing, shoulder[1] + pose.hands[i][1]*h)
-        elbow, hand2 = ik(shoulder, hand, upper, fore, bend=pose.elbow_bend[i]*facing)
+        elbow, hand2 = ik(shoulders[i], hand, upper, fore, bend=pose.elbow_bend[i]*facing)
         joints[("arm", i)] = (elbow, hand2)
+    # arm widths: near arm larger/brighter, far arm smaller/darker (depth)
+    arm_w = [(limb_w*0.88, limb_w*0.74), (limb_w*1.08, limb_w*0.92)]
     # far arm, far leg, torso, near leg, near arm, head
     for kind, i, c in (("arm", 0, far), ("leg", 0, far)):
         mid, end = joints[(kind, i)]
-        root = shoulder if kind == "arm" else hip
-        _seg_draw(d, root, mid, limb_w, limb_w*0.85, c)
-        _seg_draw(d, mid, end, limb_w*0.85, shin_w, c)
+        root = shoulders[i] if kind == "arm" else hip
+        w1, w2 = arm_w[i] if kind == "arm" else (limb_w, limb_w*0.85)
+        _seg_draw(d, root, mid, w1, w2, c)
+        _seg_draw(d, mid, end, w2, shin_w if kind == "leg" else w2*0.82, c)
     _seg_draw(d, hip, shoulder, torso_w, torso_w*0.92, col)
+    # shoulder bar: makes counter-rotation readable in side view
+    _seg_draw(d, shoulders[0], shoulders[1], torso_w*0.80, torso_w*0.80, col)
     for kind, i in (("leg", 1), ("arm", 1)):
         mid, end = joints[(kind, i)]
-        root = shoulder if kind == "arm" else hip
-        _seg_draw(d, root, mid, limb_w, limb_w*0.85, col)
-        _seg_draw(d, mid, end, limb_w*0.85, shin_w, col)
-    # hands (mitten) + shoes
+        root = shoulders[i] if kind == "arm" else hip
+        w1, w2 = arm_w[i] if kind == "arm" else (limb_w, limb_w*0.85)
+        if kind == "arm":
+            # dark under-stroke: near arm separates from white torso when
+            # it crosses the body (invisible against the dark stage)
+            edge = (16, 20, 32, col[3])
+            _seg_draw(d, root, mid, w1 + h*0.016, w2 + h*0.016, edge)
+            _seg_draw(d, mid, end, w2 + h*0.016, w2*0.82 + h*0.016, edge)
+        _seg_draw(d, root, mid, w1, w2, col)
+        _seg_draw(d, mid, end, w2, shin_w if kind == "leg" else w2*0.82, col)
+    # hands: relaxed fist — oval aligned with forearm, near hand larger
     for i in (0, 1):
-        hx, hy = joints[("arm", i)][1]
-        r = h*0.036
-        d.ellipse([(hx-r)*SS, (hy-r)*SS, (hx+r)*SS, (hy+r)*SS], fill=col if i else far)
+        (exx, eyy), (hx, hy) = joints[("arm", i)]
+        dx, dy = hx-exx, hy-eyy
+        dl = math.hypot(dx, dy) or 1.0
+        ux, uy = dx/dl, dy/dl
+        la = h*(0.046 if i else 0.040)   # half-length along forearm
+        lb = h*(0.034 if i else 0.029)   # half-width
+        cx, cy = hx + ux*la*0.35, hy + uy*la*0.35
+        for grow, fc in ((h*0.009, (16, 20, 32, col[3])), (0.0, col if i else far)):
+            if grow and not i:
+                continue
+            pts = []
+            for k in range(14):
+                a = k/14*2*math.pi
+                px = cx + ux*math.cos(a)*(la+grow) - uy*math.sin(a)*(lb+grow)
+                py = cy + uy*math.cos(a)*(la+grow) + ux*math.sin(a)*(lb+grow)
+                pts.append((px*SS, py*SS))
+            d.polygon(pts, fill=fc)
         fx, fy = joints[("leg", i)][1]
         sc = (shoe + (col[3],)) if shoe else (col if i else far)
         # shoe: rounded wedge pointing facing

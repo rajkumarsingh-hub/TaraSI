@@ -6,7 +6,7 @@ import io, os, subprocess, sys, wave
 import numpy as np
 from multiprocessing import Pool
 
-ROOT = os.path.expanduser("~/workspace/drawn-to-growth/focus1-v3")
+ROOT = os.path.expanduser("~/workspace/drawn-to-growth/focus1-v4")
 WORK = os.path.join(ROOT, "work")
 sys.path.insert(0, WORK)
 SLUG = "02-looking-sideways"

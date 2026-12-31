@@ -1,0 +1,50 @@
+Drawn to Growth — Focus Video 1
+Title: Why Did Looking Sideways Slow Him?
+Format: captions + music (wordless, no narration) · 34s · 1080x1920 · 30fps
+Theme: comparison trap. Prop: one race lane + finish ribbon. Counter: distance (m) for both runners.
+Cast: WATCHING OTHERS = grey figure, red cap (keeps looking back).
+      EYES FORWARD = glowing white figure, teal cap (never looks sideways).
+Accent colour: gold (forward counter, finish ribbon, moral keyword).
+Tagline: Tiny Stories. Big Motivation.
+
+STORYBOARD
+0.0-1.0s  Hook: starting crouch in two stacked lanes, counters 0 M / 0 M.
+          Watcher's cap brim points BACK; Forward's points ahead. Caption: "Same start."
+1.0s      Whistle. Both launch; Watcher surges ahead (14.6 m/s vs steady 11.4).
+2.0s      Caption: "Same road." Gap pill: WATCHER +4 M.
+4.0s      Caption: "He ran fast..." Watcher turns his head back to check.
+6.5s      Caption: "then looked sideways." Gap stops growing.
+7.3-8.8s  Stumble: arms windmill, dust burst, speed crashes. Caption 9.5s: "One look. One stumble."
+13.0s     Caption: "He copied the other stride." Exaggerated long stride, wrong rhythm.
+16.5s     Caption: "And lost his own."
+17.2-19.2s Tangled legs, drops to one knee, hand braced on track. Counters cross: FORWARD ahead.
+20.0s     Caption: "Now he watched..." He stares at Forward instead of the finish.
+22.5s     Caption: "instead of running." Drifts into a cone (23.25s, cone clatters away).
+26.0s     Caption: "Eyes forward wins." Music ducks; gold FINISH ribbon enters frame.
+27.65s    Forward breaks the ribbon (300 M), arms up, crowd cheer, music major lift.
+28.3-29.4s Watcher slows, sits on the track, head down. FORWARD +53 M.
+29.55s    Dip-cut to single stage, warm sunrise glow. Forward turns back, walks to Watcher.
+30.6s     Moral reveal word by word: "Your race ends when you watch theirs."
+30.9-32.8s Forward offers a hand; Watcher reaches, rises with help.
+32.35s    Tagline: TINY STORIES. BIG MOTIVATION. / DRAWN TO GROWTH
+33.1-34.0s Held tableau: both standing side by side, eyes forward. Loop-friendly end.
+
+CAPTIONS (exact, burned in, headline style, accent word in gold)
+[0.0s] Same start.
+[2.0s] Same road.
+[4.0s] He ran fast...
+[6.5s] then looked sideways.
+[9.5s] One look. One stumble.
+[13.0s] He copied the other stride.
+[16.5s] And lost his own.
+[20.0s] Now he watched...
+[22.5s] instead of running.
+[26.0s] Eyes forward wins.
+[30.6s] MORAL: Your race ends when you watch theirs.
+
+AUDIO
+Original procedural music (no samples): driving D-minor pulse 116 BPM, piano arpeggio,
+pad, bass, kick/hats; intensity follows story, ducks 26.6-27.65s before ribbon,
+major lift at payoff, warm resolve on tableau. Sparse SFX: start whistle, stumble/knee
+thuds, cone clatter, ribbon snap, crowd cheer swell, moral chime. Master -14 LUFS.
+No narration: 22/26 reference Shorts are wordless; the frame carries the story muted.
