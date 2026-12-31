@@ -2316,7 +2316,9 @@ class VideoServiceMixin:
                     quality_review["status"] = "attention"
                 audio_score = None
             _manifest = project.get("manifest") or {}
-            _stick_tts = bool(_manifest.get("separate_scene_speech")
+            from tara.stick_figure import is_stick_figure as _is_stick
+            _stick_tts = bool(_is_stick(_manifest)
+                              or _manifest.get("separate_scene_speech")
                               or _manifest.get("prepared_speech_files"))
             if speech_review["status"] == "mismatch" and _stick_tts:
                 # Tara synthesised narration from the exact cue text and

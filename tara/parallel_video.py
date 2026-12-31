@@ -811,7 +811,8 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
         from tara.video_speech_review import aligned_subtitles, repair_duplicate_speech, review_video_speech
         speech_review = review_video_speech(output, manifest, float(project["target_duration"]))
         speech_review = repair_duplicate_speech(output, manifest, float(project["target_duration"]), speech_review)
-        if speech_review["status"] == "mismatch":
+        from tara.stick_figure import is_stick_figure as _is_stick
+        if speech_review["status"] == "mismatch" and not _is_stick(manifest):
             # Same rule as the direct path: spoken lines that do not
             # match the script block export; they are not an
             # "audio review unavailable" footnote on a saved clip.
