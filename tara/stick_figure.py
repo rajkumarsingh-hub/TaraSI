@@ -1214,7 +1214,7 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
         raise ValueError("No scenes to render.")
     durations = [scene_seconds(s) for s in scenes]
     total = sum(durations)
-    cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    cmd = ["ffmpeg", "-nostats", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{width}x{height}", "-r", str(fps), "-i", "-"]
     audio_inputs = []
     if narration_audio:
@@ -1240,6 +1240,11 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
             "-c:a", "aac", "-shortest", str(output)]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    import threading
+    err_chunks = []
+    drain = threading.Thread(
+        target=lambda: err_chunks.append(proc.stderr.read()), daemon=True)
+    drain.start()
     try:
         fade = 0.35
         for si, (scene, dur) in enumerate(zip(scenes, durations)):
@@ -1261,7 +1266,8 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
                     img = Image.blend(img, nxt, (t - (dur - fade)) / fade)
                 proc.stdin.write(img.tobytes())
         proc.stdin.close()
-        err = proc.stderr.read().decode(errors="replace")
+        drain.join(timeout=30)
+        err = (err_chunks[0] if err_chunks else b"").decode(errors="replace")
         if proc.wait() != 0:
             raise RuntimeError(f"FFmpeg stick render failed: {err[-500:]}")
     except BrokenPipeError:

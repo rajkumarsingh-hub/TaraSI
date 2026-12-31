@@ -148,7 +148,7 @@ def pipeline_requirements(project=None, state=None):
             "lip_sync": bool(manifest.get("lip_synced_requested")) and dialogue and not still and not stick,
             "references": references and not stick,
             "reference_review": references and not stick,
-            "still_narration": still, "animated": not still and not stick,
+            "still_narration": still or stick, "animated": not still,
             "stick_figure": stick,
         }
     # Once designs are known, reference approval exists only if there is
