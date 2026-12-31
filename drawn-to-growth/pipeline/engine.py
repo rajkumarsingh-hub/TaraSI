@@ -199,7 +199,9 @@ def gait_pose(phase, speed=1.0, lean=None, arm_amp=1.0, stride=1.0):
     p = Pose()
     s = clamp(speed, 0, 1.3)
     # shoulder dx for ~7-12deg forward lean over shoulder_dy=0.26
-    p.lean = (0.026 + 0.030*s) if lean is None else lean
+    # torso counter-rotation: shoulders rock against pelvis each stride
+    p.lean = ((0.026 + 0.030*s) + 0.014*s*math.sin(phase*2*math.pi)) if lean is None else lean
+    p.shoulder_dy = 0.26 + 0.010*s*math.sin(phase*2*math.pi)
     # bob: dip at each strike (phase 0, 0.5), rise through flight
     p.hip_h = 0.532 - 0.008*(1-s) - 0.015*s*math.cos(phase*4*math.pi)
     p.hip_dx = 0.006*math.sin(phase*2*math.pi)      # slight pelvis sway
@@ -207,7 +209,7 @@ def gait_pose(phase, speed=1.0, lean=None, arm_amp=1.0, stride=1.0):
     p.head_dy = -0.004*math.cos(phase*4*math.pi)    # head stays level-ish
     amp = (0.155 + 0.115*s) * stride                # half stride length / h
     lift_scale = 0.45 + 0.55*s
-    arm_a = (0.105 + 0.065*s) * arm_amp
+    arm_a = (0.135 + 0.085*s) * arm_amp             # v3: visible cheek-to-pocket swing
     for i in range(2):
         u = (phase + i*0.5) % 1.0
         fx, lift = _foot_traj(u, amp, lift_scale)
@@ -216,7 +218,7 @@ def gait_pose(phase, speed=1.0, lean=None, arm_amp=1.0, stride=1.0):
         # arm opposite to same-side leg: leg strikes fwd -> arm back.
         # Hand cheek (front, high) to pocket (back, low), elbow ~90deg back.
         hx = -arm_a * math.cos(u*2*math.pi) + 0.015
-        hy = 0.105 - 0.075*(hx/arm_a if arm_a else 0) - 0.02*s
+        hy = 0.100 - 0.105*(hx/arm_a if arm_a else 0) - 0.02*s
         p.hands[i] = (hx, hy)
         p.elbow_bend[i] = 1                          # elbow points back
     return p
@@ -266,7 +268,7 @@ def draw_figure(layer_draw, x, gy, h, color, pose, facing=1, token=None,
     # hands (mitten) + shoes
     for i in (0, 1):
         hx, hy = joints[("arm", i)][1]
-        r = h*0.030
+        r = h*0.036
         d.ellipse([(hx-r)*SS, (hy-r)*SS, (hx+r)*SS, (hy+r)*SS], fill=col if i else far)
         fx, fy = joints[("leg", i)][1]
         sc = (shoe + (col[3],)) if shoe else (col if i else far)

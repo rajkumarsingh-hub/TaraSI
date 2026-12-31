@@ -6,7 +6,7 @@ import io, os, subprocess, sys, wave
 import numpy as np
 from multiprocessing import Pool
 
-ROOT = os.path.expanduser("~/workspace/drawn-to-growth/focus1-v2")
+ROOT = os.path.expanduser("~/workspace/drawn-to-growth/focus1-v3")
 WORK = os.path.join(ROOT, "work")
 sys.path.insert(0, WORK)
 SLUG = "02-looking-sideways"
@@ -72,9 +72,10 @@ def main(outdir):
     # --- poster: hook frame + poster text ---
     from PIL import Image, ImageDraw
     import engine
-    img = scene.frame(6.9)
+    img = scene.frame(5.6)  # v3: sideways-look close-up
     d = ImageDraw.Draw(img, "RGBA")
-    d.rectangle([0, 0, 1080, 400], fill=(4, 6, 12, 238))
+    d.rectangle([0, 0, 1080, 400], fill=(4, 6, 12, 255))
+    d.rectangle([0, 1620, 1080, 1920], fill=(4, 6, 12, 255))
     f1 = engine.font(118, "ExtraBold"); f2 = engine.font(118, "ExtraBold")
     # draw at final res (engine.font is supersampled; scale down via resize trick)
     big = Image.new("RGBA", (1080*2, 400*2), (0, 0, 0, 0))
@@ -84,6 +85,15 @@ def main(outdir):
     bd.text((1080, 385), "YOUR LANE", font=fb, fill=engine.GOLD_TXT + (255,), anchor="mm")
     img.paste(big.resize((1080, 400), Image.LANCZOS), (0, 0),
               big.resize((1080, 400), Image.LANCZOS))
+    bot = Image.new("RGBA", (1080*2, 300*2), (0, 0, 0, 0))
+    bd2 = ImageDraw.Draw(bot)
+    fb2 = engine.font(54 * 2 / engine.SS, "Bold")
+    bd2.text((1080, 210), "TINY STORIES. BIG MOTIVATION.", font=fb2,
+             fill=(214, 224, 240, 255), anchor="mm")
+    bd2.text((1080, 360), "DRAWN TO GROWTH", font=engine.font(44 * 2 / engine.SS, "Bold"),
+             fill=engine.MUTED + (255,), anchor="mm")
+    img.paste(bot.resize((1080, 300), Image.LANCZOS), (0, 1620),
+              bot.resize((1080, 300), Image.LANCZOS))
     poster = os.path.join(outdir, SLUG + "_poster.png")
     img.save(poster)
     print("poster", poster)

@@ -11,7 +11,7 @@ DUR = 34.0
 FINISH = 300.0
 LANE1_Y = 960   # watcher (top)
 LANE2_Y = 1560   # forward (bottom)
-FIG_H = 430
+FIG_H = 482          # v3: larger in frame (camera scale adds more)
 PX_M = 13.2
 CENTER_X = 505
 
@@ -99,6 +99,11 @@ EVENTS = [  # (time, sfx) — audio sync
     (0.98, "whistle"), (7.45, "stumble"), (7.8, "thud"), (17.55, "thud"),
     (23.25, "cone"), (27.82, "ribbon"), (27.9, "cheer"), (30.6, "chime"),
 ]
+# soft footfalls synced to hero strikes (phase crossing 0 / 0.5)
+for _i in range(1, NFR):
+    _t = _i / FPS
+    if 1.2 < _t < 27.8 and int(PH_TEAL[_i] * 2) != int(PH_TEAL[_i-1] * 2):
+        EVENTS.append((_t, "step"))
 
 # ---- pose helpers ----
 def blend(p1, p2, t):
@@ -162,9 +167,18 @@ def watcher_pose(t):
     run.head_dx += -0.035 * max(0.0, -gaze)      # head turns back
     if t < 1.35:
         return blend(crouch_pose(-1.0), run, seg(t, 1.0, 1.35))
+    if 6.85 <= t < 7.3:  # anticipation: toe catches, body pitches, arms start to windmill
+        k = seg(t, 6.85, 7.3)
+        run.lean += 0.05 * k; run.hip_h -= 0.018 * k
+        run.head_dx += 0.03 * k
+        run.hands = [(lerp(run.hands[0][0], -0.34, k), lerp(run.hands[0][1], -0.30, k)),
+                     (lerp(run.hands[1][0], 0.36, k), lerp(run.hands[1][1], -0.36, k))]
+        return run
     if 7.3 <= t < 8.8:
         k = pulse(t, 7.3, 7.55, 8.35, 8.8)
-        return blend(run, stumble_pose(t, ph), k)
+        sp = stumble_pose(t, ph)
+        sp.hip_h -= 0.03 * pulse(t, 7.55, 7.8, 8.0, 8.4)  # squash on landing
+        return blend(run, sp, k)
     if 13.0 <= t < 16.8:
         # copying: exaggerated long stride, arms stiff, synced wrong
         cp = gait_pose(at(PH_TEAL, t) + 0.5, 1.05, stride=1.28, arm_amp=0.35)
@@ -206,7 +220,7 @@ def backdrop(ctx, t, cam_d, warm):
         if a > 4:
             ctx.ellipse([sx*W-r, sy*H-r, sx*W+r, sy*H+r], fill=(210, 225, 255, a))
     # distant skyline silhouette (slow parallax)
-    off = -(cam_d * 2.2) % 360
+    off = -(cam_d * 3.4) % 360
     for i in range(-1, 5):
         bx = off + i * 360
         for j, (bw, bh) in enumerate([(90, 150), (70, 210), (110, 120), (64, 180)]):
@@ -215,15 +229,22 @@ def backdrop(ctx, t, cam_d, warm):
             for wy in range(int(560-bh)+24, 540, 34):
                 if (j * 7 + wy) % 3 == 0:
                     ctx.rect([x+14, wy, x+24, wy+12], fill=(244, 183, 64, 46))
-    # crowd bands behind each lane: rows of dim heads
-    for lane_y, seed_off in ((LANE1_Y, 0.0),):
-        for (cxr, cyr, s) in CROWD:
-            x = ((cxr - cam_d * 0.004 + seed_off) % 1.0) * W
-            y = lane_y - 468 + cyr * 92
-            r = 7.5 * s
-            bob = math.sin(t * 2.2 + cxr * 60) * 2.0
-            ctx.ellipse([x-r, y-r+bob, x+r, y+r+bob], fill=(24, 30, 48, 120))
-        ctx.rect([0, lane_y-474, W, lane_y-470], fill=(34, 42, 64, 160))  # rail
+    # crowd: layered head+shoulder silhouettes, 3 depth rows, slight motion;
+    # jumps after the ribbon break. Parallax faster than skyline.
+    cheer = seg(t, 27.85, 28.4) * (1 - seg(t, 29.4, 30.2))
+    for row, (dy, r0, alpha, par) in enumerate((
+            (-505, 7.0, 55, 0.006), (-468, 9.0, 80, 0.009), (-428, 11.5, 115, 0.013))):
+        for (cxr, cyr, s) in CROWD[row::3]:
+            x = ((cxr - cam_d * par) % 1.0) * W
+            y = LANE1_Y + dy + cyr * 26
+            r = r0 * (0.75 + 0.4 * s)
+            bob = math.sin(t * (2.2 + 5.0 * cheer) + cxr * 60) * (2.0 + 7.0 * cheer)
+            col = (20 + row * 5, 26 + row * 6, 44 + row * 8, alpha)
+            ctx.ellipse([x-r*1.25, y+r*0.55+bob, x+r*1.25, y+r*2.3+bob], fill=col)  # shoulders
+            ctx.ellipse([x-r, y-r+bob, x+r, y+r+bob], fill=col)                     # head
+            if cxr > 0.93:  # phone light
+                ctx.ellipse([x+8, y-16+bob, x+13, y-9+bob], fill=(220, 232, 255, 170))
+    ctx.rect([0, LANE1_Y-392, W, LANE1_Y-388], fill=(40, 50, 76, 170))  # rail
 
 def floodlights(ctx, t):
     for lane_y in (LANE1_Y, LANE2_Y):
@@ -250,6 +271,19 @@ def track(ctx, t, cam_d, lane_y, accent_line, minimal=False, dash_off=0.0):
         x = base + k * 190
         ctx.rect([x, lane_y+36, x+64, lane_y+41], fill=(130, 144, 170, 78))
         ctx.rect([x+95, lane_y+88, x+159, lane_y+93], fill=(130, 144, 170, 40))
+    # track texture: speckles + scuffs scrolling at ground speed (speed feel)
+    sp = -(dash_off % 97)
+    for k in range(-1, 13):
+        x = sp + k * 97
+        for j, (dx, dy, ln) in enumerate(((12, 18, 22), (48, 62, 30), (76, 118, 26), (30, 134, 18))):
+            ctx.line([(x+dx, lane_y+dy), (x+dx+ln, lane_y+dy)],
+                     fill=(150, 164, 190, 26 + 10 * j), width=2)
+    # foreground marker posts sweeping past (fast parallax, bottom of lane)
+    fp = -((dash_off * 1.9) % 720)
+    for k in range(-1, 3):
+        x = fp + k * 720
+        ctx.rect([x, lane_y+96, x+13, lane_y+196], fill=(7, 9, 16, 190))
+        ctx.rect([x, lane_y+96, x+13, lane_y+108], fill=accent_line+(120,))
     # distance boards every 50 m
     for m in (range(50, 351, 50) if not minimal else []):
         x = CENTER_X + (m - cam_d) * PX_M
@@ -302,10 +336,10 @@ def finish_line(ctx, t, cam_d):
     else:
         # two halves flutter away
         for sgn, x0 in ((-1, x-6), (1, x+150)):
-            fx = x0 + sgn * brk * 60
+            fx = x0 + sgn * brk * 34
             fy = ry + brk * brk * 150
-            ctx.poly([(x0, ry), (fx+sgn*58, fy+26*math.sin(t*14+sgn)),
-                      (fx+sgn*52, fy+44), (x0, ry+17)], fill=GOLD+(255,))
+            ctx.poly([(x0, ry), (fx+sgn*40, fy+18*math.sin(t*14+sgn)),
+                      (fx+sgn*36, fy+30), (x0, ry+17)], fill=GOLD+(255,))
 
 def dust_burst(ctx, x, gy, t0, t, color=(190, 200, 220), n=16, power=1.0):
     dt = t - t0
@@ -321,77 +355,124 @@ def dust_burst(ctx, x, gy, t0, t, color=(190, 200, 220), n=16, power=1.0):
         a = int(150 * (1 - dt / 0.85))
         ctx.ellipse([px-r, py-r, px+r, py+r], fill=color+(a,))
 
-def counters(ctx, t):
-    d_r, d_t = at(D_RED, t), at(D_TEAL, t)
-    ctx.text((540, 118), "DISTANCE", 34, MUTED+(255,), "Bold", spacing=14)
-    # watcher column
-    ctx.text((288, 176), "WATCHING OTHERS", 43, RED_TXT+(255,), "ExtraBold", spacing=3, shadow=2)
-    ctx.text((288, 262), f"{int(d_r)} M", 96, (226, 214, 214, 255), "ExtraBold", shadow=3)
-    # forward column
-    ctx.text((792, 176), "EYES FORWARD", 43, (240, 248, 250, 255), "ExtraBold", spacing=3, shadow=2)
-    ctx.text((792, 262), f"{int(d_t)} M", 96, GOLD_TXT+(255,), "ExtraBold", shadow=3)
-    ctx.line([(540, 150), (540, 300)], fill=(90, 102, 130, 160), width=2)
-    # gap pill
-    gap = d_t - d_r
-    if t > 2.2 and t < 29.4:
-        if gap < -0.5:
-            s = f"WATCHER +{abs(gap):.0f} M"; col = RED_TXT
-        elif gap > 0.5:
-            s = f"FORWARD +{gap:.0f} M"; col = GOLD_TXT
-        else:
-            s = "LEVEL"; col = (240, 244, 250)
-        w = ctx.text_w(s, 40) + 44
-        ctx.d.rounded_rectangle([(540-w/2)*SS, 322*SS, (540+w/2)*SS, 376*SS],
-                                radius=26*SS, fill=(10, 13, 22, 205),
-                                outline=col+(200,), width=max(1, int(2*SS)))
-        ctx.text((540, 350), s, 40, col+(255,), "ExtraBold", spacing=2)
+# ---- HUD overlay (drawn AFTER camera move, always readable/safe) ----
+from PIL import ImageDraw as _ID, ImageFont as _IF
+_hfonts = {}
+def _hf(size, weight="ExtraBold"):
+    k=(size,weight)
+    if k not in _hfonts:
+        _hfonts[k]=_IF.truetype(FONT_DIR+f"NotoSans-Condensed{weight}.ttf", size)
+    return _hfonts[k]
+def _ht(d, xy, s, size, fill, anchor="mm", spacing=0, weight="ExtraBold"):
+    f=_hf(size,weight)
+    if spacing:
+        ws=[d.textlength(ch,font=f) for ch in s]
+        tot=sum(ws)+spacing*(len(s)-1); x=xy[0]-tot/2
+        for ch,w in zip(s,ws):
+            d.text((x+2,xy[1]+2),ch,font=f,fill=(0,0,0,190),anchor="lm")
+            d.text((x,xy[1]),ch,font=f,fill=fill,anchor="lm"); x+=w+spacing
+        return tot
+    d.text((xy[0]+2,xy[1]+2),s,font=f,fill=(0,0,0,190),anchor=anchor)
+    d.text(xy,s,font=f,fill=fill,anchor=anchor)
+    return d.textlength(s,font=f)
 
-def caption(ctx, t):
-    cur = None
-    for (ts, text, acc) in CAPTIONS:
-        if t >= ts:
-            cur = (ts, text, acc)
-    if cur is None or t >= 29.4:
-        return
-    ts, text, acc = cur
-    a = seg(t, ts, ts + 0.22)
-    size = 57
-    words = text.split()
-    widths = [ctx.text_w(w + " ", size) for w in words]
-    total = sum(widths)
-    x = 540 - total / 2
-    y = 452 - (1 - a) * 14
-    for w, ww in zip(words, widths):
-        col = GOLD_TXT if acc and w.strip(".,").lower() == acc else (246, 248, 252)
-        ctx.text((x, y), w, size, col+(int(255*a),), "ExtraBold", anchor="lm", shadow=3)
-        x += ww
+def hud(img, t):
+    d=_ID.Draw(img,"RGBA")
+    if t < 29.4:  # race HUD: counters + gap pill + caption, bigger/bolder
+        d_r, d_t = at(D_RED,t), at(D_TEAL,t)
+        # top scrim for legibility over close-ups
+        for i in range(46):
+            d.rectangle([0,i*10,W,i*10+10],fill=(3,5,10,int(150*(1-i/46))))
+        _ht(d,(540,52),"DISTANCE",34,MUTED+(255,),spacing=16,weight="Bold")
+        _ht(d,(272,104),"WATCHING OTHERS",45,RED_TXT+(255,),spacing=2)
+        _ht(d,(272,182),f"{int(d_r)} M",100,(232,220,220,255))
+        _ht(d,(808,104),"EYES FORWARD",45,(244,250,252,255),spacing=2)
+        _ht(d,(808,182),f"{int(d_t)} M",100,GOLD_TXT+(255,))
+        d.line([(540,80),(540,222)],fill=(100,114,142,170),width=2)
+        gap=d_t-d_r
+        if t>2.2:
+            if gap<-0.5: s,col=f"WATCHER +{abs(gap):.0f} M",RED_TXT
+            elif gap>0.5: s,col=f"FORWARD +{gap:.0f} M",GOLD_TXT
+            else: s,col="LEVEL",(244,248,252)
+            w=_hf(46).getlength(s)+56
+            d.rounded_rectangle([540-w/2,240,540+w/2,304],radius=32,
+                                fill=(8,11,20,220),outline=col+(220,),width=3)
+            _ht(d,(540,273),s,44,col+(255,),spacing=2)
+        for i in range(26):
+            d.rectangle([0,H-260+i*10,W,H-250+i*10],fill=(3,5,10,int(120*i/26)))
+        cur=None
+        for (ts,text,acc) in CAPTIONS:
+            if t>=ts: cur=(ts,text,acc)
+        if cur:
+            ts,text,acc=cur; a=seg(t,ts,ts+0.22); size=70
+            words=text.split(); f=_hf(size)
+            widths=[d.textlength(w+" ",font=f) for w in words]
+            total=sum(widths)-d.textlength(" ",font=f)
+            # caption pill
+            y=1708+(1-a)*16
+            d.rounded_rectangle([540-total/2-34,y-52,540+total/2+34,y+52],radius=26,
+                                fill=(4,6,12,int(168*a)))
+            x=540-total/2
+            for w,ww in zip(words,widths):
+                col=GOLD_TXT if acc and w.strip(".,").lower()==acc else (248,250,253)
+                _ht(d,(x,y),w,size,col+(int(255*a),),anchor="lm")
+                x+=ww
+    if t>=MORAL_T:  # moral tableau HUD
+        for i in range(60):
+            d.rectangle([0,i*10,W,i*10+10],fill=(3,5,10,int(165*(1-i/60))))
+        lines=["Your race ends","when you watch theirs."]
+        shown=int((t-MORAL_T)/0.24)+1; idx=0; y=300
+        for line in lines:
+            ws=line.split(); f=_hf(92)
+            widths=[d.textlength(w+" ",font=f) for w in ws]
+            total=sum(widths)-d.textlength(" ",font=f); x=540-total/2
+            for w,ww in zip(ws,widths):
+                if idx<shown:
+                    a=seg(t,MORAL_T+idx*0.24,MORAL_T+idx*0.24+0.3)
+                    col=GOLD_TXT if w.strip(".")=="watch" else (250,252,254)
+                    _ht(d,(x,y),w,92,col+(int(255*a),),anchor="lm")
+                x+=ww; idx+=1
+            y+=112
+        if t>32.35:
+            a=seg(t,32.35,32.9)
+            _ht(d,(540,580),TAGLINE.upper(),42,(214,224,240,int(255*a)),spacing=8,weight="Bold")
+            _ht(d,(540,636),"DRAWN TO GROWTH",34,MUTED+(int(235*a),),spacing=10,weight="Bold")
+    return img
 
-def moral(ctx, t):
-    if t < MORAL_T:
-        return
-    words = MORAL.split()
-    lines = ["Your race ends", "when you watch theirs."]
-    y = 470
-    shown = int((t - MORAL_T) / 0.24) + 1
-    idx = 0
-    for line in lines:
-        ws = line.split()
-        widths = [ctx.text_w(w + " ", 76) for w in ws]
-        total = sum(widths) - ctx.text_w(" ", 76)
-        x = 540 - total / 2
-        for w, ww in zip(ws, widths):
-            if idx < shown:
-                a = seg(t, MORAL_T + idx * 0.24, MORAL_T + idx * 0.24 + 0.3)
-                col = GOLD_TXT if w.strip(".") == "watch" else (248, 250, 253)
-                ctx.text((x, y), w, 76, col+(int(255*a),), "ExtraBold", anchor="lm", shadow=3)
-            x += ww; idx += 1
-        y += 92
-    if t > 32.35:
-        a = seg(t, 32.35, 32.9)
-        ctx.text((540, 700), TAGLINE.upper(), 37, (206, 216, 234, int(255*a)),
-                 "Bold", spacing=7, shadow=2)
-        ctx.text((540, 748), "DRAWN TO GROWTH", 30, MUTED+(int(230*a),),
-                 "Bold", spacing=9, shadow=2)
+# ---- camera shot list (v3): framing change every ~2-2.5s ----
+# (t, scale, cy, focus) focus: mid / red / teal
+SHOTS = [
+    (0.0, 1.38, 1120, "mid"), (1.6, 1.38, 1120, "mid"),   # hook crouch, close
+    (2.2, 1.14, 1025, "mid"), (3.9, 1.15, 1025, "mid"),   # launch wide
+    (4.7, 1.90, 690, "red"),  (6.5, 1.90, 690, "red"),    # sideways look CU
+    (7.4, 2.00, 700, "red"),  (9.4, 1.96, 695, "red"),    # stumble CU
+    (10.3, 1.14, 1025, "mid"), (12.7, 1.14, 1025, "mid"),  # recovery wide
+    (13.5, 1.82, 695, "red"), (16.6, 1.82, 695, "red"),   # copying stride
+    (17.4, 2.00, 715, "red"), (19.4, 1.96, 710, "red"),   # knee drop CU
+    (20.2, 1.16, 1030, "mid"), (22.5, 1.16, 1030, "mid"), # watching both
+    (23.2, 1.90, 695, "red"), (24.6, 1.86, 695, "red"),   # cone CU
+    (25.4, 1.45, 1210, "teal"), (27.0, 1.80, 1265, "teal"),  # finish push-in
+    (27.9, 2.00, 1275, "teal"), (29.0, 1.85, 1255, "teal"),  # ribbon + celebrate
+    (29.5, 1.20, 1040, "mid"),
+]
+def camera(t, x_r, x_t):
+    if t <= SHOTS[0][0]:
+        _, sc, cy, fo = SHOTS[0]
+    elif t >= SHOTS[-1][0]:
+        _, sc, cy, fo = SHOTS[-1]
+    else:
+        for (t0,s0,c0,f0),(t1,s1,c1,f1) in zip(SHOTS, SHOTS[1:]):
+            if t0 <= t <= t1:
+                k = seg(t, t0, t1)
+                sc, cy = lerp(s0,s1,k), lerp(c0,c1,k)
+                fo = f1 if k > 0.5 else f0
+                # blend focus x smoothly across the move
+                fx0 = {"mid":540,"red":x_r+36,"teal":x_t+36}[f0]
+                fx1 = {"mid":540,"red":x_r+36,"teal":x_t+36}[f1]
+                return sc, lerp(fx0,fx1,k), cy
+    cx = {"mid":540,"red":x_r+36,"teal":x_t+36}[fo]
+    return sc, cx, cy
+
 
 def frame(t):
     warm = seg(t, 26.5, 31.5)          # night grind -> sunrise payoff
@@ -426,8 +507,8 @@ def frame(t):
         # dim top lane
         ctx.rect([0, 380, W, LANE1_Y+155], fill=(3, 4, 8, int(215*tableau)))
         # watcher seated on lane2 ground, forward walks back to him
-        wx = lerp(x_r, 415, tableau)
-        fx = lerp(x_t, 700, seg(t, 29.7, 31.0))
+        wx = lerp(x_r, 380, tableau)
+        fx = lerp(x_t, 720, seg(t, 29.7, 31.0))
         # watcher: seated -> reaches -> rises with help
         wp = sit_pose(gaze=0.8)
         reach = seg(t, 30.9, 31.6)
@@ -442,7 +523,7 @@ def frame(t):
         crouch_mid.gaze = 0.8
         wp = blend(wp, crouch_mid, seg(t, 31.7, 32.2))
         wp = blend(wp, stand, seg(t, 32.2, 32.8))
-        wx = lerp(wx, 452, rise)
+        wx = lerp(wx, 425, rise)
         # forward: turned back (facing -1), walks, extends hand, then stands beside
         walk = gait_pose(t * 0.85, 0.42)
         walk.gaze = 1.0
@@ -454,39 +535,41 @@ def frame(t):
                               feet=[(-0.13, 0.54), (0.15, 0.54)])
         together.gaze = 0.55
         fp = blend(fp, together, seg(t, 32.5, 33.1))
-        fx = lerp(fx, 648, seg(t, 32.5, 33.1))
+        fx = lerp(fx, 682, seg(t, 32.5, 33.1))
         facing_f = -1 if t < 32.6 else 1
         if 32.6 <= t < 33.1:
             fp.gaze = lerp(1.0, 0.55, seg(t, 32.6, 33.1))
         layer, ld = figure_layer()
-        draw_figure(ld, wx, LANE2_Y, FIG_H, GREY, wp, facing=1, token=RED, shoe=RED)
+        draw_figure(ld, wx, LANE2_Y, FIG_H*1.14, GREY, wp, facing=1, token=RED, shoe=RED)
         composite_figure(ctx, layer, LANE2_Y, glow=0.22, reflect=0.26,
                          shadow_x=[(wx, 120)])
         layer, ld = figure_layer()
-        draw_figure(ld, fx, LANE2_Y, FIG_H, WHITE, fp, facing=facing_f,
+        draw_figure(ld, fx, LANE2_Y, FIG_H*1.14, WHITE, fp, facing=facing_f,
                     token=TEAL, shoe=TEAL)
         composite_figure(ctx, layer, LANE2_Y, glow=0.60, reflect=0.32,
                          shadow_x=[(fx, 110)])
         particles(ctx, t, "dust", 46, (0, 500, W, 1750), seed=5,
                   color=(250, 214, 150), speed=0.6)
-        moral(ctx, t)
         # dip-to-black at cut point
         dip = pulse(t, 29.5, 29.72, 29.78, 30.05)
         if dip > 0:
             ctx.rect([0, 0, W, H], fill=(0, 0, 0, int(235*dip)))
-        cam_s = lerp(1.0, 1.16, seg(t, 30.2, 33.8))
-        return ctx.finish(cam_scale=cam_s, cam_cx=545, cam_cy=1180, vignette=0.5)
+        cam_s = lerp(1.14, 1.30, seg(t, 30.2, 33.8))
+        return hud(ctx.finish(cam_scale=cam_s, cam_cx=545, cam_cy=1260,
+                              vignette=0.5), t)
 
     # --- race staging ---
-    # speed lines behind forward runner
-    v_t = _speed_teal(t)
-    if v_t > 6:
-        rng = np.random.default_rng(int(t * FPS))
-        for i in range(5):
-            yy = LANE2_Y - 60 - rng.random() * 330
-            ln = 60 + rng.random() * 130
-            xx = x_t - 90 - rng.random() * 260
-            ctx.line([(xx, yy), (xx - ln, yy)], fill=(190, 220, 235, 34), width=3)
+    # speed lines behind both runners, length/alpha scaled by speed
+    v_t = _speed_teal(t); v_r = _speed_red(t)
+    for (xx0, gy, vv) in ((x_t, LANE2_Y, v_t), (x_r, LANE1_Y, v_r)):
+        if vv > 6:
+            rng = np.random.default_rng(int(t * FPS) + int(gy))
+            for i in range(7):
+                yy = gy - 50 - rng.random() * 400
+                ln = (50 + rng.random() * 150) * (vv / 12.0)
+                xx = xx0 - 110 - rng.random() * 300
+                ctx.line([(xx, yy), (xx - ln, yy)],
+                         fill=(190, 220, 235, int(16 + 30 * vv / 14.0)), width=3)
     # watcher
     layer, ld = figure_layer()
     wp = watcher_pose(t)
@@ -502,21 +585,32 @@ def frame(t):
                 token=TEAL, shoe=TEAL)
     composite_figure(ctx, layer, LANE2_Y, glow=0.62, reflect=0.34,
                      shadow_x=[(x_t, 110)])
-    # foot dust while running
-    if _speed_red(t) > 5:
-        dust_burst(ctx, x_r - 60, LANE1_Y, math.floor(t * 3.2) / 3.2, t, n=7, power=0.55)
-    if v_t > 5:
-        dust_burst(ctx, x_t - 60, LANE2_Y, math.floor(t * 3.4) / 3.4, t, n=7, power=0.55)
+    # foot-strike dust: burst at each strike (gait phase crossing 0 / 0.5)
+    for (ph_arr, xx0, gy, vv) in ((PH_RED, x_r, LANE1_Y, v_r), (PH_TEAL, x_t, LANE2_Y, v_t)):
+        if vv > 4:
+            ph = at(ph_arr, t)
+            # time of last strike: phase rate ~ v/7.6 cycles/s
+            frac = (ph * 2) % 1.0
+            t_strike = t - frac / (2 * max(vv, 1.0) / 7.6)
+            dust_burst(ctx, xx0 + 70, gy, t_strike, t, n=9, power=0.6)
     dust_burst(ctx, x_r, LANE1_Y, 7.5, t, n=22, power=1.15)     # stumble
     dust_burst(ctx, x_r + 40, LANE1_Y, 17.6, t, n=18, power=0.9)  # knee
     dust_burst(ctx, x_r + 30, LANE1_Y, 23.3, t, n=16, power=0.9)  # cone
     dust_burst(ctx, x_t, LANE2_Y - 240, 27.85, t, color=GOLD, n=30, power=1.5)  # ribbon
+    if 27.85 < t < 29.6:  # confetti fall at finish
+        rng = np.random.default_rng(42)
+        dt = t - 27.85
+        for i in range(70):
+            bx, by = rng.random(), rng.random()
+            cxp = x_t - 320 + bx * 700 + math.sin(t * 3 + i) * 26
+            cyp = LANE2_Y - 560 + ((by * 620 + dt * (150 + 130 * bx)) % 640)
+            col = [GOLD, TEAL, (244, 244, 248), RED][i % 4]
+            a = int(235 * (1 - seg(t, 29.0, 29.6)))
+            ctx.rect([cxp, cyp, cxp + 11, cyp + 6], fill=col + (a,))
     particles(ctx, t, "dust", 40, (0, 420, W, 1780), seed=5, speed=0.8)
-    counters(ctx, t)
-    caption(ctx, t)
-    # camera: locked, slow push at ribbon moment
-    cam_s = 1.0 + 0.055 * pulse(t, 26.4, 27.9, 28.6, 29.5)
-    return ctx.finish(cam_scale=cam_s, cam_cx=540, cam_cy=1010, vignette=0.52)
+    cam_s, cam_cx, cam_cy = camera(t, x_r, x_t)
+    return hud(ctx.finish(cam_scale=cam_s, cam_cx=cam_cx, cam_cy=cam_cy,
+                          vignette=0.52), t)
 
 if __name__ == "__main__":
     print("red final", round(float(D_RED[-1]), 1), "teal final", round(float(D_TEAL[-1]), 1))

@@ -144,6 +144,11 @@ def sfx(kind):
         for i, cn in enumerate(["A5", "D6"]):
             _add(y, tone(note(cn), 1.2, 0.07, "piano"), i*0.16)
         return y
+    if kind == "step":
+        d = 0.09; n = int(d*SR); t = np.arange(n)/SR
+        y = np.sin(2*np.pi*82*t)*np.exp(-t*55)
+        y += rng.standard_normal(n)*np.exp(-t*90)*0.35
+        return y * 0.10
     if kind == "tick":
         n = int(0.06*SR); t = np.arange(n)/SR
         return np.sin(2*np.pi*1560*t)*np.exp(-t*70)*0.10
