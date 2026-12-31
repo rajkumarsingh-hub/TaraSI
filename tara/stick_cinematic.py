@@ -85,12 +85,23 @@ def _discovered_fonts():
 
 
 def _font_covers(font, text):
-    """True when ``font`` can actually draw ``text`` (not tofu/encode)."""
-    from PIL import Image, ImageDraw
-    probe = Image.new("RGB", (8, 8))
+    """True when ``font`` has real glyphs for ``text`` (not tofu).
+
+    The bundled Noto Sans Devanagari subset has no Latin glyphs and
+    DejaVu has no Devanagari, yet both happily draw .notdef boxes with
+    positive width -- so coverage compares each character mask with
+    the font's .notdef mask instead of trusting draw/length.
+    """
     try:
-        ImageDraw.Draw(probe).text((0, 0), str(text), font=font)
-        return font.getlength(str(text)) > 0
+        if font.getlength(str(text)) <= 0:
+            return False
+        notdef = bytes(font.getmask("\uffff"))
+        for ch in str(text):
+            if ch.isspace():
+                continue
+            if bytes(font.getmask(ch)) == notdef:
+                return False
+        return True
     except Exception:
         return False
 
@@ -133,6 +144,21 @@ def preload_caption_dylibs():
         pass
 
 
+def caption_shaping_available():
+    """True when Pillow can complex-shape (libraqm/HarfBuzz present).
+
+    Devanagari conjuncts and matras are wrong under Pillow's basic
+    layout engine, so captions must know shaping is real rather than
+    silently drawing broken Hindi.
+    """
+    preload_caption_dylibs()
+    try:
+        from PIL import features
+        return bool(features.check("raqm"))
+    except Exception:
+        return False
+
+
 def caption_font(size, text=""):
     """(font, devanagari_available) for caption text at ``size`` px.
 
@@ -146,6 +172,15 @@ def caption_font(size, text=""):
     from PIL import ImageFont
     size = max(8, int(size))
     devanagari_text = any("\u0900" <= ch <= "\u097f" for ch in str(text))
+    if devanagari_text and not caption_shaping_available():
+        raise ValueError(
+            "Devanagari captions need Pillow libraqm/HarfBuzz shaping, "
+            "which this Tara build does not provide; drawing with the "
+            "basic layout engine would break conjuncts and matras. "
+            "Reinstall Tara with a libraqm-enabled Pillow wheel "
+            "(bundled, no separate download) or turn captions off.")
+    layout = (ImageFont.Layout.RAQM if caption_shaping_available()
+              else ImageFont.Layout.BASIC)
     candidates = list(_FONT_CANDIDATES) + _discovered_fonts()
     seen = set()
     for path in candidates:
@@ -153,7 +188,7 @@ def caption_font(size, text=""):
             continue
         seen.add(path)
         try:
-            font = ImageFont.truetype(path, size)
+            font = ImageFont.truetype(path, size, layout_engine=layout)
         except Exception:
             continue
         if _font_covers(font, text or "Ag"):
@@ -309,7 +344,12 @@ def _face(draw, head, r, expr, t, facing, gaze=0.0):
 
 
 def _caption_pill(img, text, progress):
-    """1-3 bold words, rounded pill, keyword accent, y ~70% height."""
+    """1-3 bold words in a compact pill below the feet (~92% height).
+
+    The pill used to sit at 70% height, covering the legs; it now sits
+    in the bottom safe band under the ground line, smaller, so the
+    full figure and gait stay visible.
+    """
     words = str(text or "").split()
     if not words:
         return img
@@ -320,31 +360,33 @@ def _caption_pill(img, text, progress):
                 max(0, len(words) - chunk))
     shown = words[start:start + chunk]
     keyword = max(shown, key=len)
-    font_size = max(18, W // 16)
-    font, _dev = caption_font(font_size, " ".join(shown))
+    font_size = max(15, W // 23)
     draw = ImageDraw.Draw(img, "RGBA")
-    widths = [draw.textlength(w, font=font) for w in shown]
-    space = draw.textlength(" ", font=font)
-    total = sum(widths) + space * (len(shown) - 1)
+    # Per-word fonts: mixed Hindi/English captions need a Devanagari
+    # font for Hindi words and a Latin font for English words.
+    def _measure(size):
+        fonts = [caption_font(size, w)[0] for w in shown]
+        widths = [draw.textlength(w, font=f) for w, f in zip(shown, fonts)]
+        space = size * 0.32
+        return fonts, widths, space, sum(widths) + space * (len(shown) - 1)
+    fonts, widths, space, total = _measure(font_size)
     while total > W * 0.86 and font_size > 12:
         font_size = max(12, int(font_size * 0.85))
-        font, _dev = caption_font(font_size, " ".join(shown))
-        widths = [draw.textlength(w, font=font) for w in shown]
-        space = draw.textlength(" ", font=font)
-        total = sum(widths) + space * (len(shown) - 1)
-    pad_x, pad_y = W * 0.045, H * 0.012
-    box_w, box_h = total + pad_x * 2, font_size * 1.45 + pad_y * 2
-    x0, y0 = (W - box_w) / 2, H * 0.70 - box_h / 2
+        fonts, widths, space, total = _measure(font_size)
+    pad_x, pad_y = W * 0.032, H * 0.007
+    box_w, box_h = total + pad_x * 2, font_size * 1.32 + pad_y * 2
+    x0, y0 = (W - box_w) / 2, min(H * 0.925 - box_h / 2, H - box_h - H * 0.018)
     # Pop-in scale on each caption beat (overshoot settle).
     draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h],
                            radius=box_h / 2, fill=(24, 16, 36, 225),
                            outline=(255, 255, 255, 235),
                            width=max(2, W // 220))
     x = x0 + pad_x
-    for word, width in zip(shown, widths):
+    for word, width, font in zip(shown, widths, fonts):
         colour = (255, 209, 64) if word == keyword and len(shown) > 1 \
             else WHITE
-        draw.text((x, y0 + pad_y), word, font=font, fill=colour)
+        draw.text((x, y0 + pad_y), word, font=font, fill=colour,
+                  language="hi" if any("\u0900" <= ch <= "\u097f" for ch in word) else None)
         x += width + space
     return img
 
@@ -461,7 +503,97 @@ def _set_background(W, H, scene, cam_x, beat):
         y = horizon + (H - horizon) * (k / 6) ** 1.7
         draw.line([0, y, W, y], fill=_shade(ground_near, 0.93),
                   width=max(1, W // 440))
+    _set_dressing(draw, W, H, horizon, scene, cam_x)
     return img, horizon
+
+
+def _set_dressing(draw, W, H, horizon, scene, cam_x):
+    """Place-specific set dressing so scenes do not all share one set.
+
+    Generic by scene.place + set_variant (shift/accent rotation):
+    market stall, farm rows/fence, river bridge, school flag, city
+    lamps, temple arch, house door, village tree. Drawn in the
+    mid-ground band, behind the character, proportionate to horizon.
+    """
+    place = str(getattr(scene, "place", "village") or "village")
+    variant = int(getattr(scene, "set_variant", 0) or 0) % 4
+    accents = [(214, 84, 62), (62, 132, 214), (240, 178, 44), (96, 178, 96)]
+    accent = accents[variant]
+    shift = (variant - 1.5) * W * 0.035 - cam_x * 0.45
+    base = horizon + H * 0.015
+    lw = max(2, W // 260)
+    if place == "market":
+        for side in (-1, 1):
+            x = W * (0.20 if side < 0 else 0.80) + shift
+            draw.rectangle([x - W * 0.11, base - H * 0.085, x + W * 0.11, base],
+                           fill=(150, 104, 66), outline=PLUM, width=lw)
+            for k in range(5):
+                draw.polygon([(x - W * 0.13 + k * W * 0.052, base - H * 0.085),
+                              (x - W * 0.115 + k * W * 0.052, base - H * 0.14),
+                              (x - W * 0.063 + k * W * 0.052, base - H * 0.14),
+                              (x - W * 0.078 + k * W * 0.052, base - H * 0.085)],
+                             fill=accent if k % 2 == 0 else WHITE, outline=PLUM)
+            for k in range(4):
+                cx = x - W * 0.075 + k * W * 0.05
+                draw.ellipse([cx - W * 0.018, base - H * 0.075, cx + W * 0.018, base - H * 0.045],
+                             fill=accents[(variant + k) % 4], outline=PLUM)
+    elif place == "farm":
+        for row in range(4):
+            y = horizon + H * (0.035 + row * 0.045)
+            for k in range(9):
+                x = W * (0.06 + k * 0.11) + shift * (0.4 + row * 0.2)
+                h = H * (0.025 + row * 0.012)
+                draw.line([x, y, x - W * 0.012, y - h], fill=(52, 128, 54), width=lw)
+                draw.line([x, y, x + W * 0.012, y - h * 0.9], fill=(76, 160, 70), width=lw)
+        for k in range(7):
+            x = W * (0.08 + k * 0.14) + shift
+            draw.line([x, base - H * 0.055, x, base], fill=(122, 86, 52), width=lw + 1)
+        draw.line([W * 0.05 + shift, base - H * 0.045, W * 0.95 + shift, base - H * 0.045],
+                  fill=(122, 86, 52), width=lw)
+    elif place == "river":
+        draw.rectangle([0, horizon + H * 0.10, W, horizon + H * 0.20], fill=(86, 168, 224))
+        for k in range(6):
+            y = horizon + H * (0.12 + (k % 3) * 0.025)
+            x = W * (0.08 + k * 0.16) + shift
+            draw.arc([x, y, x + W * 0.09, y + H * 0.025], 0, 180, fill=WHITE, width=lw)
+        draw.arc([W * 0.18 + shift, horizon - H * 0.02, W * 0.82 + shift, horizon + H * 0.16],
+                 180, 360, fill=(150, 104, 66), width=max(4, W // 90))
+    elif place in ("school", "city", "temple", "house"):
+        x = W * 0.50 + shift
+        wdt = W * (0.34 if place != "house" else 0.28)
+        top = base - H * (0.24 if place in ("school", "temple") else 0.20)
+        draw.rectangle([x - wdt / 2, top, x + wdt / 2, base], fill=(246, 226, 190), outline=PLUM, width=lw)
+        draw.polygon([(x - wdt * 0.58, top), (x, top - H * 0.085), (x + wdt * 0.58, top)],
+                     fill=accent, outline=PLUM)
+        draw.rounded_rectangle([x - W * 0.035, base - H * 0.115, x + W * 0.035, base],
+                               radius=W * 0.03, fill=(110, 72, 44), outline=PLUM, width=lw)
+        for side in (-1, 1):
+            wx = x + side * wdt * 0.30
+            draw.rectangle([wx - W * 0.032, top + H * 0.045, wx + W * 0.032, top + H * 0.115],
+                           fill=(190, 226, 248), outline=PLUM, width=lw)
+        if place == "school":
+            draw.line([x, top - H * 0.085, x, top - H * 0.17], fill=PLUM, width=lw)
+            draw.polygon([(x, top - H * 0.17), (x + W * 0.075, top - H * 0.145), (x, top - H * 0.12)], fill=accent)
+        if place == "temple":
+            draw.ellipse([x - W * 0.022, top - H * 0.135, x + W * 0.022, top - H * 0.09], fill=(240, 190, 60), outline=PLUM)
+        if place == "city":
+            for side in (-1, 1):
+                lx = W * (0.14 if side < 0 else 0.86) + shift
+                draw.line([lx, base, lx, base - H * 0.17], fill=PLUM, width=lw + 1)
+                draw.ellipse([lx - W * 0.02, base - H * 0.205, lx + W * 0.02, base - H * 0.165],
+                             fill=(255, 236, 150), outline=PLUM)
+    else:  # village / default: big tree + fence, variant side
+        x = W * (0.18 if variant % 2 == 0 else 0.82) + shift
+        draw.polygon([(x - W * 0.018, base), (x + W * 0.018, base),
+                      (x + W * 0.008, base - H * 0.16), (x - W * 0.008, base - H * 0.16)],
+                     fill=(110, 76, 46))
+        for dx, dy, r in ((0, -0.24, 0.085), (-0.06, -0.19, 0.065), (0.06, -0.19, 0.065)):
+            draw.ellipse([x + W * dx - W * r, base + H * dy - W * r,
+                          x + W * dx + W * r, base + H * dy + W * r],
+                         fill=(70, 160, 76), outline=PLUM, width=lw)
+        for k in range(5):
+            fx = W * (0.55 + k * 0.09) + shift if variant % 2 == 0 else W * (0.08 + k * 0.09) + shift
+            draw.line([fx, base - H * 0.04, fx, base], fill=(122, 86, 52), width=lw + 1)
 
 
 def _character(img, fig, scene, t, cx, ground, char_h, facing, scale_x):
@@ -641,8 +773,16 @@ def render_cinematic_frame(cast, scene, t, width=576, height=1024,
         cx = W * 0.52 if len(idx) == 1 else \
             W * (0.28 + 0.44 * n / max(1, len(idx) - 1))
         scale = facing_factor(progress, direction, previous_direction)
-        _character(img, fig, scene, t + n * 0.7, cx, ground,
-                   char_h * fig.scale, direction, scale)
+        variant = int(getattr(scene, "pose_variant", 0) or 0) % 4
+        # Pose/framing variety per scene: phase, lateral placement and
+        # scale rotate so consecutive scenes never repeat one tableau.
+        cx += (variant - 1.5) * W * 0.022
+        _character(img, fig, scene,
+                   t + n * 0.7 + variant * 0.53
+                   + float(getattr(scene, "time_offset", 0) or 0),
+                   cx, ground,
+                   char_h * fig.scale * (0.97 + 0.02 * variant),
+                   direction, scale)
         if labels:
             d = ImageDraw.Draw(img)
             d.text((cx, ground + H * 0.02), fig.name, fill=PLUM, anchor="ma")

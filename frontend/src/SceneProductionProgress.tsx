@@ -1,10 +1,11 @@
+import { useEffect, useState } from 'react'
 import VideoGenerationPipeline, { type VideoPipelineStep } from './VideoGenerationPipeline'
 
 export type ScenePipeline = {
   stage: string; status?: string; message?: string; total: number; images: number; animations: number
-  steps?: Array<{ id: string; label: string; status: string; count?: number | null; total?: number | null; progress?: number | null; elapsed_seconds?: number | null; eta_seconds?: number | null }>
+  steps?: Array<{ id: string; label: string; status: string; count?: number | null; total?: number | null; progress?: number | null; elapsed_seconds?: number | null; eta_seconds?: number | null; started_at?: number | null }>
   log?: Array<{ stage: string; message: string; at?: number }>
-  elapsed_seconds?: number | null; eta_seconds?: number | null
+  elapsed_seconds?: number | null; eta_seconds?: number | null; started_at?: number | null; updated_at?: number | null
   preflight?: { scenes?: number; frames?: number; estimated_seconds?: number; warnings?: string[]; draft?: { width: number; height: number } } | null
 }
 
@@ -41,6 +42,17 @@ export default function SceneProductionProgress({ pipeline }: { pipeline: SceneP
     ? Math.min(100, (completed + activeFraction) / steps.length * 100) : 0
   const complete = steps.length > 0 && completed === steps.length
   const running = Boolean(activeStep)
+  // Live elapsed clock: tick every second while running so the UI
+  // never shows a frozen elapsed value between backend polls.
+  const [nowSeconds, setNowSeconds] = useState(() => Date.now() / 1000)
+  useEffect(() => {
+    if (!running) return
+    const timer = window.setInterval(() => setNowSeconds(Date.now() / 1000), 1000)
+    return () => window.clearInterval(timer)
+  }, [running])
+  const liveElapsed = pipeline.started_at != null && running
+    ? Math.max(pipeline.elapsed_seconds ?? 0, nowSeconds - pipeline.started_at)
+    : pipeline.elapsed_seconds
   const unifiedSteps: VideoPipelineStep[] = steps.map(step => ({
     id: step.id,
     // Render the backend-provided label as-is (new stage ids such as
@@ -59,7 +71,7 @@ export default function SceneProductionProgress({ pipeline }: { pipeline: SceneP
   return <section className="cat-video-card cat-scene-pipeline" aria-label="Video production pipeline">
     <strong>Video production pipeline</strong>
     <small>{completed} of {steps.length} checkpoints complete
-      {pipeline.elapsed_seconds != null ? ` · ${Math.round(pipeline.elapsed_seconds)}s elapsed` : ''}
+      {liveElapsed != null ? ` · ${Math.round(liveElapsed)}s elapsed` : ''}
       {pipeline.eta_seconds != null && running ? ` · ~${Math.round(pipeline.eta_seconds)}s left` : ''}
       {pipeline.preflight?.estimated_seconds != null ? ` · preflight ~${Math.round(pipeline.preflight.estimated_seconds)}s render` : ''}
     </small>

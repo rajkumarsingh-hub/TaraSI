@@ -137,6 +137,8 @@ class Scene:
     captions: bool = False
     backwards: bool = False        # only when the brief explicitly asks
     time_offset: float = 0.0       # per-scene pose/gait phase (variety)
+    pose_variant: int = 0          # gesture/framing variant per scene
+    set_variant: int = 0           # set-dressing variant per scene
 
 
 _FEMALE_CUES = ("she", "her", "girl", "woman", "female", "lady",
@@ -283,15 +285,20 @@ def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
         continuity = {"prop": prop, "place": place,
                       "time_of_day": tod, "weather": weather}
         # Pose variety: repeated beats start at a different gait/
-        # gesture phase instead of the identical pose every scene.
+        # gesture phase instead of the identical pose every scene, and
+        # neutral repeated expressions rotate so faces change too.
         if scenes and action == scenes[-1].action and action == "stand":
             action = ("point", "wave", "think", "talk")[beat_index % 4]
+        if scenes and expr == "neutral" and scenes[-1].expression == "neutral":
+            expr = ("happy", "surprised", "neutral", "happy")[beat_index % 4]
         scenes.append(Scene(narration=beat, action=action, expression=expr,
                             place=place, prop=prop, weather=weather,
                             time_of_day=tod, figures=figures, arc_role=role,
                             direction=direction, palette=chosen_palette,
                             backwards=backwards,
-                            time_offset=beat_index * 0.37))
+                            time_offset=beat_index * 0.37,
+                            pose_variant=beat_index % 4,
+                            set_variant=(beat_index // 2) % 4))
     return cast, scenes
 
 
@@ -329,7 +336,10 @@ def demo_story():
                             place=place, prop=prop, weather=weather, time_of_day=tod,
                             figures=[0],
                             duration=max(3.0, len(narration.split()) / 3.1), arc_role=role,
-                            direction=-1 if "returned home" in narration else 1))
+                            direction=-1 if "returned home" in narration else 1,
+                            pose_variant=len(scenes) % 4,
+                            set_variant=(len(scenes) // 2) % 4,
+                            time_offset=len(scenes) * 0.37))
     return cast, scenes
 
 

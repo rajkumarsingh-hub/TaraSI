@@ -286,6 +286,12 @@ def scene_pipeline(state, project=None):
     counts = {"images": images, "image_review": approved_images,
               "animations": animations, "video_review": approved_animations,
               "zoom": animations}
+    # Elapsed/ETA are recomputed at read time from started_at: the
+    # stored values only move when a stage records progress, which
+    # made the UI clock look frozen during long renders.
+    from tara.production_contract import elapsed_eta as _elapsed_eta
+    _sp = state.get("stage_progress") or {}
+    _elapsed, _eta = _elapsed_eta(_sp.get("started_at"), _sp.get("fraction"))
     result = []
     for i, (key, label) in enumerate(steps):
         mode = "complete" if i < active else "waiting"
@@ -301,10 +307,12 @@ def scene_pipeline(state, project=None):
         result.append({"id": key, "label": label, "status": mode,
                        "count": counts.get(key), "total": total if key in counts else None,
                        "progress": fraction,
-                       "elapsed_seconds": (sp.get("elapsed_seconds")
+                       "elapsed_seconds": (_elapsed
                                            if mode == "active" and sp.get("stage") == key else None),
-                       "eta_seconds": (sp.get("eta_seconds")
-                                       if mode == "active" and sp.get("stage") == key else None)})
+                       "eta_seconds": (_eta
+                                       if mode == "active" and sp.get("stage") == key else None),
+                       "started_at": (sp.get("started_at")
+                                      if mode == "active" and sp.get("stage") == key else None)})
     log = [entry for entry in state.get("pipeline_log") or []
            if entry.get("stage") in step_ids]
     active_progress = state.get("stage_progress") or {}
@@ -312,8 +320,10 @@ def scene_pipeline(state, project=None):
             "images": images, "animations": animations, "steps": result,
             "requirements": requirements,
             "preflight": state.get("preflight"),
-            "elapsed_seconds": active_progress.get("elapsed_seconds"),
-            "eta_seconds": active_progress.get("eta_seconds"),
+            "elapsed_seconds": _elapsed,
+            "eta_seconds": _eta,
+            "started_at": active_progress.get("started_at"),
+            "updated_at": active_progress.get("at"),
             "stage_total": len(steps),
             "stage_completed": sum(s["status"] == "complete" for s in result),
             "log": log[-50:]}

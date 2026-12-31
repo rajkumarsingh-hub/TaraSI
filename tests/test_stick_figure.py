@@ -282,8 +282,8 @@ class StickDepthTests(unittest.TestCase):
         sc = scenes[1]; sc.render_style="depth"; sc.palette="colour"; sc.captions=True; sc.camera="dolly"
         img = render_frame(cast, sc, 1.0, 288, 512, progress=0.5)
         self.assertEqual(img.size,(288,512))
-        # caption pill sits at ~70% frame height
-        px = img.load(); dark=sum(1 for x in range(20,268,8) if sum(px[x,358])<240); self.assertGreater(dark,5)
+        # caption pill sits below feet at ~92% frame height
+        px = img.load(); dark=sum(1 for x in range(20,268,8) if sum(px[x,474])<240); self.assertGreater(dark,5)
         # cinematic criteria: pure-white bean head + outfit colour torso
         colours = img.getcolors(maxcolors=1000000)
         present = {c for _n, c in colours}
@@ -302,7 +302,7 @@ class StickCaptionModeTests(unittest.TestCase):
             scene.narration = "Asha opened her red umbrella and hurried on."
             img = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
             px = img.load()
-            dark = sum(1 for x in range(20, 268, 8) if sum(px[x, 358]) < 240)
+            dark = sum(1 for x in range(20, 268, 8) if sum(px[x, 474]) < 240)
             self.assertGreater(dark, 5, mode)
             scene.captions = False
             plain = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
@@ -362,7 +362,7 @@ class StickCaptionUnicodeTests(unittest.TestCase):
                 self.assertEqual(img.size, (288, 512), (mode, text))
                 px = img.load()
                 dark = sum(1 for x in range(20, 268, 8)
-                           if sum(px[x, 358]) < 240)
+                           if sum(px[x, 474]) < 240)
                 self.assertGreater(dark, 5, (mode, text))
 
     def test_lamp_prop_continuity_and_pose_variety(self):
@@ -382,3 +382,51 @@ class StickCaptionUnicodeTests(unittest.TestCase):
         without = render_frame(cast, scene, 0.5, 288, 512, progress=0.3)
         self.assertNotEqual(list(with_lamp.getdata()),
                             list(without.getdata()))
+
+
+class StickCaptionPoseSetVarietyTests(unittest.TestCase):
+    def test_devanagari_shaping_and_compact_pill(self):
+        from tara.stick_cinematic import caption_shaping_available
+        # Cloud/Mac Pillow wheels bundle libraqm; if absent caption_font
+        # must fail clearly for Devanagari rather than draw broken text.
+        if caption_shaping_available():
+            cast, scenes = plan_scenes("आशा बाज़ार गई।", "single")
+            scene = scenes[0]
+            scene.render_style = "depth"; scene.palette = "colour"
+            scene.captions = True
+            scene.narration = "क्षत्रिय ज्ञानी किरण ट्रेन में चढ़ा"
+            img = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
+            px = img.load()
+            # Pill below feet (~474), legs band (~380) not covered by pill.
+            self.assertGreater(
+                sum(1 for x in range(20, 268, 8) if sum(px[x, 474]) < 240), 5)
+
+    def test_pose_and_set_variety_per_scene(self):
+        cast, scenes = plan_scenes(
+            "Asha walks in the village. She walks to the market. "
+            "She walks through the farm. She walks by the river. "
+            "She walks to school. She walks home.", "single")
+        self.assertGreaterEqual(len({sc.pose_variant for sc in scenes}), 4)
+        self.assertGreaterEqual(len({sc.set_variant for sc in scenes}), 3)
+        self.assertGreaterEqual(len({sc.place for sc in scenes}), 4)
+        frames = []
+        for sc in scenes[:4]:
+            sc.render_style = "depth"; sc.palette = "colour"; sc.captions = False
+            frames.append(list(render_frame(cast, sc, 1.0, 192, 341,
+                                            progress=0.4).getdata()))
+        self.assertEqual(len({tuple(f) for f in frames}), 4)
+
+    def test_elapsed_recomputed_at_read(self):
+        import time
+        from tara.video_production import scene_pipeline
+        state = {"status": "running", "pipeline_stage": "animations",
+                 "message": "Animate", "scenes": [],
+                 "pipeline_requirements": {"stick_figure": True,
+                                           "narration": True},
+                 "stage_progress": {"stage": "animations", "fraction": 0.5,
+                                    "started_at": time.time() - 65,
+                                    "elapsed_seconds": 3,
+                                    "eta_seconds": 3, "at": time.time() - 62}}
+        pipe = scene_pipeline(state)
+        self.assertGreaterEqual(pipe["elapsed_seconds"], 64)
+        self.assertIsNotNone(pipe["started_at"])
