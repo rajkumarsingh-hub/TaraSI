@@ -95,31 +95,35 @@ class ProductionContractTests(unittest.TestCase):
 
 
 class VoicePresetTests(unittest.TestCase):
-    def test_no_silent_default(self):
+    def test_deep_narrator_is_approved_default(self):
         self.assertEqual(preset_id("deep_narrator"), "deep_narrator")
         self.assertEqual(preset_id("energetic_hindi"), "energetic_hindi")
-        self.assertEqual(preset_id(""), "")
-        self.assertEqual(preset_id("bogus"), "")
-        self.assertIsNone(manifest_preset({}))
-        self.assertIsNone(manifest_preset({"voice_preset": "bogus"}))
+        self.assertEqual(preset_id(""), "deep_narrator")
+        self.assertEqual(preset_id("bogus"), "deep_narrator")
+        self.assertEqual(manifest_preset({})["rate_wpm"], 140)
+        self.assertEqual(manifest_preset({"voice_preset": "bogus"})["rate_wpm"], 140)
 
     def test_preset_rates_and_profile(self):
         deep = manifest_preset({"voice_preset": "deep_narrator"})
         energetic = manifest_preset({"voice_preset": "energetic_hindi"})
         self.assertLess(deep["rate_wpm"], energetic["rate_wpm"])
-        self.assertLess(deep["pitch_semitones"], 0)
+        # No pitch shift: asetrate drags formants down and muffles.
+        self.assertEqual(deep["pitch_semitones"], 0)
+        self.assertLess(deep["target_f0_hz"], energetic["target_f0_hz"])
         profile = narration_profile(
             {"voice_preset": "deep_narrator"}, {"name": "Narrator"})
         self.assertIn("Deep", profile["voice_description"])
         self.assertEqual(
-            narration_profile({}, {"name": "Narrator"}), {"name": "Narrator"})
+            narration_profile({}, {"name": "Narrator"})["voice_preset"],
+            "deep_narrator")
 
     def test_preset_wired_into_scene_speech(self):
         from tara import scene_speech
         src = inspect.getsource(scene_speech)
         self.assertIn("manifest_preset", src)
-        self.assertIn("rate_wpm", src)
-        self.assertIn("pitch_semitones", src)
+        self.assertIn("synthesize_preset_narration", src)
+        self.assertIn("clarity_filter", src)
+        self.assertNotIn("asetrate", src)
 
 
 if __name__ == "__main__":

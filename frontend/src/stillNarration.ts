@@ -65,8 +65,8 @@ export function readStickPalette(value: unknown): StickPalette {
   return stickPalettes.find(([id]) => id === value)?.[0] || 'black_white'
 }
 
-// Narration voice presets (Raj-approved YouTube styles). No preset is
-// the default until A/B samples are approved on the Mac.
+// Narration voice presets. Raj approved deep narrator as default
+// on 2026-12-31 after hearing channel-voice clarity samples.
 export const voicePresets = [
   ['', 'Auto / character voice'],
   ['deep_narrator', 'Deep narrator (Kahaniyon style)'],
@@ -74,7 +74,7 @@ export const voicePresets = [
 ] as const
 export type VoicePreset = typeof voicePresets[number][0]
 export function readVoicePreset(value: unknown): VoicePreset {
-  return voicePresets.find(([id]) => id === value)?.[0] || ''
+  return voicePresets.find(([id]) => id === value)?.[0] || 'deep_narrator'
 }
 export const stickRenderModes = [
   ['doodle', '2D tile doodle'],

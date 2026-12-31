@@ -117,14 +117,47 @@ def _speech_seconds(path):
         timeout=15).stdout.strip())
 
 
+def _manifest_language(manifest, text):
+    from tara.character_references import speech_language
+    languages = (manifest or {}).get("video_languages") or []
+    code = languages[0].get("code") if languages and isinstance(languages[0], dict) else None
+    return speech_language(text, code)
+
+
 def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
     from tara.vocal_performance import performance_direction
     if performance_direction(manifest)[0] == "song":
         raise ValueError("Use the scene production flow to prepare a continuous sung performance.")
-    say, default_voice, language = local_voice(manifest)
     profiles = {str(p.get("name", "")).casefold(): p for p in manifest.get("character_profiles", [])
                 if isinstance(p, dict)}
     profile = profiles.get(str(cue.get("speaker", "")).casefold(), {}) if visible else {}
+    text = str(cue["text"])
+    language = _manifest_language(manifest, text)
+    if language == "hi":
+        text = hindi_for_speech(text, settings)
+    # Narration voice preset (deep narrator / energetic Hindi): a
+    # Qwen3-TTS clone of the locally imported channel reference.
+    # No system-voice substitute and no pitch shift -- both made the
+    # previous A/B muffled. Missing reference fails with instructions.
+    from tara.voice_presets import manifest_preset, preset_id
+    voice_preset = None if visible else manifest_preset(manifest)
+    if voice_preset:
+        from tara.narration_reference import installed_reference, synthesize_preset_narration
+        chosen = preset_id(manifest.get("voice_preset"))
+        found = installed_reference(chosen)
+        ref_key = hashlib.sha256(found[0].read_bytes()).hexdigest()[:12] if found else "missing"
+        cache_key = hashlib.sha256(
+            (text + "\0" + chosen + "\0" + language + "\0" + ref_key
+             + "\0clarity-v3").encode()).hexdigest()[:16]
+        audio = folder / f"line-{index}-{cache_key}.wav"
+        if audio.is_file() and audio.stat().st_size:
+            try:
+                if _speech_seconds(audio) > 0:
+                    return audio, True
+            except (OSError, ValueError, subprocess.SubprocessError):
+                audio.unlink(missing_ok=True)
+        synthesize_preset_narration(chosen, text, audio, run, language=language)
+        return audio, True
     if not visible and not profile.get("voice_reference_video_id"):
         # Narration export voice: prefer a saved Qwen3-TTS reference
         # voice (Apache-2.0, monetisable) over macOS `say`, whose
@@ -134,20 +167,10 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
         profile = next((p for p in manifest.get("character_profiles", [])
                         if isinstance(p, dict)
                         and p.get("voice_reference_video_id")), profile)
-    text = str(cue["text"])
-    if language == "hi":
-        text = hindi_for_speech(text, settings)
-    # Narration voice preset (deep narrator / energetic Hindi): shapes
-    # pace and pitch of narration only, never character dialogue.
-    from tara.voice_presets import manifest_preset, narration_profile, preset_id
-    voice_preset = None if visible else manifest_preset(manifest)
-    if voice_preset:
-        profile = narration_profile(manifest, profile)
     reference = profile.get("voice_reference_video_id")
     cache_key = hashlib.sha256(
-        (text + "\0" + str(reference or profile.get("voice_name")
-                            or default_voice) + "\0" + language + "\0"
-         + (preset_id(manifest.get("voice_preset")) if not visible else "")).encode()
+        (text + "\0" + str(reference or profile.get("voice_name") or "")
+         + "\0" + language + "\0clarity-v3").encode()
     ).hexdigest()[:16]
     if reference:
         from tara.character_references import synthesize_reference_voice
@@ -160,10 +183,12 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
                 audio.unlink(missing_ok=True)
         synthesize_reference_voice(
             text, reference, audio, run, cue.get("speaker"),
-            # Narration with a preset may fall back to the preset design
-            # profile; plain narration keeps the previous behaviour.
-            character_profile=profile if (visible or voice_preset) else None)
+            character_profile=profile if visible else None, language=language)
     else:
+        say, default_voice, _code = local_voice(manifest)
+        cache_key = hashlib.sha256(
+            (text + "\0" + str(profile.get("voice_name") or default_voice)
+             + "\0" + language + "\0clarity-v3").encode()).hexdigest()[:16]
         audio = folder / f"line-{index}-{cache_key}.aiff"
         if audio.is_file() and audio.stat().st_size:
             try:
@@ -174,8 +199,6 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
         source = folder / f"line-{index}-{cache_key}.txt"
         source.write_text(text, encoding="utf-8")
         _, rate = voice_modulation(profile)
-        if voice_preset:
-            rate = int(voice_preset["rate_wpm"])
         run([say, "-v", profile.get("voice_name") or default_voice, "-r", str(rate),
              "-f", str(source), "-o", str(audio)])
     return audio, bool(reference)
@@ -295,7 +318,7 @@ def scene_speech(manifest, duration, folder, run, settings):
                   key=lambda item: float(item[0]["time_seconds"]))
     if not cues:
         return None, None
-    from tara.audio_mix import narration_volume, volume_filter
+    from tara.audio_mix import clarity_filter, narration_volume, volume_filter
     narration_gain = narration_volume(manifest)
     profiles = {str(p.get("name", "")).casefold(): p for p in manifest.get("character_profiles", [])
                 if isinstance(p, dict)}
@@ -328,10 +351,11 @@ def scene_speech(manifest, duration, folder, run, settings):
         if speed > 1.35:
             raise ValueError("A spoken line is too long for its scene. Shorten it or increase the duration.")
         files += ["-i", str(audio)]
-        if voice_preset and voice_preset.get("pitch_semitones"):
-            _ratio = 2 ** (float(voice_preset["pitch_semitones"]) / 12)
-            modulation = (f"aresample=48000,asetrate={round(48000 * _ratio)},"
-                          f"aresample=48000,atempo={1 / _ratio:.6f}")
+        if not visible:
+            # Narration intelligibility: presence EQ + de-ess + gentle
+            # compression, never a pitch shift (formants drop = muffle).
+            style = (voice_preset or {}).get("clarity_style", "neutral")
+            modulation = f"aresample=48000,{clarity_filter(style)}"
         else:
             modulation = "aresample=48000" if reference else modulation_filter(profile)
         gain = "" if visible else f",{volume_filter(narration_gain)}"

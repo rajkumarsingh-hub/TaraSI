@@ -77,6 +77,39 @@ def evaluate_speech(manifest, segments, duration):
         return {"status": "unavailable"}
 
 
+@lru_cache(maxsize=4)
+def _whisper_model(model_names):
+    try:
+        from faster_whisper import WhisperModel
+        for model_name in model_names:
+            root = DATA_DIR / "models" / model_name
+            if not all((root / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt")):
+                continue
+            try:
+                return WhisperModel(str(root), device="cpu", compute_type="int8", cpu_threads=2,
+                                    num_workers=1, local_files_only=True)
+            except (OSError, RuntimeError, ValueError):
+                continue
+    except ImportError:
+        return None
+    return None
+
+
+def _multilingual_model():
+    """Multilingual Whisper for non-English verification (Hindi etc.).
+
+    The English-only small.en model cannot verify Hindi speech: using
+    it there rejects good takes and forced a muffled system-voice
+    fallback. Install with scripts/fetch_speech_model.py --multilingual.
+    """
+    return _whisper_model(("whisper-small", "whisper-base"))
+
+
+def speech_model(language="en"):
+    code = str(language or "en").lower().split("-")[0]
+    return _english_model() if code == "en" else _multilingual_model()
+
+
 @lru_cache(maxsize=1)
 def _english_model():
     try:

@@ -17,6 +17,41 @@ from tara.voice import ffmpeg_executable
 
 VOICE_TAKE_LIMIT = 2  # each take reloads the Qwen model; relaxed verify below makes 2 enough
 
+# Prefer the 1.7B 8-bit checkpoint (clearer than 0.6B 4-bit, ~2.4 GB,
+# fine on 24 GB); fall back to an already-installed 0.6B 4-bit.
+QWEN_MODEL_DIRS = ("qwen3-tts-1.7b-base-8bit", "qwen3-tts-0.6b-base-4bit")
+_QWEN_LANG_CODES = {"en": "english", "zh": "chinese", "ja": "japanese",
+                    "ko": "korean", "de": "german", "fr": "french",
+                    "ru": "russian", "pt": "portuguese", "es": "spanish",
+                    "it": "italian"}
+
+
+def qwen_model_path():
+    for name in QWEN_MODEL_DIRS:
+        model = DATA_DIR / "models" / name
+        if all((model / f).is_file() for f in
+               ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors")):
+            return model
+    return DATA_DIR / "models" / QWEN_MODEL_DIRS[0]
+
+
+def speech_language(text, language=None):
+    """Language code for synthesis/verification; Devanagari means Hindi."""
+    if re.search(r"[\u0900-\u097f]", str(text or "")):
+        return "hi"
+    code = str(language or "en").lower().replace("_", "-").split("-")[0]
+    return code if re.fullmatch(r"[a-z]{2}", code) else "en"
+
+
+def qwen_lang_code(text, language=None):
+    """Qwen3-TTS base has no Hindi token; Hindi must use ``auto``.
+
+    Hardcoding ``english`` (the old behaviour) made Hindi narration
+    muffled/mispronounced. Supported languages keep their code.
+    """
+    return _QWEN_LANG_CODES.get(speech_language(text, language), "auto")
+
+
 
 def reference_path(video_id, kind):
     if not re.fullmatch(r"[a-f0-9]{32}", str(video_id)) or kind not in {"frame.png", "voice.wav"}:
@@ -138,23 +173,26 @@ def analyze_character_video(settings, media, video_id):
         return face_guide_bytes(frames[index], root), description[:3000]
 
 
-def reference_transcript(reference):
+def reference_transcript(reference, language="en"):
     """Transcribe the exact saved clip used for voice conditioning."""
     # Re-transcribe once with the stronger local English ASR model instead of
     # silently reusing cached output produced by the older base model.
-    transcript = reference.with_name("voice.transcript-v3.txt")
+    code = speech_language("", language)
+    transcript = reference.with_name(
+        "voice.transcript-v3.txt" if code == "en" else f"voice.transcript-{code}.txt")
     if transcript.is_file() and transcript.read_text(encoding="utf-8").strip():
         return transcript.read_text(encoding="utf-8").strip()
-    from tara.video_speech_review import _english_model
+    from tara.video_speech_review import speech_model
     import numpy as np
-    model = _english_model()
+    model = speech_model(code)
     ffmpeg = ffmpeg_executable()
     if not model or not ffmpeg:
-        raise ValueError("Install Tara's English speech recognition model to transcribe the voice reference.")
+        raise ValueError(f"Install Tara's {code} speech recognition model to transcribe the voice reference "
+                         "(scripts/fetch_speech_model.py --multilingual for Hindi).")
     raw = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", str(reference),
                           "-f", "f32le", "-ar", "16000", "-ac", "1", "-"],
                          capture_output=True, check=True, timeout=60).stdout
-    segments, _ = model.transcribe(np.frombuffer(raw, dtype=np.float32), language="en", beam_size=5,
+    segments, _ = model.transcribe(np.frombuffer(raw, dtype=np.float32), language=code, beam_size=5,
                                     temperature=0, condition_on_previous_text=False, vad_filter=False)
     # Do not silently drop quieter or less conversational reference words. The
     # transcript is conditioning data for Qwen, so retaining the whole utterance
@@ -174,15 +212,25 @@ def _name_sound(word):
     return re.sub(r"([b-df-hj-np-tv-z])\1+", r"\1", word)
 
 
-def verify_spoken_dialogue(path, expected, speaker_name=None, progress=None, diagnostics=None):
-    """Reject silent, musical or incomplete voice output before caching it."""
+def verify_spoken_dialogue(path, expected, speaker_name=None, progress=None, diagnostics=None, language=None):
+    """Reject silent, musical or incomplete voice output before caching it.
+
+    Returns True/False, or None when no ASR model exists for the
+    language -- an unverifiable take is kept and reported, never
+    rejected into a system-voice fallback (English ASR on Hindi did
+    exactly that). Word comparison is script-aware via _words.
+    """
     import numpy as np
-    from tara.video_speech_review import _english_model
+    from tara.video_speech_review import speech_model
     from tara.scene_audio import _words
-    model = _english_model()
+    code = speech_language(expected, language)
+    model = speech_model(code)
     ffmpeg = ffmpeg_executable()
     if not model or not ffmpeg:
-        raise ValueError("Install Tara's English speech recognition model to verify the character voice.")
+        if diagnostics is not None:
+            diagnostics.append({"beam": 0, "heard": "", "wer": None,
+                                "note": f"no {code} ASR model installed; take unverified"})
+        return None
     raw = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-i", str(path), "-f", "f32le",
                           "-ar", "16000", "-ac", "1", "-"], capture_output=True, check=True, timeout=60).stdout
     wanted = _words(expected).split()
@@ -194,11 +242,13 @@ def verify_spoken_dialogue(path, expected, speaker_name=None, progress=None, dia
     for index, beam in enumerate((5, 8), 1):
         if progress:
             progress(f"Checking the complete spoken dialogue (recognition pass {index}/2)…", 0.72 + index * 0.06)
-        segments, _ = model.transcribe(samples, language="en", beam_size=beam, temperature=0,
+        segments, _ = model.transcribe(samples, language=code, beam_size=beam, temperature=0,
                                         condition_on_previous_text=False, vad_filter=False)
         actual = " ".join(s.text.strip() for s in segments).strip()
         if diagnostics is not None:
-            diagnostics.append({"beam": beam, "heard": actual[:400]})
+            ratio = difflib.SequenceMatcher(None, wanted, heard).ratio() if wanted else 0.0
+            diagnostics.append({"beam": beam, "heard": actual[:400],
+                                "wer": round(1 - ratio, 3)})
         heard = _words(actual).split()
         if len(wanted) == len(heard) and wanted and all(
                 a == b or (a in names and _name_sound(a) == _name_sound(b))
@@ -207,47 +257,33 @@ def verify_spoken_dialogue(path, expected, speaker_name=None, progress=None, dia
         # Accept a near-complete recognition: exact word-for-word ASR matching
         # rejected good cloned takes, burned extra model loads, then silently
         # fell back to robotic pitch-shifted system speech.
-        if wanted and difflib.SequenceMatcher(None, wanted, heard).ratio() >= 0.85:
+        if wanted and ratio >= 0.85:
             return True
     return False
 
 
-def _synthesize_reference_voice(text, video_id, output, run, speaker_name=None, progress=None):
-    """Generate new speech conditioned on the saved speaker recording."""
-    reference = reference_path(video_id, "voice.wav")
-    model = DATA_DIR / "models" / "qwen3-tts-0.6b-base-4bit"
+def synthesize_reference_audio(text, reference, transcript, output, run,
+                               language=None, cache_dir=None, speaker_name=None,
+                               progress=None):
+    """Qwen3-TTS clone from any local reference clip + its exact transcript."""
+    reference, output = Path(reference), Path(output)
+    code = speech_language(text, language)
+    model = qwen_model_path()
     binary = DATA_DIR / "runtime" / "character-voice" / "bin" / "python"
-    if not reference.is_file():
-        from tara.media_library import MediaLibrary
-        media = MediaLibrary(DATA_DIR / "media-library")
-        try:
-            prepare_video_reference(media, video_id, "audio")
-        finally:
-            media.close()
-    # Reuse the exact synthesized dialogue for preview and video, even across launches.
-    # Cache lookup comes before the runtime/model check so previously verified
-    # speech stays usable even if the runtime is later removed.
-    if progress:
-        progress("Transcribing the saved voice sample for voice conditioning…", 0.03)
-    # ref_text describes only the source recording for Qwen's speaker
-    # conditioning. `text` below remains the independent requested dialogue.
-    transcript = reference_transcript(reference)
-    digest = hashlib.sha256(reference.read_bytes() + b"qwen3-0.6b-verified-v2" + transcript.encode("utf-8")
-                            + text.encode("utf-8")).hexdigest()
-    cache = reference.parent / "speech"
-    cache.mkdir(exist_ok=True, mode=0o700)
+    digest = hashlib.sha256(
+        reference.read_bytes() + b"qwen3-clarity-v3" + model.name.encode()
+        + transcript.encode("utf-8") + code.encode() + text.encode("utf-8")).hexdigest()
+    cache = Path(cache_dir) if cache_dir else reference.parent / "speech"
+    cache.mkdir(parents=True, exist_ok=True, mode=0o700)
     saved = cache / (digest + ".wav")
     if saved.is_file() and saved.stat().st_size > 100:
         if progress:
-            progress("Reusing verified saved character speech…", 1)
+            progress("Reusing verified saved speech…", 1)
         shutil.copyfile(saved, output)
-        return
-    if not binary.is_file() or not all((model / file).is_file() for file in
+        return output
+    if not binary.is_file() or not all((model / f).is_file() for f in
             ("config.json", "model.safetensors", "speech_tokenizer/model.safetensors")):
         raise ValueError("Install the local Qwen3 voice runtime and model with scripts/install_character_voice_macos.sh.")
-    if progress:
-        progress("Using the transcribed saved voice reference…", 0.05)
-        progress("Preparing the requested dialogue for voice synthesis…", 0.08)
     with tempfile.TemporaryDirectory(dir=cache) as directory:
         generated = Path(directory) / "speech.wav"
         text_file = Path(directory) / "dialogue.txt"
@@ -255,7 +291,8 @@ def _synthesize_reference_voice(text, video_id, output, run, speaker_name=None, 
         root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
         script = root / "scripts" / "character_voice_mlx.py"
         command = [str(binary), str(script), "--model", str(model), "--reference", str(reference),
-                   "--transcript", transcript, "--text-file", str(text_file), "--output", str(generated)]
+                   "--transcript", transcript, "--text-file", str(text_file),
+                   "--lang-code", qwen_lang_code(text, code), "--output", str(generated)]
         all_checks = []
         for attempt, seed in enumerate(range(42, 42 + VOICE_TAKE_LIMIT), 1):
             generated.unlink(missing_ok=True)
@@ -264,32 +301,56 @@ def _synthesize_reference_voice(text, video_id, output, run, speaker_name=None, 
                          0.1 + (attempt - 1) / VOICE_TAKE_LIMIT * 0.45)
             run(command + ["--seed", str(seed)])
             checks = []
-            if generated.is_file() and generated.stat().st_size > 100 and verify_spoken_dialogue(
+            verdict = None
+            if generated.is_file() and generated.stat().st_size > 100:
+                verdict = verify_spoken_dialogue(
                     generated, text, speaker_name,
                     (lambda message, fraction: progress(message,
                         0.1 + (attempt - 1) / VOICE_TAKE_LIMIT * 0.45 + fraction * 0.12)) if progress else None,
-                    checks):
+                    checks, language=code)
+            if verdict is not False:  # verified, or no ASR for this language
+                if checks:
+                    all_checks.extend(checks)
                 break
-            if checks:
-                all_checks.extend(checks)
+            all_checks.extend(checks)
         else:
             recognized = max(
                 (check["heard"] for check in all_checks),
                 key=lambda heard: difflib.SequenceMatcher(None, _words(text).split(), _words(heard).split()).ratio(),
                 default="No clear speech was recognized.")
             raise ValueError(f"Tara could not verify the complete dialogue word for word after {VOICE_TAKE_LIMIT} voice attempts. "
-                             "The spoken text comes from the project dialogue. Tara uses the uploaded clip only "
-                             "as voice conditioning, with its own internally generated reference transcript. "
                              "Closest recognition on the final take: " + recognized)
         os.replace(generated, saved)
     shutil.copyfile(saved, output)
+    return output
+
+
+def _synthesize_reference_voice(text, video_id, output, run, speaker_name=None, progress=None, language=None):
+    """Generate new speech conditioned on the saved speaker recording."""
+    reference = reference_path(video_id, "voice.wav")
+    if not reference.is_file():
+        from tara.media_library import MediaLibrary
+        media = MediaLibrary(DATA_DIR / "media-library")
+        try:
+            prepare_video_reference(media, video_id, "audio")
+        finally:
+            media.close()
+    if progress:
+        progress("Transcribing the saved voice sample for voice conditioning…", 0.03)
+    # ref_text describes only the source recording for Qwen's speaker
+    # conditioning. `text` remains the independent requested dialogue.
+    code = speech_language(text, language)
+    transcript = reference_transcript(reference, language=code)
+    return synthesize_reference_audio(text, reference, transcript, output, run,
+                                      language=code, speaker_name=speaker_name,
+                                      progress=progress)
 
 
 def synthesize_reference_voice(text, video_id, output, run, speaker_name=None, progress=None,
-                               character_profile=None):
+                               character_profile=None, language=None):
     """Use the reference clone when it verifies; otherwise speak with the saved profile voice."""
     try:
-        return _synthesize_reference_voice(text, video_id, output, run, speaker_name, progress)
+        return _synthesize_reference_voice(text, video_id, output, run, speaker_name, progress, language=language)
     except Exception as exc:
         from tara.diagnostics import log_exception
         log_exception("character_references", "synthesize_reference_voice_fallback", exc)

@@ -50,6 +50,29 @@ def volume_filter(gain):
     return f"volume={float(gain):.3f}"
 
 
+def clarity_filter(style="neutral"):
+    """Narration intelligibility chain (no pitch shift, no loudnorm).
+
+    Measured channel voices carry most energy at 100-1000 Hz; the deep
+    narrator has only ~6% of energy in the 1-3 kHz presence band, so a
+    pitch-down (asetrate moves formants down too) makes it muffled.
+    This chain instead: removes rumble, cuts 250 Hz mud, lifts 3.2 kHz
+    presence and 8 kHz air, de-esses the lift, then gently compresses
+    so quiet syllables stay audible. Final loudness is the export
+    two-pass loudnorm (-14 LUFS / -1.5 dBTP) below, not this chain.
+    """
+    mud, presence = {"deep_narrator": (-2.5, 4.0),
+                     "energetic_hindi": (-1.5, 3.0)}.get(style, (-2.0, 3.5))
+    return (
+        "highpass=f=70,"
+        f"equalizer=f=250:width_type=o:width=1.0:g={mud:g},"
+        f"equalizer=f=3200:width_type=o:width=1.2:g={presence:g},"
+        "highshelf=f=8000:g=1.5,"
+        "deesser=i=0.25:m=0.5:f=0.5,"
+        "acompressor=threshold=-18dB:ratio=3:attack=5:release=120:makeup=2"
+    )
+
+
 # Export loudness target: -14 LUFS integrated, true peak <= -1.5 dB.
 # Hindi narration measured -0.9 dB peak on Mac (near clipping) because
 # single-pass loudnorm at -18 LUFS neither hit its target nor capped

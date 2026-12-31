@@ -1,4 +1,4 @@
-"""Install the pinned local English speech verifier used by Tara."""
+"""Install Tara's local speech verifier (English, or --multilingual for Hindi)."""
 from pathlib import Path
 import os
 
@@ -8,7 +8,19 @@ FILES = {"model.bin": 483545366, "config.json": 2657, "tokenizer.json": 2128466,
 
 
 def main():
-    root = Path(os.environ.get("TARA_DATA_DIR", Path.home() / ".tara")) / "models" / "whisper-small-en"
+    import sys
+    base = Path(os.environ.get("TARA_DATA_DIR", Path.home() / ".tara")) / "models"
+    if "--multilingual" in sys.argv:
+        # Hindi narration verification/WER; English-only small.en cannot do it.
+        root = base / "whisper-small"
+        if not all((root / name).is_file() for name in FILES):
+            from huggingface_hub import snapshot_download
+            snapshot_download("Systran/faster-whisper-small", local_dir=str(root),
+                              allow_patterns=list(FILES))
+        if not all((root / name).is_file() for name in FILES):
+            raise RuntimeError("The multilingual speech review model is incomplete.")
+        return
+    root = base / "whisper-small-en"
     if not all((root / name).is_file() and (root / name).stat().st_size == size for name, size in FILES.items()):
         from huggingface_hub import snapshot_download
         snapshot_download(MODEL, revision=REVISION, local_dir=str(root),

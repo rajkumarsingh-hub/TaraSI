@@ -350,7 +350,7 @@ export default function NewVideoPage({ mount }: Props) {
   const [stickCastMode, setStickCastMode] = useState<StickCastMode>('single')
   const [stickPalette, setStickPalette] = useState<StickPalette>('black_white')
   const [stickRenderMode, setStickRenderMode] = useState<StickRenderMode>('doodle')
-  const [voicePreset, setVoicePreset] = useState<VoicePreset>('')
+  const [voicePreset, setVoicePreset] = useState<VoicePreset>('deep_narrator')
   const [stickCaptions, setStickCaptions] = useState(false)
   // Still-image styles (comic book, line art, animated explainer) are
   // narrated stills with a zoom move: narration is required and lip-sync
