@@ -175,7 +175,10 @@ def ffmpeg_shaping_available():
         if exe:
             out = subprocess.run([exe, "-hide_banner", "-buildconf"],
                                  capture_output=True, text=True, timeout=10)
-            _ffmpeg_shaping = "libharfbuzz" in (out.stdout + out.stderr)
+            filters = subprocess.run([exe, "-hide_banner", "-filters"],
+                                     capture_output=True, text=True, timeout=10)
+            _ffmpeg_shaping = ("libharfbuzz" in (out.stdout + out.stderr)
+                               and "drawtext" in (filters.stdout + filters.stderr))
     except Exception:
         _ffmpeg_shaping = False
     return _ffmpeg_shaping
@@ -218,6 +221,57 @@ def _ffmpeg_shaped_word(word, size, colour):
         return img.crop(bbox) if bbox else img
 
 
+def _caption_render_binary():
+    """Bundled CoreText caption renderer (macOS), if present."""
+    import shutil
+    import sys
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.append(os.path.join(meipass, "tara_tools",
+                                       "tara-caption-render"))
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates.append(os.path.join(repo, "src-tauri", "binaries",
+                                   "tara-caption-render"))
+    found = shutil.which("tara-caption-render")
+    if found:
+        candidates.append(found)
+    return next((p for p in candidates if os.path.isfile(p)
+                 and os.access(p, os.X_OK)), "")
+
+
+def coretext_shaping_available():
+    return bool(_caption_render_binary())
+
+
+def _coretext_shaped_word(word, size, colour):
+    """Render one shaped word via macOS CoreText (no install needed)."""
+    import subprocess
+    import tempfile
+    from PIL import Image
+    binary = _caption_render_binary()
+    if not binary:
+        raise ValueError("CoreText caption renderer is not bundled")
+    with tempfile.TemporaryDirectory() as tmp:
+        out_file = os.path.join(tmp, "word.png")
+        args = [binary, word, str(int(size)),
+                str(int(colour[0])), str(int(colour[1])),
+                str(int(colour[2])), out_file]
+        if os.path.isfile(_BUNDLED_FONT):
+            args.append(_BUNDLED_FONT)
+        subprocess.run(args, check=True, capture_output=True, timeout=30)
+        img = Image.open(out_file).convert("RGBA")
+        bbox = img.getbbox()
+        return img.crop(bbox) if bbox else img
+
+
+def _shaped_word(word, size, colour):
+    """Shaped Devanagari word: CoreText first, ffmpeg fallback."""
+    if coretext_shaping_available():
+        return _coretext_shaped_word(word, size, colour)
+    return _ffmpeg_shaped_word(word, size, colour)
+
+
 def caption_font(size, text=""):
     """(font, devanagari_available) for caption text at ``size`` px.
 
@@ -232,6 +286,7 @@ def caption_font(size, text=""):
     size = max(8, int(size))
     devanagari_text = any("\u0900" <= ch <= "\u097f" for ch in str(text))
     if devanagari_text and not caption_shaping_available() \
+            and not coretext_shaping_available() \
             and not ffmpeg_shaping_available():
         raise ValueError(
             "Devanagari captions need libraqm/HarfBuzz shaping (Pillow "
@@ -434,7 +489,7 @@ def _caption_pill(img, text, progress):
                     and not caption_shaping_available():
                 # Measure with a shaped render (white; recoloured later
                 # by re-rendering in the keyword/white colour).
-                probe = _ffmpeg_shaped_word(w, size, WHITE)
+                probe = _shaped_word(w, size, WHITE)
                 shaped[(w, size)] = probe
                 widths.append(probe.width)
             else:
@@ -459,7 +514,7 @@ def _caption_pill(img, text, progress):
             else WHITE
         if any("\u0900" <= ch <= "\u097f" for ch in word) \
                 and not caption_shaping_available():
-            glyph = _ffmpeg_shaped_word(word, font_size, colour)
+            glyph = _shaped_word(word, font_size, colour)
             img.paste(glyph, (int(x), int(y0 + pad_y)), glyph)
             draw = ImageDraw.Draw(img, "RGBA")
         else:

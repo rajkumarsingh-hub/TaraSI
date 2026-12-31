@@ -20,6 +20,7 @@ swiftc -O scripts/tara-cutout.swift -o src-tauri/binaries/tara-cutout
 swiftc -O scripts/tara-image-focus.swift -o src-tauri/binaries/tara-image-focus
 swiftc -O scripts/tara-skin-tone.swift -o src-tauri/binaries/tara-skin-tone
 swiftc -O scripts/tara-face-guide.swift -o src-tauri/binaries/tara-face-guide
+swiftc -O scripts/tara-caption-render.swift -o src-tauri/binaries/tara-caption-render
 node scripts/update-csp.mjs
 PYTHON=${TARA_PYTHON:-.venv/bin/python}
 "$PYTHON" -m compileall -q tara scripts/tara-mlx-story-planner.py scripts/tara-worker.py
@@ -36,6 +37,7 @@ PYTHON=${TARA_PYTHON:-.venv/bin/python}
   --add-binary "../src-tauri/binaries/tara-image-focus:tara_tools" \
   --add-binary "../src-tauri/binaries/tara-skin-tone:tara_tools" \
   --add-binary "../src-tauri/binaries/tara-face-guide:tara_tools" \
+  --add-binary "../src-tauri/binaries/tara-caption-render:tara_tools" \
   --collect-data certifi \
   --collect-data faster_whisper \
   --collect-binaries PIL \
