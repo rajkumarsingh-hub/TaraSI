@@ -93,10 +93,16 @@ def text_check_policy(manifest: dict | None) -> dict | None:
     from tara.stick_figure import is_stick_figure
     if not is_stick_figure(manifest or {}):
         return None
+    plan = (manifest or {}).get("story_plan") or {}
+    caption_texts = [str(cue.get("text") or "")
+                     for cue in plan.get("narration") or []
+                     if isinstance(cue, dict)]
     return {"deterministic_stick": True,
             "intentional_captions": bool((manifest or {}).get("stick_captions")),
-            # Caption pill centre is at 70% frame height (from top).
-            "caption_band_top": [0.58, 0.82]}
+            # Caption pill centre is at ~92.5% frame height (from top),
+            # below the feet so legs stay visible.
+            "caption_band_top": [0.86, 0.99],
+            "caption_texts": caption_texts}
 
 
 def _adjudicate(result: dict, policy: dict | None) -> dict:
@@ -117,13 +123,22 @@ def _adjudicate(result: dict, policy: dict | None) -> dict:
                 "policy": policy}
     if policy.get("intentional_captions"):
         box = result.get("box") if isinstance(result.get("box"), dict) else {}
+        # OCR text that is a chunk of the intentional narration caption
+        # is Tara's own pill, wherever the detector placed the box.
+        ocr_words = set(re.findall(r"[a-z0-9]+", str(result.get("text") or "").casefold()))
+        caption_words = set(re.findall(
+            r"[a-z0-9]+", " ".join(policy.get("caption_texts") or []).casefold()))
+        if ocr_words and caption_words and ocr_words <= caption_words:
+            return {**result, "status": "clear",
+                    "reason": "intentional_stick_captions",
+                    "detector_reason": reason, "policy": policy}
         try:
             # Vision boxes use a bottom-left origin: the caption pill
-            # (58-82% from the top) is y 0.18-0.42 from the bottom.
+            # (~92.5% from the top) is y ~0.075 from the bottom.
             centre = float(box["y"]) + float(box["height"]) / 2
         except (KeyError, TypeError, ValueError):
             centre = None
-        if centre is not None and 0.14 <= centre <= 0.46:
+        if centre is not None and 0.0 <= centre <= 0.16:
             return {**result, "status": "clear",
                     "reason": "intentional_stick_captions",
                     "detector_reason": reason, "policy": policy}

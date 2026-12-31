@@ -318,10 +318,10 @@ class DeterministicStickTextPolicyTests(unittest.TestCase):
             "text_detected")
 
     def test_intentional_caption_band_ocr_clears(self):
-        # Vision bottom-left origin: pill at 70% from top -> y ~0.27.
+        # Vision bottom-left origin: pill at ~92.5% from top -> y ~0.05.
         result = {"status": "text_detected", "reason": "temporal_ocr",
                   "text": "आशा", "seconds": 1.0,
-                  "box": {"x": 0.3, "y": 0.24, "width": 0.4, "height": 0.06}}
+                  "box": {"x": 0.3, "y": 0.04, "width": 0.4, "height": 0.06}}
         self.assertEqual(
             _adjudicate(result, self._policy(True))["status"], "clear")
         self.assertEqual(

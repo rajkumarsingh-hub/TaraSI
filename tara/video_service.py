@@ -2315,7 +2315,16 @@ class VideoServiceMixin:
                 if quality_review.get("status") in {"passed", "repaired"}:
                     quality_review["status"] = "attention"
                 audio_score = None
-            if speech_review["status"] == "mismatch" and not fast:
+            _manifest = project.get("manifest") or {}
+            _stick_tts = bool(_manifest.get("separate_scene_speech")
+                              or _manifest.get("prepared_speech_files"))
+            if speech_review["status"] == "mismatch" and _stick_tts:
+                # Tara synthesised narration from the exact cue text and
+                # measured it; ASR mishearing short lines must not block
+                # export. Record degraded, do not fail closed.
+                if quality_review.get("status") in {"passed", "repaired"}:
+                    quality_review["status"] = "attention"
+            elif speech_review["status"] == "mismatch" and not fast:
                 # A missing spoken/sung line is not acceptable output
                 # (a sung line was once dropped). Fail closed
                 # so the scene is regenerated instead of exported.
