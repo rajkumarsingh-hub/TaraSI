@@ -138,9 +138,13 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
     if language == "hi":
         text = hindi_for_speech(text, settings)
     reference = profile.get("voice_reference_video_id")
+    cache_key = hashlib.sha256(
+        (text + "\0" + str(reference or profile.get("voice_name")
+                            or default_voice) + "\0" + language).encode()
+    ).hexdigest()[:16]
     if reference:
         from tara.character_references import synthesize_reference_voice
-        audio = folder / f"line-{index}.wav"
+        audio = folder / f"line-{index}-{cache_key}.wav"
         if audio.is_file() and audio.stat().st_size:
             try:
                 if _speech_seconds(audio) > 0:
@@ -150,14 +154,14 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
         synthesize_reference_voice(text, reference, audio, run, cue.get("speaker"),
                                    character_profile=profile if visible else None)
     else:
-        audio = folder / f"line-{index}.aiff"
+        audio = folder / f"line-{index}-{cache_key}.aiff"
         if audio.is_file() and audio.stat().st_size:
             try:
                 if _speech_seconds(audio) > 0:
                     return audio, False
             except (OSError, ValueError, subprocess.SubprocessError):
                 audio.unlink(missing_ok=True)
-        source = folder / f"line-{index}.txt"
+        source = folder / f"line-{index}-{cache_key}.txt"
         source.write_text(text, encoding="utf-8")
         _, rate = voice_modulation(profile)
         run([say, "-v", profile.get("voice_name") or default_voice, "-r", str(rate),

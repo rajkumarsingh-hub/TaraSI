@@ -30,16 +30,41 @@ def prepare_timing(project, root, settings, stop, progress=None):
         return project, scenes, False
     folder = Path(root) / "speech"
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    files, lengths = {}, {}
+    # Voice prep is proportional to audio length: synthesize unique
+    # lines in parallel (macOS say / cached clips are cheap; reference
+    # Qwen clips are content-cached), measure with ffprobe, no LLM or
+    # Whisper in this stage. Progress reports real line counts.
+    import time as _time
+    from concurrent.futures import ThreadPoolExecutor
+    unique, seen = [], set()
     for cue, visible in cues:
-        check_stop(stop)
         key = _cue_key(cue, visible)
-        if key not in files:
-            audio, _ = _synthesize_cue(cue, visible, manifest, folder, len(files),
-                                         lambda cmd: run(cmd, stop), settings)
-            files[key], lengths[key] = str(audio), _speech_seconds(audio)
-            if not math.isfinite(lengths[key]) or lengths[key] <= 0:
-                raise ValueError("A voice clip has no usable duration.")
+        if key not in seen:
+            seen.add(key)
+            unique.append((key, cue, visible))
+    files, lengths = {}, {}
+    started = _time.monotonic()
+    done = 0
+    def _one(item):
+        index, (key, cue, visible) = item
+        check_stop(stop)
+        audio, _ = _synthesize_cue(cue, visible, manifest, folder, index,
+                                     lambda cmd: run(cmd, stop), settings)
+        seconds = _speech_seconds(audio)
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise ValueError("A voice clip has no usable duration.")
+        return key, str(audio), seconds
+    with ThreadPoolExecutor(max_workers=min(4, len(unique) or 1)) as pool:
+        for key, audio, seconds in pool.map(_one, enumerate(unique)):
+            files[key], lengths[key] = audio, seconds
+            done += 1
+            if progress:
+                elapsed = _time.monotonic() - started
+                eta = elapsed / done * (len(unique) - done) if done else 0
+                progress(
+                    f"Preparing narration voice… line {done}/{len(unique)} "
+                    f"({round(100 * done / len(unique))}%, "
+                    f"~{eta:.0f}s left)")
     fps = int(project["frame_rate"])
     groups = [[] for _ in scenes]
     for cue, visible in cues:
