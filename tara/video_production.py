@@ -2174,12 +2174,16 @@ class VideoProduction:
                      "-ss", str(start), "-i", mix,
                      "-t", f"{duration + extra / fps:.6f}",
                      narration_slice], stop)
+                # Re-encode (veryfast) with explicit duration: stream
+                # copy + faststart spins at 100% CPU in Mac ffmpeg.
                 run(["ffmpeg", "-nostdin", "-v", "error", "-y",
                      "-i", silent, "-i", narration_slice,
                      "-map", "0:v", "-map", "1:a",
-                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
-                     "-shortest",
-                     "-movflags", "+faststart", target], stop)
+                     "-c:v", "libx264", "-preset", "veryfast",
+                     "-crf", "18", "-pix_fmt", "yuv420p",
+                     "-c:a", "aac", "-b:a", "192k",
+                     "-t", f"{duration + extra / fps:.6f}",
+                     target], stop)
             prev_direction = stick_scene.direction
             scene["image_status"] = "approved"
             scene["image_asset"] = asset_stamp(poster)
