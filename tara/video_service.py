@@ -1031,11 +1031,13 @@ class VideoServiceMixin:
                 tracks = svc.ensure_selectable_tracks(output, track or None, requested_video_audio(context.get("manifest") or {}))
                 from tara.video_tracks import verify_export_streams
                 from tara.video_text_check import (requested_apparel_text,
-                                                   require_text_free_video)
+                                                   require_text_free_video,
+                                                   text_check_policy)
                 verify_export_streams(output, svc._project_subtitles_enabled(context))
                 review["pixel_text_check"] = require_text_free_video(
                     output, lambda: self._check_video_cancelled(job_id),
-                    requested_apparel_text(context.get("manifest") or {}))
+                    requested_apparel_text(context.get("manifest") or {}),
+                    policy=text_check_policy(context.get("manifest") or {}))
                 review["burned_subtitles_detected"] = False
                 bind_review_to_output(review, str(output))
                 review["audio_track_source"] = tracks["audio_source"]
@@ -1160,11 +1162,13 @@ class VideoServiceMixin:
                                                     requested_video_audio(project.get("manifest") or {}))
             from tara.video_tracks import verify_export_streams
             from tara.video_text_check import (requested_apparel_text,
-                                               require_text_free_video)
+                                               require_text_free_video,
+                                               text_check_policy)
             verify_export_streams(output_path, svc._project_subtitles_enabled(project))
             quality_review["pixel_text_check"] = require_text_free_video(
                 output_path, lambda: self._check_video_cancelled(job_id),
-                requested_apparel_text(project.get("manifest") or {}))
+                requested_apparel_text(project.get("manifest") or {}),
+                policy=text_check_policy(project.get("manifest") or {}))
             quality_review["embedded_tracks"] = ["video"] + (["audio"] if track_result["audio_source"] in {"rendered", "silent_fallback"} else []) + (["subtitle"] if track_result["subtitle_source"] == "embedded" else [])
             bind_review_to_output(quality_review, str(output_path))
             quality_review["burned_subtitles_detected"] = False
@@ -2268,10 +2272,12 @@ class VideoServiceMixin:
             if self.video_jobs.get(job_id, {}).get("character_video"):
                 self._set_video_progress(job_id, "export", 93, "Reviewing video and audio tracks…")
             self._set_video_progress(job_id, "export", 94, "Checking finished video frames for visible text…")
-            from tara.video_text_check import requested_apparel_text
+            from tara.video_text_check import (requested_apparel_text,
+                                               text_check_policy)
             text_check = verify_video_export(output_path, bool(include_subtitles),
                 lambda: self._check_video_cancelled(job_id),
-                requested_apparel_text(project.get("manifest") or {}))
+                requested_apparel_text(project.get("manifest") or {}),
+                policy=text_check_policy(project.get("manifest") or {}))
             from tara.video_text_check import VideoTextCheckError
             if text_check.get("stream_check", {}).get("status") != "clear":
                 raise VideoTextCheckError("The finished video has unexpected tracks and was not saved.")

@@ -1273,7 +1273,7 @@ export default function NewVideoPage({ mount }: Props) {
       })
     }, 350)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [phase, plan, projectId, draftSaved, characterMapping, characters, editablePrompt, mappingPreviews])
+  }, [phase, plan, projectId, draftSaved, characterMapping, characters, editablePrompt, mappingPreviews, stickCastMode, stickPalette, stickRenderMode, stickCaptions, voicePreset])
 
   const applyDirectSettings = (project: Record<string, any>) => {
     if (!directInput) return
@@ -1666,17 +1666,17 @@ export default function NewVideoPage({ mount }: Props) {
             </select>
             <small>Multiple figures get distinct line colours and accessories. No character gallery selection needed.</small>
             <label htmlFor="cat-video-stick-palette">Stick figure palette</label>
-            <select id="cat-video-stick-palette" value={stickPalette} onChange={event => { setStickPalette(readStickPalette(event.target.value)); resetGenerated() }}>
+            <select id="cat-video-stick-palette" value={stickPalette} onChange={event => { setStickPalette(readStickPalette(event.target.value)); setDraftSaved(false) }}>
               {stickPalettes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
             <small>Bold outline doodle on paper, like the stick figure tile — black &amp; white, colour, sepia, pastel or night. A palette named in your prompt is honoured too.</small>
             <label htmlFor="cat-video-stick-render">Stick figure depth</label>
-            <select id="cat-video-stick-render" value={stickRenderMode} onChange={event => { setStickRenderMode(readStickRenderMode(event.target.value)); resetGenerated() }}>
+            <select id="cat-video-stick-render" value={stickRenderMode} onChange={event => { setStickRenderMode(readStickRenderMode(event.target.value)); setDraftSaved(false) }}>
               {stickRenderModes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
-            <label><input type="checkbox" checked={stickCaptions} onChange={event => { setStickCaptions(event.target.checked); resetGenerated() }} /> Captions (narration line)</label>
+            <label><input type="checkbox" checked={stickCaptions} onChange={event => { setStickCaptions(event.target.checked); setDraftSaved(false) }} /> Captions (narration line)</label>
           </div>}
-          <div className="cat-video-field">
+          {!isStickFigureStyle(visualStyle) && <div className="cat-video-field">
             <label htmlFor="cat-video-image-mode">Image model</label>
             <select id="cat-video-image-mode" value={imageMode} onChange={event => { setImageMode(event.target.value as 'klein' | 'z' | 'hybrid'); setDraftSaved(false) }}>
               <option value="klein">Klein 4B only · Apache-2.0</option>
@@ -1684,7 +1684,7 @@ export default function NewVideoPage({ mount }: Props) {
               <option value="z" disabled={selectedIds.length > 0}>Z-Image-Turbo only · Apache-2.0{selectedIds.length ? ' (not for saved characters)' : ''}</option>
             </select>
             <small>{selectedIds.length ? 'Saved-character scenes use Klein or Hybrid so the chosen character reference conditions every scene. Z-Image only is text-to-image and can substitute a different character.' : 'Hybrid: Z-Image makes one master location reference; Klein generates scenes from master + character + prop references.'}</small>
-          </div>
+          </div>}
           <fieldset className="cat-video-language-settings">
             <legend>Languages</legend>
             {videoLanguagesLoading ? <small>Loading supported languages…</small> : supportedVideoLanguages.length ? <>

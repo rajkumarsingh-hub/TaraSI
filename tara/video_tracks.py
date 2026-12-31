@@ -158,7 +158,8 @@ def verify_export_streams(path: Path, subtitles_requested: bool) -> None:
 
 
 def verify_video_export(path: Path, subtitles_requested: bool, check_cancel=lambda: None,
-                        allowed_apparel_text: tuple[str, ...] | list[str] = ()) -> dict:
+                        allowed_apparel_text: tuple[str, ...] | list[str] = (),
+                        policy: dict | None = None) -> dict:
     """Collect advisory checks without rejecting a rendered video."""
     from tara.video_text_check import inspect_video_text
     try:
@@ -166,9 +167,27 @@ def verify_video_export(path: Path, subtitles_requested: bool, check_cancel=lamb
         streams = {"status": "clear"}
     except (VideoTrackError, OSError, ValueError) as exc:
         streams = {"status": "attention", "reason": str(exc)[:300]}
-    result = inspect_video_text(path, check_cancel, allowed_apparel_text)
+    result = inspect_video_text(path, check_cancel, allowed_apparel_text,
+                                policy=policy)
     result["stream_check"] = streams
     return result
+
+
+def _measured_loudnorm_filter(ffmpeg: str, path: Path) -> str:
+    """Two-pass loudnorm filter for ``path`` audio (-14 LUFS/-1.5 dBTP)."""
+    from tara.audio_mix import (loudnorm_filter, loudnorm_measure_filter,
+                                parse_loudnorm_measurement)
+    measured = None
+    try:
+        probe = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "info", "-i", str(path),
+             "-map", "0:a:0", "-vn", "-af", loudnorm_measure_filter(),
+             "-f", "null", os.devnull],
+            capture_output=True, text=True, timeout=300)
+        measured = parse_loudnorm_measurement(probe.stderr)
+    except (OSError, subprocess.SubprocessError):
+        measured = None
+    return loudnorm_filter(measured)
 
 
 def finalize_fast_video(video_path: Path, audio_requested: bool = True) -> dict:
@@ -177,8 +196,11 @@ def finalize_fast_video(video_path: Path, audio_requested: bool = True) -> dict:
     tracks = probe_tracks(video_path)
     if not any(row.get("codec_type") == "video" for row in tracks):
         raise VideoTrackError("The rendered candidate has no video track.")
-    if any(row.get("codec_type") == "subtitle" or
-           (not audio_requested and row.get("codec_type") == "audio") for row in tracks):
+    has_audio = any(row.get("codec_type") == "audio" for row in tracks)
+    if has_audio and audio_requested or any(
+            row.get("codec_type") == "subtitle" or
+            (not audio_requested and row.get("codec_type") == "audio")
+            for row in tracks):
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise VideoTrackError("FFmpeg is required to remove subtitle tracks.")
@@ -187,7 +209,15 @@ def finalize_fast_video(video_path: Path, audio_requested: bool = True) -> dict:
             command = [ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(video_path), "-map", "0:v"]
             if audio_requested:
                 command.extend(["-map", "0:a?"])
-            command.extend(["-sn", "-c", "copy", "-movflags", "+faststart", str(staged)])
+            if audio_requested and has_audio:
+                # Fast mode still normalizes loudness: hot narration
+                # (-0.9 dB peak) must not ship near clipping.
+                command.extend(["-c:v", "copy", "-af",
+                                _measured_loudnorm_filter(ffmpeg, video_path),
+                                "-c:a", "aac", "-b:a", "192k"])
+            else:
+                command.extend(["-c", "copy"])
+            command.extend(["-sn", "-movflags", "+faststart", str(staged)])
             subprocess.run(command,
                            capture_output=True, text=True, timeout=180, check=True)
             tracks = probe_tracks(staged)
@@ -243,9 +273,12 @@ def ensure_selectable_tracks(video_path: Path, srt: str | None = None, audio_req
             command.extend(["-map", f"{subtitle_input}:s:0"])
         command.extend(["-c:v", "copy"])
         if include_audio:
-            # Put exports on a consistent dialogue-friendly loudness and cap
-            # true peaks so speech/music/effects do not jump in playback.
-            command.extend(["-af", "loudnorm=I=-18:TP=-2:LRA=8", "-c:a", "aac", "-b:a", "192k"])
+            # Two-pass loudnorm to -14 LUFS with a -1.5 dB true-peak
+            # ceiling (limiter-backed) so narration never ships hot.
+            audio_filter = (_measured_loudnorm_filter(ffmpeg, video_path)
+                            if audio_available else
+                            "loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.841:level=false:latency=1")
+            command.extend(["-af", audio_filter, "-c:a", "aac", "-b:a", "192k"])
         if include_subtitles:
             # MP4 uses timed text for selectable SRT cues; video pixels are copied.
             command.extend(["-c:s", "mov_text", "-metadata:s:s:0", "language=eng", "-disposition:s:0", "0"])

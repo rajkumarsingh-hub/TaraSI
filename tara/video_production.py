@@ -1272,8 +1272,11 @@ class VideoProduction:
             # recorded before any scene rendering starts.
             from tara.production_contract import preflight
             width, height = video_dimensions(project)
+            _plan = (project.get("manifest") or {}).get("story_plan") or {}
             state["preflight"] = preflight(
-                timeline, width, height, fps=int(project["frame_rate"]))
+                timeline, width, height, fps=int(project["frame_rate"]),
+                planned_duration=float(_plan.get("duration_seconds") or 0)
+                or None)
             self._save(root, state)
         else:
             project = self._project(project["id"])
@@ -2166,7 +2169,7 @@ class VideoProduction:
                      message="Review the zoom scenes before export.")
 
     def _stick_clips(self, project, root, state, indices, stop):
-        """Deterministic tile-doodle stick animation + measured narration.
+        """Deterministic stick animation (tile doodle or cinematic depth).
 
         No LTX, no gallery character, no reference sheets, no lip-sync:
         Tara draws bold outline doodle scenes (the style-tile look) with
@@ -2203,8 +2206,11 @@ class VideoProduction:
         if not state.get("preflight"):
             from tara.production_contract import preflight
             state["preflight"] = preflight(
-                state["scenes"], width, height, fps=fps)
+                state["scenes"], width, height, fps=fps,
+                planned_duration=float(project.get("target_duration") or 0)
+                or None)
         prev_direction = None
+        continuity = {}
         for i in indices:
             check_stop(stop)
             scene = state["scenes"][i]
@@ -2226,7 +2232,14 @@ class VideoProduction:
             stick_scene = planned[0]
             stick_scene.figures = list(range(len(cast)))
             stick_scene.palette = palette
-            stick_scene.render_style = "depth" if manifest.get("stick_render_mode")=="depth" else "doodle"
+            from tara.stick_figure import render_mode, render_mode_label
+            stick_scene.render_style = render_mode(
+                manifest.get("stick_render_mode"))
+            # Persist the canonical mode back so review/export records
+            # never show depth unset for a depth render.
+            manifest["stick_render_mode"] = stick_scene.render_style
+            manifest["stick_captions"] = bool(manifest.get("stick_captions"))
+            mode_label = render_mode_label(stick_scene.render_style)
             if stick_scene.render_style == "depth" and palette == "black_white":
                 # Cinematic depth is a colour technique (white bean
                 # head, outfit colour); black & white is the doodle
@@ -2237,11 +2250,36 @@ class VideoProduction:
             # Captions show the narration line only, never shot metadata.
             stick_scene.narration = " ".join(lines)
             stick_scene.camera = "dolly" if stick_scene.render_style=="depth" else "pan"
+            # Cross-scene continuity (each scene is planned alone): a
+            # required prop / place / story time persists until the
+            # story releases or changes it.
+            from tara.stick_figure import _PROP_RELEASE_RE
+            if not stick_scene.prop and continuity.get("prop") and \
+                    not _PROP_RELEASE_RE.search(text.lower()):
+                stick_scene.prop = continuity["prop"]
+                if stick_scene.prop in ("umbrella", "lamp", "lantern") and \
+                        stick_scene.action in ("stand", "walk"):
+                    stick_scene.action = "hold"
+            if stick_scene.place == "village" and continuity.get("place"):
+                stick_scene.place = continuity["place"]
+            stick_scene.time_of_day = (stick_scene.time_of_day
+                                       or continuity.get("time_of_day", ""))
+            stick_scene.weather = (stick_scene.weather
+                                   or continuity.get("weather", ""))
+            if continuity.get("action") == stick_scene.action == "stand":
+                stick_scene.action = ("point", "wave", "think",
+                                      "talk")[i % 4]
+            stick_scene.time_offset = i * 0.37
+            continuity = {"prop": stick_scene.prop,
+                          "place": stick_scene.place,
+                          "time_of_day": stick_scene.time_of_day,
+                          "weather": stick_scene.weather,
+                          "action": stick_scene.action}
             stick_scene.duration = max(
                 0.1, (frames + extra) / fps - 0.9)
             target = root / f"clip-{i}.mp4"
             poster = root / f"scene-{i}.png"
-            render_frame(cast, stick_scene, 0.5, width, height,
+            render_frame(cast, stick_scene, 0.5 + stick_scene.time_offset, width, height,
                          palette=palette,
                          previous_direction=prev_direction).save(poster)
             mix = root / "speech" / "mix.wav"
@@ -2293,13 +2331,13 @@ class VideoProduction:
             prev_direction = stick_scene.direction
             scene["image_status"] = "approved"
             scene["image_asset"] = asset_stamp(poster)
-            scene["image_review"] = "Tile-doodle stick frame (deterministic)."
+            scene["image_review"] = f"{mode_label} frame (deterministic)."
             scene["text_check"] = {"status": "clear",
                                    "reason": ("deterministic stick frame; "
                                               "captions are the narration line"
                                               if stick_scene.captions else
                                               "deterministic doodle, no text drawn"),
-                                   "detector": "stick_doodle"}
+                                   "detector": f"stick_{stick_scene.render_style}"}
             scene.pop("degraded", None)
             if manifest.get("ambience_requested") and sounds:
                 from tara.soundscape import mix_soundscape
@@ -2348,7 +2386,8 @@ class VideoProduction:
                 if local_plan["narration"] else {"status": "not_requested"})
             from tara.generation_record import build_generation_record
             scene["generation_record"] = build_generation_record(
-                model={"id": "stick_doodle", "name": "Stick doodle (tile style)"},
+                model={"id": f"stick_{stick_scene.render_style}",
+                       "name": mode_label},
                 seed=7300 + i * 137 + scene.get("revision", 0) * 7919,
                 prompt=f"Stick scene, {stick_scene.action}, "
                        f"{stick_scene.place}, palette {palette}, "
@@ -2369,8 +2408,10 @@ class VideoProduction:
             scene["video_status"] = "ready"
             scene["video_asset"] = asset_stamp(target)
             scene["video_review"] = (
-                "Passed: tile-doodle stick animation, narration measured, "
-                "no text drawn.")
+                f"Passed: {mode_label.lower()} animation, narration "
+                "measured, "
+                + ("captions are the narration line."
+                   if stick_scene.captions else "no text drawn."))
             self._save(root, state)
         state.update(status="video_review",
                      message="Review the stick scenes before export.")

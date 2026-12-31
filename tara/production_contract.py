@@ -47,7 +47,8 @@ def _scene_seconds(scene, fps):
     return max(0.0, float(getattr(scene, "duration", 3.0) or 3.0))
 
 
-def preflight(scenes, width, height, fps=24, ram_gb=24, render_fps=12.0):
+def preflight(scenes, width, height, fps=24, ram_gb=24, render_fps=12.0,
+              planned_duration=None, measured_narration_seconds=None):
     """Estimate fit/time before rendering; never silently downscale.
 
     ``draft`` is the small size a draft pass should use; the final render
@@ -62,6 +63,21 @@ def preflight(scenes, width, height, fps=24, ram_gb=24, render_fps=12.0):
     if width * height > 576 * 1024 and ram_gb <= 24:
         warnings.append(
             "Above 576p on 24GB: draft first, finish kept scenes only.")
+    # Plan vs measured narration: narration-measured timelines win at
+    # export, so warn before rendering when they diverge materially
+    # from the planned duration instead of surprising at export.
+    measured = measured_narration_seconds
+    if measured is None:
+        measured = sum(_scene_seconds(s, fps) for s in scenes)
+    duration_warning = None
+    if planned_duration:
+        planned = float(planned_duration)
+        if planned > 0 and abs(float(measured) - planned) > max(1.0, planned * 0.10):
+            duration_warning = (
+                f"Measured narration is {float(measured):.1f}s but the "
+                f"plan is {planned:.1f}s; the export follows the "
+                "measured narration timeline.")
+            warnings.append(duration_warning)
     if estimated > 600:
         warnings.append(
             f"Estimated render time is about {estimated / 60:.0f} minutes; "
@@ -69,6 +85,10 @@ def preflight(scenes, width, height, fps=24, ram_gb=24, render_fps=12.0):
     draft_w = min(320, width)
     draft_h = max(2, round(draft_w * height / width / 2) * 2)
     return {"scenes": len(scenes), "frames": frames,
+            "planned_duration": (float(planned_duration)
+                                 if planned_duration else None),
+            "measured_narration_seconds": round(float(measured), 2),
+            "duration_warning": duration_warning,
             "estimated_seconds": round(estimated, 1),
             "fits": width * height <= 576 * 1024 or ram_gb > 24,
             "warnings": warnings,

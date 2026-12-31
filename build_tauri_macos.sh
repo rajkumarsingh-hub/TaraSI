@@ -30,6 +30,7 @@ PYTHON=${TARA_PYTHON:-.venv/bin/python}
   --add-data "../scripts:scripts" \
   --add-data "../tara/model_adapters:tara/model_adapters" \
   --add-data "../tara/video_rules_data:tara/video_rules_data" \
+  --add-data "../tara/fonts:tara/fonts" \
   --add-binary "../src-tauri/binaries/tara-text-check:tara_tools" \
   --add-binary "../src-tauri/binaries/tara-cutout:tara_tools" \
   --add-binary "../src-tauri/binaries/tara-image-focus:tara_tools" \

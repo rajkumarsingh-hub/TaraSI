@@ -379,6 +379,21 @@ class VideoProjectsTests(unittest.TestCase):
         for collection in ("scenes", "shots", "assets", "jobs", "exports", "models"):
             self.assertEqual(project["manifest"][collection], [])
 
+    def test_stick_depth_and_captions_persist_in_manifest(self):
+        project = self.projects.create(self.valid_data(
+            visual_style="stick_figure", stick_cast_mode="single",
+            stick_palette="colour", stick_render_mode="depth",
+            stick_captions=True), "/exports")
+        manifest = project["manifest"]
+        self.assertEqual(manifest["stick_render_mode"], "depth")
+        self.assertTrue(manifest["stick_captions"])
+        updated = self.projects.update(
+            project["id"], self.valid_data(
+                visual_style="stick_figure", stick_render_mode="doodle",
+                stick_captions=False), "/exports")
+        self.assertEqual(updated["manifest"]["stick_render_mode"], "doodle")
+        self.assertFalse(updated["manifest"]["stick_captions"])
+
     def test_record_video_segment_update_creates_new_version_and_keeps_original(self):
         project=self.projects.create(self.valid_data(),"/exports")
         self.projects.record_video_export(project["id"], "/exports/original.mp4", clear_review("/exports/original.mp4"))

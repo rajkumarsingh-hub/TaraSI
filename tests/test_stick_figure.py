@@ -321,11 +321,13 @@ class StickCinematicTests(unittest.TestCase):
             scene.action = "stand"
             seen.add(expression_for(scene, 0.1))
         self.assertTrue({"happy", "sad", "angry", "scared"} <= seen)
-        _font, devanagari = caption_font(32, "आशा बाज़ार गई")
-        # Devanagari font when the system provides one; flagged otherwise.
-        self.assertIsInstance(devanagari, bool)
-        _font, devanagari = caption_font(32, "Asha left her")
-        self.assertFalse(devanagari)
+        font, devanagari = caption_font(32, "आशा बाज़ार गई")
+        # Bundled Unicode font: Devanagari and Latin both covered, and
+        # the font always has a real size (Mac bitmap-font failure).
+        self.assertTrue(devanagari)
+        self.assertEqual(font.size, 32)
+        font, devanagari = caption_font(32, "Asha left her")
+        self.assertEqual(font.size, 32)
 
     def test_camera_never_static_and_character_framing(self):
         cast, scenes = demo_story()
@@ -343,3 +345,40 @@ class StickCinematicTests(unittest.TestCase):
                       if any(sum(px[x, y]) > 740 for x in range(90, 200, 6))]
         self.assertTrue(white_rows)
         self.assertLess(min(white_rows), 512 * 0.45)
+
+
+class StickCaptionUnicodeTests(unittest.TestCase):
+    def test_hindi_and_english_captions_render_both_modes(self):
+        cast, scenes = demo_story()
+        for mode in ("doodle", "depth"):
+            for text in ("आशा बाज़ार गई और दीपक जलाया",
+                         "Asha opened her red umbrella"):
+                scene = scenes[1]
+                scene.render_style = mode
+                scene.palette = "colour"
+                scene.captions = True
+                scene.narration = text
+                img = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
+                self.assertEqual(img.size, (288, 512), (mode, text))
+                px = img.load()
+                dark = sum(1 for x in range(20, 268, 8)
+                           if sum(px[x, 358]) < 240)
+                self.assertGreater(dark, 5, (mode, text))
+
+    def test_lamp_prop_continuity_and_pose_variety(self):
+        _cast, scenes = plan_scenes(
+            "At night Ravi lit a lamp and walked home. "
+            "He opened the door carefully. Then he smiled.", "single")
+        self.assertEqual([sc.prop for sc in scenes], ["lamp"] * 3)
+        self.assertEqual([sc.time_of_day for sc in scenes], ["night"] * 3)
+        self.assertEqual(len({sc.time_offset for sc in scenes}), 3)
+        cast, scenes = plan_scenes(
+            "Ravi lit a lamp at night.", "single")
+        scene = scenes[0]
+        scene.render_style = "depth"
+        scene.palette = "colour"
+        with_lamp = render_frame(cast, scene, 0.5, 288, 512, progress=0.3)
+        scene.prop = ""
+        without = render_frame(cast, scene, 0.5, 288, 512, progress=0.3)
+        self.assertNotEqual(list(with_lamp.getdata()),
+                            list(without.getdata()))

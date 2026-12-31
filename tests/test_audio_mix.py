@@ -90,3 +90,19 @@ class SceneSpeechGainTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoudnormTargetTests(unittest.TestCase):
+    def test_filter_targets_minus14_lufs_and_peak_ceiling(self):
+        from tara.audio_mix import loudnorm_filter, parse_loudnorm_measurement
+        measured = parse_loudnorm_measurement(
+            'noise {"input_i": "-20.0", "input_tp": "-0.9", '
+            '"input_lra": "5.0", "input_thresh": "-30.0", '
+            '"target_offset": "0.1"} tail')
+        self.assertEqual(measured["input_tp"], "-0.9")
+        graph = loudnorm_filter(measured)
+        self.assertIn("loudnorm=I=-14:TP=-1.5", graph)
+        self.assertIn("measured_I=-20.00", graph)
+        # Limiter must not auto-level (that boosted exports by ~1.5dB).
+        self.assertIn("alimiter=limit=0.841:level=false", graph)
+        self.assertIsNone(parse_loudnorm_measurement("no json"))

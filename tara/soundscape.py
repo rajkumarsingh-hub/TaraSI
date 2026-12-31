@@ -510,7 +510,7 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
             # decisively under speech/music, and receive a safe output ceiling.
             filters = (f"[0:a:0]asplit=2[voice][side];[1:a:0]{volume_filter(AMBIENCE_BASE_GAIN * gain)}[quietbed];"
                        "[quietbed][side]sidechaincompress=threshold=0.025:ratio=6:attack=12:release=420[bed];"
-                       "[voice][bed]amix=inputs=2:normalize=0,alimiter=limit=0.79:latency=1[mix]")
+                       "[voice][bed]amix=inputs=2:normalize=0,alimiter=limit=0.79:level=false:latency=1[mix]")
             command.extend(["-filter_complex", filters, "-map", "0:v:0", "-map", "[mix]"])
         else:
             command.extend(["-filter_complex", f"[1:a:0]{volume_filter(gain)}[bed]",

@@ -17,6 +17,7 @@ TARA_PYTHON=${TARA_PYTHON:-.venv/bin/python}
   --add-data "frontend/dist:web-react" \
   --add-data "tara/model_adapters:tara/model_adapters" \
   --add-data "tara/video_rules_data:tara/video_rules_data" \
+  --add-data "tara/fonts:tara/fonts" \
   tara/__main__.py
 APP_BUNDLE=dist/Tara.app
 "$TARA_PYTHON" - "$APP_BUNDLE/Contents/Info.plist" <<'PY'

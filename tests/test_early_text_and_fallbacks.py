@@ -22,7 +22,8 @@ from tara.video_production import (
 from tara.video_service import clean_frame_retry_command, degraded_subsystems
 from tara.video_text_check import (
     VideoTextCheckError, _allowed_apparel_detection, early_text_action,
-    inspect_video_text, require_text_free_video)
+    _adjudicate, inspect_video_text, require_text_free_video,
+    text_check_policy)
 from tara.webapp import _validated_content_length
 
 
@@ -286,3 +287,43 @@ class DirectPathHelperTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeterministicStickTextPolicyTests(unittest.TestCase):
+    def _policy(self, captions=False):
+        return text_check_policy(
+            {"visual_style": "stick_figure", "stick_captions": captions})
+
+    def test_policy_only_for_stick(self):
+        self.assertIsNone(text_check_policy({"visual_style": "comic_book"}))
+        self.assertTrue(self._policy()["deterministic_stick"])
+        self.assertFalse(self._policy()["intentional_captions"])
+        self.assertTrue(self._policy(True)["intentional_captions"])
+
+    def test_layout_only_false_positive_clears_for_stick(self):
+        result = {"status": "text_detected",
+                  "reason": "temporal_caption_layout", "seconds": 1.0}
+        self.assertEqual(_adjudicate(result, self._policy())["status"],
+                         "clear")
+        # Model video: same layout hit still blocks.
+        self.assertEqual(_adjudicate(result, None)["status"],
+                         "text_detected")
+
+    def test_ocr_text_outside_caption_band_still_fails(self):
+        result = {"status": "text_detected", "reason": "temporal_ocr",
+                  "text": "GARBLED", "seconds": 1.0,
+                  "box": {"x": 0.2, "y": 0.85, "width": 0.4, "height": 0.05}}
+        self.assertEqual(
+            _adjudicate(result, self._policy(True))["status"],
+            "text_detected")
+
+    def test_intentional_caption_band_ocr_clears(self):
+        # Vision bottom-left origin: pill at 70% from top -> y ~0.27.
+        result = {"status": "text_detected", "reason": "temporal_ocr",
+                  "text": "आशा", "seconds": 1.0,
+                  "box": {"x": 0.3, "y": 0.24, "width": 0.4, "height": 0.06}}
+        self.assertEqual(
+            _adjudicate(result, self._policy(True))["status"], "clear")
+        self.assertEqual(
+            _adjudicate(result, self._policy(False))["status"],
+            "text_detected")

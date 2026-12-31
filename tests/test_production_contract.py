@@ -22,6 +22,15 @@ class ProductionContractTests(unittest.TestCase):
         self.assertTrue(heavy["warnings"])
         self.assertFalse(heavy["fits"])
 
+    def test_preflight_duration_mismatch_warning(self):
+        result = preflight([{"duration": 31.13}], 576, 1024, fps=24,
+                           planned_duration=10)
+        self.assertIsNotNone(result["duration_warning"])
+        self.assertIn("31.1s", result["duration_warning"])
+        close = preflight([{"duration": 10.5}], 576, 1024, fps=24,
+                          planned_duration=10)
+        self.assertIsNone(close["duration_warning"])
+
     def test_progress_elapsed_eta(self):
         progress = Progress(10, stage="animations", started=0)
         report = progress.update(5)

@@ -44,6 +44,22 @@ func captionLines(_ observations: [VNTextObservation]) -> [CGRect] {
     }
     return rows.compactMap { row in
         guard row.count >= 5 else { return nil }
+        // Real caption glyphs share a baseline, near-uniform height and
+        // regular spacing. Drawn geometry (window rows, ground seams,
+        // grass/occluder strokes) varies in height and gap, so a row
+        // of uneven boxes is scenery, not a caption layout.
+        let heights = row.map { $0.height }.sorted()
+        let medianHeight = heights[heights.count / 2]
+        guard medianHeight > 0,
+              heights.allSatisfy({ $0 >= medianHeight * 0.55 && $0 <= medianHeight * 1.8 })
+        else { return nil }
+        let ordered = row.sorted(by: { $0.minX < $1.minX })
+        var gaps: [CGFloat] = []
+        for index in 1..<ordered.count {
+            gaps.append(ordered[index].minX - ordered[index - 1].maxX)
+        }
+        // Word spaces are wider, but a scenery row has huge irregular gaps.
+        guard gaps.allSatisfy({ $0 <= medianHeight * 6.0 }) else { return nil }
         let box = row.reduce(CGRect.null) { $0.union($1) }
         let edgeBand = box.midY < 0.30 || box.midY > 0.80
         guard edgeBand, box.width >= 0.14, box.width / box.height >= 3.0,
@@ -79,11 +95,35 @@ func sameRegion(_ a: CGRect, _ b: CGRect) -> Bool {
     return !intersection.isNull && intersection.width * intersection.height >= smaller * 0.3
 }
 
-guard CommandLine.arguments.count == 2 || CommandLine.arguments.count == 3 else {
-    fail("Expected a video path and optional apparel text list")
+guard (2...4).contains(CommandLine.arguments.count) else {
+    fail("Expected a video path, optional apparel text list and optional policy")
+}
+// Deterministic stick policy (see tara/video_text_check.py): drawn
+// frames cannot contain model-burned text; the only drawn text is the
+// intentional caption pill when captions are on. Layout-only hits then
+// need OCR corroboration, and hits inside the caption band are the
+// requested captions, not a defect. OCR text elsewhere still fails.
+var deterministicStick = false
+var intentionalCaptions = false
+var captionBandTop: (low: Double, high: Double) = (0.58, 0.82)
+if CommandLine.arguments.count == 4,
+   let data = CommandLine.arguments[3].data(using: .utf8),
+   let policy = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+    deterministicStick = policy["deterministic_stick"] as? Bool ?? false
+    intentionalCaptions = policy["intentional_captions"] as? Bool ?? false
+    if let band = policy["caption_band_top"] as? [Double], band.count == 2 {
+        captionBandTop = (band[0], band[1])
+    }
+}
+func inCaptionBand(_ box: CGRect) -> Bool {
+    // Vision boxes use a bottom-left origin; band is measured from top.
+    let centreFromTop = 1.0 - Double(box.midY)
+    return intentionalCaptions
+        && centreFromTop >= captionBandTop.low
+        && centreFromTop <= captionBandTop.high
 }
 var allowedApparelText = Set<String>()
-if CommandLine.arguments.count == 3,
+if CommandLine.arguments.count >= 3,
    let data = CommandLine.arguments[2].data(using: .utf8),
    let values = try? JSONSerialization.jsonObject(with: data) as? [String] {
     allowedApparelText = Set(values.map(normalize).filter { !$0.isEmpty })
@@ -117,10 +157,10 @@ do {
             let rectangles = VNDetectTextRectanglesRequest()
             rectangles.reportCharacterBoxes = true
             try VNImageRequestHandler(cvPixelBuffer: buffer, options: [:]).perform([rectangles])
-            for box in captionLines(rectangles.results ?? []) {
+            for box in captionLines(rectangles.results ?? []) where !inCaptionBand(box) {
                 let matches = recentLines.filter { $0.time < time && sameRegion($0.box, box) }
                 let times = Set(matches.map { $0.time })
-                if times.count >= 2, let first = times.min(), time - first >= 0.12 {
+                if !deterministicStick, times.count >= 2, let first = times.min(), time - first >= 0.12 {
                     let result: [String: Any] = [
                         "status": "text_detected", "seconds": first,
                         "reason": "temporal_caption_layout", "confirmed_frames": times.count + 1
@@ -151,6 +191,7 @@ do {
                 let torsoRegion = hit.box.minX >= 0.12 && hit.box.maxX <= 0.88 &&
                                   hit.box.minY >= 0.32 && hit.box.maxY <= 0.78
                 if allowedApparelText.contains(normalized) && torsoRegion { continue }
+                if inCaptionBand(hit.box) { continue }
                 let matches = recent.filter {
                     $0.time < time && similarText($0.normalized, normalized) && sameRegion($0.box, hit.box)
                 }

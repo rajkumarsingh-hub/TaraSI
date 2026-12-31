@@ -997,3 +997,48 @@ class ContinuityLayoutGateTests(unittest.TestCase):
                          ["sad", "sad", "sad", "happy"])
         self.assertNotIn("pout", harmonize_emotion(
             "clutching the ball with a pout", "happy"))
+
+
+class StickPlanContradictionTests(unittest.TestCase):
+    def _plan(self, action, characters=None, who=None):
+        return {"characters": characters or [],
+                "shots": [{
+                    "scene_id": "scene-1",
+                    "environment": "A village path with houses on the left, "
+                                   "trees in the background and a gate at "
+                                   "the right in locked positions.",
+                    "action": action,
+                    "staging": "The stick figure is visible from the first "
+                               "frame in its locked place.",
+                    "camera": "Slow push-in.",
+                    "lighting": "Warm evening light from the left.",
+                    "characters": who or [],
+                    "dialogue": []}],
+                "narration": [{"text": "Ravi walked home.",
+                               "time_seconds": 0}],
+                "soundscape": []}
+
+    def test_no_visible_characters_and_no_subtitles_rejected(self):
+        from tara.prompt_quality import plan_quality_issues
+        plan = self._plan(
+            "No visible characters; no subtitles anywhere in the picture.")
+        issues = " ".join(plan_quality_issues(
+            plan, "Ravi walks home at night with a lamp.",
+            narration=True, stick_cast_mode="single", stick_captions=True))
+        self.assertIn("no visible stick character", issues)
+        self.assertIn("says no visible characters", issues)
+        self.assertIn("captions are on", issues)
+
+    def test_stick_cast_staged_passes_contradiction_gate(self):
+        from tara.prompt_quality import plan_quality_issues
+        plan = self._plan(
+            "The stick figure walks along the path holding a lamp.",
+            characters=[{"name": "the stick figure",
+                         "visual_identity": "one stick figure with a lamp"}],
+            who=["the stick figure"])
+        issues = " ".join(plan_quality_issues(
+            plan, "Ravi walks home at night with a lamp.",
+            narration=True, stick_cast_mode="single", stick_captions=True))
+        self.assertNotIn("stick character", issues)
+        self.assertNotIn("captions are on", issues)
+        self.assertNotIn("invented", issues)

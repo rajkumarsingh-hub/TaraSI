@@ -25,38 +25,114 @@ WHITE = (255, 255, 255)
 EXPRESSIONS = ("happy", "sad", "surprised", "neutral", "angry", "scared",
                "laugh", "think", "wink", "sleep", "talk", "determined")
 
+_BUNDLED_FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "fonts", "NotoSansDevanagari-Bold.ttf")
 _FONT_CANDIDATES = (
-    # Devanagari first: Hindi captions must not render as boxes.
+    # Bundled first: captions must render the same on every machine.
+    # The Mac failure (Hindi latin-1 encode error, EN font.size
+    # AttributeError) came from falling back to Pillow's bitmap
+    # load_default() when no candidate path matched that system.
+    _BUNDLED_FONT,
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-SemiBold.ttf",
     "/System/Library/Fonts/Supplemental/DevanagariMT.ttc",
+    "/System/Library/Fonts/DevanagariMT.ttc",
+    "/System/Library/Fonts/Supplemental/KohinoorDevanagari.ttc",
+    "/System/Library/Fonts/KohinoorDevanagari.ttc",
     "/System/Library/Fonts/Kohinoor.ttc",
+    "/Library/Fonts/NotoSansDevanagari-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
+    "/Library/Fonts/Arial Bold.ttf",
+    "C:\\Windows\\Fonts\\mangalb.ttf",
+    "C:\\Windows\\Fonts\\arialbd.ttf",
 )
+_FONT_DIRS = (
+    "/System/Library/Fonts", "/System/Library/Fonts/Supplemental",
+    "/Library/Fonts", os.path.expanduser("~/Library/Fonts"),
+    "/usr/share/fonts", "/usr/local/share/fonts",
+    os.path.expanduser("~/.fonts"), "C:\\Windows\\Fonts",
+)
+_font_cache = {}
+
+
+def _discovered_fonts():
+    """System fonts whose names suggest Devanagari/Unicode coverage."""
+    if "paths" in _font_cache:
+        return _font_cache["paths"]
+    found = []
+    for folder in _FONT_DIRS:
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            continue
+        for name in names:
+            low = name.lower()
+            if not low.endswith((".ttf", ".otf", ".ttc")):
+                continue
+            if any(tag in low for tag in ("devanagari", "kohinoor",
+                                           "notosans", "dejavu", "arial",
+                                           "helvetica", "mangal", "hind")):
+                found.append(os.path.join(folder, name))
+    # Bold faces first, Devanagari faces before generic Unicode faces.
+    found.sort(key=lambda path: (
+        "devanagari" not in path.lower() and "kohinoor" not in path.lower(),
+        "bold" not in path.lower(), path.lower()))
+    _font_cache["paths"] = found
+    return found
+
+
+def _font_covers(font, text):
+    """True when ``font`` can actually draw ``text`` (not tofu/encode)."""
+    from PIL import Image, ImageDraw
+    probe = Image.new("RGB", (8, 8))
+    try:
+        ImageDraw.Draw(probe).text((0, 0), str(text), font=font)
+        return font.getlength(str(text)) > 0
+    except Exception:
+        return False
 
 
 def caption_font(size, text=""):
     """(font, devanagari_available) for caption text at ``size`` px.
 
-    Devanagari text needs a Devanagari font; Latin text needs a Latin
-    bold font (a Devanagari-only face renders Latin as tofu boxes).
+    The bundled Noto Sans Devanagari Bold covers Devanagari and Latin,
+    so both scripts take the same Unicode path. System fonts are only
+    a fallback if the bundle is missing, and Pillow's bitmap default
+    (latin-1 only, no ``size`` attribute) is never returned for text
+    it cannot encode: that fallback is what broke captions on Mac.
     """
     from PIL import ImageFont
+    size = max(8, int(size))
     devanagari_text = any("\u0900" <= ch <= "\u097f" for ch in str(text))
-    candidates = _FONT_CANDIDATES if devanagari_text else tuple(
-        path for path in _FONT_CANDIDATES
-        if "devanagari" not in path.lower() and "kohinoor" not in path.lower())
+    candidates = list(_FONT_CANDIDATES) + _discovered_fonts()
+    seen = set()
     for path in candidates:
-        if os.path.isfile(path):
-            try:
-                return (ImageFont.truetype(path, size),
-                        "devanagari" in path.lower()
-                        or "kohinoor" in path.lower())
-            except Exception:
-                continue
-    return ImageFont.load_default(), False
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        try:
+            font = ImageFont.truetype(path, size)
+        except Exception:
+            continue
+        if _font_covers(font, text or "Ag"):
+            return font, devanagari_text or "devanagari" in path.lower() \
+                or "kohinoor" in path.lower()
+    # Last resort: Pillow >= 10 load_default(size=) is a real
+    # FreeType font; older Pillow returns a latin-1 bitmap font, which
+    # is usable only for latin-1 text.
+    try:
+        font = ImageFont.load_default(size=size)
+    except TypeError:
+        font = ImageFont.load_default()
+    if _font_covers(font, text or "Ag"):
+        return font, devanagari_text
+    raise ValueError(
+        "No Unicode caption font is available to render "
+        f"{str(text)[:40]!r}; Tara's bundled caption font is missing. "
+        "Reinstall Tara so captions can be drawn.")
 
 
 def _shade(color, k):
@@ -205,13 +281,20 @@ def _caption_pill(img, text, progress):
                 max(0, len(words) - chunk))
     shown = words[start:start + chunk]
     keyword = max(shown, key=len)
-    font, _dev = caption_font(max(18, W // 16), " ".join(shown))
+    font_size = max(18, W // 16)
+    font, _dev = caption_font(font_size, " ".join(shown))
     draw = ImageDraw.Draw(img, "RGBA")
     widths = [draw.textlength(w, font=font) for w in shown]
     space = draw.textlength(" ", font=font)
     total = sum(widths) + space * (len(shown) - 1)
+    while total > W * 0.86 and font_size > 12:
+        font_size = max(12, int(font_size * 0.85))
+        font, _dev = caption_font(font_size, " ".join(shown))
+        widths = [draw.textlength(w, font=font) for w in shown]
+        space = draw.textlength(" ", font=font)
+        total = sum(widths) + space * (len(shown) - 1)
     pad_x, pad_y = W * 0.045, H * 0.012
-    box_w, box_h = total + pad_x * 2, font.size * 1.45 + pad_y * 2
+    box_w, box_h = total + pad_x * 2, font_size * 1.45 + pad_y * 2
     x0, y0 = (W - box_w) / 2, H * 0.70 - box_h / 2
     # Pop-in scale on each caption beat (overshoot settle).
     draw.rounded_rectangle([x0, y0, x0 + box_w, y0 + box_h],

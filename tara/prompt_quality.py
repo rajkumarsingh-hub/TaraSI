@@ -2411,7 +2411,9 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
                         ambience: bool = False,
                         narration: bool | None = None,
                         lip_synced: bool | None = None,
-                        selected_names=()) -> list[str]:
+                        selected_names=(),
+                        stick_cast_mode: str | None = None,
+                        stick_captions: bool = False) -> list[str]:
     """Reject degraded plans: placeholder environment, identical shots,
     generic camera/lighting everywhere, or a missing sound mix.
 
@@ -2594,6 +2596,9 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
             issues.append(
                 "a narrator must never be a cast/bible entry or staged "
                 "visible; narration is off-screen voice only")
+        elif stick_cast_mode and name.casefold() in {
+                "the stick figure", "stick figure", "the figure"}:
+            pass  # generic label for the settings stick cast
         elif not name.casefold().startswith("the ") and \
                 name.casefold() not in selected and brief and \
                 not re.search(r"\b" + re.escape(name) + r"\b", brief, re.I):
@@ -2834,6 +2839,37 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
                 issues.append(
                     "footsteps stop before the movement ends; footsteps "
                     "cover the full walk/run until it finishes")
+    # --- Settings contradictions (stick cast / captions) ---
+    # UI settings are authoritative: a stick plan must stage its stick
+    # figure(s), and captions-on must not be contradicted by a
+    # no-subtitles instruction anywhere in the plan text.
+    if stick_cast_mode:
+        visible = [c for c in characters
+                   if not is_narrator_name(str(c.get("name") or ""))]
+        staged = [n for shot in shots for n in (shot.get("characters") or [])
+                  if not is_narrator_name(str(n))]
+        if not visible and not staged:
+            issues.append(
+                "stick figure plan has no visible stick character; the "
+                f"{stick_cast_mode} stick cast from settings must be "
+                "staged visibly in every shot (generic label 'the stick "
+                "figure' when unnamed)")
+        blob_all = " ".join(
+            str(shot.get(k) or "") for shot in shots
+            for k in ("action", "staging", "environment"))
+        blob_all += " " + str((plan or {}).get("generation_prompt") or "")
+        if re.search(r"\bno (visible )?characters?\b|\bno one (is )?visible\b",
+                     blob_all, re.I):
+            issues.append(
+                "stick figure plan says no visible characters although "
+                "the stick cast is on screen; stage the stick figure(s)")
+        if stick_captions and re.search(
+                r"\bno (subtitles|captions|on[- ]screen text)\b",
+                blob_all, re.I):
+            issues.append(
+                "captions are on in settings but the plan says no "
+                "subtitles/captions; captions show the narration line "
+                "and no other text is drawn")
     if ambience:
         grounded = any(re.search(pattern, str(brief or "") + " " + " ".join(
             str(s.get(k) or "") for s in shots

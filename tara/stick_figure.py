@@ -67,6 +67,17 @@ def is_stick_figure(manifest_or_style) -> bool:
     return style == STICK_STYLE
 
 
+def render_mode(value) -> str:
+    """Canonical stick render mode: 'depth' (cinematic) or 'doodle'."""
+    return "depth" if str(value or "").strip().lower() in {
+        "depth", "cinematic", "3d", "cinematic_depth"} else "doodle"
+
+
+def render_mode_label(value) -> str:
+    return ("3D cinematic depth stick" if render_mode(value) == "depth"
+            else "Tile-doodle stick")
+
+
 def cast_mode(value) -> str:
     return value if value in CAST_MODES else "single"
 
@@ -125,6 +136,7 @@ class Scene:
     camera: str = "dolly"  # dolly|pan|zoom_in|zoom_out|static
     captions: bool = False
     backwards: bool = False        # only when the brief explicitly asks
+    time_offset: float = 0.0       # per-scene pose/gait phase (variety)
 
 
 _FEMALE_CUES = ("she", "her", "girl", "woman", "female", "lady",
@@ -191,6 +203,34 @@ _PLACE_WORDS = [
     ("village", r"\b(village|tree|park)\b"),
 ]
 _PROP_WORDS = ["watering_can", "umbrella", "ball", "book", "bag", "basket", "lantern", "box", "kite", "pot", "stick"]
+# Generic prop synonyms -> drawable prop. A named required prop (lamp,
+# torch, diya...) must be drawn gripped/visible, never silently absent
+# because only the exact word "lantern" was recognised.
+_PROP_SYNONYMS = [
+    ("lamp", r"\b(lamp|lantern|diya|deepak|torch|flashlight|oil lamp)\b|लालटेन|दीपक|दीया|मशाल"),
+    ("umbrella", r"\bumbrella\b|छाता"),
+    ("basket", r"\bbasket\b|टोकरी"),
+    ("bag", r"\b(bag|sack|satchel)\b|झोला|बैग"),
+    ("book", r"\b(book|notebook)\b|किताब"),
+    ("ball", r"\bball\b|गेंद"),
+    ("kite", r"\bkite\b|पतंग"),
+    ("pot", r"\b(pot|sapling|plant)\b|गमला|पौधा"),
+    ("box", r"\b(box|parcel|package)\b|डिब्बा|पार्सल"),
+    ("watering_can", r"watering can|हजारा"),
+    ("stick", r"\b(stick|staff|cane)\b|लाठी"),
+]
+_PROP_RELEASE_RE = re.compile(
+    r"\b(put|puts|putting|set|sets|placed?|left|leaves|dropped?|"
+    r"handed|gave|given)\b[^.]{0,40}\b(down|aside|away|back)\b|"
+    r"\bwithout (the|his|her|a)\b|रख दिया|छोड़ दिया", re.I)
+
+
+def detect_prop(text):
+    low = str(text or "").lower()
+    for prop, pattern in _PROP_SYNONYMS:
+        if re.search(pattern, low):
+            return prop
+    return ""
 
 
 def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
@@ -203,12 +243,13 @@ def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
     from tara.story_world import arc_roles
     roles = arc_roles(len(beats[:12]))
     scenes = []
-    for beat, role in zip(beats[:12], roles):
+    continuity = {"prop": "", "place": "", "time_of_day": "", "weather": ""}
+    for beat_index, (beat, role) in enumerate(zip(beats[:12], roles)):
         low = beat.lower()
         action = next((a for a, pat in _ACTION_WORDS if re.search(pat, low)), "stand")
         place = next((p for p, pat in _PLACE_WORDS if re.search(pat, low)), "village")
-        prop = "watering_can" if ("watering can" in low or action == "water") else next((p for p in _PROP_WORDS if p in low), "")
-        if prop == "umbrella" and action in ("stand", "walk"):
+        prop = detect_prop(low) or ("watering_can" if action == "water" else "")
+        if prop in ("umbrella", "lamp", "lantern") and action in ("stand", "walk"):
             action = "hold"
         if prop in ("basket", "bag", "box", "pot") and action in ("stand", "walk"):
             action = "carry"
@@ -227,11 +268,30 @@ def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
         direction = -1 if re.search(
             r"\b(return|returned|returning|back home|went back|came back|homeward)\b",
             low) else 1
+        # Continuity: a required prop, place and story time persist
+        # across beats until the story changes/releases them, so a
+        # lamp lit at night does not vanish (or daylight return) in
+        # the next scene merely because that beat does not repeat it.
+        if not prop and continuity["prop"] and not _PROP_RELEASE_RE.search(low):
+            prop = continuity["prop"]
+            if prop in ("umbrella", "lamp", "lantern") and action in ("stand", "walk"):
+                action = "hold"
+        if place == "village" and continuity["place"]:
+            place = continuity["place"]
+        tod = tod or continuity["time_of_day"]
+        weather = weather or continuity["weather"]
+        continuity = {"prop": prop, "place": place,
+                      "time_of_day": tod, "weather": weather}
+        # Pose variety: repeated beats start at a different gait/
+        # gesture phase instead of the identical pose every scene.
+        if scenes and action == scenes[-1].action and action == "stand":
+            action = ("point", "wave", "think", "talk")[beat_index % 4]
         scenes.append(Scene(narration=beat, action=action, expression=expr,
                             place=place, prop=prop, weather=weather,
                             time_of_day=tod, figures=figures, arc_role=role,
                             direction=direction, palette=chosen_palette,
-                            backwards=backwards))
+                            backwards=backwards,
+                            time_offset=beat_index * 0.37))
     return cast, scenes
 
 
@@ -957,6 +1017,22 @@ def _prop(draw, prop, hand, H, t):
                                    outline=(160, 112, 52), width=3)
             draw.arc([x - bw * 0.3, y - bw * 0.5, x + bw * 0.3, y + bw * 0.1],
                      180, 360, fill=(120, 84, 44), width=max(3, int(H * 0.02)))
+    elif prop == "lamp":
+        # Hand lamp gripped at the stem: warm glow, shade, bulb, base.
+        glow = H * 0.24
+        draw.ellipse([x - glow, y - glow * 1.15, x + glow, y + glow * 0.75],
+                     fill=(255, 220, 130, 80))
+        draw.polygon([(x - H * 0.11, y - H * 0.06), (x + H * 0.11, y - H * 0.06),
+                      (x + H * 0.065, y - H * 0.20), (x - H * 0.065, y - H * 0.20)],
+                     fill=(255, 196, 84), outline=(150, 100, 36),
+                     width=max(2, int(H * 0.014)))
+        draw.ellipse([x - H * 0.045, y - H * 0.085, x + H * 0.045, y + H * 0.005],
+                     fill=(255, 244, 190), outline=(180, 130, 50), width=2)
+        draw.line([x, y, x, y + H * 0.13], fill=(90, 70, 40),
+                  width=max(3, int(H * 0.022)))  # stem through the grip
+        draw.polygon([(x - H * 0.085, y + H * 0.17), (x + H * 0.085, y + H * 0.17),
+                      (x + H * 0.05, y + H * 0.12), (x - H * 0.05, y + H * 0.12)],
+                     fill=(120, 84, 44), outline=(80, 56, 28), width=2)
     elif prop == "lantern":
         glow = H * 0.20
         draw.ellipse([x - glow, y - glow * 0.4, x + glow, y + glow * 1.5],
@@ -1299,7 +1375,7 @@ def render_video(cast, scenes, output, width=576, height=1024, fps=24,
                 else: zoom=1.0+0.14*_smoothstep(frame_progress)  # dolly-in
                 prev_dir = (getattr(scenes[si - 1], "direction", 1)
                             if si else None)
-                img = render_frame(cast, scene, t, width, height, labels,
+                img = render_frame(cast, scene, t + getattr(scene, 'time_offset', 0.0), width, height, labels,
                                    zoom, frame_progress, palette=palette,
                                    previous_direction=prev_dir)
                 if si + 1 < len(scenes) and t > dur - fade:

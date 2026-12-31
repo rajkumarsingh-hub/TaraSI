@@ -48,3 +48,57 @@ def ambience_volume(manifest):
 def volume_filter(gain):
     """FFmpeg volume filter fragment for a validated gain."""
     return f"volume={float(gain):.3f}"
+
+
+# Export loudness target: -14 LUFS integrated, true peak <= -1.5 dB.
+# Hindi narration measured -0.9 dB peak on Mac (near clipping) because
+# single-pass loudnorm at -18 LUFS neither hit its target nor capped
+# peaks on the fast path, which skipped normalization entirely.
+TARGET_LUFS = -14.0
+TARGET_TRUE_PEAK_DB = -1.5
+
+
+def loudnorm_measure_filter():
+    # Measure in the exact layout that ships (stereo 48k) so the
+    # two-pass gain is not skewed by mono->stereo duplication.
+    return ("aformat=channel_layouts=stereo,aresample=48000,"
+            f"loudnorm=I={TARGET_LUFS:g}:TP={TARGET_TRUE_PEAK_DB:g}:"
+            "LRA=11:print_format=json")
+
+
+def loudnorm_filter(measured=None):
+    """Two-pass loudnorm when measured values are known, else one-pass.
+
+    A limiter after loudnorm guarantees the peak ceiling even when
+    loudnorm's dynamic mode overshoots on short narration.
+    """
+    base = ("aformat=channel_layouts=stereo,aresample=48000,"
+            f"loudnorm=I={TARGET_LUFS:g}:TP={TARGET_TRUE_PEAK_DB:g}:LRA=11")
+    if isinstance(measured, dict):
+        try:
+            base += (
+                f":measured_I={float(measured['input_i']):.2f}"
+                f":measured_TP={float(measured['input_tp']):.2f}"
+                f":measured_LRA={float(measured['input_lra']):.2f}"
+                f":measured_thresh={float(measured['input_thresh']):.2f}"
+                f":offset={float(measured.get('target_offset') or 0):.2f}"
+                ":linear=true")
+        except (KeyError, TypeError, ValueError):
+            pass
+    # -1.5 dBFS ceiling as a linear limiter value.
+    return base + ",alimiter=limit=0.841:level=false:latency=1,aresample=48000"
+
+
+def parse_loudnorm_measurement(stderr_text):
+    """Extract the loudnorm JSON block from ffmpeg stderr, or None."""
+    import json as _json
+    import re as _re
+    match = _re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", str(stderr_text or ""),
+                       _re.S)
+    if not match:
+        return None
+    try:
+        data = _json.loads(match.group(0))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and "input_i" in data else None

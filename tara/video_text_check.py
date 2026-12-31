@@ -77,9 +77,78 @@ def _allowed_apparel_detection(result: dict, allowed_text: tuple[str, ...] | lis
     return str(result.get("text") or "")
 
 
+def text_check_policy(manifest: dict | None) -> dict | None:
+    """Detector policy for a project manifest, or None for model video.
+
+    Deterministic stick frames are drawn by Tara: no model can burn
+    garbled text into them, and the only text ever drawn is the
+    intentional caption pill when captions are on. The layout-only
+    detector false-positives on drawn geometry (window rows, ground
+    seams, foreground occluders), so for stick it must not block on
+    layout alone; OCR-read text still blocks, except inside the
+    intentional caption band when captions are enabled.
+    """
+    if isinstance(manifest, dict) and isinstance(manifest.get("manifest"), dict):
+        manifest = manifest["manifest"]
+    from tara.stick_figure import is_stick_figure
+    if not is_stick_figure(manifest or {}):
+        return None
+    return {"deterministic_stick": True,
+            "intentional_captions": bool((manifest or {}).get("stick_captions")),
+            # Caption pill centre is at 70% frame height (from top).
+            "caption_band_top": [0.58, 0.82]}
+
+
+def _adjudicate(result: dict, policy: dict | None) -> dict:
+    """Apply the deterministic-stick policy to a detector result.
+
+    Also covers an older checker binary that does not understand the
+    policy argument: a layout-only hit (no OCR text) on deterministic
+    stick frames is drawn geometry, not burned text. OCR hits outside
+    the intentional caption band still fail.
+    """
+    if not policy or result.get("status") != "text_detected":
+        return result
+    reason = str(result.get("reason") or "")
+    if "caption_layout" in reason and not result.get("text"):
+        return {**result, "status": "clear",
+                "reason": "deterministic_stick_layout_only",
+                "detector_reason": reason,
+                "policy": policy}
+    if policy.get("intentional_captions"):
+        box = result.get("box") if isinstance(result.get("box"), dict) else {}
+        try:
+            # Vision boxes use a bottom-left origin: the caption pill
+            # (58-82% from the top) is y 0.18-0.42 from the bottom.
+            centre = float(box["y"]) + float(box["height"]) / 2
+        except (KeyError, TypeError, ValueError):
+            centre = None
+        if centre is not None and 0.14 <= centre <= 0.46:
+            return {**result, "status": "clear",
+                    "reason": "intentional_stick_captions",
+                    "detector_reason": reason, "policy": policy}
+    return result
+
+
 def inspect_video_text(path: Path, check_cancel=lambda: None,
-                       allowed_apparel_text: tuple[str, ...] | list[str] = ()) -> dict:
+                       allowed_apparel_text: tuple[str, ...] | list[str] = (),
+                       policy: dict | None = None) -> dict:
     """Report text and caption layout evidence from decoded video frames."""
+    result = _inspect_video_text(path, check_cancel, allowed_apparel_text,
+                                 policy)
+    if policy and result.get("status") == "unavailable":
+        # An older checker binary rejects the policy argument. Re-run
+        # without it and adjudicate here instead of failing export.
+        retry = _inspect_video_text(path, check_cancel,
+                                    allowed_apparel_text, None)
+        if retry.get("status") != "unavailable":
+            result = retry
+    return _adjudicate(result, policy)
+
+
+def _inspect_video_text(path: Path, check_cancel=lambda: None,
+                        allowed_apparel_text: tuple[str, ...] | list[str] = (),
+                        policy: dict | None = None) -> dict:
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
     binary = root / "tara_tools" / "tara-text-check"
     if not binary.is_file():
@@ -88,8 +157,11 @@ def inspect_video_text(path: Path, check_cancel=lambda: None,
         return {"status": "unavailable", "reason": "Text checker is unavailable."}
     try:
         command = [str(binary), str(path)]
-        if allowed_apparel_text:
-            command.append(json.dumps(list(allowed_apparel_text), ensure_ascii=False))
+        if allowed_apparel_text or policy:
+            command.append(json.dumps(list(allowed_apparel_text),
+                                      ensure_ascii=False))
+        if policy:
+            command.append(json.dumps(policy, ensure_ascii=False))
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except OSError as exc:
         return {"status": "unavailable", "reason": str(exc)[:300]}
@@ -194,8 +266,10 @@ def early_text_action(result: dict, retries_left: int) -> str:
 
 
 def require_text_free_video(path: Path, check_cancel=lambda: None,
-                            allowed_apparel_text: tuple[str, ...] | list[str] = ()) -> dict:
-    result = inspect_video_text(path, check_cancel, allowed_apparel_text)
+                            allowed_apparel_text: tuple[str, ...] | list[str] = (),
+                            policy: dict | None = None) -> dict:
+    result = inspect_video_text(path, check_cancel, allowed_apparel_text,
+                                policy=policy)
     if result["status"] == "text_detected":
         try:
             seconds = float(result.get("seconds") or 0)

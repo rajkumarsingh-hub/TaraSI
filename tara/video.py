@@ -3,7 +3,7 @@
 from __future__ import annotations
 from tara.video_styles import video_style, style_direction
 from tara.still_narration import is_still_narration, zoom_direction as _zoom_direction
-from tara.stick_figure import cast_mode as _stick_cast_mode, is_stick_figure, palette_mode as _stick_palette
+from tara.stick_figure import cast_mode as _stick_cast_mode, is_stick_figure, palette_mode as _stick_palette, render_mode as _stick_render_mode
 from tara.image_model import normalize_image_mode as _image_mode
 
 from tara.diagnostics import log_event, log_exception
@@ -1488,7 +1488,7 @@ class VideoProjects:
             "video_languages": list(data.get("video_languages", [])),
             "narration_requested": bool(data.get("narration", False)) or ((is_still_narration(video_style(data.get("visual_style"))) or is_stick_figure(video_style(data.get("visual_style")))) and not data.get("character_video")),
             "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": "depth" if data.get("stick_render_mode")=="depth" else "doodle", "stick_captions": bool(data.get("stick_captions")),
+            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": _stick_render_mode(data.get("stick_render_mode")), "stick_captions": bool(data.get("stick_captions")),
         "image_mode": _image_mode(data.get("image_mode")),
             "image_mode": _image_mode(data.get("image_mode")),
             "narration_volume": normalize_volume(data.get("narration_volume"), "Narration volume"),
@@ -2733,6 +2733,10 @@ def _text_rule_line(plan: dict) -> str:
     """One plain line (no heading word) stating the subtitle rule in the reviewed prompt."""
     base = ("Do not create any subtitles, captions, lettering or text overlays anywhere in the picture; "
             "spoken lines are audio only.")
+    if plan.get("stick_captions"):
+        return ("Captions are on: Tara draws the narration line as a "
+                "caption pill deterministically; no other lettering, "
+                "signs or text overlays anywhere in the picture.")
     options = plan.get("audio_options")
     if not isinstance(options, dict):
         return base
@@ -2771,7 +2775,14 @@ def render_video_story_plan(plan: dict, configured_characters: list[dict] | None
     from tara.prompt_quality import is_narrator_name, meaningful_identity
     visible_characters = [c for c in plan["characters"]
                           if not is_narrator_name(c["name"])]
-    if not visible_characters:
+    if not visible_characters and is_stick_figure(plan.get("visual_style")):
+        lines[-1] = (
+            "CAST: " + ("exactly one stick figure"
+                        if plan.get("stick_cast_mode") != "multiple"
+                        else "multiple stick figures")
+            + " visible in every shot (deterministic stick cast from "
+              "settings; no gallery character).")
+    elif not visible_characters:
         lines[-1] = "CAST: no visible characters; show only the setting, objects and subjects described in the timeline."
     for character in visible_characters:
         line = (f"- {character['name']}: "
@@ -2794,7 +2805,9 @@ def render_video_story_plan(plan: dict, configured_characters: list[dict] | None
     _shots = adjust_dialogue_cues(plan["shots"], float(plan.get("duration_seconds") or 0), sung=_sung)
     for _index, shot in enumerate(_shots):
         names = ", ".join(n for n in shot["characters"]
-                          if not is_narrator_name(n)) or "No characters visible"
+                          if not is_narrator_name(n)) or (
+            "the stick figure" if is_stick_figure(plan.get("visual_style"))
+            else "No characters visible")
         frame_range = (f" · frames {shot['start_frame']}–{shot['end_frame_exclusive'] - 1}"
                        if "start_frame" in shot and "end_frame_exclusive" in shot else "")
         lines.extend([
@@ -3513,7 +3526,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "resolution": data.get("resolution", "320p"),
         "narration_requested": bool(data.get("narration", False)) or (is_still_narration(selected_style) or is_stick_figure(selected_style)),
         "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": "depth" if data.get("stick_render_mode")=="depth" else "doodle", "stick_captions": bool(data.get("stick_captions")),
+        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": _stick_render_mode(data.get("stick_render_mode")), "stick_captions": bool(data.get("stick_captions")),
         "voice_style": voice_choice(data.get("voice_style")), "voice_preset": _voice_preset_id(data.get("voice_preset")),
         "ambience_requested": bool(data.get("ambience", False)),
         "subtitles_requested": bool(data.get("subtitles", False)),
@@ -3597,6 +3610,15 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "labels for unnamed subjects (for example 'the cat', 'the chef'); "
         "never invent a name or an extra character, and never include a "
         "narrator in cast or who")
+    stick_line = ""
+    if is_stick_figure(selected_style):
+        stick_line = (
+            f" Stick figure settings: cast={details['stick_cast_mode']} "
+            f"({'exactly one stick figure' if details['stick_cast_mode'] == 'single' else 'multiple stick figures'} "
+            "visible in every shot; use the generic cast label 'the stick "
+            "figure' when the brief names nobody, never say no visible "
+            f"characters), render={details['stick_render_mode']}, "
+            f"captions={'on (Tara draws the narration line; never write no subtitles/captions)' if details['stick_captions'] else 'off'}.")
     audio_line = (
         f"narration={'on' if details['narration_requested'] else 'off'}, "
         f"lip-sync={'on' if details['lip_synced_requested'] else 'off'}, "
@@ -3638,6 +3660,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "abstractions like care, a line or an expression as props. "
         + (STILL_RULES if (is_still_narration(selected_style) or is_stick_figure(selected_style)) else CONCISE_RULES) + " "
         + truncate_sentence(style_direction(selected_style), 300)
+        + stick_line
         + f" Format: {details['video_format']}, category "
         f"{details['category']}, {aspect}, {details['resolution']}, "
         f"{fps} fps, about {duration_seconds:g} seconds, at most "
@@ -3841,7 +3864,10 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
                 plan, topic, ambience=bool(details["ambience_requested"]),
                 narration=bool(details["narration_requested"]),
                 lip_synced=bool(details["lip_synced_requested"]),
-                selected_names=[c["name"] for c in cast_for_planner])
+                selected_names=[c["name"] for c in cast_for_planner],
+                stick_cast_mode=(details["stick_cast_mode"]
+                                 if is_stick_figure(selected_style) else None),
+                stick_captions=bool(details["stick_captions"]))
             if quality_issues:
                 raise ValueError("plan quality: " + "; ".join(quality_issues))
         except (ValueError, RuntimeError) as exc:
@@ -3885,6 +3911,10 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         plan["audio_options"] = {key: details[key] for key in (
             "narration_requested", "lip_synced_requested",
             "ambience_requested", "subtitles_requested")}
+        plan["stick_cast_mode"] = details["stick_cast_mode"]
+        plan["stick_palette"] = details["stick_palette"]
+        plan["stick_render_mode"] = details["stick_render_mode"]
+        plan["stick_captions"] = bool(details["stick_captions"])
         log_event("video", "story_plan", "planner_done", model=planner_name,
                   elapsed_seconds=plan["planner_seconds"],
                   shots=len(plan["shots"]),
