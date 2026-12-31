@@ -2771,7 +2771,14 @@ class VideoProduction:
         state["pipeline_requirements"] = pipeline_requirements(project, state)
         fps = int(project["frame_rate"])
         width, height = video_dimensions(project)
-        frames = video_output_frame_count(float(project["target_duration"]), fps)
+        # Measured scene timeline wins over planned target duration:
+        # narration-measured stick/comic timelines (e.g. 31.13s) exceed
+        # the 10s plan, and truncating to the plan cut narration and
+        # failed the export speech gate with missing lines.
+        scene_frames = max((int(sc.get("end") or 0)
+                            for sc in state.get("scenes") or []), default=0)
+        frames = scene_frames or video_output_frame_count(
+            float(project["target_duration"]), fps)
         def checked(command):
             check_cancel()
             # run() also checks cancellation while ffmpeg is active.
