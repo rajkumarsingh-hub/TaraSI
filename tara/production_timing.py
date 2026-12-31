@@ -16,13 +16,14 @@ def prepare_timing(project, root, settings, stop, progress=None):
         from tara.song_performance import prepare_song
         return prepare_song(project, root, settings, stop, progress)
     from tara.still_narration import is_still_narration
-    still = is_still_narration(manifest)
+    from tara.stick_figure import is_stick_figure
+    still = is_still_narration(manifest) or is_stick_figure(manifest)
     cues = sorted([(dict(c), True) for c in plan.get("dialogues", []) if manifest.get("lip_synced_requested") and not still]
                   + [(dict(c), False) for c in plan.get("narration", []) if manifest.get("narration_requested") or still],
                   key=lambda x: float(x[0]["time_seconds"]))
     if still and not cues:
         raise ValueError(
-            "This visual style uses still images with narration, but the "
+            "This visual style uses narration, but the "
             "plan has no narration script. Generate the prompt again so "
             "Tara writes one narration line per scene.")
     if not cues:

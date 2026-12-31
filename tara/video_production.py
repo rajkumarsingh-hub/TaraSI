@@ -1186,14 +1186,15 @@ class VideoProduction:
     def _prepare(self, project, root, state, stop):
         from tara.production_timing import prepare_timing
         state["pipeline_requirements"] = pipeline_requirements(project, state)
+        stick = is_stick_figure(project.get("manifest") or {})
         if not state.get("timing_ready"):
-            if is_still_narration(project.get("manifest") or {}):
+            if is_still_narration(project.get("manifest") or {}) or stick:
                 self._stage(root, state, "narration_script",
                             "Narration script ready. Preparing narrator voice…")
                 self._stage(root, state, "voice", "Prepare Voice…")
             self._stage(root, state, "timing",
                         "Measuring narration and allocating scene time…"
-                        if is_still_narration(project.get("manifest") or {})
+                        if is_still_narration(project.get("manifest") or {}) or stick
                         else "Measuring dialogue and allocating scene time…")
             prepared, timeline, measured = prepare_timing(
                 project, root, self.service.settings, stop,
@@ -1206,10 +1207,18 @@ class VideoProduction:
                          duration=project["target_duration"])
             self._stage(root, state, "voice",
                         "Narrator voice ready."
-                        if is_still_narration(project.get("manifest") or {})
+                        if is_still_narration(project.get("manifest") or {}) or stick
                         else "Character voices ready. Preparing animation audio…")
         else:
             project = self._project(project["id"])
+        if stick:
+            # No reference sheets or scene images: draw doodle clips
+            # directly from the plan + measured narration.
+            state.update(designs=[], designs_ready=True)
+            state["pipeline_requirements"] = pipeline_requirements(project, state)
+            self._stick_clips(project, root, state,
+                              list(range(len(state["scenes"]))), stop)
+            return
         self._designs(project, root, state, stop)
 
     def _designs(self, project, root, state, stop):
@@ -2085,6 +2094,164 @@ class VideoProduction:
         state.update(status="video_review",
                      message="Review the zoom scenes before export.")
 
+    def _stick_clips(self, project, root, state, indices, stop):
+        """Deterministic tile-doodle stick animation + measured narration.
+
+        No LTX, no gallery character, no reference sheets, no lip-sync:
+        Tara draws bold outline doodle scenes (the style-tile look) with
+        the shared biped walk cycle, muxes the measured narration slice
+        (Qwen3-TTS reference voice when a saved voice is selected) and
+        grounded ambience ducked under it.  No text is drawn, so the
+        visible-text check is clear by construction.
+        """
+        import tempfile
+        from tara.stick_figure import (build_cast, cast_mode, palette_mode,
+                                       plan_scenes, render_frame,
+                                       render_video)
+        from tara.still_narration import CROSSFADE_SECONDS
+        manifest = project["manifest"]
+        width, height = video_dimensions(project)
+        fps = int(project["frame_rate"])
+        fade_frames = round(CROSSFADE_SECONDS * fps)
+        mode = cast_mode(manifest.get("stick_cast_mode"))
+        palette = palette_mode(manifest.get("stick_palette")
+                               or "black_white")
+        plan = manifest.get("story_plan") or {}
+        names = [str(c.get("name")) for c in plan.get("characters", [])
+                 if isinstance(c, dict) and c.get("name")]
+        cast = build_cast(mode, names[:1] if mode == "single" else names,
+                          count=3 if mode == "multiple" else None)
+        speech = {**project, "manifest": speech_manifest(project)}
+        from tara.soundscape import planned_cues
+        sounds = (planned_cues(speech["manifest"],
+                               float(project["target_duration"]))
+                  if manifest.get("ambience_requested") else [])
+        narration = (speech["manifest"].get("story_plan") or {}).get(
+            "narration", [])
+        prev_direction = None
+        for i in indices:
+            check_stop(stop)
+            scene = state["scenes"][i]
+            self._stage(root, state, "animations",
+                        f"Render Stick Animation · Scene {i + 1} of "
+                        f"{len(state['scenes'])}")
+            start, end = scene["start"] / fps, scene["end"] / fps
+            duration = end - start
+            frames = scene["end"] - scene["start"]
+            extra = fade_frames if i < len(state["scenes"]) - 1 else 0
+            shot = scene.get("shot") or {}
+            lines = [str(c.get("text") or "") for c in narration
+                     if start <= float(c.get("time_seconds", -1)) < end]
+            text = " ".join(str(shot.get(k) or "") for k in
+                            ("scene_title", "location", "action",
+                             "environment")) + " " + " ".join(lines)
+            text = re.sub(r"[.!?]+", ",", text).strip(" ,") or "A happy day"
+            _cast, planned = plan_scenes(text, mode, palette=palette)
+            stick_scene = planned[0]
+            stick_scene.figures = list(range(len(cast)))
+            stick_scene.palette = palette
+            stick_scene.duration = max(
+                0.1, (frames + extra) / fps - 0.9)
+            target = root / f"clip-{i}.mp4"
+            poster = root / f"scene-{i}.png"
+            render_frame(cast, stick_scene, 0.5, width, height,
+                         palette=palette,
+                         previous_direction=prev_direction).save(poster)
+            with tempfile.TemporaryDirectory(prefix="stick-", dir=root) as tmp:
+                tmp = Path(tmp)
+                silent = tmp / "silent.mp4"
+                render_video(cast, [stick_scene], silent, width=width,
+                             height=height, fps=fps, palette=palette)
+                mix = root / "speech" / "mix.wav"
+                if not mix.is_file():
+                    raise ValueError(
+                        "Narration audio is missing. Prepare the scenes "
+                        "again so narration is measured and mixed.")
+                run(["ffmpeg", "-nostdin", "-v", "error", "-y",
+                     "-i", silent, "-ss", str(start), "-i", mix,
+                     "-map", "0:v", "-map", "1:a",
+                     "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                     "-frames:v", str(frames + extra), "-r", str(fps),
+                     "-t", f"{duration + extra / fps:.6f}",
+                     "-movflags", "+faststart", target], stop)
+            prev_direction = stick_scene.direction
+            scene["image_status"] = "approved"
+            scene["image_asset"] = asset_stamp(poster)
+            scene["image_review"] = "Tile-doodle stick frame (deterministic)."
+            scene["text_check"] = {"status": "clear",
+                                   "reason": "deterministic doodle, no text drawn",
+                                   "detector": "stick_doodle"}
+            scene.pop("degraded", None)
+            if manifest.get("ambience_requested") and sounds:
+                from tara.soundscape import mix_soundscape
+                from tara import stable_audio
+                local_sounds = [
+                    {**c, "start_seconds": max(start, c["start_seconds"]) - start,
+                     "end_seconds": min(end, c["end_seconds"]) - start}
+                    for c in sounds
+                    if c["end_seconds"] > start and c["start_seconds"] < end]
+                if local_sounds:
+                    sound_plan = {"soundscape": local_sounds,
+                                  "shots": [{**shot, "start_seconds": 0,
+                                             "end_seconds": duration}]}
+                    sound_manifest = {**speech["manifest"],
+                                      "story_plan": sound_plan,
+                                      "source_brief": ""}
+                    choice = (self.service.settings.data.get(
+                        "model_capabilities") or {}).get("ambient_audio", "")
+                    try:
+                        scene["soundscape"] = mix_soundscape(
+                            target, sound_manifest, duration + extra / fps,
+                            run_command=lambda cmd: run(cmd, stop),
+                            check_cancel=lambda: check_stop(stop),
+                            use_stable_audio=(
+                                choice == "stable_audio_3_small_sfx"
+                                and stable_audio.ready()))
+                    except InterruptedError:
+                        raise
+                    except (OSError, ValueError, RuntimeError,
+                            subprocess.SubprocessError) as exc:
+                        scene["soundscape"] = {
+                            "status": "unavailable", "reason": str(exc)[:250]}
+                        degraded = scene.setdefault("degraded", [])
+                        if "soundscape:unavailable" not in degraded:
+                            degraded.append("soundscape:unavailable")
+            from tara.video_speech_review import review_video_speech
+            local_manifest = dict(speech["manifest"])
+            local_plan = dict(local_manifest.get("story_plan") or {})
+            local_plan["dialogues"] = []
+            local_plan["narration"] = [
+                {**c, "time_seconds": float(c["time_seconds"]) - start}
+                for c in narration
+                if start <= float(c["time_seconds"]) < end]
+            local_manifest["story_plan"] = local_plan
+            scene["audio_review"] = (
+                review_video_speech(target, local_manifest, duration)
+                if local_plan["narration"] else {"status": "not_requested"})
+            from tara.generation_record import build_generation_record
+            scene["generation_record"] = build_generation_record(
+                model={"id": "stick_doodle", "name": "Stick doodle (tile style)"},
+                seed=7300 + i * 137 + scene.get("revision", 0) * 7919,
+                prompt=f"Stick doodle scene, {stick_scene.action}, "
+                       f"{stick_scene.place}, palette {palette}, "
+                       "narration, no lip-sync, no text.",
+                source="scene_production_stick",
+                params={"scene_index": i, "width": width, "height": height,
+                        "fps": fps, "duration_seconds": duration,
+                        "cast_mode": mode, "palette": palette,
+                        "action": stick_scene.action,
+                        "place": stick_scene.place,
+                        "prop": stick_scene.prop,
+                        "revision": scene.get("revision", 0)})
+            scene["video_status"] = "ready"
+            scene["video_asset"] = asset_stamp(target)
+            scene["video_review"] = (
+                "Passed: tile-doodle stick animation, narration measured, "
+                "no text drawn.")
+            self._save(root, state)
+        state.update(status="video_review",
+                     message="Review the stick scenes before export.")
+
     def action(self, data):
         project_id = str(data.get("project_id") or "")
         root = root_for(project_id)
@@ -2161,7 +2328,14 @@ class VideoProduction:
                 if state.get("status") == "reference_review":
                     return self._public(state, project)
                 indices = [i for i, s in enumerate(state["scenes"]) if s["image_status"] not in {"ready", "approved"}]
-                if indices:
+                if is_stick_figure(project["manifest"]):
+                    pending = [i for i, s in enumerate(state["scenes"]) if s["video_status"] not in {"ready", "approved"}]
+                    if pending:
+                        self._start(root, state, lambda stop: self._stick_clips(project, root, state, pending, stop))
+                    else:
+                        state["status"] = ("ready" if all(s["video_status"] == "approved" for s in state["scenes"]) else "video_review")
+                        self._save(root, state)
+                elif indices:
                     self._start(root, state, lambda stop: self._images(project, root, state, indices, stop))
                 else:
                     state["status"] = ("ready" if all(s["video_status"] == "approved" for s in state["scenes"])
@@ -2322,7 +2496,9 @@ class VideoProduction:
                         scene.pop(key, None)
                     (root / f"clip-{n}.mp4").unlink(missing_ok=True)
                     (root / f"preview-{n}.mp4").unlink(missing_ok=True)
-                if stage == "image":
+                if is_stick_figure(project["manifest"]):
+                    self._start(root, state, lambda stop: self._stick_clips(project, root, state, sorted(set(indices+dependents)), stop))
+                elif stage == "image":
                     self._start(root, state, lambda stop: self._images(project, root, state, indices, stop))
                 elif is_still_narration(project["manifest"]):
                     self._start(root, state, lambda stop: self._still_clips(project, root, state, sorted(set(indices+dependents)), stop))
@@ -2336,7 +2512,9 @@ class VideoProduction:
                 for scene in state["scenes"]:
                     scene["image_status"] = "approved"
                 indices = [i for i, s in enumerate(state["scenes"]) if s["video_status"] not in {"ready", "approved"}]
-                if is_still_narration(project["manifest"]):
+                if is_stick_figure(project["manifest"]):
+                    self._start(root, state, lambda stop: self._stick_clips(project, root, state, indices, stop))
+                elif is_still_narration(project["manifest"]):
                     self._start(root, state, lambda stop: self._still_clips(project, root, state, indices, stop))
                 else:
                     self._start(root, state, lambda stop: self._videos(project, root, state, indices, stop))
@@ -2376,7 +2554,10 @@ class VideoProduction:
                                  + ", ".join(str(i + 1) for i in flagged)
                                  + " with a clean frame…")
                     self._save(root, state)
-                    if is_still_narration(project["manifest"]):
+                    if is_stick_figure(project["manifest"]):
+                        self._start(root, state, lambda stop: self._stick_clips(
+                            project, root, state, flagged, stop))
+                    elif is_still_narration(project["manifest"]):
                         # Text in a zoom clip comes from the still:
                         # regenerate those scene images, not the zoom.
                         for i in flagged:
@@ -2575,7 +2756,7 @@ class VideoProduction:
         import tempfile
         with tempfile.TemporaryDirectory(prefix="assembly-", dir=root) as tmp:
             tmp = Path(tmp)
-            still = is_still_narration(project["manifest"])
+            still = is_still_narration(project["manifest"]) or is_stick_figure(project["manifest"])
             self._stage(root, state, "assembly",
                         "Join Scenes…" if still else "Assemble video…")
             self._stage(root, state, "sound",

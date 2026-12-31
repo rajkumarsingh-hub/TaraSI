@@ -24,7 +24,7 @@ STICK_STYLE = "stick_figure"
 CAST_MODES = {"single", "multiple"}
 PALETTE_MODES = {"colour", "black_white", "sepia", "pastel", "night"}
 ACTIONS = {"stand", "walk", "run", "sit", "point", "wave", "carry",
-           "hold", "jump", "think", "talk", "sleep"}
+           "hold", "jump", "think", "talk", "sleep", "water"}
 EXPRESSIONS = {"happy", "sad", "surprised", "neutral", "angry"}
 # Outfit colours (the figure's clothes), skin tones and hair per cast slot.
 PALETTE = [(196, 48, 49), (35, 92, 168), (24, 138, 84), (232, 126, 26),
@@ -92,7 +92,7 @@ def detect_palette(brief, setting=None) -> str:
         return "pastel"
     if re.search(r"\b(night palette|moonlit palette|dark blue palette)\b", low):
         return "night"
-    return "colour"
+    return "black_white"  # tile doodle is black & white by default
 
 
 @dataclass
@@ -119,7 +119,8 @@ class Scene:
     duration: float = 0.0          # measured narration seconds
     arc_role: str = "hook"
     direction: int = 1             # movement/facing: +1 right, -1 left
-    palette: str = "colour"
+    palette: str = "black_white"
+    render_style: str = "doodle"  # tile doodle default; "detailed" = shaded world
     backwards: bool = False        # only when the brief explicitly asks
 
 
@@ -133,13 +134,14 @@ def build_cast(mode, names=None, count=None):
         wanted = count or max(2, len(names))
         names = (names + [f"Friend {i}" for i in range(1, wanted + 1)])[:wanted]
     return [Figure(name=n, color=PALETTE[i % len(PALETTE)],
-                   accessory=ACCESSORIES[i % len(ACCESSORIES)] if i else "cap",
+                   accessory=ACCESSORIES[i % len(ACCESSORIES)] if i else "",
                    scale=1.0 if i == 0 else 0.94,
                    skin=SKIN[i % len(SKIN)], hair=HAIR[i % len(HAIR)])
             for i, n in enumerate(names)]
 
 
 _ACTION_WORDS = [
+    ("water", r"\b(water|waters|watering|watered)\b"),
     ("run", r"\b(run|runs|running|race|chase|hurried|rushed)\b"),
     ("walk", r"\b(walk|walks|walking|goes|went|travel|journey|path|returned|reached)\b"),
     ("sit", r"\b(sit|sits|sitting|sat|rest|rested|waited)\b"),
@@ -160,7 +162,7 @@ _PLACE_WORDS = [
     ("house", r"\b(house|home|room|kitchen|door)\b"),
     ("village", r"\b(village|tree|park)\b"),
 ]
-_PROP_WORDS = ["umbrella", "ball", "book", "bag", "basket", "lantern", "box", "kite", "pot", "stick"]
+_PROP_WORDS = ["watering_can", "umbrella", "ball", "book", "bag", "basket", "lantern", "box", "kite", "pot", "stick"]
 
 
 def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
@@ -177,7 +179,7 @@ def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
         low = beat.lower()
         action = next((a for a, pat in _ACTION_WORDS if re.search(pat, low)), "stand")
         place = next((p for p, pat in _PLACE_WORDS if re.search(pat, low)), "village")
-        prop = next((p for p in _PROP_WORDS if p in low), "")
+        prop = "watering_can" if ("watering can" in low or action == "water") else next((p for p in _PROP_WORDS if p in low), "")
         if prop == "umbrella" and action in ("stand", "walk"):
             action = "hold"
         if prop in ("basket", "bag", "box", "pot") and action in ("stand", "walk"):
@@ -355,6 +357,7 @@ def _pose(action, t, x, ground, size, facing=1):
         "talk": [(x - H * 0.24, shoulder_y + H * 0.26 + talk),
                  (x + H * 0.24, shoulder_y + H * 0.26 - talk)],
         "sleep": [(x - H * 0.20, rest_y), (x + H * 0.20, rest_y)],
+        "water": [(x - H * 0.16, rest_y), (x + H * 0.30, shoulder_y + H * 0.30)],
     }[action]
     # Elbows bend backwards, opposite the knees.
     elbows = [_two_bone(shoulder, h, H * 0.19, H * 0.19, bend=1.0) for h in hands]
@@ -1115,6 +1118,11 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
     ``progress`` (0..1 through the scene) drives the parallax camera pan;
     ``zoom`` is the camera zoom factor.
     """
+    if getattr(scene, "render_style", "doodle") == "doodle":
+        from tara.stick_doodle import render_doodle_frame
+        return render_doodle_frame(cast, scene, t, width, height, labels,
+                                   zoom, progress, palette=palette,
+                                   previous_direction=previous_direction)
     from PIL import Image, ImageDraw
     ss = SUPERSAMPLE
     W, Hh = width * ss, height * ss

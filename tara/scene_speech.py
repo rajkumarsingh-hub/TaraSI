@@ -125,6 +125,15 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
     profiles = {str(p.get("name", "")).casefold(): p for p in manifest.get("character_profiles", [])
                 if isinstance(p, dict)}
     profile = profiles.get(str(cue.get("speaker", "")).casefold(), {}) if visible else {}
+    if not visible and not profile.get("voice_reference_video_id"):
+        # Narration export voice: prefer a saved Qwen3-TTS reference
+        # voice (Apache-2.0, monetisable) over macOS `say`, whose
+        # recorded output is not licensed for monetised use.  The
+        # selected character's voice narrates; stick figures need no
+        # gallery character on screen to use it.
+        profile = next((p for p in manifest.get("character_profiles", [])
+                        if isinstance(p, dict)
+                        and p.get("voice_reference_video_id")), profile)
     text = str(cue["text"])
     if language == "hi":
         text = hindi_for_speech(text, settings)
@@ -139,7 +148,7 @@ def _synthesize_cue(cue, visible, manifest, folder, index, run, settings):
             except (OSError, ValueError, subprocess.SubprocessError):
                 audio.unlink(missing_ok=True)
         synthesize_reference_voice(text, reference, audio, run, cue.get("speaker"),
-                                   character_profile=profile)
+                                   character_profile=profile if visible else None)
     else:
         audio = folder / f"line-{index}.aiff"
         if audio.is_file() and audio.stat().st_size:
@@ -281,6 +290,15 @@ def scene_speech(manifest, duration, folder, run, settings):
         if not 0 <= start < end <= duration + 0.001:
             raise ValueError("Speech cues must have distinct times within the scene.")
         profile = profiles.get(str(cue.get("speaker", "")).casefold(), {}) if visible else {}
+        if not visible and not profile.get("voice_reference_video_id"):
+            # Narration export voice: prefer a saved Qwen3-TTS reference
+            # voice (Apache-2.0, monetisable) over macOS `say`, whose
+            # recorded output is not licensed for monetised use.  The
+            # selected character's voice narrates; stick figures need no
+            # gallery character on screen to use it.
+            profile = next((p for p in manifest.get("character_profiles", [])
+                            if isinstance(p, dict)
+                        and p.get("voice_reference_video_id")), profile)
         reference = profile.get("voice_reference_video_id")
         prepared = (manifest.get("prepared_speech_files") or {}).get(_cue_key(cue, visible))
         if prepared and Path(prepared).is_file():

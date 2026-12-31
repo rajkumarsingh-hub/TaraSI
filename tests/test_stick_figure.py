@@ -189,8 +189,8 @@ class StickFigureV3Tests(unittest.TestCase):
 
     def test_umbrella_opaque(self):
         cast, scenes = plan_scenes("Asha holds an umbrella in the rain.", "single")
-        img = render_frame(cast, scenes[0], 0.5)
-        # Sample the canopy dome: solid red shades, never sky blue/grey.
+        img = render_frame(cast, scenes[0], 0.5, palette="colour")
+        # Sample the canopy dome: solid red fill, never see-through.
         reds = 0
         for y in range(300, 560, 6):
             for x in range(120, 470, 6):
@@ -208,7 +208,7 @@ class StickFigureV3Tests(unittest.TestCase):
         _cast, scenes = plan_scenes("A black & white story. Asha walks home.", "single")
         self.assertEqual(scenes[0].palette, "black_white")
 
-    def test_black_white_render_is_monochrome_but_rich(self):
+    def test_black_white_render_is_tile_doodle(self):
         cast, scenes = plan_scenes("Asha holds an umbrella in the rain.", "single")
         colour = render_frame(cast, scenes[0], 0.5, palette="colour")
         bw = render_frame(cast, scenes[0], 0.5, palette="black_white")
@@ -216,8 +216,62 @@ class StickFigureV3Tests(unittest.TestCase):
             for y in range(0, 1024, 53):
                 r, g, b = bw.getpixel((x, y))
                 self.assertLess(max(r, g, b) - min(r, g, b), 3)
-        # Rich shading survives: many distinct grey levels.
-        greys = {bw.getpixel((x, y))[0] for x in range(0, 576, 7)
-                 for y in range(0, 1024, 7)}
-        self.assertGreater(len(greys), 40)
+        # Tile doodle: mostly white paper, bold black outlines, minimal
+        # fill -- not shaded scenery.
+        px = [bw.getpixel((x, y))[0] for x in range(0, 576, 5)
+              for y in range(0, 1024, 5)]
+        self.assertGreater(sum(1 for v in px if v > 245) / len(px), 0.80)
+        self.assertGreater(sum(1 for v in px if v < 60) / len(px), 0.01)
         self.assertNotEqual(colour.tobytes(), bw.tobytes())
+
+
+class StickDoodleTileTests(unittest.TestCase):
+    """The tile promises bold outline doodle; the renderer must match."""
+
+    def test_default_palette_is_tile_black_white(self):
+        from tara.stick_figure import detect_palette
+        self.assertEqual(detect_palette("Asha walks home."), "black_white")
+        _cast, scenes = plan_scenes("Asha walks home.", "single")
+        self.assertEqual(scenes[0].palette, "black_white")
+        self.assertEqual(scenes[0].render_style, "doodle")
+
+    def test_watering_can_action_and_prop(self):
+        _cast, scenes = plan_scenes(
+            "Asha waters a flower with a watering can in the garden.",
+            "single")
+        self.assertEqual(scenes[0].action, "water")
+        self.assertEqual(scenes[0].prop, "watering_can")
+        cast, scenes = plan_scenes(
+            "Asha waters a flower with a watering can in the garden.",
+            "single")
+        img = render_frame(cast, scenes[0], 0.5)
+        self.assertEqual(img.size, (576, 1024))
+
+    def test_doodle_white_paper_bold_ink_big_head(self):
+        cast, scenes = plan_scenes(
+            "Asha waters a flower with a watering can in the garden.",
+            "single")
+        img = render_frame(cast, scenes[0], 0.5)
+        px = [img.getpixel((x, y)) for x in range(0, 576, 4)
+              for y in range(0, 1024, 4)]
+        white = sum(1 for r, g, b in px if r > 245 and g > 245 and b > 245)
+        ink = sum(1 for r, g, b in px if r < 60 and g < 60 and b < 60)
+        self.assertGreater(white / len(px), 0.78)
+        self.assertGreater(ink / len(px), 0.012)
+
+    def test_colour_doodle_keeps_black_outlines(self):
+        cast, scenes = plan_scenes("Asha holds an umbrella in the rain.",
+                                    "single")
+        img = render_frame(cast, scenes[0], 0.5, palette="colour")
+        px = [img.getpixel((x, y)) for x in range(0, 576, 4)
+              for y in range(0, 1024, 4)]
+        ink = sum(1 for r, g, b in px if r < 70 and g < 70 and b < 70)
+        self.assertGreater(ink / len(px), 0.008)
+
+    def test_stick_timing_uses_narration_layout(self):
+        # production_timing treats stick like still narration: dialogue
+        # excluded, narration required (checked via source contract).
+        import inspect
+        from tara import production_timing
+        src = inspect.getsource(production_timing.prepare_timing)
+        self.assertIn("is_stick_figure", src)

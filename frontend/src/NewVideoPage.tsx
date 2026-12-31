@@ -37,7 +37,7 @@ const visualStyles = [
   { id: 'photorealistic_3d', label: 'Photorealistic', description: 'Natural materials and camera realism.' },
   { id: 'claymation', label: 'Claymation', description: 'Hand sculpted clay figures and textures.' },
   { id: 'comic_book', label: 'Comic book', description: 'Bold ink outlines and comic shading.' },
-  { id: 'stick_figure', label: 'Stick figure animation', description: 'Expressive stick characters in a detailed, proportionate illustrated world.' },
+  { id: 'stick_figure', label: 'Stick figure animation', description: 'Bold outline doodle stick characters on paper, like the tile — narration, no lip-sync.' },
   { id: 'line_art', label: 'Line art animation', description: 'Clean outlines with minimal shading.' },
   { id: 'whiteboard', label: 'Whiteboard animation', description: 'Drawings and notes revealed on a whiteboard.' },
   { id: 'handwriting', label: 'Handwriting animation', description: 'Handwritten strokes appearing on the page.' },
@@ -70,11 +70,11 @@ const formatTooltips: Record<VideoFormat, string> = {
   presentation: 'Present information through visuals, text and diagrams.',
 }
 const formatStyles: Record<VideoFormat, readonly VisualStyle[]> = {
-  storytelling: ['cinematic_cartoon_3d', 'cinematic_stylized_3d', 'photorealistic_3d', 'claymation', 'comic_book', 'line_art'],
+  storytelling: ['cinematic_cartoon_3d', 'cinematic_stylized_3d', 'photorealistic_3d', 'claymation', 'comic_book', 'stick_figure', 'line_art'],
   explainer: ['whiteboard', 'stick_figure', 'line_art', 'handwriting', 'animated_explainer', 'cinematic_cartoon_3d'],
   culinary: ['photorealistic_3d', 'cinematic_stylized_3d', 'cinematic_cartoon_3d', 'claymation', 'animated_explainer'],
   storyboard: visualStyles.map(style => style.id),
-  educational: ['whiteboard', 'animated_explainer', 'line_art', 'photorealistic_3d', 'handwriting'],
+  educational: ['whiteboard', 'animated_explainer', 'stick_figure', 'line_art', 'photorealistic_3d', 'handwriting'],
   commercial: ['photorealistic_3d', 'cinematic_stylized_3d', 'cinematic_cartoon_3d', 'claymation', 'comic_book'],
   documentary: ['photorealistic_3d', 'cinematic_stylized_3d', 'line_art', 'animated_explainer'],
   presentation: ['animated_explainer', 'whiteboard', 'handwriting', 'line_art'],
@@ -348,7 +348,7 @@ export default function NewVideoPage({ mount }: Props) {
   // models are Apache-2.0 per the licence registry.
   const [imageMode, setImageMode] = useState<'klein' | 'z' | 'hybrid'>('klein')
   const [stickCastMode, setStickCastMode] = useState<StickCastMode>('single')
-  const [stickPalette, setStickPalette] = useState<StickPalette>('colour')
+  const [stickPalette, setStickPalette] = useState<StickPalette>('black_white')
   // Still-image styles (comic book, line art, animated explainer) are
   // narrated stills with a zoom move: narration is required and lip-sync
   // never applies, whatever stale state another style left behind.
@@ -831,7 +831,7 @@ export default function NewVideoPage({ mount }: Props) {
   const selectedCharacters = useMemo(() => characters.filter(character => selectedIds.includes(character.id)), [characters, selectedIds])
   const reviewedPlan = useMemo(() => plan ? mappedStory(plan, characterMapping, characters) : null, [plan, characterMapping, characters])
   const reviewedPrompt = useMemo(() => plan ? mappedCastPrompt(editablePrompt, plan, characterMapping, characters) : editablePrompt, [editablePrompt, plan, characterMapping, characters])
-  const unmappedRoles = plan?.characters.filter(role => !characters.some(character => character.id === characterMapping[role.name])) || []
+  const unmappedRoles = isStickFigureStyle(visualStyle) ? [] : plan?.characters.filter(role => !characters.some(character => character.id === characterMapping[role.name])) || []
   const changeMapping = (role: string, id: string | null) => {
     setCharacterMapping(current => ({ ...current, [role]: id }))
     setMappingRole(null)
@@ -1184,7 +1184,7 @@ export default function NewVideoPage({ mount }: Props) {
 
   const makeProjectPayload = (linkedConversationId = conversationId, storyPlan = plan, originalPrompt = generatedPrompt, promptText = editablePrompt, mapping = characterMapping) => {
     const derivedTitle = projectTitle()
-    const mappedIds = storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
+    const mappedIds = isStickFigureStyle(visualStyle) ? selectedIds : storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
       mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, title: derivedTitle,
@@ -1745,10 +1745,12 @@ export default function NewVideoPage({ mount }: Props) {
                   : 'Full-clip rendering remains active.'}</small>
             </div>}
           </div>}
-          <CharacterMappingPanel story={plan} mapping={characterMapping} library={characters} activeRole={mappingRole}
+          {isStickFigureStyle(visualStyle)
+            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple doodle stick figures' : 'One doodle stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette. No gallery character is needed on screen; a selected saved character only lends its narration voice.</p></div>
+            : <CharacterMappingPanel story={plan} mapping={characterMapping} library={characters} activeRole={mappingRole}
             setActiveRole={setMappingRole} change={changeMapping} styleLabel={styleLabel} styleId={requestStyle}
             previews={mappingPreviews} onPreview={(key, id) => { setMappingPreviews(current => ({ ...current, [key]: id })); setDraftSaved(false) }}
-            openCharacters={openCharacters} />
+            openCharacters={openCharacters} />}
           <div className="cat-video-card cat-video-sticky-actions"><div className="cat-video-sticky-kicker">READY WHEN YOU ARE</div><h3>Take the next step</h3><p>Your reviewed prompt is saved automatically. Generate the video when ready.</p>{unmappedRoles.length > 0 && <p role="status">Map each character above to generate the video.</p>}<button type="button" className="cat-video-primary" onClick={() => void generateVideo()} disabled={generationLocked || qualifying || promptAutoSaving || Boolean(unmappedRoles.length) || !reviewedPrompt.trim()}>{busy ? 'Preparing…' : 'Generate video'}<span aria-hidden="true">→</span></button><small role="status" className="cat-video-saved-project">{promptAutoSaving ? 'Saving prompt automatically…' : promptAutoSaveFailed ? 'Automatic save failed. Generate video will retry saving.' : draftSaved ? 'Prompt saved automatically' : 'Prompt will save when all characters are mapped.'}</small>{projectId && <><small className="cat-video-saved-project">Saved project · {title || brief.split(/[.!?\n]/)[0].slice(0, 54) || 'Category video'}</small></>}<div className="cat-video-action-divider"/><div className="cat-video-generation-detail"><span>Visual style</span><strong>{styleLabel}</strong><span>Cast</span><strong>{reviewedPlan.characters.map(character => character.name).join(', ') || 'No visible cast'}</strong><span>Length</span><strong>{duration} seconds</strong></div></div>
         </aside>
       </div>
