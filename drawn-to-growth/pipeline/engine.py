@@ -1,0 +1,328 @@
+"""Drawn to Growth focus1 engine: dark cinematic glow-silhouette, 1080x1920@30.
+Technique per reference-study.md: near-black stage, glowing white hero,
+grey rival + one token, contact shadow + floor reflection, counters/labels,
+spotlight pools, vignette, particles. Rendered at SS supersample, downscaled.
+"""
+import math
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+W, H = 1080, 1920
+SS = 1.25
+CW, CH = int(W * SS), int(H * SS)
+FPS = 30
+
+FONT_DIR = "/usr/share/fonts/truetype/noto/"
+_fonts = {}
+def font(size, weight="ExtraBold"):
+    key = (int(size * SS), weight)
+    if key not in _fonts:
+        _fonts[key] = ImageFont.truetype(FONT_DIR + f"NotoSans-Condensed{weight}.ttf", key[0])
+    return _fonts[key]
+
+def clamp(v, a=0.0, b=1.0): return max(a, min(b, v))
+def lerp(a, b, t): return a + (b - a) * t
+def seg(t, a, b):  # eased 0..1 across [a,b]
+    x = clamp((t - a) / (b - a)) if b > a else (1.0 if t >= b else 0.0)
+    return x * x * (3 - 2 * x)
+def pulse(t, a, b, c, d):  # rise a-b, hold, fall c-d
+    return seg(t, a, b) * (1 - seg(t, c, d))
+def mix(c1, c2, t):
+    return tuple(int(lerp(c1[i], c2[i], t)) for i in range(3))
+
+# palette
+INK      = (6, 8, 14)        # near-black blue stage
+INK2     = (13, 18, 30)
+WHITE    = (250, 251, 253)
+GREY     = (150, 156, 168)   # rival fill
+GREY_D   = (92, 98, 112)
+RED      = (198, 52, 48)     # rival token (muted)
+RED_TXT  = (214, 92, 84)
+TEAL     = (45, 196, 182)    # hero token
+GOLD     = (244, 183, 64)    # the one accent: ribbon / counter / moral keyword
+GOLD_TXT = (250, 199, 92)
+MUTED    = (158, 166, 182)
+
+class Ctx:
+    """One frame. Draw in 1080x1920 coords; internally supersampled."""
+    def __init__(self, sky_top=INK, sky_bot=INK2, glow_tint=(190, 215, 255)):
+        self.img = Image.new("RGB", (CW, CH), sky_top)
+        grad = np.zeros((CH, 1, 3), dtype=np.float32)
+        for i in range(3):
+            grad[:, 0, i] = np.linspace(sky_top[i], sky_bot[i], CH)
+        self.img = Image.fromarray(np.repeat(grad, CW, axis=1).astype(np.uint8))
+        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self.glow_tint = glow_tint
+    def X(self, x): return x * SS
+    def Y(self, y): return y * SS
+    def pt(self, p): return (p[0] * SS, p[1] * SS)
+    def line(self, pts, fill, width):
+        self.d.line([self.pt(p) for p in pts], fill=fill, width=max(1, int(width * SS)), joint="curve")
+    def ellipse(self, box, fill=None, outline=None, width=1):
+        self.d.ellipse([box[0]*SS, box[1]*SS, box[2]*SS, box[3]*SS], fill=fill,
+                       outline=outline, width=max(1, int(width*SS)))
+    def rect(self, box, fill=None, outline=None, width=1):
+        self.d.rectangle([box[0]*SS, box[1]*SS, box[2]*SS, box[3]*SS], fill=fill,
+                         outline=outline, width=max(1, int(width*SS)))
+    def poly(self, pts, fill=None, outline=None, width=1):
+        self.d.polygon([self.pt(p) for p in pts], fill=fill, outline=outline,
+                       width=max(1, int(width*SS)))
+    def text(self, xy, s, size, fill, weight="ExtraBold", anchor="mm", spacing=0, shadow=0):
+        f = font(size, weight)
+        x, y = xy[0]*SS, xy[1]*SS
+        if spacing:
+            # letterspaced manual draw, centered
+            widths = [self.d.textlength(ch, font=f) for ch in s]
+            total = sum(widths) + spacing*SS*(len(s)-1)
+            cx = x - total/2
+            for ch, wch in zip(s, widths):
+                if shadow:
+                    self.d.text((cx+shadow*SS, y+shadow*SS), ch, font=f, fill=(0,0,0,200), anchor="lm")
+                self.d.text((cx, y), ch, font=f, fill=fill, anchor="lm")
+                cx += wch + spacing*SS
+            return total/SS
+        if shadow:
+            self.d.text((x+shadow*SS, y+shadow*SS), s, font=f, fill=(0,0,0,200), anchor=anchor)
+        self.d.text((x, y), s, font=f, fill=fill, anchor=anchor)
+        return self.d.textlength(s, font=f)/SS
+    def text_w(self, s, size, weight="ExtraBold"):
+        return self.d.textlength(s, font=font(size, weight))/SS
+    def finish(self, cam_scale=1.0, cam_cx=540, cam_cy=960, vignette=0.55):
+        img = self.img
+        if vignette > 0:
+            img = Image.composite(Image.new("RGB", (CW, CH), (0,0,0)), img, _vignette_mask(vignette))
+        if cam_scale != 1.0:
+            cw, ch = CW/cam_scale, CH/cam_scale
+            cx, cy = cam_cx*SS, cam_cy*SS
+            x0 = clamp(cx-cw/2, 0, CW-cw); y0 = clamp(cy-ch/2, 0, CH-ch)
+            img = img.crop((int(x0), int(y0), int(x0+cw), int(y0+ch)))
+        return img.resize((W, H), Image.LANCZOS)
+
+_vig = {}
+def _vignette_mask(strength):
+    key = round(strength, 2)
+    if key not in _vig:
+        y, x = np.mgrid[0:CH, 0:CW]
+        dx = (x-CW/2)/(CW*0.72); dy = (y-CH/2)/(CH*0.62)
+        r = np.sqrt(dx*dx+dy*dy)
+        m = np.clip(strength*np.clip(r-0.55, 0, 1)**1.6, 0, 1)  # 0 center -> dark edges
+        _vig[key] = Image.fromarray((m*255).astype(np.uint8))
+    return _vig[key]
+
+_glow_cache = {}
+def radial_glow(r, color, alpha):
+    key = (int(r*SS), color, alpha)
+    if key not in _glow_cache:
+        s = int(r*2*SS)
+        y, x = np.mgrid[0:s, 0:s]
+        d = np.sqrt((x-s/2)**2 + (y-s/2)**2)/(s/2)
+        a = np.clip(1-d, 0, 1)**2.2 * alpha
+        arr = np.zeros((s, s, 4), dtype=np.uint8)
+        arr[..., 0], arr[..., 1], arr[..., 2] = color
+        arr[..., 3] = (a*255).astype(np.uint8)
+        _glow_cache[key] = Image.fromarray(arr)
+    return _glow_cache[key]
+
+def paste_glow(ctx, cx, cy, r, color, alpha):
+    g = radial_glow(r, color, alpha)
+    ctx.img.paste(g, (int((cx-r)*SS), int((cy-r)*SS)), g)
+    ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
+
+# ---------------- figure ----------------
+def ik(root, target, l1, l2, bend=1):
+    dx, dy = target[0]-root[0], target[1]-root[1]
+    dist = math.hypot(dx, dy)
+    dist = min(dist, (l1+l2)*0.999)
+    if dist < 1e-6: dist = 1e-6
+    a = (l1*l1 - l2*l2 + dist*dist) / (2*dist)
+    h = math.sqrt(max(0.0, l1*l1 - a*a))
+    ux, uy = dx/math.hypot(dx, dy), dy/math.hypot(dx, dy)
+    mid = (root[0] + ux*a - uy*h*bend, root[1] + uy*a + ux*h*bend)
+    end = (root[0] + ux*dist, root[1] + uy*dist)
+    return mid, end
+
+def _seg_draw(d, p1, p2, w1, w2, color):
+    # tapered limb: two halves
+    mx, my = (p1[0]+p2[0])/2, (p1[1]+p2[1])/2
+    d.line([(p1[0]*SS, p1[1]*SS), (mx*SS, my*SS)], fill=color, width=max(1, int(w1*SS)))
+    d.line([(mx*SS, my*SS), (p2[0]*SS, p2[1]*SS)], fill=color, width=max(1, int(w2*SS)))
+    for p, w in ((p1, w1), ((mx, my), (w1+w2)/2), (p2, w2)):
+        r = w/2*SS
+        d.ellipse([p[0]*SS-r, p[1]*SS-r, p[0]*SS+r, p[1]*SS+r], fill=color)
+
+class Pose:
+    """Joint targets relative to hip, in units of figure height h.
+    x right = facing dir, y down. hip_h = hip height above ground / h."""
+    def __init__(self):
+        self.hip_h = 0.54; self.hip_dx = 0.0; self.lean = 0.03  # lean: shoulder dx
+        self.head_dx = 0.02; self.head_dy = 0.0; self.shoulder_dy = 0.26
+        self.gaze = 1.0        # +1 forward, -1 looking back (cap brim + eye)
+        self.feet = [(-0.10, 0.54), (0.12, 0.54)]   # rel hip, y down to ground
+        self.hands = [(-0.16, 0.18), (0.18, 0.16)]
+        self.knee_bend = [1, 1]; self.elbow_bend = [-1, -1]
+        self.alpha = 1.0
+
+def gait_pose(phase, speed=1.0, lean=None, arm_amp=1.0, stride=1.0):
+    """Run cycle. phase in cycles. speed 0..1.3 scales amplitude."""
+    p = Pose()
+    s = clamp(speed, 0, 1.3)
+    p.lean = (0.02 + 0.055*s) if lean is None else lean
+    p.hip_h = 0.525 - 0.012*s + 0.016*abs(math.sin(phase*2*math.pi))*s
+    p.head_dx = 0.03 + 0.02*s
+    amp = (0.13 + 0.17*s) * stride
+    for i in range(2):
+        ph = phase + i*0.5
+        swing = math.sin(ph*2*math.pi)
+        lift = max(0.0, math.sin(ph*2*math.pi + 0.9)) * (0.04 + 0.10*s)
+        # foot: forward swing, lift during recovery; y rel hip (ground = hip_h)
+        p.feet[i] = (swing*amp + 0.02, p.hip_h - lift)
+        # arms opposite to same-side leg, elbows bent, hands at waist/chest height
+        asw = math.sin((ph+0.5)*2*math.pi) * (0.11 + 0.13*s) * arm_amp
+        p.hands[i] = (asw + 0.04, -0.01 - 0.03*s + 0.03*math.cos(ph*2*math.pi))
+        p.elbow_bend[i] = -1
+    return p
+
+def stand_pose(lean=0.02, hands=None, feet=None, hip_h=0.54):
+    p = Pose(); p.lean = lean; p.hip_h = hip_h
+    if hands: p.hands = hands
+    if feet: p.feet = feet
+    return p
+
+def draw_figure(layer_draw, x, gy, h, color, pose, facing=1, token=None,
+                token_kind="cap", eye=True, shoe=None):
+    """Draw figure onto an RGBA layer (supersampled coords via SS).
+    x = hip ground x, gy = ground y. Returns head center (x,y)."""
+    d = layer_draw
+    hip = (x + pose.hip_dx*h*facing, gy - pose.hip_h*h)
+    shoulder = (hip[0] + pose.lean*h*facing, hip[1] - pose.shoulder_dy*h)
+    head_r = h/10.2
+    head = (shoulder[0] + (pose.head_dx*h + 0.015*h)*facing,
+            shoulder[1] - 0.055*h - head_r + pose.head_dy*h)
+    col = color + (int(255*pose.alpha),) if len(color) == 3 else color
+    torso_w = h*0.098; limb_w = h*0.070; shin_w = h*0.054
+    thigh = shin = 0.285*h; upper = 0.175*h; fore = 0.165*h
+    # far limbs slightly darker for depth
+    far = mix(color[:3], (10, 12, 20), 0.28) + (col[3],)
+    joints = {}
+    for i in (0, 1):
+        foot = (hip[0] + pose.feet[i][0]*h*facing, hip[1] + pose.feet[i][1]*h)
+        knee, foot2 = ik(hip, foot, thigh, shin, bend=pose.knee_bend[i]*facing)
+        joints[("leg", i)] = (knee, foot2)
+    for i in (0, 1):
+        hand = (shoulder[0] + pose.hands[i][0]*h*facing, shoulder[1] + pose.hands[i][1]*h)
+        elbow, hand2 = ik(shoulder, hand, upper, fore, bend=pose.elbow_bend[i]*facing)
+        joints[("arm", i)] = (elbow, hand2)
+    # far arm, far leg, torso, near leg, near arm, head
+    for kind, i, c in (("arm", 0, far), ("leg", 0, far)):
+        mid, end = joints[(kind, i)]
+        root = shoulder if kind == "arm" else hip
+        _seg_draw(d, root, mid, limb_w, limb_w*0.85, c)
+        _seg_draw(d, mid, end, limb_w*0.85, shin_w, c)
+    _seg_draw(d, hip, shoulder, torso_w, torso_w*0.92, col)
+    for kind, i in (("leg", 1), ("arm", 1)):
+        mid, end = joints[(kind, i)]
+        root = shoulder if kind == "arm" else hip
+        _seg_draw(d, root, mid, limb_w, limb_w*0.85, col)
+        _seg_draw(d, mid, end, limb_w*0.85, shin_w, col)
+    # hands (mitten) + shoes
+    for i in (0, 1):
+        hx, hy = joints[("arm", i)][1]
+        r = h*0.034
+        d.ellipse([(hx-r)*SS, (hy-r)*SS, (hx+r)*SS, (hy+r)*SS], fill=col if i else far)
+        fx, fy = joints[("leg", i)][1]
+        sc = (shoe + (col[3],)) if shoe else (col if i else far)
+        # shoe: rounded wedge pointing facing
+        pts = [(fx-0.030*h*facing, fy-0.010*h), (fx+0.062*h*facing, fy-0.010*h),
+               (fx+0.070*h*facing, fy+0.013*h), (fx-0.030*h*facing, fy+0.013*h)]
+        d.polygon([(px*SS, py*SS) for px, py in pts], fill=sc)
+    # neck + head
+    _seg_draw(d, shoulder, (head[0], head[1]+head_r*0.55), h*0.05, h*0.045, col)
+    d.ellipse([(head[0]-head_r)*SS, (head[1]-head_r)*SS,
+               (head[0]+head_r)*SS, (head[1]+head_r)*SS], fill=col)
+    # token: cap with brim toward gaze (gaze = story!), or headband
+    if token:
+        tc = token + (col[3],)
+        if token_kind == "cap":
+            gz = pose.gaze * facing
+            d.pieslice([(head[0]-head_r*1.02)*SS, (head[1]-head_r*1.05)*SS,
+                        (head[0]+head_r*1.02)*SS, (head[1]+head_r*0.75)*SS],
+                       start=180, end=360, fill=tc)
+            brim_y = head[1] - head_r*0.18
+            d.polygon([(head[0]*SS, (brim_y-head_r*0.16)*SS),
+                       ((head[0]+gz*head_r*1.85)*SS, (brim_y+head_r*0.05)*SS),
+                       ((head[0]+gz*head_r*1.8)*SS, (brim_y+head_r*0.34)*SS),
+                       (head[0]*SS, (brim_y+head_r*0.30)*SS)], fill=tc)
+        elif token_kind == "band":
+            d.arc([(head[0]-head_r*1.0)*SS, (head[1]-head_r*1.0)*SS,
+                   (head[0]+head_r*1.0)*SS, (head[1]+head_r*1.0)*SS],
+                  start=195, end=345, fill=tc, width=max(2, int(h*0.028*SS)))
+    if eye:
+        # single dark eye dot toward gaze — makes looking-sideways legible
+        ex = head[0] + pose.gaze*facing*head_r*0.52
+        ey = head[1] + head_r*0.05
+        r = max(2.2, h*0.011)
+        d.ellipse([(ex-r)*SS, (ey-r)*SS, (ex+r)*SS, (ey+r)*SS], fill=(12, 14, 22, col[3]))
+    return head, hip, joints
+
+def figure_layer():
+    img = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
+    return img, ImageDraw.Draw(img)
+
+def composite_figure(ctx, layer, gy, glow=0.55, reflect=0.30, shadow=True, shadow_x=None):
+    """Glow (blurred copy under), floor reflection, contact shadow, then figure.
+    Works on the figure bbox only (full-frame blurs are too slow)."""
+    if shadow and shadow_x is not None:
+        for (sx, sw) in shadow_x:
+            ctx.ellipse([sx-sw, gy-5, sx+sw, gy+10], fill=(0, 0, 0, 105))
+    bbox = layer.getbbox()
+    if bbox is None:
+        return
+    pad = int(90*SS)
+    x0 = max(0, bbox[0]-pad); y0 = max(0, bbox[1]-pad)
+    x1 = min(CW, bbox[2]+pad); y1 = min(CH, bbox[3]+pad)
+    crop = layer.crop((x0, y0, x1, y1))
+    if reflect > 0:
+        gy_px = int(gy*SS)
+        band_h = int(340*SS)
+        top = max(y0, gy_px-band_h)
+        if gy_px > top:
+            band = layer.crop((x0, top, x1, gy_px)).transpose(Image.FLIP_TOP_BOTTOM)
+            band = band.filter(ImageFilter.GaussianBlur(5*SS))
+            fade = np.linspace(1.0, 0.0, band.height, dtype=np.float32)**1.7
+            a_arr = (np.asarray(band.split()[3]).astype(np.float32) * fade[:, None] * reflect).astype(np.uint8)
+            band.putalpha(Image.fromarray(a_arr))
+            ctx.img.paste(band, (x0, gy_px+int(4*SS)), band)
+    if glow > 0:
+        for blur, k in ((9, glow), (26, glow*0.45)):
+            g = crop.filter(ImageFilter.GaussianBlur(blur*SS))
+            g.putalpha(g.split()[3].point(lambda v, k=k: int(v*k)))
+            ctx.img.paste(g, (x0, y0), g)
+    ctx.img.paste(crop, (x0, y0), crop)
+    ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
+
+def particles(ctx, t, kind, n=40, region=(0, 0, W, H), seed=3, color=(200, 215, 240), speed=1.0):
+    rng = np.random.default_rng(seed)
+    x0, y0, x1, y1 = region
+    for i in range(n):
+        bx, by = rng.random(), rng.random()
+        if kind == "dust":
+            x = x0 + ((bx - t*0.045*speed) % 1.0) * (x1-x0)
+            y = y0 + by*(y1-y0) + math.sin(t*0.7+i)*8
+            r = 1.2 + rng.random()*2.4
+            a = int(26 + 40*rng.random())
+        elif kind == "snow":
+            x = x0 + ((bx + math.sin(t*0.6+i*1.7)*0.012) % 1.0)*(x1-x0)
+            y = y0 + ((by + t*0.035*speed*(0.6+rng.random())) % 1.0)*(y1-y0)
+            r = 1.6 + rng.random()*3.0
+            a = int(70 + 110*rng.random())
+        elif kind == "rain":
+            x = x0 + ((bx - t*0.10*speed) % 1.0)*(x1-x0)
+            y = y0 + ((by + t*0.55*speed) % 1.0)*(y1-y0)
+            ctx.line([(x, y), (x-7, y+30)], fill=color+(90,), width=2)
+            continue
+        elif kind == "spark":
+            x = x0 + bx*(x1-x0); y = y0 + by*(y1-y0)
+            r = 1.4; a = int(60+120*abs(math.sin(t*2+i)))
+        else:
+            continue
+        ctx.ellipse([x-r, y-r, x+r, y+r], fill=color+(a,))
