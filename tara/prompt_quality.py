@@ -2881,6 +2881,49 @@ def plan_quality_issues(plan: dict, brief: str = "", *,
     return issues
 
 
+def repair_stick_plan(plan, stick_cast_mode, stick_captions=False):
+    """Deterministically stage the settings stick cast in a plan.
+
+    The planner often returns an empty cast for stick figure (no
+    gallery character) or contradicts settings with "no visible
+    characters / no subtitles". Settings are authoritative, so repair
+    instead of rejecting every plan: inject the generic stick cast,
+    stage it in every shot, and strip contradiction phrases.
+    """
+    if not stick_cast_mode or not isinstance(plan, dict):
+        return plan
+    label = "the stick figure" if stick_cast_mode != "multiple" else "the stick figures"
+    characters = [c for c in plan.get("characters") or []
+                  if isinstance(c, dict) and not is_narrator_name(str(c.get("name") or ""))]
+    if not characters:
+        plan["characters"] = [{
+            "name": label,
+            "visual_identity": "deterministic stick figure cast from settings; no gallery character",
+            "dialogue_style": ""}]
+    for shot in plan.get("shots") or []:
+        if not isinstance(shot, dict):
+            continue
+        names = [n for n in shot.get("characters") or []
+                 if not is_narrator_name(str(n))]
+        shot["characters"] = names or [label]
+        for key in ("action", "staging", "environment"):
+            text = str(shot.get(key) or "")
+            text = re.sub(r"\bno (visible )?characters?\b", label + " visible", text, flags=re.I)
+            text = re.sub(r"\bno one (is )?visible\b", label + " is visible", text, flags=re.I)
+            if stick_captions:
+                text = re.sub(r"\bno (subtitles|captions|on[- ]screen text)\b",
+                              "narration captions shown", text, flags=re.I)
+            shot[key] = text
+    prompt = str(plan.get("generation_prompt") or "")
+    if prompt:
+        prompt = re.sub(r"\bno (visible )?characters?\b", label + " visible", prompt, flags=re.I)
+        if stick_captions:
+            prompt = re.sub(r"\bno (subtitles|captions|on[- ]screen text)\b",
+                            "narration captions shown", prompt, flags=re.I)
+        plan["generation_prompt"] = prompt
+    return plan
+
+
 def dedupe_character_locks(text: str) -> str:
     """Keep at most one CHARACTER LOCKS block, with unique lines.
 

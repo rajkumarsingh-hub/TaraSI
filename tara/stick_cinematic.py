@@ -159,6 +159,65 @@ def caption_shaping_available():
         return False
 
 
+_ffmpeg_shaping = None
+
+
+def ffmpeg_shaping_available():
+    """True when ffmpeg drawtext can shape Devanagari (libharfbuzz)."""
+    global _ffmpeg_shaping
+    if _ffmpeg_shaping is not None:
+        return _ffmpeg_shaping
+    _ffmpeg_shaping = False
+    try:
+        import shutil
+        import subprocess
+        exe = shutil.which("ffmpeg")
+        if exe:
+            out = subprocess.run([exe, "-hide_banner", "-buildconf"],
+                                 capture_output=True, text=True, timeout=10)
+            _ffmpeg_shaping = "libharfbuzz" in (out.stdout + out.stderr)
+    except Exception:
+        _ffmpeg_shaping = False
+    return _ffmpeg_shaping
+
+
+def _ffmpeg_shaped_word(word, size, colour):
+    """Render one shaped word to RGBA via ffmpeg drawtext/HarfBuzz.
+
+    Used only when Pillow lacks libraqm (packaged Mac Pillow): ffmpeg
+    is already a Tara dependency, so no new install is needed.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    from PIL import Image
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        raise ValueError("ffmpeg is required for Devanagari caption shaping")
+    font_path = _BUNDLED_FONT if os.path.isfile(_BUNDLED_FONT) else next(
+        (p for p in _FONT_CANDIDATES if os.path.isfile(p)), "")
+    if not font_path:
+        raise ValueError("No Devanagari caption font is available")
+    hex_colour = "%02x%02x%02x" % tuple(colour[:3])
+    with tempfile.TemporaryDirectory() as tmp:
+        text_file = os.path.join(tmp, "word.txt")
+        out_file = os.path.join(tmp, "word.png")
+        with open(text_file, "w", encoding="utf-8") as fh:
+            fh.write(word)
+        def esc(path):
+            return path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+        vf = (f"drawtext=fontfile='{esc(font_path)}':textfile='{esc(text_file)}'"
+              f":fontsize={int(size)}:fontcolor=0x{hex_colour}:x=8:y=8")
+        subprocess.run(
+            [exe, "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+             "-i", f"color=c=black@0.0:s={max(128, int(size) * 14)}x{int(size) * 3}:d=1,format=rgba",
+             "-vf", vf, "-frames:v", "1", out_file],
+            check=True, capture_output=True, timeout=30)
+        img = Image.open(out_file).convert("RGBA")
+        bbox = img.getbbox()
+        return img.crop(bbox) if bbox else img
+
+
 def caption_font(size, text=""):
     """(font, devanagari_available) for caption text at ``size`` px.
 
@@ -172,13 +231,15 @@ def caption_font(size, text=""):
     from PIL import ImageFont
     size = max(8, int(size))
     devanagari_text = any("\u0900" <= ch <= "\u097f" for ch in str(text))
-    if devanagari_text and not caption_shaping_available():
+    if devanagari_text and not caption_shaping_available() \
+            and not ffmpeg_shaping_available():
         raise ValueError(
-            "Devanagari captions need Pillow libraqm/HarfBuzz shaping, "
-            "which this Tara build does not provide; drawing with the "
-            "basic layout engine would break conjuncts and matras. "
-            "Reinstall Tara with a libraqm-enabled Pillow wheel "
-            "(bundled, no separate download) or turn captions off.")
+            "Devanagari captions need libraqm/HarfBuzz shaping (Pillow "
+            "RAQM or ffmpeg libharfbuzz), which this Tara build does "
+            "not provide; drawing with the basic layout engine would "
+            "break conjuncts and matras. Turn captions off or install "
+            "a libraqm-enabled Pillow (uharfbuzz/libraqm, MIT-licensed, "
+            "~2 MB) with Raj's approval.")
     layout = (ImageFont.Layout.RAQM if caption_shaping_available()
               else ImageFont.Layout.BASIC)
     candidates = list(_FONT_CANDIDATES) + _discovered_fonts()
@@ -364,9 +425,20 @@ def _caption_pill(img, text, progress):
     draw = ImageDraw.Draw(img, "RGBA")
     # Per-word fonts: mixed Hindi/English captions need a Devanagari
     # font for Hindi words and a Latin font for English words.
+    shaped = {}
     def _measure(size):
         fonts = [caption_font(size, w)[0] for w in shown]
-        widths = [draw.textlength(w, font=f) for w, f in zip(shown, fonts)]
+        widths = []
+        for w, f in zip(shown, fonts):
+            if any("\u0900" <= ch <= "\u097f" for ch in w) \
+                    and not caption_shaping_available():
+                # Measure with a shaped render (white; recoloured later
+                # by re-rendering in the keyword/white colour).
+                probe = _ffmpeg_shaped_word(w, size, WHITE)
+                shaped[(w, size)] = probe
+                widths.append(probe.width)
+            else:
+                widths.append(draw.textlength(w, font=f))
         space = size * 0.32
         return fonts, widths, space, sum(widths) + space * (len(shown) - 1)
     fonts, widths, space, total = _measure(font_size)
@@ -385,8 +457,14 @@ def _caption_pill(img, text, progress):
     for word, width, font in zip(shown, widths, fonts):
         colour = (255, 209, 64) if word == keyword and len(shown) > 1 \
             else WHITE
-        draw.text((x, y0 + pad_y), word, font=font, fill=colour,
-                  language="hi" if any("\u0900" <= ch <= "\u097f" for ch in word) else None)
+        if any("\u0900" <= ch <= "\u097f" for ch in word) \
+                and not caption_shaping_available():
+            glyph = _ffmpeg_shaped_word(word, font_size, colour)
+            img.paste(glyph, (int(x), int(y0 + pad_y)), glyph)
+            draw = ImageDraw.Draw(img, "RGBA")
+        else:
+            draw.text((x, y0 + pad_y), word, font=font, fill=colour,
+                      language="hi" if any("\u0900" <= ch <= "\u097f" for ch in word) else None)
         x += width + space
     return img
 

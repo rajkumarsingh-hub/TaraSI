@@ -430,3 +430,24 @@ class StickCaptionPoseSetVarietyTests(unittest.TestCase):
         pipe = scene_pipeline(state)
         self.assertGreaterEqual(pipe["elapsed_seconds"], 64)
         self.assertIsNotNone(pipe["started_at"])
+
+
+class StickPlannerRepairTests(unittest.TestCase):
+    def test_repair_stick_plan_stages_cast(self):
+        from tara.prompt_quality import repair_stick_plan
+        plan = {"characters": [], "generation_prompt": "no visible characters, no captions",
+                "shots": [{"characters": [], "action": "no visible characters walk",
+                           "staging": "no subtitles", "environment": "village"}]}
+        repair_stick_plan(plan, "single", True)
+        self.assertEqual(plan["characters"][0]["name"], "the stick figure")
+        self.assertEqual(plan["shots"][0]["characters"], ["the stick figure"])
+        self.assertNotIn("no visible", plan["shots"][0]["action"])
+        self.assertNotIn("no subtitles", plan["shots"][0]["staging"])
+
+    def test_ffmpeg_shaped_word(self):
+        from tara.stick_cinematic import _ffmpeg_shaped_word, ffmpeg_shaping_available
+        if not ffmpeg_shaping_available():
+            self.skipTest("ffmpeg libharfbuzz unavailable")
+        img = _ffmpeg_shaped_word("क्षत्रिय", 40, (255, 255, 255))
+        self.assertGreater(img.width, 40)
+        self.assertGreater(img.height, 20)

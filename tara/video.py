@@ -1443,8 +1443,12 @@ class VideoProjects:
             except (TypeError, ValueError):
                 log_exception("video", "_draft_values:except:850")
                 raise ValueError("The story plan is missing its validated duration.") from None
-            if abs(plan_duration - duration) > 0.05 or not isinstance(story_plan.get("shots"), list) or not story_plan["shots"]:
+            if not isinstance(story_plan.get("shots"), list) or not story_plan["shots"]:
                 raise ValueError("The structured story plan does not match this project's duration or shots.")
+            # A saved validated plan is authoritative for duration:
+            # regenerating an existing project must not fail merely
+            # because the UI target drifted from the plan.
+            duration = plan_duration
             if not isinstance(story_plan.get("scenes"), list) or not isinstance(story_plan.get("characters"), list) or not isinstance(story_plan.get("dialogues"), list):
                 raise ValueError("The structured story plan is missing scenes, characters, or dialogue records.")
             story_plan = json.loads(json.dumps(story_plan, ensure_ascii=False))
@@ -3860,6 +3864,11 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
                 plan["soundscape"] = complete_soundscape(
                     plan.get("soundscape"), plan["shots"],
                     duration_seconds, topic)
+            if is_stick_figure(selected_style):
+                from tara.prompt_quality import repair_stick_plan
+                plan = repair_stick_plan(
+                    plan, details["stick_cast_mode"],
+                    bool(details["stick_captions"]))
             quality_issues = plan_quality_issues(
                 plan, topic, ambience=bool(details["ambience_requested"]),
                 narration=bool(details["narration_requested"]),

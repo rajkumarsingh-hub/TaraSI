@@ -541,11 +541,14 @@ def main() -> int:
             import av  # noqa: F401
         except Exception:
             pass
-        from tara.stick_cinematic import caption_font
+        from PIL import Image
 
-        font, _devanagari = caption_font(40, "दीपक")
-        if font.getlength("दीपक") <= 0:
-            raise RuntimeError("Caption font cannot draw Devanagari text")
+        from tara.stick_cinematic import _caption_pill
+
+        probe = _caption_pill(Image.new("RGB", (576, 1024), (20, 20, 20)),
+                              "दीपक जलाया", 0.5)
+        if probe.size != (576, 1024):
+            raise RuntimeError("Caption shaping cannot draw Devanagari text")
         print("tara-worker-imports-ready", flush=True)
         return 0
     def thread_exception(args):
