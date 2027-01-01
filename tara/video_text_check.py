@@ -97,6 +97,11 @@ def text_check_policy(manifest: dict | None) -> dict | None:
     caption_texts = [str(cue.get("text") or "")
                      for cue in plan.get("narration") or []
                      if isinstance(cue, dict)]
+    # Figure name labels (above each head) and HUD counters draw the
+    # cast names intentionally; they are not burned-in model text.
+    hud_texts = [str(c.get("name") or "")
+                 for c in plan.get("characters") or []
+                 if isinstance(c, dict) and c.get("name")]
     from tara.stick_figure import render_mode
     from tara.stick_growth import caption_format, format_has_captions
     growth = render_mode((manifest or {}).get("stick_render_mode")) == "growth"
@@ -115,7 +120,8 @@ def text_check_policy(manifest: dict | None) -> dict | None:
             # Caption pill centre is at ~92.5% frame height (from top),
             # below the feet so legs stay visible.
             "caption_band_top": [0.86, 0.99],
-            "caption_texts": caption_texts}
+            "caption_texts": caption_texts,
+            "hud_texts": hud_texts}
 
 
 def _adjudicate(result: dict, policy: dict | None) -> dict:
@@ -161,7 +167,8 @@ def _adjudicate(result: dict, policy: dict | None) -> dict:
                                    str(result.get("text") or "").casefold()))
         hud_words = {"distance", "progress", "step", "level", "m"} | set(
             re.findall(r"[a-z0-9]+",
-                       " ".join(policy.get("caption_texts") or []).casefold()))
+                       " ".join((policy.get("caption_texts") or [])
+                                + (policy.get("hud_texts") or [])).casefold()))
         if ocr_words and all(w.isdigit() or w in hud_words
                              for w in ocr_words):
             return {**result, "status": "clear",

@@ -983,24 +983,116 @@ class VideoProduction:
 
     def _reconcile(self, root, state):
         """Never reuse approval after a scene artifact was removed or replaced."""
-        changed = False
+        changed = interrupted = False
         for i, scene in enumerate(state.get("scenes", [])):
             if scene.get("image_status") in {"ready", "approved"} and not asset_valid(
                     root / f"scene-{i}.png", scene.get("image_asset")):
                 scene.update(image_status="pending", video_status="pending", image_review="", video_review="")
-                changed = True
+                changed = interrupted = True
             if scene.get("video_status") in {"ready", "approved"} and not asset_valid(
                     root / f"clip-{i}.mp4", scene.get("video_asset")):
                 scene.update(video_status="pending", video_review="")
-                changed = True
+                changed = interrupted = True
         poster = state.get("poster") or {}
         if poster and not asset_valid(root / "poster.png",
                                       poster.get("asset")):
             state.pop("poster", None)
+            changed = interrupted = True
+        elif not poster and (root / "poster.png").is_file() and \
+                (root / "poster.png").stat().st_size > 0:
+            # Poster was rendered but its state entry was lost (the
+            # smoke project had the file with no poster asset in
+            # state): adopt the file instead of reporting no poster.
+            state["poster"] = {"file": "poster.png",
+                               "asset": asset_stamp(root / "poster.png")}
+            if state.get("scenes"):
+                state["scenes"][0]["poster_asset"] = state["poster"]["asset"]
             changed = True
         if changed:
-            state.update(status="interrupted", message="Some scene files changed or are missing. Resume to prepare them again.")
+            # Poster adoption alone is not an interruption.
+            if interrupted:
+                state.update(status="interrupted", message="Some scene files changed or are missing. Resume to prepare them again.")
             self._save(root, state)
+
+    def _ensure_stick_poster(self, root, state, project, candidate=None,
+                             force=False):
+        """Guarantee poster.png + state["poster"] for a stick project.
+
+        Every stick render style gets a poster, from any re-render
+        indices: growth renders its title poster, other styles (and
+        any growth-poster failure) fall back to a scene frame fitted
+        to poster size.  A valid existing poster is kept unless the
+        opening scene was just re-rendered (force).  Returns True when
+        a poster exists and state records its asset stamp.
+        """
+        manifest = project.get("manifest") or {}
+        if not is_stick_figure(manifest):
+            return False
+        poster_path = root / "poster.png"
+        title = str(project.get("title") or "").strip()
+        if candidate is not None:
+            title = title or candidate[3]
+        title = title or "Tiny Stories. Big Motivation."
+        existing = state.get("poster") or {}
+        if not force and asset_valid(poster_path, existing.get("asset")):
+            if state.get("scenes"):
+                state["scenes"][0]["poster_asset"] = existing["asset"]
+            return True
+        if not force and poster_path.is_file() and poster_path.stat().st_size > 0 \
+                and (candidate is None or candidate[0] != 0):
+            # File present, state entry lost: adopt it.
+            state["poster"] = {"file": "poster.png",
+                               "asset": asset_stamp(poster_path),
+                               "title": title}
+            if state.get("scenes"):
+                state["scenes"][0]["poster_asset"] = state["poster"]["asset"]
+            return True
+        root.mkdir(parents=True, exist_ok=True)
+        from tara.stick_figure import render_mode
+        style = render_mode(manifest.get("stick_render_mode"))
+        source = None
+        if candidate is not None and style == "growth":
+            _i, cast, stick_scene, _t, _frame = candidate
+            try:
+                from tara.stick_growth import render_poster
+                render_poster(cast, stick_scene, title,
+                              tagline=str(manifest.get("tagline") or "")
+                              ).save(poster_path)
+                source = "growth_poster"
+            except Exception:
+                source = None       # fall through to the scene frame
+        if source is None:
+            frame = candidate[4] if candidate is not None else None
+            if frame is None or not Path(frame).is_file():
+                frames = sorted(root.glob("scene-*.png"),
+                                key=lambda f: int(re.search(r"(\d+)", f.stem).group(1))
+                                if re.search(r"(\d+)", f.stem) else 9999)
+                frame = frames[0] if frames else None
+            if frame is not None and Path(frame).is_file():
+                from PIL import Image, ImageOps
+                width, height = video_dimensions(project)
+                size = (1080, 1920) if height >= width else (1920, 1080)
+                with Image.open(frame) as img:
+                    ImageOps.fit(img.convert("RGB"), size).save(poster_path)
+                source = "scene_frame"
+            elif candidate is not None:
+                # No frame on disk yet: render one from the candidate
+                # scene so the poster never depends on file timing.
+                from tara.stick_figure import render_frame
+                _i, cast, stick_scene, _t, _frame = candidate
+                width, height = video_dimensions(project)
+                render_frame(cast, stick_scene, 0.5, width, height,
+                             palette=stick_scene.palette).save(poster_path)
+                source = "scene_frame"
+        if source is None or not poster_path.is_file() or \
+                poster_path.stat().st_size == 0:
+            return False
+        state["poster"] = {"file": "poster.png",
+                           "asset": asset_stamp(poster_path),
+                           "title": title, "source": source}
+        if state.get("scenes"):
+            state["scenes"][0]["poster_asset"] = state["poster"]["asset"]
+        return True
 
     def _start(self, root, state, operation):
         if str(root) in self.jobs:
@@ -2208,8 +2300,11 @@ class VideoProduction:
         plan = manifest.get("story_plan") or {}
         names = [str(c.get("name")) for c in plan.get("characters", [])
                  if isinstance(c, dict) and c.get("name")]
+        # Multiple means the named cast (at least two): inventing a
+        # third unnamed figure crowded the frame and overlapped the
+        # rival in a two-character story.
         cast = build_cast(mode, names[:1] if mode == "single" else names,
-                          count=3 if mode == "multiple" else None,
+                          count=max(2, len(names)) if mode == "multiple" else None,
                           brief=str(manifest.get("source_brief") or ""))
         speech = {**project, "manifest": speech_manifest(project)}
         from tara.soundscape import planned_cues
@@ -2228,7 +2323,7 @@ class VideoProduction:
         continuity = {}
         growth_counter = 0.0
         growth_prev_energy = None
-        poster_candidate = None  # (index, cast, scene, title)
+        poster_candidate = None  # (index, cast, scene, title, frame)
         for i in indices:
             check_stop(stop)
             scene = state["scenes"][i]
@@ -2398,26 +2493,22 @@ class VideoProduction:
             prev_direction = stick_scene.direction
             from tara.stick_growth import counter_value as _counter_value
             growth_counter = _counter_value(stick_scene, duration, i)[0]
-            if stick_scene.render_style == "growth" and \
-                    (poster_candidate is None or i == 0):
+            # Poster candidate for EVERY stick style, not just growth:
+            # the smoke project (non-growth / re-render indices) ended
+            # with no poster.png at all.  Prefer the opening scene,
+            # else the first scene this run rendered.
+            if poster_candidate is None or i == 0:
                 poster_candidate = (i, cast, stick_scene,
                                     str(project.get("title") or "").strip()
                                     or stick_scene.narration
-                                    or "Tiny Stories. Big Motivation.")
-            if stick_scene.render_style == "growth" and i == 0:
-                # 9:16 poster/thumbnail from the opening scene + title.
-                from tara.stick_growth import render_poster
-                title = (str(project.get("title") or "").strip()
-                         or stick_scene.narration
-                         or "Tiny Stories. Big Motivation.")
-                poster_path = root / "poster.png"
-                render_poster(cast, stick_scene, title,
-                              tagline=str(manifest.get("tagline") or "")
-                              ).save(poster_path)
-                scene["poster_asset"] = asset_stamp(poster_path)
-                state["poster"] = {"file": "poster.png",
-                                   "asset": scene["poster_asset"],
-                                   "title": title}
+                                    or "Tiny Stories. Big Motivation.",
+                                    poster)
+            if i == 0:
+                # Poster from the opening scene immediately, so it
+                # exists even if a later scene fails or is cancelled.
+                self._ensure_stick_poster(root, state, project,
+                                          candidate=poster_candidate,
+                                          force=True)
             scene["image_status"] = "approved"
             scene["image_asset"] = asset_stamp(poster)
             scene["image_review"] = f"{mode_label} frame (deterministic)."
@@ -2514,25 +2605,14 @@ class VideoProduction:
                 + ("captions are the narration line."
                    if stick_scene.captions else "no text drawn."))
             self._save(root, state)
-        # Poster must exist for every growth project, even when this run
-        # only re-rendered later scenes (indices without scene 0) or a
-        # previous poster was deleted: render it from the opening
-        # candidate instead of silently leaving no poster.png.
-        if poster_candidate is not None:
-            _pi, _pcast, _pscene, _ptitle = poster_candidate
-            poster_path = root / "poster.png"
-            if _pi == 0 or not poster_path.is_file() or \
-                    not state.get("poster"):
-                from tara.stick_growth import render_poster
-                render_poster(_pcast, _pscene, _ptitle,
-                              tagline=str(manifest.get("tagline") or "")
-                              ).save(poster_path)
-                state["poster"] = {"file": "poster.png",
-                                   "asset": asset_stamp(poster_path),
-                                   "title": _ptitle}
-                if state["scenes"]:
-                    state["scenes"][0]["poster_asset"] = \
-                        state["poster"]["asset"]
+        # Poster must exist for every stick project, even when this
+        # run only re-rendered later scenes (indices without scene 0),
+        # no scenes at all, or a previous poster was deleted: build
+        # it from the candidate / an existing scene frame instead of
+        # silently leaving no poster.png.
+        self._ensure_stick_poster(
+            root, state, project, candidate=poster_candidate,
+            force=bool(poster_candidate and poster_candidate[0] == 0))
         state.update(status="video_review",
                      message="Review the stick scenes before export.")
         self._save(root, state)
@@ -2614,12 +2694,14 @@ class VideoProduction:
                     return self._public(state, project)
                 indices = [i for i, s in enumerate(state["scenes"]) if s["image_status"] not in {"ready", "approved"}]
                 if is_stick_figure(project["manifest"]):
+                    self._reconcile(root, state)
                     pending = [i for i, s in enumerate(state["scenes"]) if s["video_status"] not in {"ready", "approved"}]
-                    from tara.stick_figure import render_mode as _rm
-                    if not pending and state["scenes"] and \
-                            _rm(project["manifest"].get("stick_render_mode")) == "growth" and \
-                            not (root / "poster.png").is_file():
-                        pending = [0]  # regenerate opening scene + poster
+                    if not pending and state["scenes"]:
+                        # All clips ready but poster missing/stale (any
+                        # stick style): rebuild it from the scene frame
+                        # now; only re-render scene 0 if no frame exists.
+                        if not self._ensure_stick_poster(root, state, project):
+                            pending = [0]
                     if pending:
                         self._start(root, state, lambda stop: self._stick_clips(project, root, state, pending, stop))
                     else:
@@ -2883,6 +2965,11 @@ class VideoProduction:
                         self._start(root, state, lambda stop: self._videos(
                             project, root, state, flagged, stop))
                     return self._public(state, project)
+                if is_stick_figure(project["manifest"]) and \
+                        not self._ensure_stick_poster(root, state, project):
+                    raise ValueError(
+                        "The poster thumbnail could not be created. "
+                        "Prepare the scenes again so a poster frame exists.")
                 for scene in state["scenes"]:
                     scene["video_status"] = "approved"
                 state.update(status="ready", message="Scenes approved and ready to export.")
@@ -3006,6 +3093,12 @@ class VideoProduction:
                    and asset_valid(root / f"clip-{i}.mp4", s.get("video_asset"))
                    for i, s in enumerate(state["scenes"])):
             return None
+        if is_stick_figure(project.get("manifest") or {}):
+            # Export gate: a stick project never exports poster-less;
+            # rebuild from the approved scene frame if it went missing.
+            if not self._ensure_stick_poster(root, state, project):
+                return None
+            self._save(root, state)
         return root, state
 
     @staticmethod

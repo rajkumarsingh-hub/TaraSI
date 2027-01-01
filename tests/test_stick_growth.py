@@ -6,9 +6,11 @@ import wave
 from pathlib import Path
 
 from tara.stick_figure import plan_scenes, render_frame, render_mode
-from tara.stick_growth import (bpm_for_energy, canonical_caption_settings,
-                               caption_chunk, caption_format, caption_lines,
-                               camera_at, counter_value, elbow_angle_deg,
+from tara.stick_growth import (FIGURE_COLORS, FIGURE_EXTENT, RIVAL, W,
+                               bpm_for_energy, camera_framing,
+                               canonical_caption_settings, caption_chunk,
+                               caption_format, caption_lines, camera_at,
+                               counter_value, elbow_angle_deg, figure_layout,
                                format_has_captions, format_has_voice,
                                gait_pose, mix_score, render_poster,
                                render_score, scene_energy, scene_theme,
@@ -146,6 +148,255 @@ class RenderTests(unittest.TestCase):
                                "Why did looking sideways slow him?",
                                "Tiny Stories. Big Motivation.")
         self.assertEqual(poster.size, (1080, 1920))
+
+
+class RivalFramingTests(unittest.TestCase):
+    """Smoke defects: rival indistinct / overlapping / gone at 9.5s."""
+
+    def test_rival_colour_distinct_from_hero(self):
+        hero, rival = FIGURE_COLORS[0], FIGURE_COLORS[1]
+        self.assertEqual(rival, RIVAL)
+        # Saturated coral, not white/grey: channels far apart.
+        self.assertGreater(max(rival) - min(rival), 120)
+        self.assertGreater(abs(hero[1] - rival[1]), 80)
+
+    def test_layout_minimum_separation_no_overlap(self):
+        for count in (2, 3, 4):
+            for energy in (0.0, 0.25, 0.5, 0.75, 1.0):
+                for direction in (1, -1):
+                    pos, height, _gy = figure_layout(count, energy, "run",
+                                                     direction)
+                    for a, b in zip(pos, pos[1:]):
+                        self.assertGreaterEqual(
+                            b - a, 2 * FIGURE_EXTENT * height,
+                            (count, energy, direction, pos, height))
+                    self.assertGreaterEqual(pos[0] - FIGURE_EXTENT * height, 24)
+                    self.assertLessEqual(pos[-1] + FIGURE_EXTENT * height,
+                                         W - 24)
+
+    def test_camera_framing_contains_every_figure(self):
+        for count in (2, 3):
+            pos, height, _gy = figure_layout(count, 1.0, "run", 1)
+            max_scale, cx, _cy, left, right = camera_framing(pos, height)
+            crop_half = W / max_scale / 2
+            self.assertLessEqual(cx - crop_half, left)
+            self.assertGreaterEqual(cx + crop_half, right)
+
+    def test_multi_cast_shots_never_focus_one_figure(self):
+        # Every duration/energy, incl. the finish shot: both in frame.
+        for duration in (2.5, 4.0, 9.2, 10.0, 11.0, 14.0):
+            for energy in (0.05, 0.5, 0.95):
+                shots = shot_list(duration, figures=2, energy=energy)
+                self.assertTrue(all(f == -1 for _t, _s, f in shots),
+                                (duration, energy, shots))
+                self.assertTrue(all(s <= 1.2 for _t, s, _f in shots), shots)
+
+    def _coral_counts(self, img):
+        left = right = 0
+        px = img.load()
+        for y in range(img.height):
+            for x in range(img.width):
+                r, g, b = px[x, y]
+                if r > 200 and 70 < g < 185 and b < 165 and r - b > 90:
+                    if x < img.width // 2:
+                        left += 1
+                    else:
+                        right += 1
+        return left, right
+
+    def test_rival_present_and_separated_through_finish(self):
+        cast, scenes = growth_scenes()
+        for scene in scenes:
+            scene.duration = 9.1     # ~10s scene incl. lead/breath
+        # Opening, old close-up window, 9.5s, and the final tableau.
+        for scene, t in ((scenes[0], 0.4), (scenes[0], 6.0),
+                         (scenes[0], 9.5), (scenes[1], 6.0),
+                         (scenes[-1], 9.5)):
+            img = render_frame(cast, scene, t, 288, 512, zoom=1.06,
+                               progress=min(1.0, t / 10.0))
+            left, right = self._coral_counts(img)
+            self.assertGreater(right, 150, (scene.scene_index, t, left, right))
+            # Rival body stays on its own side: no overlap into hero.
+            self.assertLess(left, right * 0.35, (scene.scene_index, t, left, right))
+
+    def test_poster_shows_rival(self):
+        cast, scenes = growth_scenes()
+        poster = render_poster(cast, scenes[0], "Why did looking sideways "
+                               "slow him?", "Tiny Stories. Big Motivation.")
+        self.assertEqual(poster.size, (1080, 1920))
+        _left, right = self._coral_counts(poster.resize((288, 512)))
+        self.assertGreater(right, 150)
+
+    def test_frame_contrast_and_figure_presence(self):
+        cast, scenes = growth_scenes()
+        img = render_frame(cast, scenes[0], 1.3, 288, 512, progress=0.3)
+        pixels = list(img.getdata())
+        bright = sum(1 for p in pixels if sum(p) > 600)
+        mid = sum(1 for p in pixels if 150 < sum(p) <= 600)
+        self.assertGreater(bright, 500)    # big white hero + HUD
+        self.assertGreater(mid, 3000)      # backdrop/ground not crushed black
+
+
+class PosterGuaranteeTests(unittest.TestCase):
+    """poster.png for every stick style / indices / re-render."""
+
+    def _production(self):
+        from unittest import mock
+        from tara.video_production import VideoProduction
+        return VideoProduction(mock.Mock(), mock.Mock(), mock.Mock())
+
+    def _project(self, style):
+        return {"id": "smoke", "title": "Sideways Slow",
+                "aspect_ratio": "9:16", "frame_rate": 24,
+                "target_duration": 10.0,
+                "manifest": {"visual_style": "stick_figure",
+                             "stick_render_mode": style,
+                             "tagline": "Tiny Stories. Big Motivation."}}
+
+    def _frame(self, root, index=0):
+        from PIL import Image
+        path = root / f"scene-{index}.png"
+        Image.new("RGB", (288, 512), (30, 40, 70)).save(path)
+        return path
+
+    def test_poster_from_scene_frame_for_non_growth_styles(self):
+        for style in ("doodle", "depth", "depth3d"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self._frame(root)
+                state = {"scenes": [{}]}
+                ok = self._production()._ensure_stick_poster(
+                    root, state, self._project(style))
+                self.assertTrue(ok, style)
+                self.assertTrue((root / "poster.png").is_file())
+                self.assertEqual(state["poster"]["file"], "poster.png")
+                self.assertEqual(state["poster"]["source"], "scene_frame")
+                self.assertEqual(state["scenes"][0]["poster_asset"],
+                                 state["poster"]["asset"])
+                from PIL import Image
+                with Image.open(root / "poster.png") as img:
+                    self.assertEqual(img.size, (1080, 1920))
+
+    def test_poster_regenerated_after_deletion_and_state_loss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._frame(root)
+            prod = self._production()
+            state = {"scenes": [{}]}
+            self.assertTrue(prod._ensure_stick_poster(
+                root, state, self._project("doodle")))
+            # File deleted, state kept: regenerate.
+            (root / "poster.png").unlink()
+            self.assertTrue(prod._ensure_stick_poster(
+                root, state, self._project("doodle")))
+            self.assertTrue((root / "poster.png").is_file())
+            # State lost, file kept: adopt with a fresh asset stamp.
+            state = {"scenes": [{}]}
+            self.assertTrue(prod._ensure_stick_poster(
+                root, state, self._project("doodle")))
+            self.assertIn("asset", state["poster"])
+            self.assertEqual(state["scenes"][0]["poster_asset"],
+                             state["poster"]["asset"])
+
+    def test_poster_from_later_scene_candidate_only(self):
+        # Re-render indices without scene 0, growth style, no poster:
+        # candidate from scene 2 must still produce poster.png.
+        cast, scenes = growth_scenes()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame = self._frame(root, 2)
+            state = {"scenes": [{}, {}, {}]}
+            candidate = (2, cast, scenes[2], "Sideways Slow", frame)
+            ok = self._production()._ensure_stick_poster(
+                root, state, self._project("growth"), candidate=candidate)
+            self.assertTrue(ok)
+            self.assertTrue((root / "poster.png").is_file())
+            self.assertEqual(state["poster"]["source"], "growth_poster")
+
+    def test_growth_poster_failure_falls_back_to_scene_frame(self):
+        from unittest import mock
+        cast, scenes = growth_scenes()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            frame = self._frame(root, 0)
+            state = {"scenes": [{}]}
+            candidate = (0, cast, scenes[0], "Sideways Slow", frame)
+            with mock.patch("tara.stick_growth.render_poster",
+                            side_effect=RuntimeError("font missing")):
+                ok = self._production()._ensure_stick_poster(
+                    root, state, self._project("growth"),
+                    candidate=candidate, force=True)
+            self.assertTrue(ok)
+            self.assertEqual(state["poster"]["source"], "scene_frame")
+            self.assertTrue((root / "poster.png").is_file())
+
+    def test_no_poster_without_any_frame_or_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = {"scenes": [{}]}
+            self.assertFalse(self._production()._ensure_stick_poster(
+                Path(tmp), state, self._project("growth")))
+
+    def test_figure_labels_are_intentional_hud_text(self):
+        policy = text_check_policy({
+            "visual_style": "stick_figure", "stick_render_mode": "growth",
+            "stick_caption_format": "captions_only",
+            "story_plan": {"characters": [{"name": "Maya"},
+                                          {"name": "Rival"}],
+                           "narration": [{"text": "Maya runs fast"}]}})
+        result = _adjudicate(
+            {"status": "text_detected", "text": "RIVAL",
+             "reason": "ocr"}, policy)
+        self.assertEqual(result["status"], "clear")
+
+    def test_stick_clips_rerender_later_scene_still_makes_poster(self):
+        # Full wiring: re-render only scene 2 (indices=[1]), any style,
+        # no poster on disk -> poster.png + state asset afterwards,
+        # and the named two-person cast gets no invented third figure.
+        from unittest import mock
+        for style in ("growth", "doodle"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "speech").mkdir()
+                with wave.open(str(root / "speech" / "mix.wav"), "wb") as wav:
+                    wav.setnchannels(2)
+                    wav.setsampwidth(2)
+                    wav.setframerate(48000)
+                    wav.writeframes(b"\x00\x00\x00\x00" * 48000 * 6)
+                project = self._project(style)
+                project["manifest"].update({
+                    "stick_cast_mode": "multiple",
+                    "stick_caption_format": "captions_only",
+                    "source_brief": BRIEF,
+                    "story_plan": {
+                        "characters": [{"name": "Maya"}, {"name": "Rival"}],
+                        "narration": [
+                            {"time_seconds": 0.5, "text": "Maya runs fast"},
+                            {"time_seconds": 3.5, "text": "Rival runs too"}],
+                        "dialogues": []}})
+                state = {"scenes": [
+                    {"start": 0, "end": 72, "shot": {"action": "run"}},
+                    {"start": 72, "end": 144, "shot": {"action": "run"}}]}
+                seen = {}
+
+                def fake_render(cast, scenes, target, **kwargs):
+                    seen["cast"] = [f.name for f in cast]
+                    seen["figures"] = list(scenes[0].figures)
+                    Path(target).write_bytes(b"clip")
+
+                prod = self._production()
+                prod.service.settings.data = {}
+                import threading
+                with mock.patch("tara.stick_figure.render_video",
+                                side_effect=fake_render):
+                    prod._stick_clips(project, root, state, [1],
+                                      threading.Event())
+                self.assertEqual(seen["cast"], ["Maya", "Rival"], style)
+                self.assertEqual(seen["figures"], [0, 1], style)
+                self.assertTrue((root / "poster.png").is_file(), style)
+                self.assertEqual(state["poster"]["file"], "poster.png")
+                self.assertIn("asset", state["poster"])
+                self.assertEqual(state["scenes"][0]["poster_asset"],
+                                 state["poster"]["asset"])
 
 
 class ScoreTests(unittest.TestCase):

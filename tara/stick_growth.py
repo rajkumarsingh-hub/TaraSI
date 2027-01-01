@@ -24,13 +24,20 @@ import re
 W, H = 1080, 1920
 CAPTION_FORMATS = ("narration", "captions_only", "music_only")
 
-INK = (6, 8, 14)
-INK2 = (13, 18, 30)
+INK = (10, 14, 26)
+INK2 = (22, 30, 50)
 WHITE = (250, 251, 253)
-GREY = (198, 206, 220)  # rival must read clearly on the dark stage
+GREY = (198, 206, 220)
+# The rival must never read as a second white/grey hero (the hero's far
+# limbs are grey): a saturated coral body, dark outline, contrasting
+# token/shoes and a name label keep the two cast members unmistakable.
+RIVAL = (255, 122, 89)
+FIGURE_COLORS = (WHITE, RIVAL, (64, 196, 255), (255, 205, 64),
+                 (150, 255, 140), (255, 110, 190))
+OUTLINE = (7, 9, 16)
 GOLD = (244, 183, 64)
 GOLD_TXT = (250, 199, 92)
-MUTED = (158, 166, 182)
+MUTED = (176, 186, 204)
 TEAL = (45, 196, 182)
 
 
@@ -375,7 +382,7 @@ def _vignette(cw, ch):
         d = ImageDraw.Draw(mask)
         d.ellipse([-cw * 0.22, -ch * 0.16, cw * 1.22, ch * 1.16], fill=255)
         mask = mask.filter(ImageFilter.GaussianBlur(cw * 0.16))
-        _cache[key] = mask.point(lambda v: int((255 - v) * 0.55))
+        _cache[key] = mask.point(lambda v: int((255 - v) * 0.36))
     return _cache[key]
 
 
@@ -402,8 +409,13 @@ def _glow(ctx, cx, cy, r, color, alpha):
     ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
 
 
-def _seg_draw(ctx, p1, p2, w1, w2, color):
+def _seg_draw(ctx, p1, p2, w1, w2, color, outline=None):
     mx, my = (p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2
+    if outline is not None:
+        # Dark under-stroke: separates limbs from the backdrop, the
+        # glow and the other figure wherever they cross.
+        pad = max(7.0, (w1 + w2) * 0.22)
+        ctx.line([p1, (mx, my), p2], outline, max(w1, w2) + pad)
     ctx.line([p1, (mx, my)], color, w1)
     ctx.line([(mx, my), p2], color, w2)
     for p, w in ((p1, w1), ((mx, my), (w1 + w2) / 2), (p2, w2)):
@@ -421,10 +433,11 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
     head = (shoulder[0] + (pose.head_dx * h + 0.015 * h) * facing,
             shoulder[1] - 0.055 * h - head_r * 1.12 + pose.head_dy * h)
     col = color + (int(255 * pose.alpha),)
-    torso_w, limb_w, shin_w = h * 0.092, h * 0.063, h * 0.047
+    torso_w, limb_w, shin_w = h * 0.108, h * 0.074, h * 0.056
     thigh = shin = 0.285 * h
     upper, fore = 0.175 * h, 0.165 * h
-    far = mix(color, (10, 12, 20), 0.40) + (col[3],)
+    far = mix(color, (10, 12, 20), 0.34) + (col[3],)
+    edge = OUTLINE + (col[3],)
     joints = {}
     for i in (0, 1):
         foot = (hip[0] + pose.feet[i][0] * h * facing, hip[1] + pose.feet[i][1] * h)
@@ -442,20 +455,19 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
         mid, end = joints[(kind, i)]
         root = shoulders[i] if kind == "arm" else hip
         w1, w2 = arm_w[i] if kind == "arm" else (limb_w, limb_w * 0.85)
-        _seg_draw(ctx, root, mid, w1, w2, c)
-        _seg_draw(ctx, mid, end, w2, shin_w if kind == "leg" else w2 * 0.82, c)
-    _seg_draw(ctx, hip, shoulder, torso_w, torso_w * 0.92, col)
-    _seg_draw(ctx, shoulders[0], shoulders[1], torso_w * 0.80, torso_w * 0.80, col)
+        _seg_draw(ctx, root, mid, w1, w2, c, outline=edge)
+        _seg_draw(ctx, mid, end, w2, shin_w if kind == "leg" else w2 * 0.82, c,
+                  outline=edge)
+    _seg_draw(ctx, hip, shoulder, torso_w, torso_w * 0.92, col, outline=edge)
+    _seg_draw(ctx, shoulders[0], shoulders[1], torso_w * 0.80, torso_w * 0.80, col,
+              outline=edge)
     for kind, i in (("leg", 1), ("arm", 1)):
         mid, end = joints[(kind, i)]
         root = shoulders[i] if kind == "arm" else hip
         w1, w2 = arm_w[i] if kind == "arm" else (limb_w, limb_w * 0.85)
-        if kind == "arm":   # dark under-stroke separates arm from torso
-            edge = (16, 20, 32, col[3])
-            _seg_draw(ctx, root, mid, w1 + h * 0.016, w2 + h * 0.016, edge)
-            _seg_draw(ctx, mid, end, w2 + h * 0.016, w2 * 0.82 + h * 0.016, edge)
-        _seg_draw(ctx, root, mid, w1, w2, col)
-        _seg_draw(ctx, mid, end, w2, shin_w if kind == "leg" else w2 * 0.82, col)
+        _seg_draw(ctx, root, mid, w1, w2, col, outline=edge)
+        _seg_draw(ctx, mid, end, w2, shin_w if kind == "leg" else w2 * 0.82, col,
+                  outline=edge)
     for i in (0, 1):
         (exx, eyy), (hx, hy) = joints[("arm", i)]
         dl = math.hypot(hx - exx, hy - eyy) or 1.0
@@ -466,18 +478,21 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
                 - uy * math.sin(k / 14 * 2 * math.pi) * lb,
                 cy + uy * math.cos(k / 14 * 2 * math.pi) * la
                 + ux * math.sin(k / 14 * 2 * math.pi) * lb) for k in range(14)]
-        ctx.poly(pts, fill=col if i else far)
+        ctx.poly(pts, fill=col if i else far, outline=edge, width=max(2.0, h * 0.008))
         fx, fy = joints[("leg", i)][1]
         sc = (shoe + (col[3],)) if shoe else (col if i else far)
         ctx.poly([(fx - 0.030 * h * facing, fy - 0.010 * h),
                   (fx + 0.062 * h * facing, fy - 0.010 * h),
                   (fx + 0.070 * h * facing, fy + 0.013 * h),
-                  (fx - 0.030 * h * facing, fy + 0.013 * h)], fill=sc)
+                  (fx - 0.030 * h * facing, fy + 0.013 * h)], fill=sc,
+                 outline=edge, width=max(2.0, h * 0.008))
     _seg_draw(ctx, shoulder, (head[0], head[1] + head_r * 0.6),
-              h * 0.05, h * 0.045, col)
-    # Bean head: taller than wide, shadow crescent on the far side.
+              h * 0.056, h * 0.05, col, outline=edge)
+    # Bean head: taller than wide, shadow crescent on the far side,
+    # dark outline so a white head never merges with glow/backdrop.
     ctx.ellipse([head[0] - head_r, head[1] - head_r * 1.12,
-                 head[0] + head_r, head[1] + head_r * 1.12], fill=col)
+                 head[0] + head_r, head[1] + head_r * 1.12], fill=col,
+                outline=edge, width=max(3.0, h * 0.016))
     crescent = [(head[0] + head_r * math.cos(math.radians(a)),
                  head[1] + head_r * 1.12 * math.sin(math.radians(a)))
                 for a in range(-70, 71, 14)]
@@ -567,7 +582,7 @@ def _backdrop(ctx, scene, t, cam_d, warm, energy):
     if warm > 0:
         _glow(ctx, 540, 1250, 780, (244, 170, 80), 0.26 * warm)
     # far layer (parallax 0.15): skyline / hills / trees
-    far_col = mix((16, 22, 38), (52, 40, 44), warm) + (255,)
+    far_col = mix((34, 46, 74), (74, 56, 58), warm) + (255,)
     off = -(cam_d * 0.15) % 360
     for i in range(-1, 5):
         x = off + i * 360
@@ -578,7 +593,7 @@ def _backdrop(ctx, scene, t, cam_d, warm, energy):
                 for wx in range(int(x + 55), int(x + 190), 48):
                     if (wx * 7 + wy * 13) % 5:
                         ctx.rect([wx, wy, wx + 16, wy + 22],
-                                 fill=(244, 200, 110, 90))
+                                 fill=(255, 214, 130, 150))
         elif place in ("river", "farm"):
             ctx.poly([(x - 60, horizon), (x + 180, horizon - 190),
                       (x + 420, horizon)], fill=far_col)
@@ -587,7 +602,7 @@ def _backdrop(ctx, scene, t, cam_d, warm, energy):
                         fill=far_col)
             ctx.rect([x + 168, horizon - 190, x + 192, horizon], fill=far_col)
     # mid layer (parallax 0.45)
-    mid_col = mix((11, 15, 27), (38, 30, 36), warm) + (255,)
+    mid_col = mix((20, 28, 48), (52, 40, 46), warm) + (255,)
     off = -(cam_d * 0.45) % 520
     for i in range(-1, 4):
         x = off + i * 520
@@ -596,7 +611,7 @@ def _backdrop(ctx, scene, t, cam_d, warm, energy):
             ctx.poly([(x + 30, horizon - 190), (x + 200, horizon - 310),
                       (x + 370, horizon - 190)], fill=mid_col)
             ctx.rect([x + 170, horizon - 120, x + 230, horizon],
-                     fill=(244, 200, 110, 120))
+                     fill=(255, 214, 130, 175))
         elif place in ("city", "market", "school"):
             ctx.rect([x + 80, horizon - 260, x + 300, horizon], fill=mid_col)
         else:
@@ -604,18 +619,18 @@ def _backdrop(ctx, scene, t, cam_d, warm, energy):
                         fill=mid_col)
             ctx.rect([x + 208, horizon - 150, x + 232, horizon], fill=mid_col)
     # ground + lane
-    ctx.rect([0, horizon, W, H], fill=mix((9, 12, 21), (30, 24, 28), warm) + (255,))
-    ctx.rect([0, horizon, W, horizon + 4], fill=(70, 82, 110, 160))
+    ctx.rect([0, horizon, W, H], fill=mix((16, 22, 38), (42, 34, 38), warm) + (255,))
+    ctx.rect([0, horizon, W, horizon + 6], fill=(130, 152, 190, 210))
     # speed dashes: ground travels at gait ground speed (no skating)
     dash_off = -(cam_d % 240)
-    speed_alpha = int(60 + 140 * energy)
+    speed_alpha = int(110 + 130 * energy)
     for lane_y, dash_w in ((1420, 90), (1620, 130)):
         for i in range(-1, 7):
             x = dash_off + i * 240
             ctx.rect([x, lane_y, x + dash_w, lane_y + 7],
-                     fill=(120, 140, 175, speed_alpha))
+                     fill=(165, 188, 224, speed_alpha))
     # spotlight pool under the action
-    _glow(ctx, 540, 1400, 560, (190, 215, 255), 0.10 + 0.08 * energy)
+    _glow(ctx, 540, 1400, 620, (190, 215, 255), 0.17 + 0.10 * energy)
     # weather particles
     weather = getattr(scene, "weather", "")
     if weather in ("rain", "sun") or getattr(scene, "time_of_day", "") == "night":
@@ -641,11 +656,66 @@ def _particles(ctx, t, kind, n=36, seed=3):
 
 
 # ---------------------------------------------------------------- camera
+# A running figure's feet/hands/cap reach about this fraction of its
+# height either side of its centre; layout and camera both budget for
+# it so figures neither overlap each other nor leave the frame.
+FIGURE_EXTENT = 0.33
+
+
+def figure_layout(count, energy=0.5, action="stand", direction=1):
+    """(positions, figure_height, ground_y) in 1080x1920 design coords.
+
+    Multi-cast spacing is a hard minimum: adjacent centres are at
+    least 2*FIGURE_EXTENT*height + margin apart, so extended limbs
+    cannot overlap.  The rival's energy drift is small and clamped
+    inside that spacing and inside the frame -- it can never drift
+    into the hero or out of shot, whatever the scene energy.
+    """
+    count = max(1, int(count or 1))
+    if count == 1:
+        return [540.0], 740.0, 1540.0
+    if count == 2:
+        height, ground = 660.0, 1540.0
+        hero, rival = 292.0, 788.0
+        if action in ("run", "walk", "carry", "hold"):
+            drift = clamp((0.5 - clamp(energy)) * 72.0, -36.0, 36.0)
+            rival += drift * (1 if direction >= 0 else -1)
+        min_sep = 2 * FIGURE_EXTENT * height + 36.0
+        rival = clamp(rival, hero + min_sep, W - FIGURE_EXTENT * height - 24.0)
+        return [hero, rival], height, ground
+    # 3+: spread across the safe width, shrink figures to keep the
+    # same no-overlap spacing instead of crowding them together.
+    left, right = 215.0, 865.0
+    spacing = (right - left) / (count - 1)
+    height = clamp((spacing - 28.0) / (2 * FIGURE_EXTENT), 300.0, 520.0)
+    return [left + spacing * i for i in range(count)], height, 1500.0
+
+
+def camera_framing(positions, height, margin=56.0):
+    """(max_scale, cx, cy, left, right) framing EVERY figure.
+
+    max_scale is the tightest zoom whose crop still contains every
+    figure's full extent plus margin; multi-cast shots are capped at
+    it, so no close-up, zoom or finish can crop a cast member out.
+    """
+    positions = [float(x) for x in positions] or [540.0]
+    extent = FIGURE_EXTENT * float(height)
+    left = min(positions) - extent
+    right = max(positions) + extent
+    span = max(1.0, right - left + 2 * margin)
+    return W / span, (left + right) / 2.0, 1080.0, left, right
+
+
 def shot_list(duration, figures=1, energy=0.5):
     """Camera shots for a scene: framing change every ~2.3s.
 
-    Returns [(t_start, scale, focus_index_or_-1)] alternating wide and
-    close-up, opening close on the hook and pushing in at high energy.
+    Returns [(t_start, scale, focus_index_or_-1)].  Single-cast scenes
+    alternate wide and hero close-up.  Multi-cast scenes NEVER focus
+    one figure: every shot (opening, mid-scene and the finish, at any
+    energy) frames the whole cast, alternating wide with a gentle
+    push-in that camera_framing() caps in the renderer.  The old
+    single-figure close-ups cropped the rival out for whole shots --
+    and, when the last shot was one, for the finish too.
     """
     duration = max(0.5, float(duration or 0.5))
     n = max(1, round(duration / 2.3))
@@ -653,18 +723,18 @@ def shot_list(duration, figures=1, energy=0.5):
     multi = figures >= 2
     for i in range(n):
         t0 = duration * i / n
-        if i == 0:
-            # Opening must establish BOTH figures in a multi-cast scene;
-            # a tight hero close-up hides the rival entirely.
-            scale, focus = (1.05, -1) if multi else (1.38, 0)
+        if multi:
+            scale = 1.06 if i == 0 else 1.0 if i % 2 == 1 else \
+                1.12 + 0.04 * clamp(energy)
+            if i == n - 1 and n > 1:
+                scale = 1.10          # finish: both, slightly pushed in
+            focus = -1
+        elif i == 0:
+            scale, focus = 1.38, 0
         elif i % 2 == 1:
-            scale, focus = (1.0, -1) if multi else (1.14, -1)  # wide/both
+            scale, focus = 1.14, -1
         else:
-            scale = (1.42 + 0.10 * clamp(energy)) if multi else \
-                1.82 + 0.18 * clamp(energy)
-            focus = (i // 2) % max(1, figures)         # close-up, rotate cast
-        if i == n - 1 and energy > 0.7:
-            scale, focus = (1.28, -1) if multi else (1.9, 0)  # finish: both visible
+            scale, focus = 1.82 + 0.18 * clamp(energy), 0
         shots.append((round(t0, 3), round(scale, 3), focus))
     return shots
 
@@ -795,11 +865,11 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
         # rival counter lags/leads by energy gap: derived, not scripted
         gap = (scene_energy(scene, index, count) - 0.5) * t * 4
         vals = [value, max(0.0, value - gap)]
-        cols = [WHITE, (232, 220, 220)]
+        cols = [WHITE, RIVAL]
         for n, (name, val) in enumerate(zip(names, vals)):
             cx = 272 if n == 0 else 808
             ctx.text((cx, 104), name, 45,
-                     (GOLD_TXT if n == 0 else (214, 92, 84)) + (255,),
+                     (GOLD_TXT if n == 0 else RIVAL) + (255,),
                      spacing=2)
             ctx.text((cx, 182), f"{int(val)} {unit}" if unit == "M"
                      else f"{int(val)}", 100, cols[n] + (255,))
@@ -809,7 +879,7 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
             label = (f"{names[0]} +{abs(diff):.0f} M" if diff > 0.5 else
                      f"{names[1]} +{abs(diff):.0f} M" if diff < -0.5
                      else "LEVEL")
-            col = GOLD_TXT if diff >= -0.5 else (214, 92, 84)
+            col = GOLD_TXT if diff >= -0.5 else RIVAL
             w = ctx.text_w(label, 44) + 56
             ctx.d.rounded_rectangle(
                 [(540 - w / 2) * ctx.ss, 240 * ctx.ss,
@@ -858,6 +928,18 @@ _TOKEN_KINDS = {"cap": "cap", "band": "band", "scarf": "scarf",
                 "flower": "band", "tie": "scarf"}
 
 
+def _figure_label(ctx, x, y, name, color):
+    """Name pill above a figure's head, in its body/accent colour."""
+    size = 42
+    w = ctx.text_w(name, size) + 44
+    x0 = clamp(x - w / 2, 16, W - w - 16)
+    ctx.d.rounded_rectangle(
+        [x0 * ctx.ss, (y - 34) * ctx.ss, (x0 + w) * ctx.ss, (y + 34) * ctx.ss],
+        radius=34 * ctx.ss, fill=(5, 7, 13, 218),
+        outline=color + (255,), width=max(2, int(4 * ctx.ss)))
+    ctx.text((x0 + w / 2, y), name, size, WHITE + (255,), spacing=2)
+
+
 def render_growth_frame(cast, scene, t, width=576, height=1024,
                         labels=False, zoom=1.0, progress=0.0, palette=None,
                         previous_direction=None):
@@ -887,8 +969,7 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
         cam_d = t * 26 * direction
     _backdrop(ctx, scene, t, cam_d, warm, energy)
     idxs = scene.figures or [0]
-    gy = 1480 if len(idxs) == 1 else 1420
-    fig_h = 560 if len(idxs) == 1 else 500
+    layout_x, fig_h, gy = figure_layout(len(idxs), energy, action, direction)
     positions = {}
     layer = Image.new("RGBA", (ctx.cw, ctx.ch), (0, 0, 0, 0))
     lctx = _Ctx.__new__(_Ctx)
@@ -896,30 +977,45 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     lctx.img = layer
     lctx.d = ImageDraw.Draw(layer, "RGBA")
     shadows = []
+    label_marks = []   # (x, head_top_y, name, colour)
+    token_colors = (None, (45, 110, 255), (255, 90, 160), (45, 196, 182),
+                    (128, 62, 176), (35, 92, 168))
+    shoe_colors = (TEAL, GOLD, (255, 110, 190), TEAL, GOLD, TEAL)
     for n, fi in enumerate(idxs):
         fig = cast[fi % len(cast)]
-        x = 540 if len(idxs) == 1 else 345 + 390 * n / max(1, len(idxs) - 1)
-        # locomotion: hero holds frame, rival drifts by energy gap
-        if len(idxs) >= 2 and action in ("run", "walk", "carry", "hold"):
-            x += (0 if n == 0 else (0.5 - energy) * 160) * direction
+        x = layout_x[n]
         positions[fi] = x
         pose = action_pose(action, t + n * 0.37, energy if n == 0
                            else clamp(energy * 0.82))
         if getattr(scene, "expression", "") == "sad":
             pose.gaze = -1.0 if action == "run" else 0.3
             pose.head_dy += 0.015
-        color = WHITE if n == 0 else GREY
-        token = tuple(fig.color) if n == 0 else mix(tuple(fig.color),
-                                                    (90, 90, 100), 0.35)
-        draw_figure(lctx, x, gy + (28 if n else 0), fig_h * fig.scale,
-                    color, pose, facing=direction, token=token,
-                    token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
-                    shoe=TEAL if n == 0 else None)
+        # Saturated, mutually distinct body colour per cast member:
+        # white hero, coral rival, then cyan/gold/... -- never grey.
+        color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
+        accent = tuple(fig.color) if n == 0 else token_colors[n % len(token_colors)]
+        # Same ground line for everyone (the old +28 rival offset read
+        # as a second, lower lane); near-equal heights so the rival is
+        # not diminished.
+        this_h = fig_h * clamp(float(getattr(fig, "scale", 1.0) or 1.0),
+                               0.96, 1.05)
+        head, _hip, _joints = draw_figure(
+            lctx, x, gy, this_h, color, pose, facing=direction,
+            token=accent,
+            token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
+            shoe=shoe_colors[n % len(shoe_colors)])
         shadows.append((x, fig_h * 0.30))
+        label_marks.append((x, head[1] - this_h / 9.1 * 1.12,
+                            str(getattr(fig, "name", "") or "").upper()[:14],
+                            GOLD_TXT if n == 0 else color))
         if getattr(scene, "prop", "") and n == 0:
             _prop(ctx, scene.prop, x + direction * fig_h * 0.22,
                   gy - fig_h * 0.42, fig_h, t)
-    _composite(ctx, layer, gy + 28, shadows)
+    _composite(ctx, layer, gy, shadows)
+    if len(idxs) >= 2 and getattr(scene, "hud", True):
+        for lx, top_y, name, col in label_marks:
+            if name:
+                _figure_label(ctx, lx, top_y - 46, name, col)
     shots = shot_list(duration, len(idxs), energy)
 
     def focus_x(focus):
@@ -930,7 +1026,14 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     scale, cx, cy = camera_at(shots, t, focus_x)
     if tableau:
         scale, cx, cy = 1.2, 540, 1040
-    img = ctx.finish(width, height, cam_scale=scale * max(0.8, zoom),
+    effective = scale * max(0.8, float(zoom or 1.0))
+    if len(idxs) >= 2:
+        # Hard framing guarantee: cap the combined shot+zoom scale at
+        # the tightest crop containing every figure, centred on the
+        # cast -- through the finish, at any t/energy/direction.
+        max_scale, cx, cy, _l, _r = camera_framing(layout_x, fig_h)
+        effective = min(effective, max_scale)
+    img = ctx.finish(width, height, cam_scale=effective,
                      cam_cx=cx, cam_cy=cy)
     # HUD after camera move: always readable / in safe area
     if getattr(scene, "hud", True):
@@ -977,49 +1080,85 @@ def _prop(ctx, prop, x, y, h, t):
 
 
 def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
-    """9:16 poster/thumbnail: big hero, title with gold accent word."""
+    """9:16 poster/thumbnail: whole cast, title with gold accent word.
+
+    A multi-cast scene shows the rival too, in its distinct colour
+    with its name label -- a poster that silently drops the rival
+    mis-sells the story and hides the cast the video is about.
+    """
     from PIL import Image, ImageDraw
     index = int(getattr(scene, "scene_index", 0) or 0)
     count = int(getattr(scene, "scene_count", 1) or 1)
     energy = max(0.55, scene_energy(scene, index, count))
-    ctx = _Ctx(1.0, mix(INK, (16, 18, 34), 0.4), mix(INK2, (58, 42, 38), 0.5))
+    ctx = _Ctx(1.0, mix(INK, (20, 24, 44), 0.4), mix(INK2, (66, 48, 42), 0.5))
     _backdrop(ctx, scene, 1.2, 300, 0.45, energy)
     layer = Image.new("RGBA", (ctx.cw, ctx.ch), (0, 0, 0, 0))
     lctx = _Ctx.__new__(_Ctx)
     lctx.ss, lctx.cw, lctx.ch = 1.0, ctx.cw, ctx.ch
     lctx.img = layer
     lctx.d = ImageDraw.Draw(layer, "RGBA")
-    fig = cast[0]
-    pose = action_pose(scene.action or "run", 0.42, energy)
-    draw_figure(lctx, 540, 1520, 760, WHITE, pose, facing=1,
-                token=tuple(fig.color),
-                token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"), shoe=TEAL)
-    _composite(ctx, layer, 1520, [(540, 230)])
+    idxs = list(getattr(scene, "figures", None) or range(min(2, len(cast))))
+    idxs = idxs[:3] or [0]
+    if len(idxs) == 1:
+        spots = [(540.0, 800.0)]
+    elif len(idxs) == 2:
+        spots = [(300.0, 720.0), (792.0, 700.0)]
+    else:
+        spots = [(215.0, 500.0), (540.0, 520.0), (865.0, 500.0)]
+    token_colors = (None, (45, 110, 255), (255, 90, 160))
+    shoe_colors = (TEAL, GOLD, (255, 110, 190))
+    shadows, marks = [], []
+    for n, fi in enumerate(idxs):
+        fig = cast[fi % len(cast)]
+        x, fig_h = spots[n]
+        pose = action_pose(scene.action or "run", 0.42 + n * 0.37,
+                           energy if n == 0 else clamp(energy * 0.82))
+        color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
+        accent = tuple(fig.color) if n == 0 else token_colors[n % len(token_colors)]
+        head, _hip, _j = draw_figure(
+            lctx, x, 1560, fig_h, color, pose, facing=1, token=accent,
+            token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
+            shoe=shoe_colors[n % len(shoe_colors)])
+        shadows.append((x, fig_h * 0.30))
+        marks.append((x, head[1] - fig_h / 9.1 * 1.12,
+                      str(getattr(fig, "name", "") or "").upper()[:14],
+                      GOLD_TXT if n == 0 else color))
+    _composite(ctx, layer, 1560, shadows)
+    if len(idxs) >= 2:
+        for lx, top_y, name, col in marks:
+            if name:
+                _figure_label(ctx, lx, top_y - 46, name, col)
     title = str(title or "Tiny Stories. Big Motivation.").strip()
     accent = accent_word(title)
     words = title.upper().split()
-    lines, line = [], ""
-    for w in words:
-        if line and ctx.text_w(line + " " + w, 118) > 940:
+    # Shrink the title until it fits above the cast in <=4 lines.
+    size = 118
+    while size > 64:
+        lines, line = [], ""
+        for w in words:
+            if line and ctx.text_w(line + " " + w, size) > 950:
+                lines.append(line)
+                line = w
+            else:
+                line = (line + " " + w).strip()
+        if line:
             lines.append(line)
-            line = w
-        else:
-            line = (line + " " + w).strip()
-    if line:
-        lines.append(line)
-    y = 240
+        if len(lines) <= 4:
+            break
+        size -= 10
+    y = 215
     for line in lines[:4]:
         line_words = line.split()
-        widths = [ctx.text_w(w + " ", 118) for w in line_words]
-        x = 540 - (sum(widths) - ctx.text_w(" ", 118)) / 2
+        widths = [ctx.text_w(w + " ", size) for w in line_words]
+        x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
         for w, ww in zip(line_words, widths):
             col = GOLD_TXT if w.strip(".,!?").lower() == accent else WHITE
-            ctx.text((x, y), w, 118, col + (255,), anchor="lm")
+            ctx.text((x, y), w, size, col + (255,), anchor="lm")
             x += ww
-        y += 136
+        y += int(size * 1.16)
     if tagline:
-        ctx.text((540, 1760), str(tagline).upper(), 44,
-                 (214, 224, 240, 255), spacing=8)
+        ctx.text((540, 1785), str(tagline).upper(), 44,
+                 (226, 234, 248, 255), spacing=8)
     return ctx.finish(width, height)
 
 
