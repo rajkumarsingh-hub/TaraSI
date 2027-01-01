@@ -2138,6 +2138,14 @@ class VideoServiceMixin:
                                   "scene_image_reviews": image_reviews, "scene_speech_reviews": speech_reviews,
                                   "scene_soundscape_reviews": sound_reviews,
                                   "approval_percent": 0, "user_approved_scenes": True,
+                                  "attention_reasons": (
+                                      [] if passed else
+                                      [r for r in reviews + image_reviews
+                                       if not scene_review_passed(r)]
+                                      + [f"speech:{r}" for r in speech_reviews
+                                         if r not in {"verified", "not_requested", "deferred_to_export"}]
+                                      + [f"soundscape:{r}" for r in sound_reviews
+                                         if r not in {"mixed", "not_requested"}]),
                                   "outcome": ((production_state["scenes"][-1].get("outcome")
                                                if production_state.get("scenes") else None)
                                               or None),

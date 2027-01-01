@@ -427,7 +427,11 @@ def demo_story():
 
 
 def scene_seconds(scene):
-    return max(MIN_SCENE_SECONDS, LEAD_SECONDS + float(scene.duration or 0) + BREATH_SECONDS)
+    exact = getattr(scene, "exact_seconds", None)
+    if exact:
+        return float(exact)
+    return max(MIN_SCENE_SECONDS,
+               LEAD_SECONDS + float(scene.duration or 0) + BREATH_SECONDS)
 
 
 # --- skeleton -----------------------------------------------------------

@@ -121,10 +121,25 @@ def prepare_timing(project, root, settings, stop, progress=None):
                 lengths[_cue_key(cue, visible)] = max(
                     1.6, len(str(cue.get("text") or "").split()) / 2.4 + 0.6)
     groups = [[] for _ in scenes]
-    for cue, visible in cues:
-        at = float(cue["time_seconds"])
-        index = next((i for i, s in enumerate(scenes) if s["start"]/fps <= at < s["end"]/fps), len(scenes)-1)
-        groups[index].append((cue, visible, lengths[_cue_key(cue, visible)]))
+    if no_voice and cues and scenes:
+        # Captions-only: planner cue times lag scene boundaries
+        # (reading-time cumulative), so captions trailed a scene and
+        # the payoff line never appeared.  Assign cues sequentially
+        # across scenes in story order; timing retimes them inside
+        # each planned scene.
+        for k, (cue, visible) in enumerate(cues):
+            index = min(len(scenes) - 1,
+                        k * len(scenes) // max(1, len(cues)))
+            groups[index].append(
+                (cue, visible, lengths[_cue_key(cue, visible)]))
+    else:
+        for cue, visible in cues:
+            at = float(cue["time_seconds"])
+            index = next((i for i, s in enumerate(scenes)
+                          if s["start"]/fps <= at < s["end"]/fps),
+                         len(scenes)-1)
+            groups[index].append(
+                (cue, visible, lengths[_cue_key(cue, visible)]))
     original = [s["end"]-s["start"] for s in scenes]
     if still:
         # Scene duration is derived from measured narration + breath.

@@ -2416,7 +2416,7 @@ class VideoProduction:
             start, end = scene["start"] / fps, scene["end"] / fps
             duration = end - start
             frames = scene["end"] - scene["start"]
-            extra = fade_frames if i < len(state["scenes"]) - 1 else 0
+            extra = 0   # hard-cut assembly: no crossfade tail
             shot = scene.get("shot") or {}
             lines = [str(c.get("text") or "") for c in narration
                      if start <= float(c.get("time_seconds", -1)) < end]
@@ -2529,8 +2529,11 @@ class VideoProduction:
                           "time_of_day": stick_scene.time_of_day,
                           "weather": stick_scene.weather,
                           "action": stick_scene.action}
-            stick_scene.duration = max(
-                0.1, (frames + extra) / fps - 0.9)
+            stick_scene.duration = max(0.1, duration - 0.9)
+            # Clip length equals the exact scene duration, so scene
+            # progress reaches 1.0 at the cut (HUD/caption/tableau
+            # complete, no jump at boundaries).
+            stick_scene.exact_seconds = duration
             target = root / f"clip-{i}.mp4"
             (root / f"preview-{i}.mp4").unlink(missing_ok=True)
             poster = root / f"scene-{i}.png"

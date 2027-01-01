@@ -1206,7 +1206,7 @@ def _hud_counters(ctx, cast, scene, t, progress, index, count):
         ctx.text((cx, 182), f"{val} {unit}" if unit == "M" else f"{val}",
                  100, cols[n] + (255,))
     ctx.line([(540, 80), (540, 222)], (100, 114, 142, 170), 2)
-    if t > 0.4:
+    if t > 0.05:
         diff = vals[0] - vals[1]
         label = hud_gap_label(names, vals, unit)
         col = GOLD_TXT if diff >= 0 else RIVAL
@@ -1286,7 +1286,7 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
             ctx.text((cx, 182), f"{val} {unit}" if unit == "M"
                      else f"{val}", 100, cols[n] + (255,))
         ctx.line([(540, 80), (540, 222)], (100, 114, 142, 170), 2)
-        if t > 0.4:
+        if t > 0.05:
             diff = vals[0] - vals[1]
             label = hud_gap_label(names, vals, unit)
             col = GOLD_TXT if diff >= 0 else RIVAL

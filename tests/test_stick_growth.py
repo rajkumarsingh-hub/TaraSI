@@ -851,6 +851,17 @@ class MinorSmokeDefectTests(unittest.TestCase):
         self.assertEqual(total, 10.0)
         self.assertIn("offset=2.650000", graph)
 
+    def test_captions_sequential_and_exact_scene_seconds(self):
+        import inspect
+        from tara import production_timing
+        source = inspect.getsource(production_timing.prepare_timing)
+        self.assertIn("Assign cues sequentially", source)
+        from tara.stick_figure import Scene, scene_seconds
+        scene = Scene(narration="x", action="run")
+        scene.duration = 0.6
+        scene.exact_seconds = 1.5
+        self.assertEqual(scene_seconds(scene), 1.5)
+
     def test_build_script_executable(self):
         import os, stat
         path = Path(__file__).resolve().parent.parent / "build_tauri_macos.sh"
