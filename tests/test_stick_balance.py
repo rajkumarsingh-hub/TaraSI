@@ -112,6 +112,33 @@ class ProportionGateTests(unittest.TestCase):
                     self.assertTrue(0.3 < shin < 0.68, (action, shin))
 
 
+    def test_near_arm_front_layer_motion_strip(self):
+        # Raj: near (right) hand must stay attached/visible while
+        # running; far (left) may hide behind the body.  Pixel-probe
+        # near shoulder/elbow/hand across a run cycle: bright skin
+        # or red sleeve at each joint, never vest-painted-over.
+        from tara.stick_cinematic3d import render_cinematic3d_scene
+        from tara.stick_figure import Figure, Scene
+        cast = [Figure("Hero", color=(214, 48, 49), accessory="cap"),
+                Figure("Rival", color=(45, 110, 255),
+                       accessory="scarf")]
+        for t in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
+            scene = Scene(render_style="growth", duration=2,
+                          figures=[0, 1], scene_index=1, scene_count=4,
+                          action="run", place="track",
+                          narration="quiet", outcome="hero_wins")
+            scene.timeline_start, scene.timeline_end = 0, 1
+            img, _m, info = render_cinematic3d_scene(
+                cast, scene, t, 576, 1024, progress=0.45)
+            screen = info["figures"][0]["screen"]
+            for joint in ("sh1", "elbow1", "hand1"):
+                x, y = screen[joint]
+                best = max(
+                    sum(img.getpixel((int(x + dx), int(y + dy)))[:3])
+                    for dx in (-4, 0, 4) for dy in (-4, 0, 4))
+                self.assertGreater(best, 300, (t, joint, best))
+
+
 class PoseGateTests(unittest.TestCase):
     def test_all_actions_pass_gates_varied(self):
         for action in ("run", "walk", "carry", "hold", "climb", "sit",

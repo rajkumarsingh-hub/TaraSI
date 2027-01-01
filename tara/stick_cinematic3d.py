@@ -703,11 +703,6 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 color, alpha, **soft)
         capsule(cv, cam, J["knee1"], J["foot1"], P["shin_r"] * R,
                 color, alpha, **soft)
-    if want_torso:
-        capsule(cv, cam, J["sh1"], J["elbow1"], P["upper_arm_r"] * R,
-                color, alpha, **soft)
-        capsule(cv, cam, J["elbow1"], J["hand1"],
-                P["forearm_r"] * R, color, alpha, **soft)
     if clothing and token and want_torso:
         # slim single-colour vest (no stripes/bands/segments): one
         # hem line and one soft fold line only
@@ -743,6 +738,24 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 (sh_v[0] + 0.012 * R, sh_v[1] - 0.05 * R, fold_z),
                 0.006 * R, mix(token, (8, 10, 16), 0.30), alpha,
                 spec=0.0, rim=0.0, ao=0.0)
+    if want_torso:
+        # Near arm is the FRONT layer: painted after torso/vest so
+        # shoulder pivot, upper arm, elbow, wrist and hand stay
+        # attached and visible through the whole motion cycle.
+        # (Far arm above is behind the torso and may be occluded.)
+        capsule(cv, cam, J["sh1"], J["elbow1"], P["upper_arm_r"] * R,
+                color, alpha, **soft)
+        capsule(cv, cam, J["elbow1"], J["hand1"],
+                P["forearm_r"] * R, color, alpha, **soft)
+        if clothing and token:
+            sh, el = J["sh1"], J["elbow1"]
+            sleeve_end = tuple(sh[k] + (el[k] - sh[k]) * 0.42
+                               for k in range(3))
+            capsule(cv, cam, sh, sleeve_end, P["sleeve_r"] * R,
+                    mix(token, (8, 10, 16), 0.18), alpha,
+                    fabric=0.35, spec=0.05, rim=0.18, ao=0.08)
+            sphere(cv, cam, sh, P["shoulder_r"] * R,
+                   mix(token, (8, 10, 16), 0.12), alpha, spec=0.06)
     if clothing and token and want_legs:
         for i in (0, 1):                # slim shorts, single colour
             hip_i = J.get(f"hip{i}", J["hip"])
