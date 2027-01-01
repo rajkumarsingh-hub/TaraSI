@@ -686,5 +686,103 @@ class StoryOutcomeTests(unittest.TestCase):
         self.assertGreater(right, left)
 
 
+class MinorSmokeDefectTests(unittest.TestCase):
+    """HUD gap, overtake overlap/seated, caption lag, payoff overlap,
+    frame-review note, outcome/poster metadata, build script mode."""
+
+    def test_hud_gap_matches_displayed_counters(self):
+        from tara.stick_growth import hud_counter_values, hud_gap_label
+        _cast, scenes = growth_scenes()
+        scene = scenes[0]
+        scene.outcome = "hero_wins"
+        scene.place = "stairs"
+        scene.action = "run"
+        scene.narration = "Steady steps beat a fast start on the stairs."
+        for index in range(5):
+            for prog in (0.0, 0.25, 0.5, 0.75, 1.0):
+                scene._hud_progress = prog
+                scene.counter_start = index * 3
+                vals, unit = hud_counter_values(scene, prog * 2, index, 5)
+                label = hud_gap_label(["HERO", "RIVAL"], vals, unit)
+                diff = vals[0] - vals[1]
+                if diff == 0:
+                    self.assertEqual(label, "LEVEL", (vals, label))
+                elif diff > 0:
+                    self.assertEqual(label, f"HERO +{diff} STEPS")
+                else:
+                    self.assertEqual(label, f"RIVAL +{-diff} STEPS")
+        # The exact smoke readings can no longer occur.
+        self.assertEqual(hud_gap_label(["HERO", "RIVAL"], [0, 2], "STEP"),
+                         "RIVAL +2 STEPS")
+        self.assertEqual(hud_gap_label(["HERO", "RIVAL"], [13, 14], "STEP"),
+                         "RIVAL +1 STEPS")
+
+    def test_overtake_never_overlaps(self):
+        from tara.stick_growth import race_layout
+        for outcome in ("hero_wins", "hero_loses"):
+            for k in range(101):
+                pos, _h, _g, lanes = race_layout(
+                    2, 0.8, "run", 1, outcome, k / 100)
+                self.assertGreaterEqual(abs(pos[0] - pos[1]), 300,
+                                        (outcome, k, pos))
+                self.assertLessEqual(abs(lanes[0] - lanes[1]), 68)
+
+    def test_race_scene_never_seated_and_climb_is_run(self):
+        cast, scenes = plan_scenes(
+            "Hero climbs the stairs. Rival climbs the stairs. "
+            "Hero wins the race.", "multiple", count=2,
+            names=["Hero", "Rival"])
+        self.assertEqual(scenes[0].action, "run")
+        # Even a sit-planned beat renders as a race gait mid-story.
+        _cast, _scenes = growth_scenes()
+        scene = _scenes[1]
+        scene.outcome = "hero_wins"
+        scene.figures = [0, 1]
+        scene.action = "sit"
+        img = render_frame(_cast, scene, 1.0, 360, 640, progress=0.5)
+        self.assertEqual(img.size, (360, 640))
+        from tara.stick_growth import action_pose
+        # Gait itself: never both feet grounded forward (seated read).
+        for k in range(80):
+            pose = action_pose("run", k / 20, 0.8)
+            grounded_forward = [f for f in pose.feet
+                                if f[0] > 0.05 and f[1] > pose.hip_h - 0.02]
+            self.assertLessEqual(len(grounded_forward), 1, (k, pose.feet))
+
+    def test_caption_no_lag_and_tableau_reveal_complete(self):
+        from tara.stick_growth import tableau_layout, tableau_shown, _Ctx, INK, INK2
+        text = ("But speed fades when energy runs low. "
+                "Steady steps keep you moving. He wins!")
+        words = text.split()
+        self.assertEqual(tableau_shown(len(words), 0.85), len(words))
+        self.assertEqual(tableau_shown(len(words), 1.0), len(words))
+        self.assertGreater(tableau_shown(len(words), 0.5), len(words) // 2)
+        ctx = _Ctx(0.533, INK, INK2)
+        lines, size, _y, bottom = tableau_layout(ctx, text)
+        self.assertEqual(" ".join(lines), text)      # nothing truncated
+        self.assertLessEqual(bottom, 540)            # above label zone
+        for line in lines:
+            self.assertLessEqual(ctx.text_w(line, size), 940, line)
+        # Caption phrases: last phrase reached before scene end.
+        chunk = caption_chunk("One two three four. Five six seven eight.",
+                              0.9)
+        self.assertIn("eight", chunk)
+
+    def test_frame_review_deterministic_is_pass(self):
+        from tara.video_service import scene_review_passed
+        self.assertTrue(scene_review_passed(
+            "Passed: drawn growth frame (deterministic)."))
+        self.assertTrue(scene_review_passed(
+            "Drawn Growth frame (deterministic)."))
+        self.assertFalse(scene_review_passed("Review suggested: blurry"))
+        self.assertFalse(scene_review_passed(""))
+
+    def test_build_script_executable(self):
+        import os, stat
+        path = Path(__file__).resolve().parent.parent / "build_tauri_macos.sh"
+        self.assertTrue(os.access(path, os.X_OK), path)
+        self.assertTrue(path.stat().st_mode & stat.S_IXUSR)
+
+
 if __name__ == "__main__":
     unittest.main()

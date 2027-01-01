@@ -262,7 +262,7 @@ def build_cast(mode, names=None, count=None, brief=""):
 
 _ACTION_WORDS = [
     ("water", r"\b(water|waters|watering|watered)\b"),
-    ("run", r"\b(run|runs|running|race|chase|hurried|rushed)\b"),
+    ("run", r"\b(run|runs|running|race|chase|hurried|rushed|climb|climbs|climbing|climbed|stairs|staircase|stairway)\b"),
     ("walk", r"\b(walk|walks|walking|goes|went|travel|journey|path|returned|reached)\b"),
     ("sit", r"\b(sit|sits|sitting|sat|rest|rested|waited)\b"),
     ("point", r"\b(point|points|shows|look|saw|noticed)\b"),

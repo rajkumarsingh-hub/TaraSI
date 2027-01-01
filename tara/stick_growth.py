@@ -200,8 +200,19 @@ def race_layout(count, energy=0.5, action="stand", direction=1,
         hero_x = lerp(right, left, _smoothstep((clamp(progress) - 0.5) / 0.38))
         rival_x = lerp(left, right, _smoothstep((clamp(progress) - 0.5) / 0.38))
     crossing = 1.0 - abs(hero_x - rival_x) / (right - left)
-    lanes = [70.0 * crossing, -110.0 * crossing]
-    height = height * (1.0 - 0.14 * crossing)
+    # Hard minimum horizontal separation through the overtake: the
+    # figures pass in adjacent lanes, never stacked at one x (the
+    # seated-on-each-other smoke frame).  Order follows the arc, so
+    # at the crossing instant the overtaking figure is already the
+    # one in front.
+    min_sep = 300.0
+    if abs(hero_x - rival_x) < min_sep:
+        centre = (hero_x + rival_x) / 2
+        front = 1 if (outcome == "hero_wins") == (swap >= 0.5) else -1
+        hero_x = centre + front * min_sep / 2
+        rival_x = centre - front * min_sep / 2
+    lanes = [34.0 * crossing, -34.0 * crossing]
+    height = height * (1.0 - 0.06 * crossing)
     return [hero_x, rival_x], height, ground, lanes
 
 
@@ -308,7 +319,7 @@ def gait_pose(phase, speed=1.0, arm_amp=1.0, stride=1.0, walk=False):
     p.head_dx = 0.022 + 0.016 * s
     p.head_dy = -0.004 * math.cos(phase * 4 * math.pi)
     amp = ((0.11 + 0.07 * s) if walk else (0.155 + 0.115 * s)) * stride
-    lift_scale = (0.22 + 0.25 * s) if walk else (0.45 + 0.55 * s)
+    lift_scale = (0.20 + 0.22 * s) if walk else (0.34 + 0.38 * s)
     upper, fore = 0.175, 0.165
     alpha_amp = math.radians((16 + 10 * s) if walk else (27 + 17 * s)) \
         * clamp(arm_amp, 0, 1.2)
@@ -928,13 +939,60 @@ def caption_phrases(text, max_words=4):
 
 
 def caption_chunk(text, progress):
-    """Phrase visible at progress; phrases replace each other in turn."""
+    """Phrase visible at progress; phrases replace each other in turn.
+
+    Phrase screen time is weighted by word count and the last phrase
+    starts by 85% of the scene, so captions keep up with the action
+    instead of lagging a beat behind it.
+    """
     phrases = caption_phrases(text)
     if not phrases:
         return ""
-    index = min(len(phrases) - 1,
-                max(0, int(clamp(progress) * len(phrases))))
-    return phrases[index]
+    weights = [max(1, len(p.split())) for p in phrases]
+    total = sum(weights)
+    target = clamp(progress) / 0.92 * total
+    acc = 0.0
+    for phrase, weight in zip(phrases, weights):
+        acc += weight
+        if target < acc:
+            return phrase
+    return phrases[-1]
+
+
+def tableau_shown(word_count, progress):
+    """Words of payoff text revealed at scene progress.
+
+    Reveal is paced to the scene, not a fixed words/second rate: a
+    long payoff line in a short final scene still shows every word
+    (including the win) by 85% of the scene.
+    """
+    if word_count <= 0:
+        return 0
+    return min(word_count,
+               max(1, int(clamp(progress) / 0.85 * word_count + 0.999)))
+
+
+def tableau_layout(ctx, text):
+    """(lines, size, first_y, bottom) for payoff text.
+
+    All words are laid out (no silent truncation past three lines),
+    shrunk to fit the width, and the block bottom is capped above
+    the figure-label zone so payoff text never overlaps a label.
+    """
+    words = str(text or "").split()
+    if not words:
+        return [], 72, 240, 240
+    per_line = 4
+    lines = [" ".join(words[i:i + per_line])
+             for i in range(0, len(words), per_line)]
+    size = 76
+    while size > 40 and any(ctx.text_w(l, size) > 940 for l in lines):
+        size -= 6
+    line_h = int(size * 1.24)
+    while size > 36 and 240 + line_h * len(lines) > 540:
+        size -= 6
+        line_h = int(size * 1.24)
+    return lines, size, 240, 240 + line_h * len(lines)
 
 
 _STAIRS_RE = re.compile(
@@ -999,22 +1057,52 @@ def caption_lines(ctx, chunk, max_w=920):
     return [" ".join(kept[:mid]), " ".join(kept[mid:])], size
 
 
+def hud_counter_values(scene, t, index, count):
+    """(displayed int values, unit) for the two-figure HUD.
+
+    The gap pill derives from these same displayed integers, so the
+    pill can never disagree with the counters by one (0 vs 2 showing
+    "+3", or 13 vs 14 showing "LEVEL").
+    """
+    value, unit = counter_value(scene, t, index)
+    outcome = scene_outcome(scene)
+    if outcome in ("hero_wins", "hero_loses"):
+        progress = float(getattr(scene, "_hud_progress", 0.0) or 0.0)
+        swap = _smoothstep(
+            (story_progress(index, count, progress) - 0.5) / 0.38)
+        lead = 6.0 if unit == "M" else 3.0
+        diff = lerp(-lead, lead, swap)
+        if outcome == "hero_loses":
+            diff = -diff
+        vals = [max(0.0, value + diff / 2), max(0.0, value - diff / 2)]
+    else:
+        gap = (scene_energy(scene, index, count) - 0.5) * t * \
+            (4 if unit == "M" else 1.2)
+        vals = [value, max(0.0, value - gap)]
+    return [int(v) for v in vals], unit
+
+
+def hud_gap_label(names, vals, unit):
+    """Gap pill text from the displayed counter integers."""
+    diff = int(vals[0]) - int(vals[1])
+    suffix = " M" if unit == "M" else " STEPS"
+    if diff > 0:
+        return f"{names[0]} +{diff}{suffix}"
+    if diff < 0:
+        return f"{names[1]} +{-diff}{suffix}"
+    return "LEVEL"
+
+
 def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
     if tableau:
         text = (getattr(scene, "narration", "") or "").strip()
         if text and format_has_captions(fmt):
             words = text.split()
-            shown = int(t / 0.24) + 1
+            shown = tableau_shown(len(words), progress)
             accent = accent_word(text)
-            # wrap to <=4 words/line, word-by-word reveal, gold accent
-            lines = [" ".join(words[i:i + 4]) for i in range(0, len(words), 4)]
-            size = 84
-            while size > 40 and any(ctx.text_w(l, size) > 940
-                                    for l in lines[:3]):
-                size -= 6
-            y = 300
+            lines, size, y, _bottom = tableau_layout(ctx, text)
             idx = 0
-            for line in lines[:3]:
+            for line in lines:
                 line_words = line.split()
                 widths = [ctx.text_w(w + " ", size) for w in line_words]
                 x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
@@ -1038,38 +1126,22 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
         ctx.text((540, 52), "DISTANCE" if unit == "M" else "STEPS",
                  34, MUTED + (255,), spacing=16)
         # Counter gap follows the story outcome arc, matching the
-        # visual positions: rival leads early, hero leads at the
-        # payoff (and the reverse for a planned hero loss).
-        outcome = scene_outcome(scene)
-        if outcome in ("hero_wins", "hero_loses"):
-            swap = _smoothstep(
-                (story_progress(index, count, progress) - 0.5) / 0.38)
-            lead = 6.0 if unit == "M" else 3.0
-            diff = lerp(-lead, lead, swap)
-            if outcome == "hero_loses":
-                diff = -diff
-            vals = [max(0.0, value + diff / 2),
-                    max(0.0, value - diff / 2)]
-        else:
-            gap = (scene_energy(scene, index, count) - 0.5) * t * \
-                (4 if unit == "M" else 1.2)
-            vals = [value, max(0.0, value - gap)]
+        # visual positions; pill derives from displayed integers.
+        scene._hud_progress = progress
+        vals, unit = hud_counter_values(scene, t, index, count)
         cols = [WHITE, RIVAL]
         for n, (name, val) in enumerate(zip(names, vals)):
             cx = 272 if n == 0 else 808
             ctx.text((cx, 104), name, 45,
                      (GOLD_TXT if n == 0 else RIVAL) + (255,),
                      spacing=2)
-            ctx.text((cx, 182), f"{int(val)} {unit}" if unit == "M"
-                     else f"{int(val)}", 100, cols[n] + (255,))
+            ctx.text((cx, 182), f"{val} {unit}" if unit == "M"
+                     else f"{val}", 100, cols[n] + (255,))
         ctx.line([(540, 80), (540, 222)], (100, 114, 142, 170), 2)
         if t > 0.4:
             diff = vals[0] - vals[1]
-            suffix = " M" if unit == "M" else " STEPS"
-            label = (f"{names[0]} +{abs(diff):.0f}{suffix}" if diff > 0.5 else
-                     f"{names[1]} +{abs(diff):.0f}{suffix}" if diff < -0.5
-                     else "LEVEL")
-            col = GOLD_TXT if diff >= -0.5 else RIVAL
+            label = hud_gap_label(names, vals, unit)
+            col = GOLD_TXT if diff >= 0 else RIVAL
             w = ctx.text_w(label, 44) + 56
             ctx.d.rounded_rectangle(
                 [(540 - w / 2) * ctx.ss, 240 * ctx.ss,
@@ -1179,6 +1251,12 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
         x = layout_x[n]
         positions[fi] = x
         fig_action = action
+        if outcome and len(idxs) >= 2 and not tableau and \
+                fig_action in ("sit", "sleep", "stand", "point", "wave",
+                               "think", "talk"):
+            # A race in progress: nobody sits/stands mid-race while
+            # the counters move (seated-pose smoke defect).
+            fig_action = "run"
         if tableau and outcome == "hero_wins" and len(idxs) >= 2:
             # Payoff tableau: hero celebrates ahead, rival tired behind.
             fig_action = "jump" if n == 0 else "stand"

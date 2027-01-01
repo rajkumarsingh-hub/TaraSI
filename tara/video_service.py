@@ -54,6 +54,20 @@ def preserve_stick_poster(project: dict, output_path) -> dict | None:
             "width": width, "height": height}
 
 
+def scene_review_passed(review) -> bool:
+    """True when a scene review verdict is a pass.
+
+    Deterministic stick/still scenes record "Passed: ... frame
+    (deterministic)"; older records say "<mode> frame
+    (deterministic)." with no prefix.  Both are passes -- treating
+    the deterministic wording as a failure flipped every stick
+    export to "Frame review is still below the approval threshold"
+    even though no threshold review ran.
+    """
+    text = str(review or "").strip()
+    return text.startswith("Passed:") or "(deterministic)" in text
+
+
 def clean_frame_retry_command(command: list) -> list | None:
     """Copy a render command with a fresh seed + clean-frame correction.
 
@@ -2115,7 +2129,7 @@ class VideoServiceMixin:
                 image_reviews = [s.get("image_review", "") for s in production_state["scenes"]]
                 speech_reviews = [s.get("audio_review", {}).get("status", "unavailable") for s in production_state["scenes"]]
                 sound_reviews = [s.get("soundscape", {}).get("status", "not_requested") for s in production_state["scenes"]]
-                passed = (all(r.startswith("Passed:") for r in reviews + image_reviews)
+                passed = (all(scene_review_passed(r) for r in reviews + image_reviews)
                           and all(r in {"verified", "not_requested"} for r in speech_reviews)
                           and all(r in {"mixed", "not_requested"} for r in sound_reviews))
                 quality_review = {"status": "passed" if passed else "attention",
@@ -2123,7 +2137,11 @@ class VideoServiceMixin:
                                   "anomalies": [], "repair_attempts": 0, "scene_reviews": reviews,
                                   "scene_image_reviews": image_reviews, "scene_speech_reviews": speech_reviews,
                                   "scene_soundscape_reviews": sound_reviews,
-                                  "approval_percent": 0, "user_approved_scenes": True}
+                                  "approval_percent": 0, "user_approved_scenes": True,
+                                  "outcome": ((production_state["scenes"][-1].get("outcome")
+                                               if production_state.get("scenes") else None)
+                                              or None),
+                                  "poster": production_state.get("poster")}
                 approval_percent = 0
                 self._video_run_event(job_id, "review_complete", operation="Using approved scene animations")
             else:
@@ -2485,7 +2503,7 @@ class VideoServiceMixin:
             with self.lock:
                 score_text = f" Continuity {quality_review['score']}/100 (threshold {quality_review['approval_percent']}%)." if isinstance(quality_review.get("score"), int) else ""
                 prompt_text = f" Prompt match {quality_review['prompt_match_score']}% (required {approval_percent}%; model estimate)." if isinstance(quality_review.get("prompt_match_score"), int) else ""
-                status_text = {"passed": "Frame review passed.", "repaired": f"Frame review passed after {quality_review.get('repair_attempts', 0)} retake(s).", "attention": "Frame review is still below the approval threshold; inspect the saved clip.", "unavailable": "Local frame review was unavailable; inspect the saved clip.", "not_requested": "Fast mode: visual review and retakes skipped."}.get(quality_review.get("status"), "Frame review completed.")
+                status_text = {"passed": "Frame review passed.", "repaired": f"Frame review passed after {quality_review.get('repair_attempts', 0)} retake(s).", "attention": ("Approved scenes exported; a scene check needs attention, inspect the saved clip." if quality_review.get("user_approved_scenes") else "Frame review is still below the approval threshold; inspect the saved clip."), "unavailable": "Local frame review was unavailable; inspect the saved clip.", "not_requested": "Fast mode: visual review and retakes skipped."}.get(quality_review.get("status"), "Frame review completed.")
                 if quality_review.get("object_provenance_status") == "unverified":
                     status_text = "Object continuity could not be verified in every checked window; inspect the saved clip."
                 if text_check.get("status") == "text_detected":

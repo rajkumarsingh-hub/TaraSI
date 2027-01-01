@@ -1629,6 +1629,15 @@ class VideoProjects:
             if execution_mode == "fast":
                 export["generation_snapshot"]["manifest"] = {**export["generation_snapshot"]["manifest"], "subtitles_requested": False, "generation_flow": "fast"}
             export["quality_review"] = quality_review
+            # Outcome/poster are export metadata in their own right,
+            # not buried only inside the quality review: a reader of
+            # the project record must find the planned payoff result
+            # and the durable poster without adjacent-file guessing.
+            if isinstance(quality_review, dict):
+                if quality_review.get("outcome"):
+                    export["outcome"] = quality_review["outcome"]
+                if quality_review.get("poster"):
+                    export["poster"] = quality_review["poster"]
             record = generation_record or build_generation_record(
                 prompt=current.get("prompt"), source="video_export",
                 params={"target_duration": current.get("target_duration"),

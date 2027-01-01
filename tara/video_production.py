@@ -2609,7 +2609,8 @@ class VideoProduction:
                                           force=True)
             scene["image_status"] = "approved"
             scene["image_asset"] = asset_stamp(poster)
-            scene["image_review"] = f"{mode_label} frame (deterministic)."
+            scene["image_review"] = (
+                f"Passed: {mode_label.lower()} frame (deterministic).")
             scene["text_check"] = {"status": "clear",
                                    "reason": ("deterministic growth frame; "
                                               "HUD counters/labels and caption "
