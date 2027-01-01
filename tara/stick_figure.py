@@ -1328,9 +1328,11 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
     if getattr(scene, "render_style", "doodle") in ("depth", "depth3d"):
         # Cinematic depth: bean-head billboard character in a 3D set.
         from tara.stick_cinematic import render_cinematic_frame
-        return render_cinematic_frame(
+        from tara.stick_growth import draw_goal_overlay
+        return draw_goal_overlay(render_cinematic_frame(
             cast, scene, t, width, height, labels, zoom, progress,
-            palette=palette, previous_direction=previous_direction)
+            palette=palette, previous_direction=previous_direction),
+            scene, progress)
     if getattr(scene, "render_style", "doodle") == "doodle":
         from tara.stick_doodle import render_doodle_frame
         img = render_doodle_frame(cast, scene, t, width, height, labels,
@@ -1339,7 +1341,8 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
         if getattr(scene, "captions", False):
             from tara.stick_cinematic import _caption_pill
             img = _caption_pill(img, scene.narration, progress)
-        return img
+        from tara.stick_growth import draw_goal_overlay
+        return draw_goal_overlay(img, scene, progress)
     from PIL import Image, ImageDraw
     ss = SUPERSAMPLE
     W, Hh = width * ss, height * ss
@@ -1371,8 +1374,10 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
                 x = W * 0.62
         else:
             x = W * (0.24 + 0.52 * n / max(1, len(idx) - 1))
-            outcome = getattr(scene, "outcome", "")
-            if outcome in ("hero_wins", "hero_loses") and len(idx) == 2:
+            from tara.stick_growth import effective_outcome
+            outcome = effective_outcome(scene)
+            if outcome in ("hero_wins", "hero_loses", "draw") \
+                    and len(idx) == 2:
                 # Same continuous race in every style: tracking
                 # positions from speed differential, no slot swap.
                 from tara.stick_growth import race_layout, story_progress
@@ -1401,7 +1406,9 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
         left, top = (W - cw) // 2, int((Hh - ch) * 0.40)
         img = img.crop((left, top, left + cw, top + ch))
     img = apply_palette(img, palette or getattr(scene, "palette", "colour"))
-    return img.resize((width, height), Image.LANCZOS)
+    from tara.stick_growth import draw_goal_overlay
+    return draw_goal_overlay(img.resize((width, height), Image.LANCZOS),
+                             scene, progress)
 
 
 def render_video(cast, scenes, output, width=576, height=1024, fps=24,

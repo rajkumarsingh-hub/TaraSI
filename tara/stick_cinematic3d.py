@@ -23,12 +23,12 @@ from __future__ import annotations
 
 import math
 
-from tara.stick_growth import (FIGURE_COLORS, GOLD, GOLD_TXT, RIVAL, TEAL,
-                               action_pose, camera_at, clamp, ik,
-                               literal_place, lerp, mix, race_layout,
-                               race_speeds, race_state, scene_energy,
-                               scene_is_stairs, scene_outcome, seg,
-                               shot_list)
+from tara.stick_growth import (FIGURE_COLORS, GOLD, GOLD_TXT, RACE_OUTCOMES,
+                               RIVAL, TEAL, action_pose, camera_at, clamp,
+                               effective_outcome, ik, literal_place, lerp,
+                               mix, race_goal, race_layout, race_speeds,
+                               race_state, scene_energy, scene_is_stairs,
+                               scene_outcome, seg, shot_list)
 
 FH = 1.82                      # figure height, metres
 _TOKEN_COLORS = (None, (45, 110, 255), (255, 90, 160), (45, 196, 182),
@@ -936,30 +936,260 @@ def _distance_boards(cv, cam, cx):
                       fill=(215, 226, 242, 255), anchor="mm", font=font)
 
 
-def _finish_ribbon(cv, cam, x, alpha):
-    """Checkered strip + posts + gold ribbon across the lanes."""
+# ------------------------------------------------------- race goal world
+# Figures and goal share ONE compressed-metre mapping around the
+# tracking camera: rel_x(m) = direction * A * tanh((m - cam_m) / S).
+# Because the winner's figure and the finish line use the same
+# function of the same distance model, they coincide exactly on the
+# crossing frame (counter == finish_m), the finish approaches
+# monotonically from the travel side, the start line recedes behind,
+# and to-go boards pass by in countdown order -- no floating ribbon
+# glued ahead of the leader, no sudden appear/disappear: elements
+# enter/leave through the frame edge with a distance-haze fade, and
+# the gantry also sits deeper (smaller, higher) while far away, so
+# it grows in perspective as the runners close on it.
+GOAL_REL_A = 1.5
+GOAL_REL_S = 9.0
+GOAL_Z_NEAR, GOAL_Z_FAR = -1.45, 1.60   # gantry posts span the lanes
+
+
+def goal_rel_x(metres, cam_m, direction=1):
+    """World x offset from the camera centre for a race distance."""
+    return direction * GOAL_REL_A * math.tanh((metres - cam_m) / GOAL_REL_S)
+
+
+def _goal_alpha(dist_m):
+    """Distance-haze fade: full within 20 m, gone by 27 m."""
+    return 1.0 - seg(abs(dist_m), 20.0, 27.0)
+
+
+def _goal_z_shift(to_go_m):
+    """Extra depth while the finish is far: smaller/higher, growing
+    to full size at the crossing (perspective approach cue)."""
+    return clamp(to_go_m, 0.0, 24.0) * 0.055
+
+
+def _checker_strip(cv, cam, x, alpha, z0=GOAL_Z_NEAR, z1=GOAL_Z_FAR,
+                   half_w=0.30):
+    a = int(245 * alpha)
+    cells = 6
+    for i in range(cells):
+        za = z0 + (z1 - z0) * i / cells
+        zb = z0 + (z1 - z0) * (i + 1) / cells
+        for j in range(2):
+            xa = x - half_w + j * half_w
+            cv.quad3(cam, [(xa, 0.015, za), (xa + half_w, 0.015, za),
+                           (xa + half_w, 0.015, zb), (xa, 0.015, zb)],
+                     (232, 237, 246, a) if (i + j) % 2 == 0
+                     else (16, 20, 34, a))
+
+
+def _world_text(cv, cam, pos, text, height_m, color, alpha):
+    from tara.stick_cinematic import caption_font
+    p = cam.project(pos)
+    if not p or alpha <= 0.02:
+        return None
+    size = max(10, int(height_m * cam.scale(p[2])))
+    font = caption_font(size, text)[0]
+    cv.d.text((p[0], p[1]), text, fill=color + (int(255 * alpha),),
+              anchor="mm", font=font, stroke_width=max(1, size // 14),
+              stroke_fill=(6, 8, 16, int(235 * alpha)))
+    return p
+
+
+def _start_line(cv, cam, x, alpha):
+    """Checkered start strip + low posts + START label, at m=0."""
     if alpha <= 0.02:
         return
-    a = int(230 * alpha)
-    for i in range(8):
-        for j in range(2):
-            z0 = -1.05 + i * 0.62
-            cv.quad3(cam, [(x - 0.3 + j * 0.3, 0.015, z0),
-                           (x + j * 0.3, 0.015, z0),
-                           (x + j * 0.3, 0.015, z0 + 0.62),
-                           (x - 0.3 + j * 0.3, 0.015, z0 + 0.62)],
-                     (228, 233, 242, a) if (i + j) % 2 == 0
-                     else (18, 22, 36, a))
-    for z in (-0.95, 1.55):
-        capsule(cv, cam, (x, 0, z), (x, 1.55, z), 0.035, (120, 132, 156),
+    _checker_strip(cv, cam, x, alpha, z0=-1.35, z1=1.45, half_w=0.22)
+    a = int(240 * alpha)
+    for z in (-1.35, 1.45):
+        capsule(cv, cam, (x, 0, z), (x, 1.05, z), 0.032, (150, 162, 184),
                 alpha=a)
-        sphere(cv, cam, (x, 1.60, z), 0.07, GOLD, alpha=a)
-    sag = 0.04
+        sphere(cv, cam, (x, 1.10, z), 0.055, (232, 237, 246), alpha=a)
+    _world_text(cv, cam, (x, 1.28, 0.05), "START", 0.20,
+                (215, 226, 242), alpha)
+
+
+def _finish_gantry_far(cv, cam, x, alpha, z_shift):
+    """Ground checker + far post + FINISH banner (behind figures).
+
+    The near post and ribbon are painter-sorted with the figures in
+    the caller so depth layering against the lanes stays correct.
+    """
+    if alpha <= 0.02:
+        return
+    z0, z1 = GOAL_Z_NEAR + z_shift, GOAL_Z_FAR + z_shift
+    _checker_strip(cv, cam, x, alpha, z0=z0, z1=z1)
+    a = int(248 * alpha)
+    capsule(cv, cam, (x, 0, z1), (x, 2.38, z1), 0.045, (96, 108, 134),
+            alpha=a)
+    sphere(cv, cam, (x, 2.44, z1), 0.075, GOLD, alpha=a)
+    # Banner as a viewer-facing beam between the post tops (the
+    # x=const plane would read edge-on and diagonal); checkered trim
+    # along its lower edge, FINISH centred and readable.
+    near_top = cam.project((x, 2.32, z0))
+    far_top = cam.project((x, 2.32, z1))
+    mid = cam.project((x, 2.32, (z0 + z1) / 2))
+    if near_top and far_top and mid:
+        h_px = 0.40 * cam.scale(mid[2])
+        cv.poly([far_top, near_top, (near_top[0], near_top[1] + h_px),
+                 (far_top[0], far_top[1] + h_px)], (13, 18, 34, a))
+        cells = 12
+        for i in range(cells):
+            xa = far_top[0] + (near_top[0] - far_top[0]) * i / cells
+            xb = far_top[0] + (near_top[0] - far_top[0]) * (i + 1) / cells
+            ya = far_top[1] + (near_top[1] - far_top[1]) * i / cells
+            yb = far_top[1] + (near_top[1] - far_top[1]) * (i + 1) / cells
+            trim = h_px * 0.24
+            cv.poly([(xa, ya + h_px - trim), (xb, yb + h_px - trim),
+                     (xb, yb + h_px), (xa, ya + h_px)],
+                    (232, 237, 246, a) if i % 2 == 0 else (16, 20, 34, a))
+        cv.line([far_top, near_top], GOLD + (a,), 3)
+        from tara.stick_cinematic import caption_font
+        size = max(11, int(0.20 * cam.scale(mid[2])))
+        cv.d.text((far_top[0] + (near_top[0] - far_top[0]) * 0.38,
+                   (far_top[1] + near_top[1]) / 2 + h_px * 0.36),
+                  "FINISH", fill=GOLD_TXT + (a,), anchor="mm",
+                  font=caption_font(size, "FINISH")[0],
+                  stroke_width=max(1, size // 14),
+                  stroke_fill=(6, 8, 16, a))
+
+
+def _finish_near_post(cv, cam, x, alpha, z_shift):
+    if alpha <= 0.02:
+        return
+    z0 = GOAL_Z_NEAR + z_shift
+    a = int(248 * alpha)
+    capsule(cv, cam, (x, 0, z0), (x, 2.38, z0), 0.045, (110, 122, 148),
+            alpha=a)
+    sphere(cv, cam, (x, 2.44, z0), 0.075, GOLD, alpha=a)
+
+
+def _ribbon_segment(cv, cam, x, alpha, z_shift, broken, t, far_half):
+    """One half of the gold finish ribbon, anchored at its post.
+
+    Intact it spans to the lane centre at chest height; once the
+    winner crosses (``broken`` 0->1) the free end drops, pulls back
+    toward the post and flutters -- the crossing is seen, not cut.
+    """
+    if alpha <= 0.02:
+        return
+    z_post = (GOAL_Z_FAR if far_half else GOAL_Z_NEAR) + z_shift
+    z_mid = 0.05 + z_shift
+    drop = 0.62 * broken
+    pull = 0.55 * broken
+    flutter = 0.05 * broken * math.sin(t * 11.0 + (2.0 if far_half else 0.0))
+    z_end = z_mid + (z_post - z_mid) * pull
+    y_post, y_end = 1.30, 1.30 - drop + flutter
+    sag = 0.05 * (1 - broken)
     pts = [cam.project(q) for q in
-           [(x, 1.30, -0.95), (x, 1.25 + sag, 0.3), (x, 1.30, 1.55),
-            (x, 1.20, 1.55), (x, 1.15 + sag, 0.3), (x, 1.20, -0.95)]]
+           [(x, y_post, z_post),
+            (x, (y_post + y_end) / 2 - sag, (z_post + z_end) / 2),
+            (x, y_end, z_end),
+            (x, y_end - 0.13, z_end),
+            (x, (y_post + y_end) / 2 - sag - 0.13, (z_post + z_end) / 2),
+            (x, y_post - 0.13, z_post)]]
     if all(pts):
-        cv.poly(pts, GOLD + (a,))
+        cv.poly(pts, GOLD + (int(245 * alpha),))
+
+
+def _to_go_boards(cv, cam, cam_world, cam_m, finish_m, direction):
+    """Countdown boards (50/40/30/20/10/5 m to go) beside the track,
+    world-anchored by the same mapping: they pass by in order."""
+    boards = []
+    candidates = []
+    for to_go in (50, 40, 30, 20, 10, 5):
+        m = finish_m - to_go
+        if m <= 0:
+            continue
+        # Boards use a tighter haze window than the gantry and only
+        # the nearest ahead + nearest behind are drawn: the compressed
+        # mapping would otherwise bunch every board into the frame.
+        alpha = 1.0 - seg(abs(m - cam_m), 11.0, 17.0)
+        x = cam_world + goal_rel_x(m, cam_m, direction)
+        p = cam.project((x, 1.30, 3.35))
+        entry = {"to_go_m": to_go, "alpha": round(alpha, 3),
+                 "x_px": round(p[0], 1) if p else None, "drawn": False}
+        boards.append(entry)
+        candidates.append((m - cam_m, to_go, m, alpha, x, p, entry))
+    ahead = [c for c in candidates if c[0] >= 0]
+    behind = [c for c in candidates if c[0] < 0]
+    chosen = ([min(ahead)] if ahead else []) + \
+        ([max(behind)] if behind else [])
+    for _diff, to_go, _m, alpha, x, p, entry in chosen:
+        if alpha <= 0.02 or not p or not (-90 < p[0] < cv.width + 90):
+            continue
+        entry["drawn"] = True
+        a = int(245 * alpha)
+        capsule(cv, cam, (x, 0, 3.35), (x, 0.95, 3.35), 0.03,
+                (96, 108, 134), alpha=a)
+        cv.quad3(cam, [(x - 0.40, 0.95, 3.35), (x + 0.40, 0.95, 3.35),
+                       (x + 0.40, 1.62, 3.35), (x - 0.40, 1.62, 3.35)],
+                 (14, 20, 38, a))
+        pa = cam.project((x - 0.40, 1.62, 3.35))
+        pb = cam.project((x + 0.40, 1.62, 3.35))
+        if pa and pb:
+            cv.line([pa, pb], GOLD + (a,), 3)
+        _world_text(cv, cam, (x, 1.38, 3.32), str(to_go), 0.32,
+                    (232, 240, 252), alpha)
+        _world_text(cv, cam, (x, 1.08, 3.32), "TO GO", 0.115,
+                    GOLD_TXT, alpha)
+    return boards
+
+
+def _crossing_confetti(cv, cam, x, age, direction):
+    """Deterministic confetti + glow burst at the crossing (age 0..1)."""
+    if age < 0 or age > 1:
+        return
+    p = cam.project((x, 1.45, 0.05))
+    if p:
+        paste_glow(cv, p[0], p[1], 1.15 * cam.scale(p[2]), (255, 205, 110),
+                   0.38 * (1 - age))
+    vals = _rng(97, 42 * 4)
+    colors = (GOLD, TEAL, RIVAL, (240, 244, 252))
+    for i in range(42):
+        r1, r2, r3, r4 = vals[4 * i:4 * i + 4]
+        px = x + direction * (r1 - 0.25) * 1.7 * age
+        py = 1.10 + r2 * 1.05 + age * (0.65 + r3 * 0.55) - age * age * 1.9
+        pz = -1.1 + r4 * 2.4
+        if py < 0.04:
+            continue
+        q = cam.project((px, py, pz))
+        if not q or not (0 < q[0] < cv.width and 0 < q[1] < cv.height):
+            continue
+        s = max(2.5, 0.062 * cam.scale(q[2]))
+        spin = age * 9.0 + i
+        dx, dy = math.cos(spin) * s, math.sin(spin) * s * 0.45
+        cv.poly([(q[0] - dx, q[1] - dy), (q[0] + dx, q[1] - dy * 0.4),
+                 (q[0] + dx * 0.6, q[1] + s * 0.7),
+                 (q[0] - dx * 0.6, q[1] + s * 0.7)],
+                colors[i % len(colors)] + (int(240 * (1 - age * 0.75)),))
+
+
+def _stairs_finish_marker(cv, cam, cx, t):
+    """Top-step goal for a literal-stairs competition only: checkered
+    flag + FINISH label at the top step (no track gantry, no bar)."""
+    top_x = cx - 1.47 + STAIR_STEPS * STAIR_W      # top step right edge
+    top_y = (STAIR_STEPS - 1) * STAIR_H
+    capsule(cv, cam, (top_x - 0.06, top_y, 0.72),
+            (top_x - 0.06, top_y + 1.25, 0.72), 0.028, (150, 162, 184))
+    wave = 0.05 * math.sin(t * 6.0)
+    for i in range(4):
+        for j in range(2):
+            xa = top_x - 0.06 - (i + 1) * 0.11
+            xb = top_x - 0.06 - i * 0.11
+            ya = top_y + 1.25 - j * 0.13 + wave * i / 4
+            cv.quad3(cam, [(xa, ya - 0.13, 0.72), (xb, ya - 0.13, 0.72),
+                           (xb, ya, 0.72), (xa, ya, 0.72)],
+                     (232, 237, 246, 248) if (i + j) % 2 == 0
+                     else (16, 20, 34, 248))
+    pa = cam.project((cx + 1.05, top_y + 0.012, -0.8))
+    pb = cam.project((cx + 1.47, top_y + 0.012, -0.8))
+    if pa and pb:
+        cv.line([pa, pb], GOLD + (245,), 4)
+    _world_text(cv, cam, (cx + 1.02, top_y + 1.52, 0.35), "FINISH", 0.24,
+                GOLD_TXT, 1.0)
 
 
 _building_cache = {}
@@ -1298,19 +1528,21 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     action = getattr(scene, "action", "stand") or "stand"
     direction = -1 if getattr(scene, "direction", 1) < 0 else 1
     idxs = list(getattr(scene, "figures", None) or [0])
-    outcome = scene_outcome(scene)
+    outcome = effective_outcome(scene)
     s_progress = scene_story_progress(scene, index, count, progress)
-    if poster and scene_outcome(scene):
-        # Poster sells the payoff: leader ahead at the finish,
-        # whichever scene the poster was requested from.
-        s_progress = 0.92
+    goal = race_goal(outcome)
+    if poster and goal:
+        # Poster sells the payoff: winner just past the finish line,
+        # loser still approaching, whichever scene it came from.
+        s_progress = goal["crossing_progress"] + 0.03
     kind = set_kind(scene)
     duration = max(0.5, float(getattr(scene, "duration", 0) or 4.0) + 0.9)
 
     # ---- world placement: layout (design x) -> metres relative camera
     layout_x, fig_h, _gy, _lanes = race_layout(
         len(idxs), energy, action, direction, outcome, s_progress)
-    race = bool(outcome) and len(idxs) >= 2
+    race = outcome in RACE_OUTCOMES
+    state = None
     if race:
         state = race_state(s_progress, outcome)
         cam_world = state["cam_m"]          # distance integral (m)
@@ -1324,12 +1556,21 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     else:
         cam_world = t * 0.14 * direction    # gentle living drift
         speeds = (0.0, 0.0)
-    if kind in ("room", "stairs") or poster:
+    if kind in ("room", "stairs") or (poster and not race):
         cam_world = 0.0
     rel_x = [(x - 540.0) / 260.0 for x in layout_x]
+    if race and kind != "stairs":
+        # Figures use the same compressed-metre mapping as the goal,
+        # so figure, counter and finish line agree exactly.
+        rel_x[0] = goal_rel_x(state["hero_m"], state["cam_m"], direction)
+        if len(idxs) >= 2:
+            rel_x[1] = goal_rel_x(state["rival_m"], state["cam_m"],
+                                  direction)
     lanes_z = []
     for n in range(len(idxs)):
-        if race:
+        if race and len(idxs) == 1:
+            lanes_z.append(0.0)
+        elif race:
             lanes_z.append(-0.80 if n == 0 else 0.60 if n == 1
                            else 0.3 * (n - 1))
         elif len(idxs) == 1:
@@ -1337,9 +1578,12 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         else:
             lanes_z.append(-0.42 + 0.55 * n)
     if kind == "stairs":
-        hero_rel = -1.05 + clamp(progress) * 1.85
+        # A stairs competition climbs to the top-step goal; a plain
+        # climb keeps its gentler travel.
+        travel = 2.31 if race else 1.85
+        hero_rel = -1.05 + clamp(progress) * travel
         rel_x = [hero_rel - 0.58 * n for n in range(len(idxs))]
-    bench = action in ("sit", "sleep") and kind != "stairs"
+    bench = action in ("sit", "sleep") and kind != "stairs" and not race
     if bench and len(idxs) >= 2:
         rel_x = [-0.55 + 1.10 * n / max(1, len(idxs) - 1)
                  for n in range(len(idxs))]
@@ -1354,15 +1598,43 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         return rel_x[min(focus, len(rel_x) - 1)]
 
     scale, focus_rel, _cy = camera_at(shots, t, focus_x)
+    if race and kind != "stairs":
+        # No tight close-up while racing: both runners and the goal
+        # must stay readable in the same frame.
+        scale = min(scale, 1.02)
     if tableau:
-        scale, focus_rel = 1.2, 0.0
+        scale, focus_rel = (0.85 if race else 1.2), 0.0
     if poster:
         scale, focus_rel = 1.0, 0.0
     scale = clamp(scale * max(0.8, float(zoom or 1.0)), 0.8, 1.45)
     base_dist = 4.6 if len(idxs) == 1 else 5.1 if len(idxs) == 2 else 5.8
     dist = base_dist * 1.12 / scale
-    # hard framing: every figure's full extent stays in frame
+    # hard framing: every figure's full extent stays in frame, and
+    # the start/finish goal is framed while it is within haze range
+    # (weighted by alpha so the pull-back itself never pops).
     need = max(abs(x - focus_rel) for x in rel_x) + 0.66
+    goal_geo = None
+    if race and kind != "stairs" and goal:
+        finish_rel = goal_rel_x(goal["finish_m"], state["cam_m"], direction)
+        start_rel = goal_rel_x(goal["start_m"], state["cam_m"], direction)
+        finish_alpha = _goal_alpha(goal["finish_m"] - state["cam_m"])
+        start_alpha = _goal_alpha(state["cam_m"] - goal["start_m"])
+        for rel, alpha, margin in ((finish_rel, finish_alpha, 0.62),
+                                   (start_rel, start_alpha, 0.40)):
+            need = max(need, (abs(rel - focus_rel) + margin)
+                       * seg(alpha, 0.10, 0.65))
+        winner_crossed = state["rival_crossed"] \
+            if outcome == "hero_loses" else state["hero_crossed"]
+        goal_geo = {
+            "finish_rel": finish_rel, "start_rel": start_rel,
+            "finish_alpha": finish_alpha, "start_alpha": start_alpha,
+            "z_shift": _goal_z_shift(goal["finish_m"]
+                                     - max(state["hero_m"],
+                                           state["rival_m"])),
+            "broken": seg(s_progress, goal["crossing_progress"],
+                          goal["crossing_progress"] + 0.035)
+            if winner_crossed else 0.0,
+            "winner_crossed": winner_crossed}
     half_w_per_dist = math.tan(math.radians(26)) * (width / height)
     dist = max(dist, need / half_w_per_dist)
     look_y = 1.02 if kind != "stairs" else 1.18
@@ -1399,24 +1671,30 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
             paste_glow(cv, p[0], p[1], width * 0.75, (244, 170, 80),
                        0.22 * warm)
     crowd = False
+    boards = []
     if kind == "track":
         cheer = clamp(energy - 0.35) + (0.5 if s_progress > 0.8 else 0.0)
         _crowd_layer(cv, cam, cam_world, t, clamp(cheer), warm)
         crowd = True
         _ground(cv, cam, cam_world, warm, track=True)
-        _distance_boards(cv, cam, cam_world)
-        if race and s_progress > 0.55:
-            hero_rel = rel_x[0] if outcome == "hero_wins" else rel_x[1]
-            fx = cam_world + hero_rel + 1.5 * (1 - seg(s_progress, 0.55, 0.96)) \
-                + 0.35
-            _finish_ribbon(cv, cam, fx, seg(s_progress, 0.55, 0.7)
-                           * (1 - seg(s_progress, 0.97, 1.0) * 0.0))
+        if goal_geo is not None:
+            boards = _to_go_boards(cv, cam, cam_world, state["cam_m"],
+                                   goal["finish_m"], direction)
+            _start_line(cv, cam, cam_world + goal_geo["start_rel"],
+                        goal_geo["start_alpha"])
+            _finish_gantry_far(cv, cam, cam_world + goal_geo["finish_rel"],
+                               goal_geo["finish_alpha"],
+                               goal_geo["z_shift"])
+        else:
+            _distance_boards(cv, cam, cam_world)
     elif kind == "room":
         _room(cv, cam, cam_world, warm)
     elif kind == "stairs":
         _buildings(cv, cam, cam_world, "village", warm)
         _ground(cv, cam, cam_world, warm)
         _stairs(cv, cam, cam_world)
+        if race:
+            _stairs_finish_marker(cv, cam, cam_world, t)
     elif kind == "street":
         _buildings(cv, cam, cam_world, getattr(scene, "place", "village"),
                    warm)
@@ -1451,6 +1729,20 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     marks = []
     fig_info = []
     bench_cx = cam_world + (sum(rel_x) / len(rel_x)) if bench else None
+    if goal_geo is not None:
+        fx = cam_world + goal_geo["finish_rel"]
+        f_alpha, z_shift = goal_geo["finish_alpha"], goal_geo["z_shift"]
+        broken = goal_geo["broken"]
+        # Ribbon halves + near post painter-sorted against the lanes.
+        drawables.append((0.85 + z_shift, 55,
+                          lambda: _ribbon_segment(cv, cam, fx, f_alpha,
+                                                  z_shift, broken, t, True)))
+        drawables.append((-0.78 + z_shift, 56,
+                          lambda: _ribbon_segment(cv, cam, fx, f_alpha,
+                                                  z_shift, broken, t, False)))
+        drawables.append((GOAL_Z_NEAR + z_shift, 60,
+                          lambda: _finish_near_post(cv, cam, fx, f_alpha,
+                                                    z_shift)))
     if bench:
         drawables.append((0.36, 0, lambda: _bench_back(cv, cam, bench_cx, 0.0)))
         drawables.append((-0.26, 90,
@@ -1522,6 +1814,10 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     for _z, _order, fn in sorted(drawables, key=lambda d: (-d[0], d[1])):
         fn()
 
+    if goal_geo is not None and goal_geo["winner_crossed"]:
+        age = (s_progress - goal["crossing_progress"]) / 0.09
+        _crossing_confetti(cv, cam, cam_world + goal_geo["finish_rel"],
+                           age, direction)
     weather = getattr(scene, "weather", "")
     if weather == "rain":
         _particles(cv, cam, cam_world, t, "rain")
@@ -1530,5 +1826,41 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     img = cv.finish(vignette=0.38, grade_warm=warm)
     info = {"set_kind": kind, "crowd": crowd, "cam_world": cam_world,
             "camera_dist": dist, "scale": scale, "enter": enter,
-            "figures": fig_info, "race": race}
+            "figures": fig_info, "race": race, "outcome": outcome,
+            "story_progress": s_progress, "goal": goal,
+            "boards": boards, "finish_screen": None,
+            "start_screen": None}
+    if goal_geo is not None:
+        fx = cam_world + goal_geo["finish_rel"]
+        zc = (GOAL_Z_NEAR + GOAL_Z_FAR) / 2 + goal_geo["z_shift"]
+        top = cam.project((fx, 2.44, zc))
+        base = cam.project((fx, 0.0, zc))
+        sx = cam_world + goal_geo["start_rel"]
+        start_p = cam.project((sx, 0.0, 0.05))
+        info["finish_screen"] = {
+            "x_px": top[0] if top else None,
+            "top_y_px": top[1] if top else None,
+            "base_y_px": base[1] if base else None,
+            "height_px": (base[1] - top[1]) if top and base else None,
+            "rel_x": goal_geo["finish_rel"],
+            "alpha": goal_geo["finish_alpha"],
+            "visible": bool(top and goal_geo["finish_alpha"] > 0.05
+                            and -40 < top[0] < width + 40),
+            "broken": goal_geo["broken"],
+            "winner_crossed": goal_geo["winner_crossed"],
+            "hero_m": state["hero_m"], "rival_m": state["rival_m"],
+            "hero_crossed": state["hero_crossed"],
+            "rival_crossed": state["rival_crossed"],
+            "finish_m": goal["finish_m"],
+            "leader_to_go_m": goal["finish_m"]
+            - max(state["hero_m"], state["rival_m"])}
+        info["start_screen"] = {
+            "x_px": start_p[0] if start_p else None,
+            "rel_x": goal_geo["start_rel"],
+            "alpha": goal_geo["start_alpha"],
+            "visible": bool(start_p and goal_geo["start_alpha"] > 0.05
+                            and -40 < start_p[0] < width + 40)}
+    elif race and kind == "stairs":
+        info["finish_screen"] = {"visible": True, "stairs_top_step": True,
+                                 "finish_m": goal["finish_m"] if goal else None}
     return img, marks, info

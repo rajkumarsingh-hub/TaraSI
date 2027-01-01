@@ -141,17 +141,40 @@ _WIN_RE = re.compile(
 _LOSE_RE = re.compile(
     r"\b(lose|loses|lost|defeat|defeated|left behind|falls? behind|"
     r"fell behind|finish(?:es|ed)? last)\b", re.I)
+_DRAW_RE = re.compile(
+    r"\b(dead heat|level finish|finish(?:es|ed)? together|"
+    r"cross(?:es|ed)? (?:the line )?together|both finish|"
+    r"tie[ds]? (?:in )?(?:the )?(?:race|finish)|"
+    r"(?:race|finish) (?:is |was |ends? in )?(?:a )?(?:draw|tie)|"
+    r"ends? in a (?:draw|tie))\b", re.I)
+_TIME_TRIAL_RE = re.compile(
+    r"\b(time trial|against the clock|beat(?:s|ing)? the clock|"
+    r"personal best|solo (?:run|race))\b", re.I)
+
+#: Every competition outcome that carries a visible goal (start +
+#: finish).  A race story without one of these is not a competition
+#: and must never grow start/finish markers.
+RACE_OUTCOMES = ("hero_wins", "hero_loses", "draw", "time_trial")
+_OUTCOME_ALIASES = {"level": "draw", "tie": "draw", "tied": "draw",
+                    "timetrial": "time_trial", "solo": "time_trial",
+                    "win": "hero_wins", "lose": "hero_loses"}
 
 
 def story_outcome(text):
-    """Planned payoff from brief/narration: hero_wins|hero_loses|''.
+    """Planned payoff: hero_wins|hero_loses|draw|time_trial|''.
 
     The outcome is a story contract: if the plan says the hero wins,
     the final scenes must SHOW the hero ahead (position, step,
     counter, caption), not merely say it while the rival stays in
-    front -- the smoke defect Raj caught.
+    front -- the smoke defect Raj caught.  Draw/time-trial are
+    checked first: "beat the clock" is a solo goal, not a rival win,
+    and a level finish must not be read as either side winning.
     """
     text = str(text or "")
+    if _TIME_TRIAL_RE.search(text):
+        return "time_trial"
+    if _DRAW_RE.search(text):
+        return "draw"
     if _WIN_RE.search(text):
         return "hero_wins"
     if _LOSE_RE.search(text):
@@ -160,8 +183,26 @@ def story_outcome(text):
 
 
 def scene_outcome(scene):
-    return str(getattr(scene, "outcome", "") or "") or \
-        story_outcome(getattr(scene, "narration", ""))
+    raw = str(getattr(scene, "outcome", "") or "").strip().lower()
+    raw = _OUTCOME_ALIASES.get(raw.replace("-", "_").replace(" ", "_"), raw)
+    if raw in RACE_OUTCOMES:
+        return raw
+    return story_outcome(getattr(scene, "narration", ""))
+
+
+def effective_outcome(scene):
+    """Outcome as rendered for this scene's cast size.
+
+    A solo scene in a win/lose/draw story still races the goal (the
+    hero's own pace vs the finish line); a multi-figure scene cannot
+    be a solo time trial, so it carries no goal unless the plan
+    names a head-to-head outcome.
+    """
+    outcome = scene_outcome(scene)
+    figures = len(getattr(scene, "figures", None) or [0])
+    if outcome == "time_trial" and figures >= 2:
+        return ""
+    return outcome
 
 
 def story_progress(index, count, progress=0.0):
@@ -249,11 +290,23 @@ RACE_PX_PER_M = 26.0
 
 
 def race_speeds(progress, outcome="hero_wins"):
-    """(hero, rival) forward speeds m/s; both always > 0."""
+    """(hero, rival) forward speeds m/s; both always > 0.
+
+    Draw: both run the identical blended pace, level throughout, so
+    they cross together.  Time trial: the solo hero runs the steady
+    pace against the clock (no rival distance is ever displayed).
+    """
     p = clamp(progress)
     fast_start = 9.0 - 4.0 * _smoothstep((p - 0.25) / 0.45)
     steady = 6.5 + 3.5 * _smoothstep((p - 0.35) / 0.40)
-    return (fast_start, steady) if outcome == "hero_loses" else (steady, fast_start)
+    if outcome == "hero_loses":
+        return (fast_start, steady)
+    if outcome == "draw":
+        both = (fast_start + steady) / 2.0
+        return (both, both)
+    if outcome == "time_trial":
+        return (steady, steady)
+    return (steady, fast_start)
 
 
 def race_distances(progress, outcome="hero_wins"):
@@ -265,10 +318,43 @@ def race_distances(progress, outcome="hero_wins"):
     return hero * RACE_SECONDS, rival * RACE_SECONDS
 
 
+#: Story progress at which the winner crosses the finish line.
+#: Late enough to be the payoff, early enough that the crossing and
+#: the run-out past the line are both seen before the clip ends.
+RACE_CROSSING_PROGRESS = 0.94
+_goal_cache = {}
+
+
+def race_goal(outcome="hero_wins"):
+    """The visible goal, derived from the race distance model only.
+
+    ``finish_m`` is the winner's travelled distance at the crossing
+    progress, so the HUD counter reaches ``finish_m`` on the exact
+    frame the winner crosses the world-anchored finish line, the
+    loser (hero_wins/hero_loses) is still short of it at clip end,
+    and a draw/time-trial crosses with whoever the outcome names.
+    ``start_m`` is where both counters read zero.  Returns None for
+    a non-competition outcome: no goal, no markers.
+    """
+    if outcome not in RACE_OUTCOMES:
+        return None
+    if outcome not in _goal_cache:
+        hero_m, rival_m = race_distances(RACE_CROSSING_PROGRESS, outcome)
+        finish_m = hero_m if outcome in ("draw", "time_trial") \
+            else max(hero_m, rival_m)
+        _goal_cache[outcome] = {
+            "start_m": 0.0, "finish_m": finish_m,
+            "crossing_progress": RACE_CROSSING_PROGRESS,
+            "winner": "hero" if outcome != "hero_loses" else "rival"}
+    return dict(_goal_cache[outcome])
+
+
 def race_state(progress, outcome="hero_wins"):
     hero_m, rival_m = race_distances(progress, outcome)
     hero_v, rival_v = race_speeds(progress, outcome)
     cam_m = 0.55 * max(hero_m, rival_m) + 0.45 * min(hero_m, rival_m)
+    goal = race_goal(outcome) or {"finish_m": 0.0,
+                                   "crossing_progress": 0.0}
     # Continuous tracking framing: screen separation is a smooth
     # (tanh) function of the metre gap, so passing through level
     # moves both figures gradually -- no pinned slots, no flip.
@@ -277,8 +363,15 @@ def race_state(progress, outcome="hero_wins"):
     centre = 540.0 + 36.0 * math.tanh(gap_m / 10.0)
     hero_x = centre + (half_gap if gap_m >= 0 else -half_gap)
     rival_x = centre - (half_gap if gap_m >= 0 else -half_gap)
+    finish_m = goal["finish_m"]
     return {"hero_m": hero_m, "rival_m": rival_m, "hero_v": hero_v,
             "rival_v": rival_v, "cam_m": cam_m,
+            "finish_m": finish_m,
+            "crossing_progress": goal["crossing_progress"],
+            "hero_to_finish_m": finish_m - hero_m,
+            "rival_to_finish_m": finish_m - rival_m,
+            "hero_crossed": bool(finish_m) and hero_m >= finish_m,
+            "rival_crossed": bool(finish_m) and rival_m >= finish_m,
             "hero_x": clamp(hero_x, 205.0, 875.0),
             "rival_x": clamp(rival_x, 205.0, 875.0)}
 
@@ -288,13 +381,16 @@ def race_layout(count, energy=0.5, action="stand", direction=1,
     """Tracking shot of a continuous race; no teleport/swap/backwards."""
     positions, height, ground = figure_layout(count, energy, action, direction)
     lanes = [0.0] * len(positions)
-    if count != 2 or outcome not in ("hero_wins", "hero_loses"):
+    if count != 2 or outcome not in RACE_OUTCOMES:
         return positions, height, ground, lanes
     state = race_state(progress, outcome)
     gap_m = abs(state["hero_m"] - state["rival_m"])
     crossing = math.exp(-((gap_m / 4.0) ** 2))
     lanes = [26.0 + 54.0 * crossing, -26.0 - 54.0 * crossing]
-    return [state["hero_x"], state["rival_x"]], 640.0, ground, lanes
+    hero_x, rival_x = state["hero_x"], state["rival_x"]
+    if direction < 0:                   # travel left: leader is leftmost
+        hero_x, rival_x = W - hero_x, W - rival_x
+    return [hero_x, rival_x], 640.0, ground, lanes
 
 
 def outcome_record(scene, index, count, progress=1.0):
@@ -306,6 +402,18 @@ def outcome_record(scene, index, count, progress=1.0):
         getattr(scene, "action", "stand"), 1, outcome, p)
     hero_x, rival_x = positions
     state = race_state(p, outcome) if outcome else {}
+    goal = race_goal(outcome)
+    # Crossing wall-time only when the real timeline length is
+    # derivable (scene duration over its timeline span); otherwise
+    # None rather than a fabricated seconds value.
+    crossing_time_s = None
+    start = getattr(scene, "timeline_start", None)
+    end = getattr(scene, "timeline_end", None)
+    duration = float(getattr(scene, "duration", 0) or 0)
+    if goal and start is not None and end is not None \
+            and float(end) > float(start) and duration > 0:
+        total_s = duration / (float(end) - float(start))
+        crossing_time_s = round(goal["crossing_progress"] * total_s, 2)
     return {"kind": outcome, "story_progress": round(p, 3),
             "hero_x": round(hero_x), "rival_x": round(rival_x),
             "hero_m": round(state.get("hero_m", 0.0), 1),
@@ -313,18 +421,47 @@ def outcome_record(scene, index, count, progress=1.0):
             "hero_v": round(state.get("hero_v", 0.0), 2),
             "rival_v": round(state.get("rival_v", 0.0), 2),
             "hero_ahead": state.get("hero_m", 0) > state.get("rival_m", 0) + 2,
-            "rival_ahead": state.get("rival_m", 0) > state.get("hero_m", 0) + 2}
+            "rival_ahead": state.get("rival_m", 0) > state.get("hero_m", 0) + 2,
+            "finish_m": round(goal["finish_m"], 1) if goal else None,
+            "start_m": goal["start_m"] if goal else None,
+            "crossing_progress": goal["crossing_progress"] if goal else None,
+            "crossing_time_s": crossing_time_s,
+            "hero_crossed": bool(state.get("hero_crossed")),
+            "rival_crossed": bool(state.get("rival_crossed"))}
 
 
 def outcome_issues(outcome, final_record):
     """Export-blocking issues when the planned payoff is not shown."""
-    if outcome == "hero_wins" and not (final_record or {}).get("hero_ahead"):
-        return ["planned outcome is a hero win but the final scene "
-                "does not show the hero ahead of the rival"]
-    if outcome == "hero_loses" and not (final_record or {}).get("rival_ahead"):
-        return ["planned outcome is a hero loss but the final scene "
-                "does not show the rival ahead of the hero"]
-    return []
+    record = final_record or {}
+    issues = []
+    if outcome == "hero_wins" and not record.get("hero_ahead"):
+        issues.append("planned outcome is a hero win but the final scene "
+                      "does not show the hero ahead of the rival")
+    if outcome == "hero_loses" and not record.get("rival_ahead"):
+        issues.append("planned outcome is a hero loss but the final scene "
+                      "does not show the rival ahead of the hero")
+    if outcome == "draw" and record and (
+            record.get("hero_ahead") or record.get("rival_ahead")):
+        issues.append("planned outcome is a draw but the final scene "
+                      "does not show the runners level")
+    # Finish-line payoff: only judged when the record carries the
+    # goal fields (older/hand-built records keep the ahead checks).
+    if outcome in RACE_OUTCOMES and record.get("finish_m") is not None:
+        winner_crossed = record.get("rival_crossed") \
+            if outcome == "hero_loses" else record.get("hero_crossed")
+        if not winner_crossed:
+            issues.append("planned outcome payoff never crosses the "
+                          "finish line in the final scene")
+        if outcome == "hero_wins" and record.get("rival_crossed"):
+            issues.append("rival also crosses the finish line, so the "
+                          "hero win is not shown")
+        if outcome == "hero_loses" and record.get("hero_crossed"):
+            issues.append("hero also crosses the finish line, so the "
+                          "hero loss is not shown")
+        if outcome == "draw" and not record.get("rival_crossed"):
+            issues.append("draw payoff does not show both runners "
+                          "crossing the finish line together")
+    return issues
 
 
 def bpm_for_energy(energy):
@@ -1230,18 +1367,23 @@ def hud_counter_values(scene, t, index, count):
     "+3", or 13 vs 14 showing "LEVEL").
     """
     value, unit = counter_value(scene, t, index)
-    outcome = scene_outcome(scene)
-    if outcome in ("hero_wins", "hero_loses") and not scene_is_stairs(scene):
+    outcome = effective_outcome(scene)
+    if outcome in RACE_OUTCOMES and not scene_is_stairs(scene):
         progress = float(getattr(scene, "_hud_progress", 0.0) or 0.0)
         state = race_state(scene_story_progress(scene, index, count, progress), outcome)
+        if outcome == "time_trial" or \
+                len(getattr(scene, "figures", None) or [0]) < 2:
+            return [int(state["hero_m"])], "M"
         return [int(state["hero_m"]), int(state["rival_m"])], "M"
-    if outcome in ("hero_wins", "hero_loses"):
+    if outcome in RACE_OUTCOMES:
         progress = float(getattr(scene, "_hud_progress", 0.0) or 0.0)
         swap = _smoothstep(
             (story_progress(index, count, progress) - 0.5) / 0.38)
         diff = lerp(-3.0, 3.0, swap)
         if outcome == "hero_loses":
             diff = -diff
+        elif outcome in ("draw", "time_trial"):
+            diff = 0.0
         vals = [max(0.0, value + diff / 2), max(0.0, value - diff / 2)]
     else:
         gap = (scene_energy(scene, index, count) - 0.5) * t * \
@@ -1259,6 +1401,104 @@ def hud_gap_label(names, vals, unit):
     if diff < 0:
         return f"{names[1]} +{-diff}{suffix}"
     return "LEVEL"
+
+
+def goal_hud_geometry(state, y=352.0):
+    """Progress-to-finish bar geometry in 1080x1920 design coords.
+
+    The bar scale runs to finish_m * 1.12 so the winner's dot is
+    seen to pass the checkered flag, not stop on it.  Dot positions
+    derive from the exact race distances behind the HUD counters
+    (counter = int(distance)), so bar, counters and the world
+    finish line can never disagree.  The whole bar block sits below
+    the gap pill (ends y=304) and above the tableau payoff text
+    (starts y=380) and the caption pill (~y=1650+): no overlap.
+    """
+    finish_m = float(state["finish_m"])
+    x0, x1 = 150.0, 930.0
+    scale_max = finish_m * 1.12
+
+    def x_of(m):
+        return x0 + (x1 - x0) * clamp(float(m) / scale_max)
+
+    return {"x0": x0, "x1": x1, "y": float(y), "finish_m": finish_m,
+            "flag_x": x_of(finish_m), "start_x": x_of(0.0),
+            "hero_x": x_of(state["hero_m"]),
+            "rival_x": x_of(state["rival_m"]),
+            "rect": (x0 - 16, y - 46, x1 + 16, y + 24)}
+
+
+def _draw_goal_bar(ctx, state, y=352.0, solo=False):
+    """START -> FINISH progress bar with hero/rival dots (t=0 on)."""
+    g = goal_hud_geometry(state, y)
+    x0, x1, flag_x = g["x0"], g["x1"], g["flag_x"]
+    ctx.d.rounded_rectangle(
+        [(x0 - 16) * ctx.ss, (y - 46) * ctx.ss,
+         (x1 + 16) * ctx.ss, (y + 24) * ctx.ss],
+        radius=18 * ctx.ss, fill=(6, 9, 17, 205),
+        outline=(110, 128, 158, 160), width=max(1, int(2 * ctx.ss)))
+    ctx.text((x0, y - 30), "START", 27, MUTED + (255,), anchor="lm")
+    ctx.text((x1, y - 30), f"FINISH {int(round(g['finish_m']))} M", 30,
+             GOLD_TXT + (255,), anchor="rm")
+    ctx.line([(x0, y), (x1, y)], (120, 138, 168, 255), 7)
+    leader = max(g["hero_x"], g["rival_x"]) if not solo else g["hero_x"]
+    ctx.line([(x0, y), (leader, y)], GOLD + (255,), 7)
+    # checkered flag strip at the finish position on the bar
+    sq = 11.0
+    for i in range(4):
+        for j in range(2):
+            ctx.rect([flag_x - sq + j * sq, y - 22 + i * sq,
+                      flag_x + j * sq, y - 22 + (i + 1) * sq],
+                     fill=(238, 242, 248, 255) if (i + j) % 2 == 0
+                     else (14, 18, 30, 255))
+    crossed = state.get("hero_crossed") or state.get("rival_crossed")
+    if crossed:                          # payoff flash ring on the flag
+        ctx.ellipse([flag_x - 34, y - 34, flag_x + 34, y + 34],
+                    outline=GOLD_TXT + (235,), width=5)
+    dots = [(g["hero_x"], y - 11, WHITE, GOLD_TXT)]
+    if not solo:
+        dots.append((g["rival_x"], y + 11, RIVAL, WHITE))
+    for dx, dy, fill, ring in dots:
+        ctx.ellipse([dx - 15, dy - 15, dx + 15, dy + 15],
+                    fill=fill + (255,), outline=ring + (255,), width=4)
+    return g
+
+
+def _goal_state_for_hud(scene, progress, index, count):
+    """Race state for the HUD bar, or None (non-race / stairs race).
+
+    A literal-stairs competition's goal is the top step in the world,
+    not a metre bar; a metaphorical-steps race is flat and gets the
+    bar.  Non-competition scenes get neither.
+    """
+    outcome = effective_outcome(scene)
+    if outcome not in RACE_OUTCOMES or scene_is_stairs(scene):
+        return None, outcome
+    p = scene_story_progress(scene, index, count, progress)
+    return race_state(p, outcome), outcome
+
+
+def draw_goal_overlay(img, scene, progress=0.0):
+    """Progress-to-finish bar for non-growth styles (same model).
+
+    Every style shows the goal from t=0 and the crossing payoff on
+    the bar; the growth renderer additionally builds the world
+    gantry.  Non-competition scenes are returned untouched.
+    """
+    from PIL import ImageDraw
+    index = int(getattr(scene, "scene_index", 0) or 0)
+    count = int(getattr(scene, "scene_count", 1) or 1)
+    state, outcome = _goal_state_for_hud(scene, progress, index, count)
+    if state is None:
+        return img
+    ctx = _Ctx.__new__(_Ctx)
+    ctx.ss = img.width / W
+    ctx.cw, ctx.ch = img.width, img.height
+    ctx.img = img.convert("RGB")
+    ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
+    _draw_goal_bar(ctx, state, y=300.0, solo=outcome == "time_trial"
+                   or len(getattr(scene, "figures", None) or [0]) < 2)
+    return ctx.img
 
 
 def _hud_counters(ctx, cast, scene, t, progress, index, count):
@@ -1290,6 +1530,9 @@ def _hud_counters(ctx, cast, scene, t, progress, index, count):
             radius=32 * ctx.ss, fill=(8, 11, 20, 220),
             outline=col + (220,), width=max(1, int(3 * ctx.ss)))
         ctx.text((540, 273), label, 44, col + (255,), spacing=2)
+    state, outcome = _goal_state_for_hud(scene, progress, index, count)
+    if state is not None and len(vals) >= 2:
+        _draw_goal_bar(ctx, state)
 
 
 def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
@@ -1304,7 +1547,12 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
             words = text.split()
             shown = tableau_shown(len(words), progress)
             accent = accent_word(text)
-            lines, size, y, _b = tableau_layout(ctx, text, top=380)
+            goal_state, _o = _goal_state_for_hud(scene, progress, index, count)
+            # Race payoff: text goes to the caption zone at the
+            # bottom so the finish gantry, crossing and figure
+            # labels in the centre frame are never covered by it.
+            lines, size, y, _b = tableau_layout(
+                ctx, text, top=1420 if goal_state is not None else 380)
             idx = 0
             for line in lines:
                 line_words = line.split()
@@ -1370,11 +1618,21 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
                 radius=32 * ctx.ss, fill=(8, 11, 20, 220),
                 outline=col + (220,), width=max(1, int(3 * ctx.ss)))
             ctx.text((540, 273), label, 44, col + (255,), spacing=2)
+        state, outcome = _goal_state_for_hud(scene, progress, index, count)
+        if state is not None and len(vals) >= 2:
+            _draw_goal_bar(ctx, state)
     else:
         name = cast[idxs[0] % len(cast)].name.upper()[:18]
+        state, outcome = _goal_state_for_hud(scene, progress, index, count)
+        if state is not None:
+            # Solo race/time-trial counter IS the race distance, so it
+            # reaches finish_m on the crossing frame like the bar dot.
+            value, unit = state["hero_m"], "M"
         ctx.text((540, 58), name, 44, GOLD_TXT + (255,), spacing=6)
         ctx.text((540, 150), f"{int(value)} {unit}" if unit == "M"
                  else f"STEP {int(value)} / {count}", 92, WHITE + (255,))
+        if state is not None:
+            _draw_goal_bar(ctx, state, y=272.0, solo=True)
     # caption pill (never in music-only)
     if format_has_captions(fmt) and getattr(scene, "narration", ""):
         chunk = caption_chunk(scene.narration, progress)
