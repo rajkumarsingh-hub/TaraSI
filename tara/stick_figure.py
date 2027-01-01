@@ -175,20 +175,80 @@ def figure_gender(text):
     return "female" if female else "male"
 
 
+# Planner cast entries that are not people: language/format/setting
+# words leaked into the cast ("English" became the hero's name label
+# in the growth smoke) and generic numbered placeholders.  They must
+# never reach a name label or HUD counter.
+_NON_NAME_WORDS = {
+    "english", "hindi", "hinglish", "urdu", "spanish", "french",
+    "german", "language", "captions", "caption", "narration",
+    "narrator", "music", "voice", "stick", "figure", "figures",
+    "character", "characters", "person", "people", "someone",
+    "anyone", "everyone", "unknown", "unnamed", "shorts", "video",
+    "story", "moral", "motivation", "growth", "drawn", "the",
+}
+_GENERIC_NAME_RE = re.compile(
+    r"^(?:the\s+)?(?:stick\s+figures?|friend|rival|companion|hero|"
+    r"character|person)\s*\d*$", re.I)
+
+
+def clean_cast_names(names):
+    """Real cast names only, de-duplicated, order preserved."""
+    cleaned, seen = [], set()
+    for raw in names or []:
+        name = re.sub(r"\s+", " ", str(raw or "")).strip(" .,-")
+        name = re.sub(r"^(?:the|a|an)\s+", "", name, flags=re.I)
+        if not name or _GENERIC_NAME_RE.match(name):
+            continue
+        words = [w.casefold() for w in re.findall(r"[^\W\d_]+", name)]
+        if not words or all(w in _NON_NAME_WORDS for w in words):
+            continue
+        if name.casefold() in seen:
+            continue
+        seen.add(name.casefold())
+        cleaned.append(name[:24])
+    return cleaned
+
+
+def _default_cast_name(index, brief):
+    """Role label for an unnamed cast member, from the brief's cues.
+
+    A race/competition second figure is the Rival, a friendly story's
+    is the Friend; numbered placeholders ("Friend 1") never label a
+    figure.  The lead is the Hero.
+    """
+    if index == 0:
+        return "Hero"
+    low = str(brief or "").casefold()
+    if re.search(r"\b(race|racing|compete|competition|versus|vs\.?|"
+                 r"rival|faster|fast start|win|wins|winning|beat|"
+                 r"ahead|behind|chase|overtake|finish line)\b", low):
+        role = "Rival"
+    elif re.search(r"\b(friend|friends|together|help|helps|helped|"
+                   r"share|shared|kind)\b", low):
+        role = "Friend"
+    else:
+        role = "Companion"
+    return role if index == 1 else f"{role} {index}"
+
+
 def build_cast(mode, names=None, count=None, brief=""):
     """Cast from settings/brief names. Single forces exactly one figure.
 
     A female lead (explicit she/her/girl cues in the brief) keeps one
     consistent bow + skirt outline in every scene; no gallery character
-    is ever mapped into stick figure.
+    is ever mapped into stick figure.  Non-name planner entries
+    (languages, formats, generic placeholders) are dropped and the
+    slot gets a role label instead.
     """
     mode = cast_mode(mode)
-    names = [str(n).strip() for n in (names or []) if str(n).strip()]
+    names = clean_cast_names(names)
     if mode == "single":
         names = names[:1] or ["Hero"]
     else:
         wanted = count or max(2, len(names))
-        names = (names + [f"Friend {i}" for i in range(1, wanted + 1)])[:wanted]
+        names = (names + [_default_cast_name(i, brief)
+                           for i in range(len(names), wanted)])[:wanted]
     female_lead = figure_gender(brief) == "female"
     return [Figure(name=n, color=PALETTE[i % len(PALETTE)],
                    accessory=("bow" if i == 0 and female_lead else
@@ -214,6 +274,7 @@ _ACTION_WORDS = [
     ("sleep", r"\b(sleep|sleeps|sleeping|dream)\b"),
 ]
 _PLACE_WORDS = [
+    ("stairs", r"\b(stairs|staircase|stairway|steps|climb|climbs|climbing|climbed)\b"),
     ("temple", r"\b(temple|mosque|church|gurudwara|prayer)\b"),
     ("market", r"\b(market|shop|bazaar|store)\b"), ("school", r"\b(school|class|teacher)\b"),
     ("city", r"\b(city|street|traffic|building)\b"), ("river", r"\b(river|lake|pond|bridge)\b"),
@@ -254,7 +315,7 @@ def detect_prop(text):
 
 def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
     """Generic scene plan: one scene per sentence/beat of the brief."""
-    cast = build_cast(mode, names, count)
+    cast = build_cast(mode, names, count, brief=brief)
     chosen_palette = detect_palette(brief, palette)
     beats = [b.strip() for b in re.split(r"(?<=[.!?])\s+|\n+", str(brief or "")) if b.strip()]
     if not beats:

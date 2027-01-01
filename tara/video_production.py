@@ -381,6 +381,29 @@ def asset_valid(path, stamp):
         return False
 
 
+def poster_size(project):
+    """Real poster pixel size for the project orientation (9:16 default)."""
+    width, height = video_dimensions(project)
+    return (1080, 1920) if height >= width else (1920, 1080)
+
+
+def poster_file_valid(path, project):
+    """True only for a real PNG at full poster size on disk.
+
+    A state entry or UI label claiming poster.png is not a poster:
+    the smoke export had the claim, no file (export cleanup discards
+    the production folder), and only a 270x480 library thumbnail.
+    """
+    try:
+        if not Path(path).is_file() or Path(path).stat().st_size == 0:
+            return False
+        from PIL import Image
+        with Image.open(path) as img:
+            return img.format == "PNG" and img.size == poster_size(project)
+    except Exception:
+        return False
+
+
 def schedule(project):
     fps = int(project["frame_rate"])
     total = video_output_frame_count(float(project["target_duration"]), fps)
@@ -404,7 +427,12 @@ def schedule(project):
                                    "image_note": "", "video_note": "", "image_review": "", "video_review": ""})
             return result
     saved = (manifest.get("production_timing") or {}).get("scenes")
-    if saved and saved[0]["start"] == 0 and saved[-1]["end"] == total:
+    wordless_stick = is_stick_figure(manifest) and \
+        str(manifest.get("stick_caption_format") or "") in (
+            "captions_only", "music_only")
+    if saved and saved[0]["start"] == 0 and saved[-1]["end"] == total and \
+            not (wordless_stick and total >= 8 * fps
+                 and len(saved) < math.ceil(total / (3.5 * fps))):
         return [{**s, "image_status": "pending", "video_status": "pending", "image_note": "",
                  "video_note": "", "image_review": "", "video_review": ""} for s in saved]
     plan = manifest.get("story_plan") or {}
@@ -465,6 +493,14 @@ def schedule(project):
     result = []
     for a, b, shot in ranges:
         count = max(1, math.ceil((b-a)/(12*fps)))
+        # Wordless stick (captions/music only): one planner shot must
+        # not stretch a single caption/scene over the whole video.
+        # Split long shots into ~3.5s beats; caption phrases are
+        # distributed across them in prepare_timing.
+        if is_stick_figure(manifest) and \
+                str(manifest.get("stick_caption_format") or "") in (
+                    "captions_only", "music_only"):
+            count = max(count, math.ceil((b - a) / (3.5 * fps)))
         for part in range(count):
             start, end = a + round((b-a)*part/count), a + round((b-a)*(part+1)/count)
             if end <= start:
@@ -970,8 +1006,15 @@ class VideoProduction:
     def _public(self, state, project=None):
         if not state:
             return {"status": "empty", "scenes": []}
-        return {**{k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration", "preflight", "retake_plan", "poster")},
-                "pipeline": scene_pipeline(state, project)}
+        public = {k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration", "preflight", "retake_plan", "poster")}
+        poster = public.get("poster") or {}
+        # Never claim a poster the state cannot prove: file, asset
+        # stamp and full pixel dimensions must all be recorded.
+        if not (poster.get("file") == "poster.png" and poster.get("asset")
+                and int(poster.get("width") or 0) >= 1080
+                and int(poster.get("height") or 0) >= 1080):
+            public["poster"] = None
+        return {**public, "pipeline": scene_pipeline(state, project)}
 
     def _save(self, root, state):
         with self.lock:
@@ -994,16 +1037,26 @@ class VideoProduction:
                 scene.update(video_status="pending", video_review="")
                 changed = interrupted = True
         poster = state.get("poster") or {}
-        if poster and not asset_valid(root / "poster.png",
-                                      poster.get("asset")):
+        poster_dims = None
+        try:
+            from PIL import Image
+            with Image.open(root / "poster.png") as img:
+                if img.format == "PNG":
+                    poster_dims = img.size
+        except Exception:
+            poster_dims = None
+        poster_ok = bool(poster_dims and min(poster_dims) >= 1080
+                         and max(poster_dims) >= 1920)
+        if poster and not (poster_ok and asset_valid(
+                root / "poster.png", poster.get("asset"))):
             state.pop("poster", None)
             changed = interrupted = True
-        elif not poster and (root / "poster.png").is_file() and \
-                (root / "poster.png").stat().st_size > 0:
-            # Poster was rendered but its state entry was lost (the
-            # smoke project had the file with no poster asset in
-            # state): adopt the file instead of reporting no poster.
+        elif not poster and poster_ok:
+            # Poster was rendered but its state entry was lost: adopt
+            # the verified full-size file instead of reporting none.
             state["poster"] = {"file": "poster.png",
+                               "width": poster_dims[0],
+                               "height": poster_dims[1],
                                "asset": asset_stamp(root / "poster.png")}
             if state.get("scenes"):
                 state["scenes"][0]["poster_asset"] = state["poster"]["asset"]
@@ -1034,14 +1087,20 @@ class VideoProduction:
             title = title or candidate[3]
         title = title or "Tiny Stories. Big Motivation."
         existing = state.get("poster") or {}
-        if not force and asset_valid(poster_path, existing.get("asset")):
+        size = poster_size(project)
+        if not force and poster_file_valid(poster_path, project) and \
+                asset_valid(poster_path, existing.get("asset")):
+            existing.update({"file": "poster.png", "width": size[0],
+                             "height": size[1]})
+            state["poster"] = existing
             if state.get("scenes"):
                 state["scenes"][0]["poster_asset"] = existing["asset"]
             return True
-        if not force and poster_path.is_file() and poster_path.stat().st_size > 0 \
+        if not force and poster_file_valid(poster_path, project) \
                 and (candidate is None or candidate[0] != 0):
-            # File present, state entry lost: adopt it.
+            # Verified full-size file present, state entry lost: adopt.
             state["poster"] = {"file": "poster.png",
+                               "width": size[0], "height": size[1],
                                "asset": asset_stamp(poster_path),
                                "title": title}
             if state.get("scenes"):
@@ -1056,7 +1115,8 @@ class VideoProduction:
             try:
                 from tara.stick_growth import render_poster
                 render_poster(cast, stick_scene, title,
-                              tagline=str(manifest.get("tagline") or "")
+                              tagline=str(manifest.get("tagline") or ""),
+                              width=size[0], height=size[1]
                               ).save(poster_path)
                 source = "growth_poster"
             except Exception:
@@ -1070,8 +1130,6 @@ class VideoProduction:
                 frame = frames[0] if frames else None
             if frame is not None and Path(frame).is_file():
                 from PIL import Image, ImageOps
-                width, height = video_dimensions(project)
-                size = (1080, 1920) if height >= width else (1920, 1080)
                 with Image.open(frame) as img:
                     ImageOps.fit(img.convert("RGB"), size).save(poster_path)
                 source = "scene_frame"
@@ -1079,15 +1137,20 @@ class VideoProduction:
                 # No frame on disk yet: render one from the candidate
                 # scene so the poster never depends on file timing.
                 from tara.stick_figure import render_frame
+                from PIL import ImageOps
                 _i, cast, stick_scene, _t, _frame = candidate
                 width, height = video_dimensions(project)
-                render_frame(cast, stick_scene, 0.5, width, height,
-                             palette=stick_scene.palette).save(poster_path)
+                frame_img = render_frame(cast, stick_scene, 0.5, width,
+                                         height,
+                                         palette=stick_scene.palette)
+                ImageOps.fit(frame_img.convert("RGB"), size).save(poster_path)
                 source = "scene_frame"
-        if source is None or not poster_path.is_file() or \
-                poster_path.stat().st_size == 0:
+        if source is None or not poster_file_valid(poster_path, project):
+            # Never record a poster claim the file cannot prove.
+            state.pop("poster", None)
             return False
         state["poster"] = {"file": "poster.png",
+                           "width": size[0], "height": size[1],
                            "asset": asset_stamp(poster_path),
                            "title": title, "source": source}
         if state.get("scenes"):
@@ -1938,6 +2001,7 @@ class VideoProduction:
                 scene["render_size"] = {"width": render_w, "height": render_h,
                                         "attempts": render_attempts}
                 scene.pop("degraded", None)
+                scene["soundscape"] = {"status": "not_requested"}
                 from tara.visual_quality import (camera_plan, finish_filter,
                                                  parse_mean_luma)
                 speaking = bool(local_manifest.get("lip_synced_requested")
@@ -2194,6 +2258,7 @@ class VideoProduction:
                              "method": "zoom_pan_no_segmentation",
                              "crossfade_seconds": CROSSFADE_SECONDS if extra else 0}
             scene.pop("degraded", None)
+            scene["soundscape"] = {"status": "not_requested"}
             from tara.video_text_check import (early_text_action,
                                                inspect_video_text,
                                                requested_apparel_text)
@@ -2523,6 +2588,14 @@ class VideoProduction:
                                               "deterministic doodle, no text drawn"),
                                    "detector": f"stick_{stick_scene.render_style}"}
             scene.pop("degraded", None)
+            # Always record a soundscape verdict: a missing status was
+            # read at export as "Scene sounds need attention" even
+            # when ambience was off or no cue fell in this scene.
+            scene["soundscape"] = (
+                {"status": "mixed", "sounds": [],
+                 "method": "activeness score bed; no scene sound cues"}
+                if manifest.get("ambience_requested")
+                else {"status": "not_requested"})
             if manifest.get("ambience_requested") and sounds:
                 from tara.soundscape import mix_soundscape
                 from tara import stable_audio

@@ -575,6 +575,40 @@ def _composite(ctx, layer_img, gy, shadow_x):
 
 
 # ------------------------------------------------------------- backdrop
+STAIR_LEFT, STAIR_STEP_W, STAIR_STEP_H, STAIR_BASE = 40.0, 125.0, 42.0, 1560.0
+
+
+def stair_top(x):
+    """Top surface y of the staircase step under design x."""
+    step = clamp(int((float(x) - STAIR_LEFT) // STAIR_STEP_W), 0, 7)
+    return STAIR_BASE - step * STAIR_STEP_H
+
+
+def _draw_staircase(ctx, warm=0.0):
+    """Visible ascending staircase: the set for a steps/climb story.
+
+    A steps story rendered on a flat track (the smoke defect) loses
+    its metaphor; the staircase, gold step edges and a handrail make
+    the climb readable in every frame and the poster.
+    """
+    body = mix((30, 40, 66), (66, 50, 48), warm) + (255,)
+    face = mix((22, 30, 52), (52, 40, 40), warm) + (255,)
+    edge = GOLD + (235,)
+    for i in range(8):
+        x0 = STAIR_LEFT + i * STAIR_STEP_W
+        top = STAIR_BASE - i * STAIR_STEP_H
+        ctx.rect([x0, top, x0 + STAIR_STEP_W, 1700], fill=face if i % 2 else body)
+        ctx.rect([x0, top, x0 + STAIR_STEP_W, top + 7], fill=edge)
+        ctx.line([(x0, top), (x0, top + STAIR_STEP_H)],
+                 (120, 140, 180, 200), 3)
+    # handrail following the ascent
+    rail = [(STAIR_LEFT + i * STAIR_STEP_W,
+             STAIR_BASE - i * STAIR_STEP_H - 300) for i in range(9)]
+    ctx.line(rail, (190, 205, 235, 220), 8)
+    for x, y in rail[::2]:
+        ctx.line([(x, y), (x, y + 300)], (150, 168, 205, 190), 6)
+
+
 def _backdrop(ctx, scene, t, cam_d, warm, energy):
     """Parallax silhouette layers by place; ground lane with speed dashes."""
     place = getattr(scene, "place", "village")
@@ -621,6 +655,8 @@ def _backdrop(ctx, scene, t, cam_d, warm, energy):
     # ground + lane
     ctx.rect([0, horizon, W, H], fill=mix((16, 22, 38), (42, 34, 38), warm) + (255,))
     ctx.rect([0, horizon, W, horizon + 6], fill=(130, 152, 190, 210))
+    if scene_is_stairs(scene):
+        _draw_staircase(ctx, warm)
     # speed dashes: ground travels at gait ground speed (no skating)
     dash_off = -(cam_d % 240)
     speed_alpha = int(110 + 130 * energy)
@@ -770,19 +806,61 @@ def accent_word(text):
     return max(content, key=len).lower() if content else ""
 
 
-def caption_chunk(text, progress):
-    """Words visible at progress (karaoke-style reveal, max ~7 shown)."""
+def caption_phrases(text, max_words=4):
+    """Split a caption line into short sequential phrases.
+
+    A single planner line stretched over a whole scene read as one
+    caption for the entire video; phrases change through the scene
+    like channel captions (one short beat at a time).
+    """
     words = str(text or "").split()
     if not words:
+        return []
+    phrases, current = [], []
+    for word in words:
+        current.append(word)
+        if len(current) >= max_words or word.endswith((",", ";", ":", ".", "!", "?")):
+            phrases.append(current)
+            current = []
+    if current:
+        if phrases and len(current) == 1:
+            phrases[-1].extend(current)
+        else:
+            phrases.append(current)
+    return [" ".join(p) for p in phrases]
+
+
+def caption_chunk(text, progress):
+    """Phrase visible at progress; phrases replace each other in turn."""
+    phrases = caption_phrases(text)
+    if not phrases:
         return ""
-    shown = max(1, min(len(words), int(progress * len(words)) + 1))
-    return " ".join(words[max(0, shown - 7):shown])
+    index = min(len(phrases) - 1,
+                max(0, int(clamp(progress) * len(phrases))))
+    return phrases[index]
+
+
+_STAIRS_RE = re.compile(
+    r"\b(stairs|staircase|stairway|steps|climb|climbs|climbing|climbed)\b",
+    re.I)
+
+
+def scene_is_stairs(scene):
+    """Staircase set when the story itself is about steps/climbing."""
+    if getattr(scene, "place", "") == "stairs":
+        return True
+    text = " ".join(str(getattr(scene, key, "") or "")
+                    for key in ("narration", "title"))
+    return bool(_STAIRS_RE.search(text))
 
 
 def counter_value(scene, t, index=0):
     """Generic HUD counter: distance for locomotion, step otherwise."""
     action = getattr(scene, "action", "stand")
     start = float(getattr(scene, "counter_start", 0) or 0)
+    if scene_is_stairs(scene):
+        # Steps climbed, not metres: the counter matches the set.
+        return start + t * (2.2 if action == "run" else 1.1), "STEP"
     if action == "run":
         return start + t * 7.5, "M"
     if action in ("walk", "carry", "hold"):
@@ -860,10 +938,11 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
     value, unit = counter_value(scene, t, index)
     if len(idxs) >= 2:
         names = [cast[i % len(cast)].name.upper()[:14] for i in idxs[:2]]
-        ctx.text((540, 52), "DISTANCE" if unit == "M" else "PROGRESS",
+        ctx.text((540, 52), "DISTANCE" if unit == "M" else "STEPS",
                  34, MUTED + (255,), spacing=16)
         # rival counter lags/leads by energy gap: derived, not scripted
-        gap = (scene_energy(scene, index, count) - 0.5) * t * 4
+        gap = (scene_energy(scene, index, count) - 0.5) * t * \
+            (4 if unit == "M" else 1.2)
         vals = [value, max(0.0, value - gap)]
         cols = [WHITE, RIVAL]
         for n, (name, val) in enumerate(zip(names, vals)):
@@ -999,8 +1078,10 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
         # not diminished.
         this_h = fig_h * clamp(float(getattr(fig, "scale", 1.0) or 1.0),
                                0.96, 1.05)
+        # On a staircase each figure stands on its own step surface.
+        fig_gy = stair_top(x) if scene_is_stairs(scene) else gy
         head, _hip, _joints = draw_figure(
-            lctx, x, gy, this_h, color, pose, facing=direction,
+            lctx, x, fig_gy, this_h, color, pose, facing=direction,
             token=accent,
             token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
             shoe=shoe_colors[n % len(shoe_colors)])
@@ -1116,7 +1197,8 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
         color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
         accent = tuple(fig.color) if n == 0 else token_colors[n % len(token_colors)]
         head, _hip, _j = draw_figure(
-            lctx, x, 1560, fig_h, color, pose, facing=1, token=accent,
+            lctx, x, stair_top(x) if scene_is_stairs(scene) else 1560,
+            fig_h, color, pose, facing=1, token=accent,
             token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
             shoe=shoe_colors[n % len(shoe_colors)])
         shadows.append((x, fig_h * 0.30))

@@ -477,7 +477,9 @@ class WiringTests(unittest.TestCase):
             self.assertTrue(measured)
             self.assertFalse(prepared["manifest"]["narration_requested"])
             self.assertTrue((Path(tmp) / "speech" / "mix.wav").is_file())
-            self.assertEqual(len(timeline), 2)
+            # Long wordless shots split into ~3.5s caption beats.
+            self.assertGreaterEqual(len(timeline), 2)
+            self.assertAlmostEqual(prepared["target_duration"], 12.0)
 
     def test_captions_only_keeps_planned_duration(self):
         # Regression: 10s plan became 26.5s from reading-time layout.
@@ -511,6 +513,119 @@ class WiringTests(unittest.TestCase):
             self.assertEqual(sum(s["end"] - s["start"] for s in timeline),
                              240)
             self.assertTrue(prepared["manifest"]["stick_captions"])
+
+
+class SmokeDefectTests(unittest.TestCase):
+    """2027-01-01 smoke: ENGLISH/FRIEND 1 labels, no staircase,
+    single caption, poster claim without file, scene-sounds warning."""
+
+    def test_language_word_is_not_a_cast_name(self):
+        from tara.stick_figure import build_cast
+        cast = build_cast("multiple", ["English"],
+                          brief="Steady daily steps beat a fast start "
+                                "in the race")
+        self.assertEqual([f.name for f in cast], ["Hero", "Rival"])
+        cast = build_cast("multiple", ["the stick figures", "Friend 1"],
+                          brief="Two friends help each other together")
+        self.assertEqual([f.name for f in cast], ["Hero", "Friend"])
+        cast = build_cast("multiple", ["Maya"],
+                          brief="Maya races her rival")
+        self.assertEqual([f.name for f in cast], ["Maya", "Rival"])
+
+    def test_caption_phrases_change_through_scene(self):
+        text = "Steady daily steps beat a fast start."
+        chunks = {caption_chunk(text, p / 20) for p in range(21)}
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertNotIn(text, chunks)
+
+    def test_staircase_set_and_step_counter(self):
+        from tara.stick_growth import scene_is_stairs, stair_top
+        cast, scenes = plan_scenes(
+            "Steady daily steps beat a fast start. He climbs the "
+            "staircase one step at a time.", "multiple", count=2,
+            names=["Hero", "Rival"])
+        scene = scenes[0]
+        scene.render_style = "growth"
+        scene.caption_format = "captions_only"
+        scene.captions = True
+        scene.narration = "Steady daily steps beat a fast start."
+        self.assertTrue(scene_is_stairs(scene))
+        self.assertLess(stair_top(788), stair_top(292))
+        value, unit = counter_value(scene, 2.0, 0)
+        self.assertEqual(unit, "STEP")
+        img = render_frame(cast, scene, 1.0, 360, 640, progress=0.4)
+        # Gold step edges are present in the lower half.
+        pixels = [img.getpixel((x, y)) for x in range(0, 360, 6)
+                  for y in range(380, 600, 6)]
+        gold = sum(1 for r, g, b in pixels if r > 180 and 120 < g < 210
+                   and b < 110)
+        self.assertGreater(gold, 10)
+
+    def test_wrong_size_poster_is_regenerated_and_state_proves_it(self):
+        from PIL import Image
+        prod = PosterGuaranteeTests()._production()
+        project = PosterGuaranteeTests()._project("growth")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            PosterGuaranteeTests()._frame(root)
+            # Library-thumbnail-sized claim must not be adopted.
+            Image.new("RGB", (270, 480), (20, 20, 30)).save(
+                root / "poster.png")
+            state = {"scenes": [{}]}
+            self.assertTrue(prod._ensure_stick_poster(root, state, project))
+            with Image.open(root / "poster.png") as img:
+                self.assertEqual(img.size, (1080, 1920))
+                self.assertEqual(img.format, "PNG")
+            self.assertEqual((state["poster"]["width"],
+                              state["poster"]["height"]), (1080, 1920))
+            public = prod._public(state, project)
+            self.assertEqual(public["poster"]["width"], 1080)
+            # Unverified claim is hidden from the UI.
+            state["poster"] = {"file": "poster.png"}
+            self.assertIsNone(prod._public(state, project)["poster"])
+
+    def test_single_shot_captions_only_splits_into_beats(self):
+        from unittest import mock
+        from tara import production_timing
+        project = {
+            "id": "x", "frame_rate": 24, "target_duration": 10.0,
+            "aspect_ratio": "9:16",
+            "prompt": "Steady daily steps beat a fast start",
+            "manifest": {"visual_style": "stick_figure",
+                         "stick_render_mode": "growth",
+                         "stick_caption_format": "captions_only",
+                         "narration_requested": True,
+                         "story_plan": {
+                             "shots": [{"start_seconds": 0,
+                                        "end_seconds": 10,
+                                        "action": "climb stairs"}],
+                             "narration": [{
+                                 "time_seconds": 0.3,
+                                 "text": "Steady daily steps beat "
+                                         "a fast start"}],
+                             "dialogues": []}}}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("tara.scene_speech._synthesize_cue",
+                           side_effect=AssertionError("TTS must not run")):
+            prepared, timeline, measured = production_timing.prepare_timing(
+                project, Path(tmp), settings=None,
+                stop=__import__('threading').Event())
+            self.assertTrue(measured)
+            self.assertGreaterEqual(len(timeline), 3)
+            self.assertAlmostEqual(prepared["target_duration"], 10.0)
+            cues = prepared["manifest"]["production_timing"]["narration"]
+            self.assertGreaterEqual(len(cues), 2)
+            self.assertEqual(len({c["text"] for c in cues}), len(cues))
+
+    def test_stick_scene_soundscape_verdict_recorded(self):
+        # Ambience on but no cues in scene: mixed (score bed), never
+        # a missing status that export reads as a warning.
+        import inspect
+        from tara.video_production import VideoProduction
+        source = inspect.getsource(VideoProduction._stick_clips)
+        self.assertIn('scene["soundscape"]', source)
+        self.assertIn("no scene sound cues", source)
+        self.assertIn('"not_requested"', source)
 
 
 if __name__ == "__main__":

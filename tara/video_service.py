@@ -27,6 +27,33 @@ def degraded_subsystems(soundscape: dict | None,
     return degraded
 
 
+def preserve_stick_poster(project: dict, output_path) -> dict | None:
+    """Copy the verified poster beside the export before cleanup.
+
+    Export completion discards the scene-production folder, which
+    deleted poster.png while state/UI still claimed it (only a
+    270x480 library thumbnail survived).  The durable poster is a
+    real 1080x1920 PNG next to the exported video, recorded on the
+    export; returns None for non-stick projects / no valid poster.
+    """
+    from tara.stick_figure import is_stick_figure
+    if not is_stick_figure(project.get("manifest") or {}):
+        return None
+    from tara.video_production import poster_file_valid, poster_size, root_for
+    source = root_for(project["id"]) / "poster.png"
+    if not poster_file_valid(source, project):
+        return None
+    output = svc.Path(output_path)
+    target = output.with_name(output.stem + "-poster.png")
+    svc.shutil.copyfile(source, target)
+    if not poster_file_valid(target, project):
+        target.unlink(missing_ok=True)
+        return None
+    width, height = poster_size(project)
+    return {"path": str(target), "file": target.name,
+            "width": width, "height": height}
+
+
 def clean_frame_retry_command(command: list) -> list | None:
     """Copy a render command with a fresh seed + clean-frame correction.
 
@@ -2410,6 +2437,9 @@ class VideoServiceMixin:
                         "width": metrics.get("width"),
                         "height": metrics.get("height"),
                         "frame_count": metrics.get("frame_count")})
+            poster_record = preserve_stick_poster(project, output_path)
+            if poster_record:
+                quality_review["poster"] = poster_record
             self.video_projects.record_video_export(project_id, str(output_path), quality_review,
                                                     subtitle_track, str(subtitle_path) if subtitle_track else "",
                                                     comparison=self._comparison_metrics(job_id),
@@ -2425,6 +2455,19 @@ class VideoServiceMixin:
             except Exception:
                 svc.log_exception("service", "_run_video_generation:except:2317")
                 pass
+            if poster_record:
+                try:
+                    from tara.media_library import register_generated_file
+                    library = getattr(self, "media_library", None)
+                    poster_path = svc.Path(poster_record["path"])
+                    if library:
+                        library.add_path(poster_path, poster_path.name,
+                                         "image", "generated")
+                    else:
+                        register_generated_file(poster_path,
+                                                poster_path.name, "image")
+                except Exception:
+                    svc.log_exception("service", "poster_library_register")
             character_id = str(self.video_jobs.get(job_id, {}).get("character_id") or "")
             if character_id and generated_media:
                 with self.lock:

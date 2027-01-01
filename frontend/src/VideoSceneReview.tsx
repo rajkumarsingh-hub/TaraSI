@@ -11,7 +11,7 @@ type Scene = {
   image_note?: string; video_note?: string; revision?: number; image_asset?: unknown; video_asset?: unknown
 }
 type Design = { id: string; name: string; kind: string }
-type Production = { status: string; message?: string; scenes: Scene[]; designs?: Design[]; duration?: number; pipeline?: ScenePipeline; poster?: { file: string; title?: string } }
+type Production = { status: string; message?: string; scenes: Scene[]; designs?: Design[]; duration?: number; pipeline?: ScenePipeline; poster?: { file: string; title?: string; width?: number; height?: number } }
 type Ref = { id: string; name: string; kind: string; suffix: string; use_audio?: boolean }
 type Props = { projectId: string; busy: boolean; plannedDuration?: number; onExport: () => void; onFresh: () => void; onDuration: (value: string) => void }
 
@@ -183,7 +183,7 @@ export default function VideoSceneReview({ projectId, busy, plannedDuration, onE
       </div>
       {preview ? stage === 'image' ? <img className="cat-scene-review-preview" src={preview} alt={'Scene ' + (sceneIndex+1)} />
         : <video className="cat-scene-review-preview" src={preview} controls playsInline /> : <p>Preview not available yet.</p>}
-      {production?.poster?.file && <p>Poster thumbnail: {production.poster.file}{production.poster.title ? ' · ' + production.poster.title : ''}</p>}
+      {production?.poster?.file && production.poster.width && production.poster.height && <p>Poster thumbnail: {production.poster.file} · {production.poster.width}×{production.poster.height}{production.poster.title ? ' · ' + production.poster.title : ''}</p>}
       {scene && <p>{stage === 'image' ? scene.image_review : scene.video_review}</p>}
       {stage === 'video' && scene?.audio_review?.status && <p>Speech review: {scene.audio_review.status.replaceAll('_', ' ')}</p>}
       {stage === 'video' && scene?.soundscape?.status && <p>Soundscape: {scene.soundscape.status.replaceAll('_', ' ')}{scene.soundscape.reason ? ' · ' + scene.soundscape.reason : ''}</p>}

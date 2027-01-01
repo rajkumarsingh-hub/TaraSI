@@ -99,6 +99,27 @@ def prepare_timing(project, root, settings, stop, progress=None):
             if still else
             "Measuring dialogue and allocating scene time…",
             stage="timing", fraction=0.5)
+    if no_voice and len(scenes) > 1 and cues:
+        # One caption line must not span the whole video: split its
+        # text into sequential phrases, one per scene beat.
+        from tara.stick_growth import caption_phrases
+        texts = [str(c.get("text") or "") for c, _v in cues]
+        phrases = []
+        for text in texts:
+            phrases.extend(caption_phrases(text))
+        if len(phrases) > len(cues):
+            # Merge/split phrases to exactly one caption per scene.
+            while len(phrases) > len(scenes):
+                phrases[-2] = phrases[-2] + " " + phrases[-1]
+                phrases.pop()
+            cues = [({**cues[min(i, len(cues) - 1)][0],
+                      "text": phrase,
+                      "time_seconds": scenes[min(i, len(scenes) - 1)]["start"] / fps},
+                     False)
+                    for i, phrase in enumerate(phrases)]
+            for cue, visible in cues:
+                lengths[_cue_key(cue, visible)] = max(
+                    1.6, len(str(cue.get("text") or "").split()) / 2.4 + 0.6)
     groups = [[] for _ in scenes]
     for cue, visible in cues:
         at = float(cue["time_seconds"])
