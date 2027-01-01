@@ -628,5 +628,63 @@ class SmokeDefectTests(unittest.TestCase):
         self.assertIn('"not_requested"', source)
 
 
+class StoryOutcomeTests(unittest.TestCase):
+    """Planned payoff must happen on screen (Raj: hero left behind)."""
+
+    def _scene(self, index, count=3):
+        cast, scenes = plan_scenes(
+            "Steady daily steps beat a fast start. He climbs the "
+            "staircase.", "multiple", count=2, names=["English"])
+        scene = scenes[0]
+        scene.render_style = "growth"
+        scene.caption_format = "captions_only"
+        scene.captions = True
+        scene.scene_index = index
+        scene.scene_count = count
+        scene.duration = 3.3
+        scene.action = "run"
+        scene.figures = [0, 1]
+        scene.outcome = "hero_wins"
+        scene.narration = "Steady daily steps beat a fast start."
+        return cast, scene
+
+    def test_hero_overtakes_and_finishes_ahead(self):
+        from tara.stick_growth import outcome_record, race_layout
+        _cast, scene = self._scene(0)
+        early = outcome_record(scene, 0, 3, progress=0.2)
+        self.assertTrue(early["rival_ahead"], early)
+        final = outcome_record(scene, 2, 3, progress=1.0)
+        self.assertTrue(final["hero_ahead"], final)
+        self.assertGreater(final["hero_x"], final["rival_x"] + 120)
+        positions, _h, _g, _lanes = race_layout(
+            2, 0.8, "run", 1, "hero_wins", 1.0)
+        self.assertGreater(positions[0], positions[1])
+
+    def test_export_gate_rejects_unshown_payoff(self):
+        from tara.stick_growth import outcome_issues
+        self.assertTrue(outcome_issues("hero_wins", None))
+        self.assertTrue(outcome_issues(
+            "hero_wins", {"hero_ahead": False, "rival_ahead": True}))
+        self.assertEqual(outcome_issues(
+            "hero_wins", {"hero_ahead": True}), [])
+        self.assertEqual(outcome_issues("", None), [])
+
+    def test_final_frame_hero_right_and_higher_step(self):
+        cast, scene = self._scene(2)
+        self.assertEqual([f.name for f in cast], ["Hero", "Rival"])
+        img = render_frame(cast, scene, 1.0, 360, 640, progress=0.9)
+        # White hero pixels concentrate on the right half at payoff.
+        left = right = 0
+        for x in range(360):
+            for y in range(150, 560):
+                r, g, b = img.getpixel((x, y))
+                if r > 230 and g > 230 and b > 230:
+                    if x < 180:
+                        left += 1
+                    else:
+                        right += 1
+        self.assertGreater(right, left)
+
+
 if __name__ == "__main__":
     unittest.main()

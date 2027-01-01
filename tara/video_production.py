@@ -1157,6 +1157,24 @@ class VideoProduction:
             state["scenes"][0]["poster_asset"] = state["poster"]["asset"]
         return True
 
+
+    @staticmethod
+    def _story_outcome_issues(project, state):
+        """Planned payoff must be shown in the final scene record."""
+        manifest = project.get("manifest") or {}
+        if not is_stick_figure(manifest):
+            return []
+        from tara.stick_growth import outcome_issues, story_outcome
+        plan = manifest.get("story_plan") or {}
+        outcome = story_outcome(" ".join([
+            str(manifest.get("source_brief") or ""),
+            str(project.get("title") or ""),
+            " ".join(str(c.get("text") or "")
+                     for c in plan.get("narration") or [])]))
+        scenes = state.get("scenes") or []
+        final = (scenes[-1].get("outcome") if scenes else None)
+        return outcome_issues(outcome, final)
+
     def _start(self, root, state, operation):
         if str(root) in self.jobs:
             raise ValueError("Wait for the current scene operation to finish.")
@@ -2429,8 +2447,9 @@ class VideoProduction:
             # captions / music; HUD counters and the activeness score
             # derive from the scene plan, never a hardcoded story.
             from tara.stick_growth import (caption_format, format_has_captions,
-                                           format_has_voice, scene_energy,
-                                           scene_theme)
+                                           format_has_voice, outcome_record,
+                                           scene_energy, scene_theme,
+                                           story_outcome)
             stick_scene.caption_format = caption_format(
                 manifest.get("stick_caption_format"),
                 captions=stick_scene.captions)
@@ -2448,6 +2467,20 @@ class VideoProduction:
                 manifest["stick_captions"] = stick_scene.captions
             # Captions show the narration line only, never shot metadata.
             stick_scene.narration = " ".join(lines)
+            # Story outcome contract from brief + full narration: the
+            # final scenes must visually show this payoff.
+            stick_scene.outcome = story_outcome(" ".join([
+                str(manifest.get("source_brief") or ""),
+                str(project.get("title") or ""),
+                " ".join(str(c.get("text") or "") for c in narration)]))
+            if stick_scene.outcome == "hero_wins" and \
+                    i == len(state["scenes"]) - 1 and \
+                    not story_outcome(stick_scene.narration):
+                # Payoff caption: final beat names the win it shows.
+                stick_scene.narration = (
+                    stick_scene.narration.rstrip(". ") + ". He wins!").strip()
+            scene["outcome"] = outcome_record(
+                stick_scene, i, len(state["scenes"]), progress=1.0)
             stick_scene.camera = "dolly" if stick_scene.render_style in ("depth", "depth3d") else "pan"
             # Cross-scene continuity (each scene is planned alone): a
             # required prop / place / story time persists until the
@@ -3043,6 +3076,12 @@ class VideoProduction:
                     raise ValueError(
                         "The poster thumbnail could not be created. "
                         "Prepare the scenes again so a poster frame exists.")
+                outcome_issues = self._story_outcome_issues(project, state)
+                if outcome_issues:
+                    raise ValueError(
+                        "Story outcome not shown: " + "; ".join(outcome_issues)
+                        + ". Regenerate the final scene so the payoff "
+                          "happens on screen before export.")
                 for scene in state["scenes"]:
                     scene["video_status"] = "approved"
                 state.update(status="ready", message="Scenes approved and ready to export.")
@@ -3170,6 +3209,8 @@ class VideoProduction:
             # Export gate: a stick project never exports poster-less;
             # rebuild from the approved scene frame if it went missing.
             if not self._ensure_stick_poster(root, state, project):
+                return None
+            if self._story_outcome_issues(project, state):
                 return None
             self._save(root, state)
         return root, state

@@ -156,6 +156,7 @@ class Scene:
     scene_count: int = 1
     counter_start: float = 0.0     # cumulative HUD counter offset
     title: str = ""                # poster/thumbnail title
+    outcome: str = ""              # hero_wins|hero_loses|"" story payoff
 
 
 _FEMALE_CUES = ("she", "her", "girl", "woman", "female", "lady",
