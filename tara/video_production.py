@@ -2492,6 +2492,20 @@ class VideoProduction:
                 if stick_scene.prop in ("umbrella", "lamp", "lantern") and \
                         stick_scene.action in ("stand", "walk"):
                     stick_scene.action = "hold"
+            # Semantic guard: a planner shot saying "staircase" does
+            # not literalize a metaphor ("steady steps") into a
+            # staircase set.  Literal place comes from the story
+            # words (brief + narration), generic for all stories.
+            from tara.stick_growth import literal_place as _literal_place
+            _story_text = " ".join([
+                str(manifest.get("source_brief") or ""),
+                " ".join(str(c.get("text") or "") for c in narration)])
+            _literal = _literal_place(_story_text)
+            if stick_scene.place == "stairs" and _literal != "stairs":
+                stick_scene.place = _literal or "track" \
+                    if stick_scene.outcome else (_literal or "village")
+            elif _literal and stick_scene.place in ("village", "track"):
+                stick_scene.place = _literal
             if stick_scene.place == "village" and continuity.get("place"):
                 stick_scene.place = continuity["place"]
             stick_scene.time_of_day = (stick_scene.time_of_day

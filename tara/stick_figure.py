@@ -262,7 +262,7 @@ def build_cast(mode, names=None, count=None, brief=""):
 
 _ACTION_WORDS = [
     ("water", r"\b(water|waters|watering|watered)\b"),
-    ("run", r"\b(run|runs|running|race|chase|hurried|rushed|climb|climbs|climbing|climbed|stairs|staircase|stairway)\b"),
+    ("run", r"\b(run|runs|running|race|chase|hurried|rushed|sprint|sprinting)\b"),
     ("walk", r"\b(walk|walks|walking|goes|went|travel|journey|path|returned|reached)\b"),
     ("sit", r"\b(sit|sits|sitting|sat|rest|rested|waited)\b"),
     ("point", r"\b(point|points|shows|look|saw|noticed)\b"),
@@ -275,7 +275,8 @@ _ACTION_WORDS = [
     ("sleep", r"\b(sleep|sleeps|sleeping|dream)\b"),
 ]
 _PLACE_WORDS = [
-    ("stairs", r"\b(stairs|staircase|stairway|steps|climb|climbs|climbing|climbed)\b"),
+    ("stairs", r"\b(stairs|staircase|stairway|flight of steps|steps up|up the steps)\b|\bclimb(?:s|ed|ing)?\s+(?:up\s+)?(?:the\s+)?(?:steps|stairs|staircase|ladder)\b"),
+    ("track", r"\b(track|race|racing|sprint|sprinting|finish line)\b"),
     ("temple", r"\b(temple|mosque|church|gurudwara|prayer)\b"),
     ("market", r"\b(market|shop|bazaar|store)\b"), ("school", r"\b(school|class|teacher)\b"),
     ("city", r"\b(city|street|traffic|building)\b"), ("river", r"\b(river|lake|pond|bridge)\b"),
@@ -328,6 +329,9 @@ def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
     for beat_index, (beat, role) in enumerate(zip(beats[:12], roles)):
         low = beat.lower()
         action = next((a for a, pat in _ACTION_WORDS if re.search(pat, low)), "stand")
+        from tara.stick_growth import literal_stairs as _literal_stairs
+        if _literal_stairs(beat) and action == "stand":
+            action = "walk"   # literal climb is locomotion, not standing
         place = next((p for p, pat in _PLACE_WORDS if re.search(pat, low)), "village")
         prop = detect_prop(low) or ("watering_can" if action == "water" else "")
         if prop in ("umbrella", "lamp", "lantern") and action in ("stand", "walk"):
@@ -1363,7 +1367,17 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
                 x = W * 0.62
         else:
             x = W * (0.24 + 0.52 * n / max(1, len(idx) - 1))
-            # group stays framed; scenery parallaxes past
+            outcome = getattr(scene, "outcome", "")
+            if outcome in ("hero_wins", "hero_loses") and len(idx) == 2:
+                # Same continuous race in every style: tracking
+                # positions from speed differential, no slot swap.
+                from tara.stick_growth import race_layout, story_progress
+                pos, _h, _g, _lanes = race_layout(
+                    2, 0.7, "run", direction, outcome,
+                    story_progress(getattr(scene, "scene_index", 0),
+                                   getattr(scene, "scene_count", 1),
+                                   progress))
+                x = pos[n] / 1080.0 * W
         j = _figure(draw, fig, scene.action, scene.expression, t + n * 0.7,
                     x, ground, H * fig.scale, label=labels,
                     facing=face_dir, facing_scale=scale)

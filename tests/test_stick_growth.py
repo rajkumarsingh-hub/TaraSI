@@ -544,11 +544,12 @@ class SmokeDefectTests(unittest.TestCase):
             "Steady daily steps beat a fast start. He climbs the "
             "staircase one step at a time.", "multiple", count=2,
             names=["Hero", "Rival"])
-        scene = scenes[0]
+        # Metaphor scene: flat, no staircase. Literal scene: stairs.
+        self.assertFalse(scene_is_stairs(scenes[0]))
+        scene = scenes[1]
         scene.render_style = "growth"
         scene.caption_format = "captions_only"
         scene.captions = True
-        scene.narration = "Steady daily steps beat a fast start."
         self.assertTrue(scene_is_stairs(scene))
         self.assertLess(stair_top(788), stair_top(292))
         value, unit = counter_value(scene, 2.0, 0)
@@ -652,7 +653,9 @@ class StoryOutcomeTests(unittest.TestCase):
         from tara.stick_growth import outcome_record, race_layout
         _cast, scene = self._scene(0)
         early = outcome_record(scene, 0, 3, progress=0.2)
-        self.assertTrue(early["rival_ahead"], early)
+        self.assertGreater(early["rival_m"], early["hero_m"], early)
+        mid = outcome_record(scene, 1, 3, progress=0.5)
+        self.assertTrue(mid["rival_ahead"], mid)
         final = outcome_record(scene, 2, 3, progress=1.0)
         self.assertTrue(final["hero_ahead"], final)
         self.assertGreater(final["hero_x"], final["rival_x"] + 120)
@@ -718,21 +721,30 @@ class MinorSmokeDefectTests(unittest.TestCase):
                          "RIVAL +1 STEPS")
 
     def test_overtake_never_overlaps(self):
-        from tara.stick_growth import race_layout
+        from tara.stick_growth import race_layout, race_state
         for outcome in ("hero_wins", "hero_loses"):
-            for k in range(101):
+            prev = None
+            for k in range(201):
                 pos, _h, _g, lanes = race_layout(
-                    2, 0.8, "run", 1, outcome, k / 100)
-                self.assertGreaterEqual(abs(pos[0] - pos[1]), 300,
-                                        (outcome, k, pos))
-                self.assertLessEqual(abs(lanes[0] - lanes[1]), 68)
+                    2, 0.8, "run", 1, outcome, k / 200)
+                if prev is not None:
+                    # Continuous: no teleport/swap between frames.
+                    self.assertLess(abs(pos[0] - prev[0]), 12, (outcome, k))
+                    self.assertLess(abs(pos[1] - prev[1]), 12, (outcome, k))
+                # Lane depth separation while passing.
+                if abs(pos[0] - pos[1]) < 120:
+                    self.assertGreater(abs(lanes[0] - lanes[1]), 90)
+                prev = pos
+            state = race_state(1.0, outcome)
+            self.assertGreater(state["hero_v"], 0)
+            self.assertGreater(state["rival_v"], 0)
 
     def test_race_scene_never_seated_and_climb_is_run(self):
         cast, scenes = plan_scenes(
             "Hero climbs the stairs. Rival climbs the stairs. "
             "Hero wins the race.", "multiple", count=2,
             names=["Hero", "Rival"])
-        self.assertEqual(scenes[0].action, "run")
+        self.assertIn(scenes[0].action, ("run", "walk"))
         # Even a sit-planned beat renders as a race gait mid-story.
         _cast, _scenes = growth_scenes()
         scene = _scenes[1]
@@ -776,6 +788,49 @@ class MinorSmokeDefectTests(unittest.TestCase):
             "Drawn Growth frame (deterministic)."))
         self.assertFalse(scene_review_passed("Review suggested: blurry"))
         self.assertFalse(scene_review_passed(""))
+
+    def test_literal_vs_metaphor_varied_prompts(self):
+        from tara.stick_growth import literal_place, scene_is_stairs
+        cases = [
+            ("Steady steps beat a fast start", ""),
+            ("Small daily steps keep you moving", ""),
+            ("Step by step, she grew stronger", ""),
+            ("He wanted to climb to success", ""),
+            ("A race against time to finish homework", ""),
+            ("She climbs the staircase to the terrace", "stairs"),
+            ("Steps up to the temple door", "stairs"),
+            ("He ran up the steps", "stairs"),
+            ("The rival sprinted on the track to win", "track"),
+            ("Steady steps in the race, he beats his rival", "track"),
+            ("A quiet morning in the village", ""),
+        ]
+        for text, expected in cases:
+            self.assertEqual(literal_place(text), expected, text)
+        # Plan-level: metaphor brief gets no staircase place.
+        _c, scenes = plan_scenes(
+            "Steady steps beat a fast start. He keeps moving and wins.",
+            "multiple", count=2, names=["Hero", "Rival"])
+        self.assertTrue(all(not scene_is_stairs(sc) for sc in scenes))
+        self.assertTrue(all(sc.place != "stairs" for sc in scenes))
+
+    def test_continuous_race_speed_differential(self):
+        from tara.stick_growth import race_distances, race_speeds
+        prev = (0.0, 0.0)
+        for k in range(21):
+            dist = race_distances(k / 20, "hero_wins")
+            self.assertGreaterEqual(dist[0], prev[0])   # always forward
+            self.assertGreaterEqual(dist[1], prev[1])
+            prev = dist
+        hero0, rival0 = race_speeds(0.0, "hero_wins")
+        hero1, rival1 = race_speeds(1.0, "hero_wins")
+        self.assertGreater(rival0, hero0)        # fast start leads
+        self.assertGreater(hero1, hero0)         # hero accelerates
+        self.assertLess(rival1, rival0)          # rival slows...
+        self.assertGreater(rival1, 3.0)          # ...but keeps running
+        self.assertGreater(prev[0], prev[1])     # hero finishes ahead
+        # Mirror outcome is equally continuous.
+        dist = race_distances(1.0, "hero_loses")
+        self.assertGreater(dist[1], dist[0])
 
     def test_build_script_executable(self):
         import os, stat

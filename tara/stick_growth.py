@@ -174,46 +174,113 @@ def _smoothstep(v):
     return v * v * (3 - 2 * v)
 
 
+# ------------------------------------------------- literal vs metaphor
+# Generic semantic rule for every story/style: a place is drawn
+# literally only when the words name that physical place/action.
+# Metaphorical language ("steady steps", "step by step", "climb to
+# success", "race against time") must not literalize into a
+# staircase/track set that is irrelevant to the story.
+_LITERAL_STAIRS_RE = re.compile(
+    r"\b(stairs|staircase|stairway|flight of steps|steps up|"
+    r"up the steps|climb(?:s|ed|ing)?\s+(?:up\s+)?(?:the\s+)?"
+    r"(?:steps|stairs|staircase|ladder)|"
+    r"steps\s+(?:to|leading to)\s+(?:the\s+)?"
+    r"(?:door|house|home|temple|roof|terrace|entrance))\b", re.I)
+_METAPHOR_RE = re.compile(
+    r"\b(steady|small|daily|tiny|baby|first|slow|careful)\s+steps?\b|"
+    r"\bstep by step\b|\bsteps?\s+(?:to|toward|towards)\s+"
+    r"(?:success|growth|greatness|victory)\b|"
+    r"\bclimb(?:s|ed|ing)?\s+(?:to|toward|towards)\s+"
+    r"(?:success|the top|greatness)\b|\brace against time\b|"
+    r"\bsteps?\s+keep\b|\bsteps?\s+beat\b", re.I)
+_LITERAL_TRACK_RE = re.compile(
+    r"\b(track|race|racing|sprint|sprinting|finish line|"
+    r"starting line)\b", re.I)
+
+
+def literal_stairs(text):
+    """True only for a physical staircase/climb in the words."""
+    return bool(_LITERAL_STAIRS_RE.search(str(text or "")))
+
+
+def metaphorical(text):
+    return bool(_METAPHOR_RE.search(str(text or "")))
+
+
+def literal_place(text):
+    """Physical place named by the words: 'stairs'|'track'|''."""
+    text = str(text or "")
+    if literal_stairs(text):
+        return "stairs"
+    if _LITERAL_TRACK_RE.search(text) and not metaphorical(text):
+        return "track"
+    if re.search(r"\brace against time\b", text, re.I) and not re.search(
+            r"\b(track|rival|competitor)\b", text, re.I):
+        return ""
+    if _LITERAL_TRACK_RE.search(text) and re.search(
+            r"\b(race|track|sprint)\b[^.]*\b(lose|"
+            r"ahead|behind|finish|rival|competitor)\b", text, re.I):
+        return "track"
+    return ""
+
+
+# ------------------------------------------------ continuous race motion
+# A race is continuous forward motion with a speed differential,
+# never a position swap: both always move forward, early leader
+# slows but keeps running, overtaker accelerates, tracking camera
+# follows. Distances integrate speeds so counters/positions/gait/
+# backdrop all agree.
+RACE_SECONDS = 10.0
+RACE_PX_PER_M = 26.0
+
+
+def race_speeds(progress, outcome="hero_wins"):
+    """(hero, rival) forward speeds m/s; both always > 0."""
+    p = clamp(progress)
+    fast_start = 9.0 - 4.0 * _smoothstep((p - 0.25) / 0.45)
+    steady = 6.5 + 3.5 * _smoothstep((p - 0.35) / 0.40)
+    return (fast_start, steady) if outcome == "hero_loses" else (steady, fast_start)
+
+
+def race_distances(progress, outcome="hero_wins"):
+    """(hero_m, rival_m) travelled by story progress (monotonic)."""
+    p = clamp(progress); steps = 48; hero = rival = 0.0
+    for i in range(steps):
+        vh, vr = race_speeds(p * (i + 0.5) / steps, outcome)
+        hero += vh * p / steps; rival += vr * p / steps
+    return hero * RACE_SECONDS, rival * RACE_SECONDS
+
+
+def race_state(progress, outcome="hero_wins"):
+    hero_m, rival_m = race_distances(progress, outcome)
+    hero_v, rival_v = race_speeds(progress, outcome)
+    cam_m = 0.55 * max(hero_m, rival_m) + 0.45 * min(hero_m, rival_m)
+    # Continuous tracking framing: screen separation is a smooth
+    # (tanh) function of the metre gap, so passing through level
+    # moves both figures gradually -- no pinned slots, no flip.
+    gap_m = hero_m - rival_m
+    half_gap = 235.0 * math.tanh(abs(gap_m) / 9.0)
+    centre = 540.0 + 36.0 * math.tanh(gap_m / 10.0)
+    hero_x = centre + (half_gap if gap_m >= 0 else -half_gap)
+    rival_x = centre - (half_gap if gap_m >= 0 else -half_gap)
+    return {"hero_m": hero_m, "rival_m": rival_m, "hero_v": hero_v,
+            "rival_v": rival_v, "cam_m": cam_m,
+            "hero_x": clamp(hero_x, 205.0, 875.0),
+            "rival_x": clamp(rival_x, 205.0, 875.0)}
+
+
 def race_layout(count, energy=0.5, action="stand", direction=1,
                 outcome="", progress=0.0):
-    """(positions, height, ground, lane_offsets) for the cast.
-
-    Two-figure race staging follows the story arc: rival ahead
-    early, hero overtakes through the final third and finishes
-    ahead (right slot / higher step) when the planned outcome is a
-    hero win; the reverse for a hero loss.  Lane offsets separate
-    the figures in depth while they cross so limbs never merge.
-    """
-    positions, height, ground = figure_layout(count, energy, action,
-                                              direction)
+    """Tracking shot of a continuous race; no teleport/swap/backwards."""
+    positions, height, ground = figure_layout(count, energy, action, direction)
     lanes = [0.0] * len(positions)
     if count != 2 or outcome not in ("hero_wins", "hero_loses"):
         return positions, height, ground, lanes
-    left, right = 292.0, 788.0
-    # Overtake happens across the final third of the story.
-    swap = _smoothstep((clamp(progress) - 0.5) / 0.38)
-    if outcome == "hero_wins":
-        hero_x = lerp(left, right, swap)
-        rival_x = lerp(right, left, swap)
-    else:
-        # Hero starts ahead and is overtaken: mirror of the win arc.
-        hero_x = lerp(right, left, _smoothstep((clamp(progress) - 0.5) / 0.38))
-        rival_x = lerp(left, right, _smoothstep((clamp(progress) - 0.5) / 0.38))
-    crossing = 1.0 - abs(hero_x - rival_x) / (right - left)
-    # Hard minimum horizontal separation through the overtake: the
-    # figures pass in adjacent lanes, never stacked at one x (the
-    # seated-on-each-other smoke frame).  Order follows the arc, so
-    # at the crossing instant the overtaking figure is already the
-    # one in front.
-    min_sep = 300.0
-    if abs(hero_x - rival_x) < min_sep:
-        centre = (hero_x + rival_x) / 2
-        front = 1 if (outcome == "hero_wins") == (swap >= 0.5) else -1
-        hero_x = centre + front * min_sep / 2
-        rival_x = centre - front * min_sep / 2
-    lanes = [34.0 * crossing, -34.0 * crossing]
-    height = height * (1.0 - 0.06 * crossing)
-    return [hero_x, rival_x], height, ground, lanes
+    state = race_state(progress, outcome)
+    gap_m = abs(state["hero_m"] - state["rival_m"])
+    crossing = math.exp(-((gap_m / 4.0) ** 2))
+    lanes = [26.0 + 54.0 * crossing, -26.0 - 54.0 * crossing]
+    return [state["hero_x"], state["rival_x"]], 640.0, ground, lanes
 
 
 def outcome_record(scene, index, count, progress=1.0):
@@ -224,10 +291,15 @@ def outcome_record(scene, index, count, progress=1.0):
         2, scene_energy(scene, index, count),
         getattr(scene, "action", "stand"), 1, outcome, p)
     hero_x, rival_x = positions
+    state = race_state(p, outcome) if outcome else {}
     return {"kind": outcome, "story_progress": round(p, 3),
             "hero_x": round(hero_x), "rival_x": round(rival_x),
-            "hero_ahead": hero_x > rival_x + 120,
-            "rival_ahead": rival_x > hero_x + 120}
+            "hero_m": round(state.get("hero_m", 0.0), 1),
+            "rival_m": round(state.get("rival_m", 0.0), 1),
+            "hero_v": round(state.get("hero_v", 0.0), 2),
+            "rival_v": round(state.get("rival_v", 0.0), 2),
+            "hero_ahead": state.get("hero_m", 0) > state.get("rival_m", 0) + 2,
+            "rival_ahead": state.get("rival_m", 0) > state.get("hero_m", 0) + 2}
 
 
 def outcome_issues(outcome, final_record):
@@ -765,6 +837,11 @@ def _backdrop(ctx, scene, t, cam_d, warm, energy):
     ctx.rect([0, horizon, W, horizon + 6], fill=(130, 152, 190, 210))
     if scene_is_stairs(scene):
         _draw_staircase(ctx, warm)
+    elif place == "track" or getattr(scene, "outcome", ""):
+        ctx.rect([0, 1400, W, 1700],
+                 fill=mix((24, 30, 52), (54, 42, 40), warm) + (255,))
+        for lane_y in (1400, 1546, 1692):
+            ctx.rect([0, lane_y, W, lane_y + 6], fill=(210, 220, 240, 190))
     # speed dashes: ground travels at gait ground speed (no skating)
     dash_off = -(cam_d % 240)
     speed_alpha = int(110 + 130 * energy)
@@ -995,18 +1072,19 @@ def tableau_layout(ctx, text):
     return lines, size, 240, 240 + line_h * len(lines)
 
 
-_STAIRS_RE = re.compile(
-    r"\b(stairs|staircase|stairway|steps|climb|climbs|climbing|climbed)\b",
-    re.I)
-
-
 def scene_is_stairs(scene):
-    """Staircase set when the story itself is about steps/climbing."""
-    if getattr(scene, "place", "") == "stairs":
-        return True
+    """Staircase set only for a literal staircase/climb story.
+
+    "Steady steps beat a fast start" is a metaphor on a flat track;
+    drawing a staircase for it was the irrelevant-set defect.
+    """
     text = " ".join(str(getattr(scene, key, "") or "")
                     for key in ("narration", "title"))
-    return bool(_STAIRS_RE.search(text))
+    if literal_stairs(text):
+        return True
+    if metaphorical(text):
+        return False
+    return getattr(scene, "place", "") == "stairs" and not text.strip()
 
 
 def counter_value(scene, t, index=0):
@@ -1066,12 +1144,15 @@ def hud_counter_values(scene, t, index, count):
     """
     value, unit = counter_value(scene, t, index)
     outcome = scene_outcome(scene)
+    if outcome in ("hero_wins", "hero_loses") and not scene_is_stairs(scene):
+        progress = float(getattr(scene, "_hud_progress", 0.0) or 0.0)
+        state = race_state(story_progress(index, count, progress), outcome)
+        return [int(state["hero_m"]), int(state["rival_m"])], "M"
     if outcome in ("hero_wins", "hero_loses"):
         progress = float(getattr(scene, "_hud_progress", 0.0) or 0.0)
         swap = _smoothstep(
             (story_progress(index, count, progress) - 0.5) / 0.38)
-        lead = 6.0 if unit == "M" else 3.0
-        diff = lerp(-lead, lead, swap)
+        diff = lerp(-3.0, 3.0, swap)
         if outcome == "hero_loses":
             diff = -diff
         vals = [max(0.0, value + diff / 2), max(0.0, value - diff / 2)]
@@ -1123,12 +1204,10 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
     value, unit = counter_value(scene, t, index)
     if len(idxs) >= 2:
         names = [cast[i % len(cast)].name.upper()[:14] for i in idxs[:2]]
-        ctx.text((540, 52), "DISTANCE" if unit == "M" else "STEPS",
-                 34, MUTED + (255,), spacing=16)
-        # Counter gap follows the story outcome arc, matching the
-        # visual positions; pill derives from displayed integers.
         scene._hud_progress = progress
         vals, unit = hud_counter_values(scene, t, index, count)
+        ctx.text((540, 52), "DISTANCE" if unit == "M" else "STEPS",
+                 34, MUTED + (255,), spacing=16)
         cols = [WHITE, RIVAL]
         for n, (name, val) in enumerate(zip(names, vals)):
             cx = 272 if n == 0 else 808
@@ -1222,17 +1301,19 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     ctx = _Ctx(ss, sky_top, sky_bot)
     direction = -1 if getattr(scene, "direction", 1) < 0 else 1
     action = scene.action or "stand"
+    idxs = scene.figures or [0]
+    outcome = scene_outcome(scene)
+    s_progress = story_progress(index, count, progress)
     # ground travel matched to gait cadence/stride (parallax speed)
-    if action == "run":
+    if outcome and len(idxs) >= 2:
+        cam_d = race_state(s_progress, outcome)["cam_m"] * 110.0
+    elif action == "run":
         cam_d = t * (520 + 420 * energy) * direction
     elif action in ("walk", "carry", "hold"):
         cam_d = t * 190 * direction
     else:
         cam_d = t * 26 * direction
     _backdrop(ctx, scene, t, cam_d, warm, energy)
-    idxs = scene.figures or [0]
-    outcome = scene_outcome(scene)
-    s_progress = story_progress(index, count, progress)
     layout_x, fig_h, gy, lanes = race_layout(
         len(idxs), energy, action, direction, outcome, s_progress)
     positions = {}
@@ -1246,25 +1327,29 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     token_colors = (None, (45, 110, 255), (255, 90, 160), (45, 196, 182),
                     (128, 62, 176), (35, 92, 168))
     shoe_colors = (TEAL, GOLD, (255, 110, 190), TEAL, GOLD, TEAL)
-    for n, fi in enumerate(idxs):
+    # Back lane first, front lane last: passing figures overlap in
+    # depth order, never the front figure hidden behind the back one.
+    draw_order = sorted(range(len(idxs)),
+                        key=lambda n: lanes[n] if n < len(lanes) else 0.0)
+    for n in draw_order:
+        fi = idxs[n]
         fig = cast[fi % len(cast)]
         x = layout_x[n]
         positions[fi] = x
         fig_action = action
-        if outcome and len(idxs) >= 2 and not tableau and \
+        if outcome and len(idxs) >= 2 and \
                 fig_action in ("sit", "sleep", "stand", "point", "wave",
-                               "think", "talk"):
-            # A race in progress: nobody sits/stands mid-race while
-            # the counters move (seated-pose smoke defect).
+                               "think", "talk", "jump"):
+            # Race incl. payoff: both keep running forward, speed
+            # differential decides; no slow tableau/swap.
             fig_action = "run"
-        if tableau and outcome == "hero_wins" and len(idxs) >= 2:
-            # Payoff tableau: hero celebrates ahead, rival tired behind.
-            fig_action = "jump" if n == 0 else "stand"
-        pose = action_pose(fig_action, t + n * 0.37, energy if n == 0
-                           else clamp(energy * 0.82))
+        fig_energy = energy if n == 0 else clamp(energy * 0.82)
+        if outcome and len(idxs) >= 2:
+            speeds = race_speeds(s_progress, outcome)
+            fig_energy = clamp(speeds[min(n, 1)] / 11.0, 0.35, 0.98)
+        pose = action_pose(fig_action, t + n * 0.37, fig_energy)
         if tableau and outcome == "hero_wins" and n == 1:
-            pose.gaze = -1.0
-            pose.head_dy += 0.03
+            pose.head_dy += 0.02
         if getattr(scene, "expression", "") == "sad":
             pose.gaze = -1.0 if action == "run" else 0.3
             pose.head_dy += 0.015
@@ -1286,7 +1371,8 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
             token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
             shoe=shoe_colors[n % len(shoe_colors)])
         shadows.append((x, fig_h * 0.30))
-        label_marks.append((x, head[1] - this_h / 9.1 * 1.12,
+        label_marks.append((x, head[1] - this_h / 9.1 * 1.12
+                            + (lanes[n] if n < len(lanes) else 0.0) * 0.6,
                             str(getattr(fig, "name", "") or "").upper()[:14],
                             GOLD_TXT if n == 0 else color))
         if getattr(scene, "prop", "") and n == 0:
@@ -1383,7 +1469,7 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
     if len(idxs) == 1:
         spots = [(540.0, 800.0)]
     elif len(idxs) == 2:
-        # Poster sells the payoff: hero ahead (right/higher step).
+        # Poster sells the payoff: hero ahead on the track.
         spots = ([(792.0, 720.0), (300.0, 700.0)]
                  if scene_outcome(scene) == "hero_wins"
                  else [(300.0, 720.0), (792.0, 700.0)])
