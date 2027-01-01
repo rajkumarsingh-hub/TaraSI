@@ -52,14 +52,18 @@ FH = 1.82                      # figure height, metres
 # Radii are metres at FH; gates in tests pin these ratios so the
 # figure can never regress to a thick segmented mannequin.
 PROPORTIONS = {
-    "head_r_ratio": 1 / 12.6,          # bean height 2.28r ~ 0.18 FH
-    "thigh_r": 0.038, "shin_r": 0.030,
-    "upper_arm_r": 0.028, "forearm_r": 0.024,
-    "torso_r": 0.052, "vest_r": 0.056, "shorts_r": 0.044,
-    "neck_r": 0.026, "hand_r": 0.028, "shoe_r": 0.026,
-    "cap_crown_ratio": 0.42,           # crown height above brow / head_r
-    "cap_brim_ratio": 0.62,            # brim past crown edge / head_r
-    "far_limb_scale": 0.88,            # far limbs slightly thinner
+    # Anatomy-balanced stick figure: head joined by a short thick
+    # neck, clothing with real volume, visible shoulders/hands,
+    # shaped shoes -- still stick limbs, never a mannequin.
+    "head_r_ratio": 1 / 11.8,          # bean height 2.28r ~ 0.19 FH
+    "thigh_r": 0.044, "shin_r": 0.035,
+    "upper_arm_r": 0.034, "forearm_r": 0.029,
+    "torso_r": 0.064, "vest_r": 0.074, "shorts_r": 0.056,
+    "neck_r": 0.037, "hand_r": 0.042, "shoe_r": 0.033,
+    "shoulder_r": 0.046, "sleeve_r": 0.042,
+    "cap_crown_ratio": 0.60,           # crown height above brow / head_r
+    "cap_brim_ratio": 0.48,            # brim past crown edge / head_r
+    "far_limb_scale": 0.90,            # far limbs slightly thinner
 }
 # True world scale for races: 1 race metre = 0.16 world metres for
 # racers, start, finish, boards and camera alike (no compression).
@@ -496,7 +500,7 @@ def joints3d(pose, x_world, z_lane, facing=1, h=FH, base_y=0.0,
                 hip[1] + pose.shoulder_dy * h, z_lane)
     head_r = h * PROPORTIONS["head_r_ratio"]
     head = (shoulder[0] + (pose.head_dx * h + 0.015 * h) * facing,
-            shoulder[1] + 0.045 * h + head_r * 1.14 - pose.head_dy * h, z_lane)
+            shoulder[1] + 0.018 * h + head_r * 0.98 - pose.head_dy * h, z_lane)
     J = {"hip": hip, "shoulder": shoulder, "head": head, "head_r": head_r,
          "gaze": pose.gaze, "facing": facing, "h": h, "base_y": base_y}
     for i in (0, 1):
@@ -572,16 +576,22 @@ def _bean_head(cv, cam, J, color, alpha):
                   fill=_shade_rgb(color, diff, (1 - f) ** 3 * 0.16,
                                   f ** 6 * 0.10) + (alpha,))
     gz = J["gaze"] * J["facing"]
-    eye_x, eye_y = cx + gz * rx * 0.48, cy - ry * 0.06
-    er = max(1.6, r * 0.11)
+    # Profile face, consistent every frame: nose bump on the facing
+    # edge, eye above/behind it, smile below -- all on the gaze side.
+    nose_x, nose_y = cx + gz * rx * 0.90, cy + ry * 0.10
+    nr = max(1.5, r * 0.11)
+    d.ellipse([nose_x - nr, nose_y - nr * 0.8, nose_x + nr,
+               nose_y + nr * 0.8],
+              fill=_shade_rgb(color, 0.92, 0.0, 0.05) + (alpha,))
+    eye_x, eye_y = cx + gz * rx * 0.52, cy - ry * 0.14
+    er = max(1.8, r * 0.12)
     d.ellipse([eye_x - er, eye_y - er, eye_x + er, eye_y + er],
               fill=(10, 12, 20, alpha))
-    # small smile arc under the eye, toward the gaze side
-    sx = cx + gz * rx * 0.30
-    d.arc([sx - rx * 0.34, cy + ry * 0.10, sx + rx * 0.34,
-           cy + ry * 0.52], start=25 if gz >= 0 else 115,
+    sx = cx + gz * rx * 0.42
+    d.arc([sx - rx * 0.30, cy + ry * 0.16, sx + rx * 0.30,
+           cy + ry * 0.54], start=25 if gz >= 0 else 115,
           end=125 if gz >= 0 else 215, fill=(10, 12, 20, alpha),
-          width=max(1, int(r * 0.07)))
+          width=max(1, int(r * 0.075)))
     return cx, cy, rx, ry
 
 
@@ -595,29 +605,28 @@ def _cap(cv, cam, J, token, alpha, head_px):
     cx, cy, rx, ry = head_px
     r = rx
     d = cv.d
-    brow_y = cy - ry * 0.62
+    brow_y = cy - ry * 0.46
     crown_top = brow_y - PROPORTIONS["cap_crown_ratio"] * r
     # crown: pieslice of an ellipse hugging the head top
-    d.pieslice([cx - rx * 1.03, crown_top - ry * 0.30,
-                cx + rx * 1.03, brow_y + ry * 0.55],
+    d.pieslice([cx - rx * 1.06, crown_top - ry * 0.42,
+                cx + rx * 1.06, brow_y + ry * 0.62],
                start=180, end=360, fill=token + (alpha,))
     # shading crescent on the far side + panel seams
     shade = mix(token, (8, 10, 16), 0.30)
-    for fx in (-0.55, 0.0, 0.55):
-        d.arc([cx - rx * 1.03 + fx * rx * 0.5, crown_top - ry * 0.30,
-               cx + rx * 1.03 + fx * rx * 0.5, brow_y + ry * 0.55],
-              start=195, end=345, fill=shade + (alpha,),
-              width=max(1, int(r * 0.045)))
+    for fx in (-0.45, 0.45):            # seams inside the crown
+        d.line([(cx + fx * rx * 0.55, crown_top + r * 0.10),
+                (cx + fx * rx, brow_y + r * 0.05)],
+               fill=shade + (alpha,), width=max(1, int(r * 0.04)))
     gz = J["gaze"] * J["facing"]
     brim = PROPORTIONS["cap_brim_ratio"] * r
     x0 = cx + gz * rx * 0.35
     tip_x = cx + gz * (rx * 0.92 + brim)
     # brim: slight downward curve, thin, darker underside
-    d.polygon([(x0, brow_y - r * 0.10),
-               (cx + gz * rx * 0.95, brow_y - r * 0.04),
-               (tip_x, brow_y + r * 0.16),
-               (tip_x - gz * r * 0.06, brow_y + r * 0.30),
-               (x0, brow_y + r * 0.14)], fill=token + (alpha,))
+    d.polygon([(x0, brow_y - r * 0.16),
+               (cx + gz * rx * 0.98, brow_y - r * 0.10),
+               (tip_x, brow_y + r * 0.10),
+               (tip_x - gz * r * 0.08, brow_y + r * 0.34),
+               (x0, brow_y + r * 0.20)], fill=token + (alpha,))
     d.line([(cx + gz * rx * 0.95, brow_y + r * 0.10),
             (tip_x - gz * r * 0.06, brow_y + r * 0.30)],
            fill=shade + (alpha,), width=max(1, int(r * 0.06)))
@@ -688,6 +697,20 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
         capsule(cv, cam, hip_v, sh_v, P["vest_r"] * R, token, alpha,
                 fabric=0.35, fabric_phase=J["hip"][0] * 2.0, spec=0.05,
                 rim=0.20, ao=0.08)
+        # Shoulder yoke: clothing volume across both shoulder joints
+        # so arms attach to a chest, not to a narrow strip.
+        capsule(cv, cam, J["sh0"], J["sh1"], P["shoulder_r"] * R,
+                token, alpha, fabric=0.35, spec=0.05, rim=0.20, ao=0.08)
+        for i in (0, 1):                # short sleeves, upper arm
+            sh, el = J[f"sh{i}"], J[f"elbow{i}"]
+            sleeve_end = tuple(sh[k] + (el[k] - sh[k]) * 0.42
+                               for k in range(3))
+            capsule(cv, cam, sh, sleeve_end, P["sleeve_r"] * R,
+                    mix(token, (8, 10, 16), 0.18 if i else 0.38), alpha,
+                    fabric=0.35, spec=0.05, rim=0.18, ao=0.08)
+            sphere(cv, cam, sh, P["shoulder_r"] * R,
+                   mix(token, (8, 10, 16), 0.12 if i else 0.34), alpha,
+                   spec=0.06)
         hem_a = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.06
                       for i in range(3))
         hem_b = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.13
@@ -702,15 +725,33 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 spec=0.0, rim=0.0, ao=0.0)
     if clothing and token and want_legs:
         for i in (0, 1):                # slim shorts, single colour
-            mid = tuple(J["hip"][k] + (J[f"knee{i}"][k] - J["hip"][k]) * 0.40
+            mid = tuple(J["hip"][k] + (J[f"knee{i}"][k] - J["hip"][k]) * 0.54
                         for k in range(3))
             capsule(cv, cam, J["hip"], mid, P["shorts_r"] * R,
                     mix(token, (10, 14, 26), 0.55 if i else 0.72), alpha,
                     fabric=0.3, fabric_phase=i * 2.1, spec=0.04,
                     rim=0.16, ao=0.08)
+    if clothing and token and want_legs:
+        # Pelvis/shorts volume joining torso to both thighs.
+        capsule(cv, cam,
+                (J["hip"][0], J["hip"][1] + 0.03 * R, J["hip"][2] - 0.05 * R),
+                (J["hip"][0], J["hip"][1] + 0.03 * R, J["hip"][2] + 0.05 * R),
+                P["shorts_r"] * 1.08 * R,
+                mix(token, (10, 14, 26), 0.58), alpha,
+                fabric=0.3, spec=0.04, rim=0.16, ao=0.08)
     for i in (0, 1):
         if want_torso:
-            sphere(cv, cam, J[f"hand{i}"], P["hand_r"] * R,
+            # Visible hand: palm sphere + short finger capsule in
+            # the forearm direction (never a bare stick end).
+            hand = J[f"hand{i}"]
+            elbow = J[f"elbow{i}"]
+            dx, dy = hand[0] - elbow[0], hand[1] - elbow[1]
+            dl = max(1e-6, (dx * dx + dy * dy) ** 0.5)
+            fingers = (hand[0] + dx / dl * 0.045 * R,
+                       hand[1] + dy / dl * 0.045 * R, hand[2])
+            capsule(cv, cam, hand, fingers, P["hand_r"] * 0.62 * R,
+                    color if i else far, alpha, spec=0.08)
+            sphere(cv, cam, hand, P["hand_r"] * R,
                    color if i else far, alpha, spec=0.08)
         if not want_legs:
             continue
@@ -720,23 +761,44 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
         sc = shoe or (color if i else far)
         if i == 0:
             sc = mix(sc, (8, 10, 18), 0.35)
-        capsule(cv, cam, (f[0] - 0.045 * fwd * R, f[1] + 0.012 * R
+        # Shaped shoe: ankle collar, heel, toe box -- length ~3.4x
+        # height, never a flat plank under the shin.
+        capsule(cv, cam, (f[0] - 0.01 * fwd * R, f[1] + 0.055 * R, f[2]),
+                (f[0], f[1] + 0.01 * R, f[2]), P["shoe_r"] * 0.82 * R,
+                sc, alpha, fabric=0.3, spec=0.12, rim=0.16, ao=0.06)
+        capsule(cv, cam, (f[0] - 0.038 * fwd * R, f[1] + 0.016 * R
                           + pitch * 0.4, f[2]),
-                (f[0] + 0.105 * fwd * R, f[1] + 0.008 * R - pitch, f[2]),
+                (f[0] + 0.072 * fwd * R, f[1] + 0.010 * R - pitch, f[2]),
                 P["shoe_r"] * R, sc, alpha, fabric=0.3, spec=0.14,
                 rim=0.18, ao=0.06)
-        capsule(cv, cam, (f[0] - 0.045 * fwd * R,
-                          f[1] - 0.016 * R + pitch * 0.4, f[2]),
-                (f[0] + 0.11 * fwd * R, f[1] - 0.018 * R - pitch, f[2]),
-                0.010 * R, (238, 240, 244) if i else (150, 154, 164),
+        sphere(cv, cam, (f[0] + 0.078 * fwd * R,
+                         f[1] + 0.008 * R - pitch, f[2]),
+               P["shoe_r"] * 0.92 * R, sc, alpha, spec=0.14)
+        capsule(cv, cam, (f[0] - 0.040 * fwd * R,
+                          f[1] - 0.018 * R + pitch * 0.4, f[2]),
+                (f[0] + 0.082 * fwd * R, f[1] - 0.020 * R - pitch, f[2]),
+                0.011 * R, (238, 240, 244) if i else (150, 154, 164),
                 alpha, spec=0.06, rim=0.10, ao=0.04)
     if not want_torso:
         return J
     if clothing and token and token_kind == "scarf":
         _scarf(cv, cam, J, token, alpha, time)
-    capsule(cv, cam, J["shoulder"],
-            (J["head"][0], J["head"][1] - J["head_r"] * 0.55, J["head"][2]),
+    # Short thick neck overlapping shoulder yoke and head underside:
+    # head, neck and torso read as one joined figure in profile.
+    capsule(cv, cam,
+            (J["shoulder"][0], J["shoulder"][1] - 0.015 * R,
+             J["shoulder"][2]),
+            (J["head"][0], J["head"][1] - J["head_r"] * 0.30,
+             J["head"][2]),
             P["neck_r"] * R, color, alpha, **soft)
+    if clothing and token:
+        capsule(cv, cam,
+                (J["shoulder"][0] - 0.02 * R, J["shoulder"][1] + 0.01 * R,
+                 J["shoulder"][2] - 0.055 * R),
+                (J["shoulder"][0] - 0.02 * R, J["shoulder"][1] + 0.01 * R,
+                 J["shoulder"][2] + 0.055 * R),
+                0.040 * R, mix(token, (8, 10, 16), 0.25), alpha,
+                fabric=0.35, spec=0.05, rim=0.18, ao=0.08)
     head_px = _bean_head(cv, cam, J, color, alpha)
     if clothing and token and head_px:
         cx, cy, rx, ry = head_px

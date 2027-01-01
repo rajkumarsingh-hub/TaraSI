@@ -47,21 +47,40 @@ class ProportionGateTests(unittest.TestCase):
     def test_stick_first_radii(self):
         head_r = FH * PROPORTIONS["head_r_ratio"]
         # thin sticks: limb radius well under head radius
-        self.assertLess(PROPORTIONS["thigh_r"] / head_r, 0.30)
-        self.assertLess(PROPORTIONS["upper_arm_r"] / head_r, 0.22)
+        self.assertLess(PROPORTIONS["thigh_r"] / head_r, 0.34)
+        self.assertLess(PROPORTIONS["upper_arm_r"] / head_r, 0.27)
         self.assertLess(PROPORTIONS["shin_r"], PROPORTIONS["thigh_r"])
         self.assertLess(PROPORTIONS["far_limb_scale"], 1.0)
-        # slim torso/vest/shorts, no mannequin barrel
-        self.assertLess(PROPORTIONS["vest_r"] * 2, 0.07 * FH)
+        # clothing volume, no narrow strip and no mannequin barrel
+        self.assertTrue(0.07 * FH < PROPORTIONS["vest_r"] * 2
+                        < 0.10 * FH)
         self.assertLess(PROPORTIONS["shorts_r"], PROPORTIONS["vest_r"])
 
     def test_bean_head_and_cap_ratios(self):
         bean_h_ratio = 2.28 * PROPORTIONS["head_r_ratio"]
         self.assertTrue(0.14 <= bean_h_ratio <= 0.20, bean_h_ratio)
-        self.assertLessEqual(PROPORTIONS["cap_crown_ratio"], 0.45)
-        self.assertLessEqual(PROPORTIONS["cap_brim_ratio"], 0.90)
+        self.assertTrue(0.5 <= PROPORTIONS["cap_crown_ratio"] <= 0.7)
+        self.assertLessEqual(PROPORTIONS["cap_brim_ratio"], 0.65)
         J = joints3d(action_pose("run", 0.7, 0.8), 0.0, 0.0)
-        self.assertAlmostEqual(J["head_r"], FH / 12.6, places=6)
+        self.assertAlmostEqual(J["head_r"], FH / 11.8, places=6)
+
+
+    def test_anatomy_joins_close_up(self):
+        # Raj defect: detached head/long thin neck, strip torso,
+        # no shoulders/hands, tiny flat cap, plank shoes.
+        for action in ("stand", "run", "walk", "sit"):
+            J = joints3d(action_pose(action, 0.7, 0.8), 0.0, 0.0)
+            head_bottom = J["head"][1] - J["head_r"] * 1.14
+            neck_gap = head_bottom - J["shoulder"][1]
+            self.assertLess(neck_gap, J["head_r"] * 0.45,
+                            (action, neck_gap, J["head_r"]))
+            self.assertGreater(PROPORTIONS["neck_r"], 0.03)
+            self.assertGreater(PROPORTIONS["hand_r"],
+                               PROPORTIONS["forearm_r"])
+            self.assertGreater(PROPORTIONS["shoulder_r"],
+                               PROPORTIONS["upper_arm_r"])
+        # shoe length/height shaped, not a plank (geometry constants)
+        self.assertGreater(PROPORTIONS["shoe_r"], 0.028)
 
 
 class PoseGateTests(unittest.TestCase):

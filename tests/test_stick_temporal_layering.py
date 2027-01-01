@@ -186,8 +186,10 @@ class SittingOcclusionTests(unittest.TestCase):
         for part in (mid(screen["hip"], screen["knee1"]),
                      mid(screen["knee1"], screen["foot1"])):
             px = img.getpixel(part)
-            # Stick leg (bright), never bench wood/iron slicing it.
-            self.assertGreater(sum(px), 330, (part, px))
+            # Leg/shorts in front: bright shin or red shorts,
+            # never bench wood/iron slicing across it.
+            self.assertTrue(sum(px) > 330 or px[0] > px[1] + 40,
+                            (part, px))
         # Seat slat visible away from the figure is bench wood.
         geo = info["bench_geo"]
         px = img.getpixel((int(geo["screen_x"] - 120),
