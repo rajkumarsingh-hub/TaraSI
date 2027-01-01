@@ -504,7 +504,12 @@ def joints3d(pose, x_world, z_lane, facing=1, h=FH, base_y=0.0,
     J = {"hip": hip, "shoulder": shoulder, "head": head, "head_r": head_r,
          "gaze": pose.gaze, "facing": facing, "h": h, "base_y": base_y}
     for i in (0, 1):
-        zoff = 0.055 * h / FH if i == 0 else -0.055 * h / FH
+        # Opposite body sides: far side back (+z), near side front
+        # (-z), with a small profile x offset so shoulders/hips do
+        # not collapse onto one attachment point in profile.
+        zoff = 0.075 * h / FH if i == 0 else -0.075 * h / FH
+        side_dx = (-0.028 if i == 0 else 0.018) * h * facing
+        J[f"hip{i}"] = (hip[0] + side_dx, hip[1], z_lane + zoff)
         foot2 = (pose.feet[i][0] * h, pose.feet[i][1] * h)
         knee2, foot2e = ik((0, 0), foot2, 0.285 * h, 0.285 * h,
                            bend=pose.knee_bend[i])
@@ -516,7 +521,7 @@ def joints3d(pose, x_world, z_lane, facing=1, h=FH, base_y=0.0,
         J[f"foot{i}"] = (foot_x,
                          max(ground_y + 0.025, hip[1] - foot2e[1]),
                          z_lane + zoff)
-        sh = (shoulder[0] + pose.shoulder_dx[i] * h * facing,
+        sh = (shoulder[0] + side_dx + pose.shoulder_dx[i] * h * facing,
               shoulder[1] + pose.shoulder_dy_i[i] * h, z_lane + zoff * 1.15)
         hand2 = (pose.hands[i][0] * h, pose.hands[i][1] * h)
         hx = hand2[0] - pose.shoulder_dx[i] * h
@@ -670,8 +675,23 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 P["upper_arm_r"] * fs * R, far, alpha, **soft)
         capsule(cv, cam, J["elbow0"], J["hand0"],
                 P["forearm_r"] * fs * R, far, alpha, **soft)
+        if clothing and token:
+            # Far shoulder/sleeve/hand are occluded by the torso:
+            # painted before it, darker, on the far body side.
+            sh, el = J["sh0"], J["elbow0"]
+            sleeve_end = tuple(sh[k] + (el[k] - sh[k]) * 0.42
+                               for k in range(3))
+            capsule(cv, cam, sh, sleeve_end, P["sleeve_r"] * fs * R,
+                    mix(token, (8, 10, 16), 0.38), alpha,
+                    fabric=0.35, spec=0.05, rim=0.18, ao=0.08)
+            sphere(cv, cam, sh, P["shoulder_r"] * fs * R,
+                   mix(token, (8, 10, 16), 0.34), alpha, spec=0.06)
+        sphere(cv, cam, J["elbow0"], P["forearm_r"] * 1.08 * R,
+               far, alpha, spec=0.06)
+        sphere(cv, cam, J["hand0"], P["hand_r"] * fs * R,
+               far, alpha, spec=0.08)
     if want_legs:
-        capsule(cv, cam, J["hip"], J["knee0"], P["thigh_r"] * fs * R,
+        capsule(cv, cam, J.get("hip0", J["hip"]), J["knee0"], P["thigh_r"] * fs * R,
                 far, alpha, **soft)
         capsule(cv, cam, J["knee0"], J["foot0"], P["shin_r"] * fs * R,
                 far, alpha, **soft)
@@ -679,7 +699,7 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
         capsule(cv, cam, J["hip"], J["shoulder"], P["torso_r"] * R,
                 color, alpha, **soft)
     if want_legs:
-        capsule(cv, cam, J["hip"], J["knee1"], P["thigh_r"] * R,
+        capsule(cv, cam, J.get("hip1", J["hip"]), J["knee1"], P["thigh_r"] * R,
                 color, alpha, **soft)
         capsule(cv, cam, J["knee1"], J["foot1"], P["shin_r"] * R,
                 color, alpha, **soft)
@@ -701,7 +721,7 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
         # so arms attach to a chest, not to a narrow strip.
         capsule(cv, cam, J["sh0"], J["sh1"], P["shoulder_r"] * R,
                 token, alpha, fabric=0.35, spec=0.05, rim=0.20, ao=0.08)
-        for i in (0, 1):                # short sleeves, upper arm
+        for i in (1,):                  # near sleeve in front
             sh, el = J[f"sh{i}"], J[f"elbow{i}"]
             sleeve_end = tuple(sh[k] + (el[k] - sh[k]) * 0.42
                                for k in range(3))
@@ -725,9 +745,10 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 spec=0.0, rim=0.0, ao=0.0)
     if clothing and token and want_legs:
         for i in (0, 1):                # slim shorts, single colour
-            mid = tuple(J["hip"][k] + (J[f"knee{i}"][k] - J["hip"][k]) * 0.54
+            hip_i = J.get(f"hip{i}", J["hip"])
+            mid = tuple(hip_i[k] + (J[f"knee{i}"][k] - hip_i[k]) * 0.54
                         for k in range(3))
-            capsule(cv, cam, J["hip"], mid, P["shorts_r"] * R,
+            capsule(cv, cam, hip_i, mid, P["shorts_r"] * R,
                     mix(token, (10, 14, 26), 0.55 if i else 0.72), alpha,
                     fabric=0.3, fabric_phase=i * 2.1, spec=0.04,
                     rim=0.16, ao=0.08)
@@ -740,7 +761,9 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 mix(token, (10, 14, 26), 0.58), alpha,
                 fabric=0.3, spec=0.04, rim=0.16, ao=0.08)
     for i in (0, 1):
-        if want_torso:
+        if want_torso and i == 1:
+            sphere(cv, cam, J["elbow1"], P["forearm_r"] * 1.08 * R,
+                   color, alpha, spec=0.06)
             # Visible hand: palm sphere + short finger capsule in
             # the forearm direction (never a bare stick end).
             hand = J[f"hand{i}"]
@@ -755,6 +778,10 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                    color if i else far, alpha, spec=0.08)
         if not want_legs:
             continue
+        sphere(cv, cam, J[f"knee{i}"], P["shin_r"] * 1.10 * R,
+               color if i else far, alpha, spec=0.06)
+        sphere(cv, cam, J[f"foot{i}"], P["shin_r"] * 0.95 * R,
+               color if i else far, alpha, spec=0.06)
         f, fwd = J[f"foot{i}"], J["facing"]
         ground_y = J.get(f"foot_ground{i}", J["base_y"])
         pitch = clamp((f[1] - ground_y - 0.04) * 0.5, 0, 0.07)
@@ -2333,6 +2360,8 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
                                             if q else None)(
                                  cam.project(J[k]))
                                  for k in ("head", "shoulder", "hip",
+                                           "sh0", "sh1", "hip0", "hip1",
+                                           "elbow0", "elbow1",
                                            "knee0", "knee1", "foot0",
                                            "foot1", "hand0", "hand1")}})
         ghost = fig_action == "run" and fig_energy > 0.55 and alpha > 200

@@ -83,6 +83,35 @@ class ProportionGateTests(unittest.TestCase):
         self.assertGreater(PROPORTIONS["shoe_r"], 0.028)
 
 
+    def test_opposite_shoulder_hip_sides_all_actions(self):
+        # Raj: both hands appeared on the same shoulder side.
+        # Far/near shoulders and hips must be opposite body sides
+        # (depth + profile offset) in every action, segment lengths
+        # within joint limits, elbows/knees not hyperextended flat
+        # in gait.
+        import math
+        for action in ("stand", "walk", "run", "sit", "climb",
+                       "jump", "wave", "point", "carry", "think",
+                       "water", "talk", "hold"):
+            for t in (0.0, 0.4, 0.9, 1.6):
+                J = joints3d(action_pose(action, t, 0.8), 0.0, 0.0)
+                self.assertGreater(J["sh0"][2], 0, (action, t))
+                self.assertLess(J["sh1"][2], 0, (action, t))
+                self.assertLess(J["sh0"][0], J["sh1"][0], (action, t))
+                self.assertGreater(J["hip0"][2], 0)
+                self.assertLess(J["hip1"][2], 0)
+                self.assertLess(J["hip0"][0], J["hip1"][0])
+                for i in (0, 1):
+                    upper = math.dist(J[f"sh{i}"], J[f"elbow{i}"])
+                    fore = math.dist(J[f"elbow{i}"], J[f"hand{i}"])
+                    thigh = math.dist(J[f"hip{i}"], J[f"knee{i}"])
+                    shin = math.dist(J[f"knee{i}"], J[f"foot{i}"])
+                    self.assertTrue(0.2 < upper < 0.42, (action, upper))
+                    self.assertTrue(0.18 < fore < 0.40, (action, fore))
+                    self.assertTrue(0.3 < thigh < 0.65, (action, thigh))
+                    self.assertTrue(0.3 < shin < 0.68, (action, shin))
+
+
 class PoseGateTests(unittest.TestCase):
     def test_all_actions_pass_gates_varied(self):
         for action in ("run", "walk", "carry", "hold", "climb", "sit",

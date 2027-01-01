@@ -23,6 +23,12 @@ recording choke point, regardless of which caller finalizes the export.
 ``attention`` means the review ran and found quality below threshold; the
 clip is saved for inspection, as before. Only an unavailable / missing /
 stale review blocks.
+
+When the review carries a stick-video quality score (``stick_score``,
+from ``tara.stick_quality_score.score_stick_video``), a ``reject``
+verdict is likewise a hard block: neither Fast mode nor
+``user_override`` waives a measured stick-quality rejection.  Reviews
+without ``stick_score`` (non-stick styles) are unaffected.
 """
 from __future__ import annotations
 
@@ -66,6 +72,53 @@ def bind_review_to_output(review: dict, output_path: str,
     return review
 
 
+def _stick_score_block(review: dict) -> str | None:
+    """Blocking reason when ``review['stick_score']`` rejects, else None.
+
+    Accepts the ``score_stick_video`` result dict, a bare overall number
+    (0-10, floor 7.0), or a verdict string.  A present but malformed /
+    unverifiable score blocks (fail closed); an absent key does not.
+    """
+    if "stick_score" not in review or review.get("stick_score") is None:
+        return None
+    score = review["stick_score"]
+    if isinstance(score, dict):
+        verdict = str(score.get("verdict") or "").strip().lower()
+        overall = score.get("overall")
+        critical = score.get("critical_failures")
+        rejected = (
+            verdict == "reject"
+            or (isinstance(critical, (list, tuple)) and len(critical) > 0)
+            or (not verdict and isinstance(overall, (int, float))
+                and not isinstance(overall, bool) and float(overall) < 7.0))
+        if rejected:
+            detail = "; ".join(
+                str(item) for item in (score.get("reasons") or [])
+                if str(item).strip())
+            overall_text = (f" overall={float(overall):.2f}"
+                            if isinstance(overall, (int, float))
+                            and not isinstance(overall, bool) else "")
+            return ("Export blocked: stick quality score rejected this "
+                    f"video.{overall_text}"
+                    + (f" {detail}" if detail else ""))
+        if verdict == "pass":
+            return None
+        return ("Export blocked: stick quality score is present but "
+                "unverifiable (no pass/reject verdict). Re-score the "
+                "video before exporting.")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        if float(score) < 7.0:
+            return ("Export blocked: stick quality score rejected this "
+                    f"video. overall={float(score):.2f} (< 7.0 floor)")
+        return None
+    if isinstance(score, str) and score.strip().lower() == "pass":
+        return None
+    if isinstance(score, str) and score.strip().lower() == "reject":
+        return "Export blocked: stick quality score rejected this video."
+    return ("Export blocked: stick quality score is present but "
+            "unverifiable. Re-score the video before exporting.")
+
+
 def evaluate_export_gate(quality_review, *, output_path: str = "",
                          execution_mode: str = "current",
                          user_override: bool = False,
@@ -107,6 +160,11 @@ def evaluate_export_gate(quality_review, *, output_path: str = "",
     if review.get("burned_subtitles_detected") is True:
         raise ExportGateError(
             "Export blocked: burned-in subtitles were detected.")
+
+    # --- stick quality score: hard gate when present, no override ---
+    stick_block = _stick_score_block(review)
+    if stick_block:
+        raise ExportGateError(stick_block)
 
     # --- visual review: must have run, be fresh, and match this output ---
     # Binding is required, not optional: a review record with no
@@ -166,6 +224,23 @@ def evaluate_export_gate(quality_review, *, output_path: str = "",
             f"{status or 'missing'!r}. Re-run review before exporting.")
 
     reasons.append("burned-in text check clear")
+    stick_score = review.get("stick_score")
+    stick_summary = None
+    if isinstance(stick_score, dict):
+        stick_summary = {
+            "verdict": stick_score.get("verdict"),
+            "overall": stick_score.get("overall"),
+        }
+        reasons.append(
+            "stick quality score passed "
+            f"(overall={stick_score.get('overall')})")
+    elif stick_score is not None:
+        stick_summary = {
+            "verdict": "pass",
+            "overall": stick_score if isinstance(stick_score, (int, float))
+            and not isinstance(stick_score, bool) else None,
+        }
+        reasons.append(f"stick quality score passed ({stick_score})")
     # Degraded subsystems (soundscape/speech unavailable etc.) are
     # recorded explicitly on the decision, never folded silently into
     # an "attention" status. Recording them does not block here; the
@@ -184,6 +259,7 @@ def evaluate_export_gate(quality_review, *, output_path: str = "",
         "pixel_text_status": "clear",
         "execution_mode": execution_mode,
         "override_used": override_used,
+        "stick_score": stick_summary,
         "degraded": degraded,
         "reasons": reasons,
     }
