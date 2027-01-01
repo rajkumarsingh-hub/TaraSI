@@ -832,6 +832,25 @@ class MinorSmokeDefectTests(unittest.TestCase):
         dist = race_distances(1.0, "hero_loses")
         self.assertGreater(dist[1], dist[0])
 
+    def test_timeline_progress_and_hard_cut_assembly(self):
+        from tara.stick_growth import scene_story_progress
+        _c, scenes = growth_scenes()
+        scene = scenes[-1]
+        scene.timeline_start, scene.timeline_end = 0.867, 1.0
+        self.assertAlmostEqual(
+            scene_story_progress(scene, 4, 5, 1.0), 1.0)
+        self.assertAlmostEqual(
+            scene_story_progress(scene, 4, 5, 0.0), 0.867)
+        import inspect
+        from tara.video_production import VideoProduction
+        source = inspect.getsource(VideoProduction.assemble)
+        self.assertIn("Hard cuts for stick", source)
+        self.assertIn("concat=n=", source)
+        from tara.still_narration import crossfade_filter
+        graph, total = crossfade_filter(3, [3.0, 4.0, 3.0])
+        self.assertEqual(total, 10.0)
+        self.assertIn("offset=2.650000", graph)
+
     def test_build_script_executable(self):
         import os, stat
         path = Path(__file__).resolve().parent.parent / "build_tauri_macos.sh"

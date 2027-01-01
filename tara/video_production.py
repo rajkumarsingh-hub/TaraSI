@@ -2457,6 +2457,14 @@ class VideoProduction:
             stick_scene.music = manifest.get("stick_music") is not False
             stick_scene.scene_index = i
             stick_scene.scene_count = len(state["scenes"])
+            # Timeline-true story progress: scenes have unequal
+            # durations, so index/count progress made HUD distances
+            # disagree with outcome metadata at the finish.
+            _total_frames = max(
+                (int(sc.get("end") or 0) for sc in state["scenes"]),
+                default=1) or 1
+            stick_scene.timeline_start = start * fps / _total_frames
+            stick_scene.timeline_end = end * fps / _total_frames
             stick_scene.counter_start = growth_counter
             manifest["stick_caption_format"] = stick_scene.caption_format
             manifest["stick_hud"] = stick_scene.hud
@@ -3303,14 +3311,27 @@ class VideoProduction:
             self._stage(root, state, "sound",
                         "Mix Audio…" if still else "Mix audio and finalize tracks…")
             if still:
-                # Crossfade join: each clip except the last carries a
-                # held tail consumed by the fade, so the joined
-                # timeline keeps its exact frame count and narration
-                # timing. No LipDub, no lip-sync check in this mode.
-                from tara.still_narration import crossfade_filter
                 durations = [(sc["end"] - sc["start"]) / fps
                              for sc in state["scenes"]]
-                graph, _total = crossfade_filter(len(durations), durations)
+                if is_stick_figure(project["manifest"]):
+                    # Hard cuts for stick: crossfading HUD counters,
+                    # labels and caption pills ghosts text and reads
+                    # as double figures.  Trim each clip to its exact
+                    # scene duration and concat.
+                    parts = []
+                    for i, dur in enumerate(durations):
+                        parts.append(
+                            f"[{i}:v]trim=duration={dur:.6f},"
+                            f"setpts=PTS-STARTPTS[v{i}];"
+                            f"[{i}:a]atrim=duration={dur:.6f},"
+                            f"asetpts=PTS-STARTPTS[a{i}]")
+                    graph = ";".join(parts) + ";" + "".join(
+                        f"[v{i}][a{i}]" for i in range(len(durations))
+                    ) + f"concat=n={len(durations)}:v=1:a=1[vout][aout]"
+                else:
+                    from tara.still_narration import crossfade_filter
+                    graph, _total = crossfade_filter(
+                        len(durations), durations)
                 command = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
                 for i in range(len(durations)):
                     command += ["-i", str(root / f"clip-{i}.mp4")]

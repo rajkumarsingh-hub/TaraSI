@@ -202,7 +202,12 @@ def crossfade_filter(count, durations, fade=CROSSFADE_SECONDS):
     parts, vlabel, alabel = [], "0:v", "0:a"
     offset = 0.0
     for i in range(1, count):
-        offset += float(durations[i - 1])
+        # Transition occupies the last `fade` of the outgoing scene:
+        # offset is cumulative duration minus fade, so total stays
+        # sum(durations).  Offset at full cumulative extended the
+        # timeline by fade per join and the frame cap then truncated
+        # the payoff ending.
+        offset += float(durations[i - 1]) - fade
         vout = "vout" if i == count - 1 else f"vx{i}"
         aout = "aout" if i == count - 1 else f"ax{i}"
         parts.append(f"[{vlabel}][{i}:v]xfade=transition=fade:"

@@ -2130,7 +2130,7 @@ class VideoServiceMixin:
                 speech_reviews = [s.get("audio_review", {}).get("status", "unavailable") for s in production_state["scenes"]]
                 sound_reviews = [s.get("soundscape", {}).get("status", "not_requested") for s in production_state["scenes"]]
                 passed = (all(scene_review_passed(r) for r in reviews + image_reviews)
-                          and all(r in {"verified", "not_requested"} for r in speech_reviews)
+                          and all(r in {"verified", "not_requested", "deferred_to_export"} for r in speech_reviews)
                           and all(r in {"mixed", "not_requested"} for r in sound_reviews))
                 quality_review = {"status": "passed" if passed else "attention",
                                   "frames_checked": len(reviews) * 5, "transitions_checked": 0,

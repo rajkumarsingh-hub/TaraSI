@@ -169,6 +169,20 @@ def story_progress(index, count, progress=0.0):
     return clamp((int(index or 0) + clamp(progress)) / count)
 
 
+def scene_story_progress(scene, index, count, progress=0.0):
+    """Story progress from the real timeline when known.
+
+    Scenes have unequal durations; index/count progress made HUD
+    race distances lag outcome metadata at the finish.
+    """
+    start = getattr(scene, "timeline_start", None)
+    end = getattr(scene, "timeline_end", None)
+    if start is not None and end is not None and float(end) > float(start):
+        return clamp(float(start) + clamp(progress)
+                     * (float(end) - float(start)))
+    return story_progress(index, count, progress)
+
+
 def _smoothstep(v):
     v = clamp(v)
     return v * v * (3 - 2 * v)
@@ -286,7 +300,7 @@ def race_layout(count, energy=0.5, action="stand", direction=1,
 def outcome_record(scene, index, count, progress=1.0):
     """Verifiable outcome state for one scene (export gate input)."""
     outcome = scene_outcome(scene)
-    p = story_progress(index, count, progress)
+    p = scene_story_progress(scene, index, count, progress)
     positions, _h, _g, _lanes = race_layout(
         2, scene_energy(scene, index, count),
         getattr(scene, "action", "stand"), 1, outcome, p)
@@ -1049,7 +1063,7 @@ def tableau_shown(word_count, progress):
                max(1, int(clamp(progress) / 0.85 * word_count + 0.999)))
 
 
-def tableau_layout(ctx, text):
+def tableau_layout(ctx, text, top=240):
     """(lines, size, first_y, bottom) for payoff text.
 
     All words are laid out (no silent truncation past three lines),
@@ -1058,7 +1072,7 @@ def tableau_layout(ctx, text):
     """
     words = str(text or "").split()
     if not words:
-        return [], 72, 240, 240
+        return [], 72, top, top
     per_line = 4
     lines = [" ".join(words[i:i + per_line])
              for i in range(0, len(words), per_line)]
@@ -1066,10 +1080,10 @@ def tableau_layout(ctx, text):
     while size > 40 and any(ctx.text_w(l, size) > 940 for l in lines):
         size -= 6
     line_h = int(size * 1.24)
-    while size > 36 and 240 + line_h * len(lines) > 540:
+    while size > 36 and top + line_h * len(lines) > top + 300:
         size -= 6
         line_h = int(size * 1.24)
-    return lines, size, 240, 240 + line_h * len(lines)
+    return lines, size, top, top + line_h * len(lines)
 
 
 def scene_is_stairs(scene):
@@ -1146,7 +1160,7 @@ def hud_counter_values(scene, t, index, count):
     outcome = scene_outcome(scene)
     if outcome in ("hero_wins", "hero_loses") and not scene_is_stairs(scene):
         progress = float(getattr(scene, "_hud_progress", 0.0) or 0.0)
-        state = race_state(story_progress(index, count, progress), outcome)
+        state = race_state(scene_story_progress(scene, index, count, progress), outcome)
         return [int(state["hero_m"]), int(state["rival_m"])], "M"
     if outcome in ("hero_wins", "hero_loses"):
         progress = float(getattr(scene, "_hud_progress", 0.0) or 0.0)
@@ -1174,7 +1188,62 @@ def hud_gap_label(names, vals, unit):
     return "LEVEL"
 
 
+def _hud_counters(ctx, cast, scene, t, progress, index, count):
+    for i in range(40):
+        ctx.rect([0, i * 10, W, i * 10 + 10],
+                 fill=(3, 5, 10, int(150 * (1 - i / 40))))
+    idxs = scene.figures or [0]
+    names = [cast[i % len(cast)].name.upper()[:14] for i in idxs[:2]]
+    scene._hud_progress = progress
+    vals, unit = hud_counter_values(scene, t, index, count)
+    ctx.text((540, 52), "DISTANCE" if unit == "M" else "STEPS",
+             34, MUTED + (255,), spacing=16)
+    cols = [WHITE, RIVAL]
+    for n, (name, val) in enumerate(zip(names, vals)):
+        cx = 272 if n == 0 else 808
+        ctx.text((cx, 104), name, 45,
+                 (GOLD_TXT if n == 0 else RIVAL) + (255,), spacing=2)
+        ctx.text((cx, 182), f"{val} {unit}" if unit == "M" else f"{val}",
+                 100, cols[n] + (255,))
+    ctx.line([(540, 80), (540, 222)], (100, 114, 142, 170), 2)
+    if t > 0.4:
+        diff = vals[0] - vals[1]
+        label = hud_gap_label(names, vals, unit)
+        col = GOLD_TXT if diff >= 0 else RIVAL
+        w = ctx.text_w(label, 44) + 56
+        ctx.d.rounded_rectangle(
+            [(540 - w / 2) * ctx.ss, 240 * ctx.ss,
+             (540 + w / 2) * ctx.ss, 304 * ctx.ss],
+            radius=32 * ctx.ss, fill=(8, 11, 20, 220),
+            outline=col + (220,), width=max(1, int(3 * ctx.ss)))
+        ctx.text((540, 273), label, 44, col + (255,), spacing=2)
+
+
 def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
+    if tableau and len(scene.figures or [0]) < 2:
+        tableau = True
+    elif tableau:
+        # Payoff keeps distance HUD (final gap verifiable) and puts
+        # payoff text below the gap pill, never over counters.
+        _hud_counters(ctx, cast, scene, t, progress, index, count)
+        text = (getattr(scene, "narration", "") or "").strip()
+        if text and format_has_captions(fmt):
+            words = text.split()
+            shown = tableau_shown(len(words), progress)
+            accent = accent_word(text)
+            lines, size, y, _b = tableau_layout(ctx, text, top=380)
+            idx = 0
+            for line in lines:
+                line_words = line.split()
+                widths = [ctx.text_w(w + " ", size) for w in line_words]
+                x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
+                for w, ww in zip(line_words, widths):
+                    if idx < shown:
+                        col = GOLD_TXT if w.strip(".,").lower() == accent else WHITE
+                        ctx.text((x, y), w, size, col + (255,), anchor="lm")
+                    x += ww; idx += 1
+                y += int(size * 1.24)
+        return
     if tableau:
         text = (getattr(scene, "narration", "") or "").strip()
         if text and format_has_captions(fmt):
@@ -1303,7 +1372,7 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     action = scene.action or "stand"
     idxs = scene.figures or [0]
     outcome = scene_outcome(scene)
-    s_progress = story_progress(index, count, progress)
+    s_progress = scene_story_progress(scene, index, count, progress)
     # ground travel matched to gait cadence/stride (parallax speed)
     if outcome and len(idxs) >= 2:
         cam_d = race_state(s_progress, outcome)["cam_m"] * 110.0
