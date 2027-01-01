@@ -529,3 +529,81 @@ def mix_soundscape(video_path, manifest, duration, run_command=None, check_cance
     return {"status": "mixed", "ambience_volume": gain, "cue_count": len(rendered),
             "sounds": sorted({cue["sound"] for cue in rendered}),
             "method": ("Stable Audio 3 Small SFX" if generated else "Local synthesized cues") + "; voice ducking when an audio track exists."}
+
+# Loudness acceptance for a verified soundscape: integrated loudness
+# near the -14 LUFS export target, or mean/peak volume in a sane
+# audible, unclipped range when LUFS was not measured.
+LUFS_RANGE = (-20.0, -9.0)
+MEAN_VOLUME_RANGE_DB = (-32.0, -8.0)
+
+
+def _loudness_ok(audio_review):
+    """(ok, reason) from measured audio review fields."""
+    review = audio_review or {}
+    if review.get("present") is False or review.get("status") == "missing":
+        return False, "audio track missing"
+    lufs = review.get("integrated_lufs", review.get("lufs"))
+    if lufs is not None:
+        try:
+            value = float(lufs)
+        except (TypeError, ValueError):
+            return False, "loudness measurement unreadable"
+        if LUFS_RANGE[0] <= value <= LUFS_RANGE[1]:
+            return True, f"integrated loudness {value:.2f} LUFS in range"
+        return False, f"integrated loudness {value:.2f} LUFS out of range"
+    mean = review.get("mean_volume_db")
+    peak = review.get("peak_volume_db")
+    if mean is None and peak is None:
+        return False, "no measured loudness"
+    if mean is not None and float(mean) < -45:
+        return False, "audio silent (mean volume below -45 dB)"
+    if peak is not None and float(peak) < -50:
+        return False, "audio silent (peak below -50 dB)"
+    if mean is not None and not (MEAN_VOLUME_RANGE_DB[0]
+                                 <= float(mean)
+                                 <= MEAN_VOLUME_RANGE_DB[1]):
+        return False, f"mean volume {float(mean):.1f} dB out of range"
+    if peak is not None and float(peak) >= 0:
+        return False, "audio clipping (peak at/above 0 dB)"
+    return True, "measured loudness in range"
+
+
+def verify_soundscape(caption_format_value, music_present, audio_review,
+                      speech_review=None, ambience_requested=True):
+    """Format-aware soundscape verdict for export completion.
+
+    Captions-only / music-only exports have no voice and often no
+    scene sound cues: the activeness score IS the soundscape, so it
+    verifies when a music track is present with measured loudness in
+    range.  Narration formats verify through speech.  Attention is
+    flagged only when audio is missing, silent, or out of range --
+    never merely because no ambience cue was planned.
+    """
+    from tara.stick_growth import caption_format
+    fmt = caption_format(caption_format_value)
+    ok, reason = _loudness_ok(audio_review)
+    if fmt in ("captions_only", "music_only"):
+        if music_present and ok:
+            return {"status": "verified",
+                    "method": "activeness score present; " + reason,
+                    "format": fmt}
+        if not music_present:
+            return {"status": "unverified", "format": fmt,
+                    "reason": "no score/music track in a wordless format"}
+        return {"status": "unverified", "format": fmt, "reason": reason}
+    # Narration (and non-stick) formats: speech is the verification.
+    speech_status = (speech_review or {}).get("status")
+    if speech_status in ("verified", "reviewed") and ok:
+        return {"status": "verified", "format": fmt,
+                "method": "speech verified; " + reason}
+    if not ok:
+        return {"status": "unverified", "format": fmt, "reason": reason}
+    if speech_status in ("unavailable", "mismatch", "timing_mismatch",
+                         "duplicate", "extraneous", "missing"):
+        return {"status": "unverified", "format": fmt,
+                "reason": f"speech review {speech_status}"}
+    if not ambience_requested:
+        return {"status": "not_requested", "format": fmt}
+    return {"status": "verified", "format": fmt,
+            "method": "audio present; " + reason}
+

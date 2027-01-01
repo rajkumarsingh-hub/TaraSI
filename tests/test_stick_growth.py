@@ -855,7 +855,7 @@ class MinorSmokeDefectTests(unittest.TestCase):
         import inspect
         from tara import production_timing
         source = inspect.getsource(production_timing.prepare_timing)
-        self.assertIn("Assign cues sequentially", source)
+        self.assertIn("caption_cue_schedule", source)
         from tara.stick_figure import Scene, scene_seconds
         scene = Scene(narration="x", action="run")
         scene.duration = 0.6

@@ -99,37 +99,29 @@ def prepare_timing(project, root, settings, stop, progress=None):
             if still else
             "Measuring dialogue and allocating scene time…",
             stage="timing", fraction=0.5)
-    if no_voice and len(scenes) > 1 and cues:
-        # One caption line must not span the whole video: split its
-        # text into sequential phrases, one per scene beat.
-        from tara.stick_growth import caption_phrases
-        texts = [str(c.get("text") or "") for c, _v in cues]
-        phrases = []
-        for text in texts:
-            phrases.extend(caption_phrases(text))
-        if len(phrases) > len(cues):
-            # Merge/split phrases to exactly one caption per scene.
-            while len(phrases) > len(scenes):
-                phrases[-2] = phrases[-2] + " " + phrases[-1]
-                phrases.pop()
-            cues = [({**cues[min(i, len(cues) - 1)][0],
-                      "text": phrase,
-                      "time_seconds": scenes[min(i, len(scenes) - 1)]["start"] / fps},
-                     False)
-                    for i, phrase in enumerate(phrases)]
-            for cue, visible in cues:
-                lengths[_cue_key(cue, visible)] = max(
-                    1.6, len(str(cue.get("text") or "").split()) / 2.4 + 0.6)
-    groups = [[] for _ in scenes]
+    caption_schedule = None
     if no_voice and cues and scenes:
-        # Captions-only: planner cue times lag scene boundaries
-        # (reading-time cumulative), so captions trailed a scene and
-        # the payoff line never appeared.  Assign cues sequentially
-        # across scenes in story order; timing retimes them inside
-        # each planned scene.
-        for k, (cue, visible) in enumerate(cues):
-            index = min(len(scenes) - 1,
-                        k * len(scenes) // max(1, len(cues)))
+        # Captions-only pacing: one cue per scene, scene time
+        # proportional to phrase word count with a minimum readable
+        # duration and a payoff hold, across the planned total.
+        # (Planner cue times / end-merging compressed captions 3+4+5
+        # into the final payoff block while early scenes idled.)
+        from tara.stick_growth import caption_cue_schedule
+        total_seconds = sum(max(1, s["end"] - s["start"])
+                            for s in scenes) / fps
+        caption_schedule = caption_cue_schedule(
+            [str(c.get("text") or "") for c, _v in cues],
+            len(scenes), total_seconds)
+        cues = [({**cues[min(i, len(cues) - 1)][0],
+                  "text": entry["text"],
+                  "time_seconds": entry["start"]}, False)
+                for i, entry in enumerate(caption_schedule)]
+        for cue, visible in cues:
+            lengths[_cue_key(cue, visible)] = max(
+                1.6, len(str(cue.get("text") or "").split()) / 2.4 + 0.6)
+    groups = [[] for _ in scenes]
+    if no_voice and caption_schedule:
+        for index, (cue, visible) in enumerate(cues):
             groups[index].append(
                 (cue, visible, lengths[_cue_key(cue, visible)]))
     else:
@@ -150,12 +142,22 @@ def prepare_timing(project, root, settings, stop, progress=None):
             # plan duration is the contract (a 10s plan must not become
             # 26s of reading-time + per-scene lead/breath/minimum).
             # Caption reveal speed adapts inside each planned scene.
-            counts = [max(1, s["end"] - s["start"]) for s in scenes]
+            total_frames = sum(max(1, s["end"] - s["start"])
+                               for s in scenes)
+            counts = [max(1, round(entry["duration"] * fps))
+                      for entry in caption_schedule]
+            # Preserve the planned total exactly (rounding drift
+            # lands on the longest scene, never the payoff hold).
+            drift = total_frames - sum(counts)
+            if drift and counts:
+                longest = max(range(len(counts) - 1 or 1),
+                              key=lambda k: counts[k]) if len(counts) > 1 else 0
+                counts[longest] = max(1, counts[longest] + drift)
             positions = []
-            for scene, group in zip(scenes, groups):
-                span = max(0.1, (scene["end"] - scene["start"]) / fps)
-                lead = min(0.3, span * 0.08)
-                step = max(0.0, (span - lead) / max(1, len(group)))
+            for entry, group in zip(caption_schedule, groups):
+                lead = min(0.3, entry["duration"] * 0.08)
+                step = max(0.0, (entry["duration"] - lead)
+                           / max(1, len(group)))
                 positions.append([lead + step * k
                                   for k in range(len(group))])
         else:

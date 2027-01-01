@@ -1,0 +1,1534 @@
+"""Generic 3D-projection cinematic renderer for Tara stick growth.
+
+Technique only (no story/frame/character copied from any reference):
+a true perspective camera with an eased shot list (wide / close-up /
+push-in / tracking), capsule limbs and sphere heads shaded per pixel
+with wrapped (half-Lambert) diffuse, rim light, specular streak,
+joint/crease ambient occlusion and fabric folds, far-limb darkening,
+contact + cast shadows, glow sprites, a depth-of-field blurred
+background layer (crowd bodies+arms in tiered stands, buildings),
+motion-ghost limbs on fast action, painter depth ordering for
+props/figures/bench, fade+slide entrances (never a sudden pop),
+scenery parallax matched to the gait/race distance integral, and a
+vignette + warm grade finish.
+
+Everything is driven only by the brief-derived scene plan (action,
+place, literal-vs-metaphor semantics, outcome, energy) and the cast
+data (stable colour/accessory identity per cast member).  No story,
+character, place or caption is hardcoded.  Deterministic: seeded
+scatter only, same inputs -> same frame.  Pillow + numpy (both
+already Tara dependencies); no downloads, no new heavy dependency.
+"""
+from __future__ import annotations
+
+import math
+
+from tara.stick_growth import (FIGURE_COLORS, GOLD, GOLD_TXT, RIVAL, TEAL,
+                               action_pose, camera_at, clamp, ik,
+                               literal_place, lerp, mix, race_layout,
+                               race_speeds, race_state, scene_energy,
+                               scene_is_stairs, scene_outcome, seg,
+                               shot_list)
+
+FH = 1.82                      # figure height, metres
+_TOKEN_COLORS = (None, (45, 110, 255), (255, 90, 160), (45, 196, 182),
+                 (128, 62, 176), (35, 92, 168))
+_SHOE_COLORS = (TEAL, GOLD, (255, 110, 190), TEAL, GOLD, TEAL)
+_TOKEN_KINDS = {"cap": "cap", "band": "band", "scarf": "scarf",
+                "hat": "cap", "bow": "band", "glasses": "glasses",
+                "flower": "band", "tie": "scarf"}
+
+
+def _rng(seed, n):
+    """Deterministic scatter values in [0,1): hashed, no global state."""
+    out = []
+    x = (seed * 2654435761) & 0xFFFFFFFF
+    for _ in range(n):
+        x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
+        out.append(x / 4294967296.0)
+    return out
+
+
+# ---------------------------------------------------------------- camera
+class Camera:
+    """Perspective camera. World: X travel, Y up, Z away from camera."""
+
+    def __init__(self, pos, look, width, height, fov_deg=52.0):
+        import numpy as np
+        self.width, self.height = int(width), int(height)
+        self.pos = tuple(float(v) for v in pos)
+        fwd = np.array(look, float) - np.array(pos, float)
+        fwd = fwd / np.linalg.norm(fwd)
+        right = np.cross([0, 1, 0], fwd)
+        right = right / np.linalg.norm(right)
+        up = np.cross(fwd, right)
+        self._r, self._u, self._w = tuple(right), tuple(up), tuple(fwd)
+        self.f = (self.height / 2) / math.tan(math.radians(fov_deg / 2))
+
+    def project(self, p):
+        dx, dy, dz = p[0] - self.pos[0], p[1] - self.pos[1], p[2] - self.pos[2]
+        z = dx * self._w[0] + dy * self._w[1] + dz * self._w[2]
+        if z < 0.3:
+            return None
+        x = self.width / 2 + self.f * (dx * self._r[0] + dy * self._r[1]
+                                       + dz * self._r[2]) / z
+        y = self.height / 2 - self.f * (dx * self._u[0] + dy * self._u[1]
+                                        + dz * self._u[2]) / z
+        return (x, y, z)
+
+    def scale(self, z):
+        """Pixels per metre at depth z."""
+        return self.f / z
+
+
+# ---------------------------------------------------------------- canvas
+_sky_cache = {}
+_glow_cache = {}
+_ao_cache = {}
+_vig_cache = {}
+
+
+class Canvas:
+    def __init__(self, width, height, sky_top=None, sky_bot=None):
+        from PIL import Image, ImageDraw
+        self.width, self.height = int(width), int(height)
+        if sky_top is None:                       # transparent layer
+            self.img = Image.new("RGBA", (self.width, self.height),
+                                 (0, 0, 0, 0))
+        else:
+            key = (self.width, self.height, sky_top, sky_bot)
+            if key not in _sky_cache:
+                if len(_sky_cache) > 16:
+                    _sky_cache.clear()
+                import numpy as np
+                grad = np.zeros((self.height, 1, 3), np.float32)
+                for i in range(3):
+                    grad[:, 0, i] = np.linspace(sky_top[i], sky_bot[i],
+                                                self.height)
+                _sky_cache[key] = Image.fromarray(
+                    np.repeat(grad, self.width, axis=1).astype(np.uint8)
+                ).convert("RGBA")
+            self.img = _sky_cache[key].copy()
+        self.d = ImageDraw.Draw(self.img, "RGBA")
+
+    def refresh(self):
+        from PIL import ImageDraw
+        self.d = ImageDraw.Draw(self.img, "RGBA")
+
+    def poly(self, pts, fill):
+        if len(pts) >= 3:
+            self.d.polygon([(p[0], p[1]) for p in pts], fill=fill)
+
+    def quad3(self, cam, pts, fill):
+        p = [cam.project(q) for q in pts]
+        if all(p):
+            self.poly(p, fill)
+        return p
+
+    def line(self, pts, fill, width=2):
+        self.d.line([(p[0], p[1]) for p in pts], fill=fill,
+                    width=max(1, int(width)))
+
+    def line3(self, cam, a, b, fill, width_m=0.02):
+        pa, pb = cam.project(a), cam.project(b)
+        if pa and pb:
+            self.line([pa, pb], fill, width_m * cam.scale(pa[2]))
+
+    def ellipse(self, box, fill):
+        self.d.ellipse(box, fill=fill)
+
+    def paste_layer(self, layer, blur=0.0):
+        """Composite a same-size layer, optionally DOF-blurred at half res."""
+        from PIL import Image, ImageFilter
+        img = layer.img
+        if blur > 0:
+            small = img.resize((max(8, self.width // 2),
+                                max(8, self.height // 2)), Image.BILINEAR)
+            img = small.filter(ImageFilter.GaussianBlur(blur)).resize(
+                (self.width, self.height), Image.BILINEAR)
+        self.img.paste(img, (0, 0), img)
+        self.refresh()
+
+    def finish(self, vignette=0.5, grade_warm=0.0):
+        from PIL import Image, ImageChops
+        img = self.img.convert("RGB")
+        if grade_warm:
+            r, g, b = img.split()
+            r = r.point(lambda v: min(255, int(v * (1 + 0.10 * grade_warm))))
+            b = b.point(lambda v: int(v * (1 - 0.05 * grade_warm)))
+            img = Image.merge("RGB", (r, g, b))
+        if vignette > 0:
+            img = ImageChops.multiply(
+                img, _vig_image(self.width, self.height, vignette))
+        return img
+
+def _vig_image(width, height, v):
+    key = ("img", width, height, round(v, 3))
+    if key not in _vig_cache:
+        from PIL import Image
+        import numpy as np
+        mask = (1 - _vig_mask(width, height, v)) * 255
+        _vig_cache[key] = Image.fromarray(
+            np.repeat(mask[..., None], 3, axis=2).astype(np.uint8))
+    return _vig_cache[key]
+
+
+def _vig_mask(width, height, v):
+    key = (width, height, round(v, 3))
+    if key not in _vig_cache:
+        if len(_vig_cache) > 12:
+            _vig_cache.clear()
+        import numpy as np
+        y, x = np.mgrid[0:height, 0:width]
+        r = np.sqrt(((x - width / 2) / (width * 0.78)) ** 2
+                    + ((y - height / 2) / (height * 0.64)) ** 2)
+        _vig_cache[key] = np.clip(
+            v * np.clip(r - 0.52, 0, 1) ** 1.7, 0, 1).astype(np.float32)
+    return _vig_cache[key]
+
+
+def _glow_sprite(r, color, alpha):
+    from PIL import Image
+    import numpy as np
+    r = max(8, int(round(r / 8) * 8))
+    key = (r, color, round(alpha, 2))
+    if key not in _glow_cache:
+        if len(_glow_cache) > 48:
+            _glow_cache.clear()
+        s = r * 2
+        y, x = np.mgrid[0:s, 0:s]
+        d = np.sqrt((x - s / 2) ** 2 + (y - s / 2) ** 2) / (s / 2)
+        a = np.clip(1 - d, 0, 1) ** 2.4 * alpha
+        arr = np.zeros((s, s, 4), np.uint8)
+        arr[..., 0], arr[..., 1], arr[..., 2] = color
+        arr[..., 3] = (a * 255).astype(np.uint8)
+        _glow_cache[key] = Image.fromarray(arr)
+    return _glow_cache[key]
+
+
+def paste_glow(cv, cx, cy, r, color, alpha):
+    if r < 4 or alpha <= 0:
+        return
+    g = _glow_sprite(r, color, alpha)
+    cv.img.paste(g, (int(cx - g.width / 2), int(cy - g.height / 2)), g)
+    cv.refresh()
+
+
+def _ao_sprite(rx, ry, alpha):
+    from PIL import Image
+    import numpy as np
+    rx, ry = min(700, max(6, int(rx))), min(500, max(4, int(ry)))
+    key = (rx // 8, ry // 4, int(alpha * 20))
+    if key not in _ao_cache:
+        if len(_ao_cache) > 64:
+            _ao_cache.clear()
+        y, x = np.mgrid[0:ry * 2, 0:rx * 2].astype(np.float32)
+        d2 = ((x - rx) / rx) ** 2 + ((y - ry) / ry) ** 2
+        a = np.clip(1 - d2, 0, 1) ** 1.6 * alpha
+        arr = np.zeros((ry * 2, rx * 2, 4), np.uint8)
+        arr[..., 0], arr[..., 1], arr[..., 2] = 2, 3, 8
+        arr[..., 3] = (a * 255).astype(np.uint8)
+        _ao_cache[key] = Image.fromarray(arr)
+    return _ao_cache[key]
+
+
+def ao_blob(cv, cam, centre, r_m, alpha=0.2, squash=1.0):
+    p = cam.project(centre)
+    if not p:
+        return
+    r = r_m * cam.scale(p[2])
+    if r < 5:
+        return
+    spr = _ao_sprite(r, r * squash, alpha)
+    cv.img.paste(spr, (int(p[0] - spr.width / 2),
+                       int(p[1] - spr.height / 2)), spr)
+    cv.refresh()
+
+
+def ground_ao(cv, cam, centre, rx_m, rz_m, alpha=0.4):
+    """Radial-gradient AO ellipse on the ground plane (perspective squash)."""
+    c = cam.project((centre[0], 0.01, centre[2]))
+    ex = cam.project((centre[0] + rx_m, 0.01, centre[2]))
+    ez = cam.project((centre[0], 0.01, centre[2] + rz_m))
+    if not (c and ex and ez):
+        return
+    if not (-400 < c[0] < cv.width + 400 and -400 < c[1] < cv.height + 400):
+        return
+    rx = abs(ex[0] - c[0])
+    ry = max(4.0, abs(ez[1] - c[1]) * 1.6)
+    if rx > 1000 or ry > 700:
+        return
+    spr = _ao_sprite(rx, ry, alpha)
+    cv.img.paste(spr, (int(c[0] - spr.width / 2),
+                       int(c[1] - spr.height / 2)), spr)
+    cv.refresh()
+
+
+# ------------------------------------------------------- shaded primitives
+def _shade_rgb(color, diff, rimf, specf):
+    return tuple(max(0, min(255, int(color[i] * diff
+                                     + (175, 205, 255)[i] * (rimf + specf))))
+                 for i in range(3))
+
+
+def capsule(cv, cam, p1, p2, r_m, color, alpha=255, rim=0.35, spec=0.16,
+            ao=0.20, fabric=0.0, fabric_phase=0.0, seam=0.0, knit=0.0):
+    """Cylinder between 3D points with cylindrical shading.
+
+    The wrapped-diffuse + rim + specular model is evaluated per
+    cross-section strip (normal across the cylinder) and drawn as
+    PIL line strips -- the same shading technique as a per-pixel
+    pass, at C speed on any machine.  Fabric folds/wrinkles/knit
+    modulate strip colour along the length; a stitched seam runs at
+    a fixed surface angle.  Translucent capsules composite via a
+    layer so alpha blends correctly.
+    """
+    a, b = cam.project(p1), cam.project(p2)
+    if not a or not b or alpha <= 0:
+        return
+    r1 = r_m * cam.scale(a[2])
+    r2 = r_m * cam.scale(b[2])
+    if max(r1, r2) > 340:
+        return
+    if alpha < 255:
+        x0 = max(0, int(min(a[0] - r1, b[0] - r2)) - 2)
+        x1 = min(cv.width, int(max(a[0] + r1, b[0] + r2)) + 3)
+        y0 = max(0, int(min(a[1] - r1, b[1] - r2)) - 2)
+        y1 = min(cv.height, int(max(a[1] + r1, b[1] + r2)) + 3)
+        if x1 <= x0 or y1 <= y0:
+            return
+        layer = Canvas(x1 - x0, y1 - y0)
+        layer.ox, layer.oy = x0, y0
+        capsule(layer, cam, p1, p2, r_m, color, 255, rim, spec, ao,
+                fabric, fabric_phase, seam, knit)
+        layer.img.putalpha(layer.img.split()[3].point(
+            lambda v: v * alpha // 255))
+        cv.img.paste(layer.img, (x0, y0), layer.img)
+        cv.refresh()
+        return
+    ox, oy = getattr(cv, "ox", 0), getattr(cv, "oy", 0)
+    ax, ay, bx, by = a[0] - ox, a[1] - oy, b[0] - ox, b[1] - oy
+    dx, dy = bx - ax, by - ay
+    length = math.hypot(dx, dy) or 1.0
+    px, py = -dy / length, dx / length
+    r_avg = (r1 + r2) / 2
+    strips = max(5, min(17, int(r_avg / 1.9)))
+    segs = 5 if (fabric > 0 or knit > 0) else 1
+    width = max(1, int(math.ceil(2 * r_avg / strips)) + 1)
+    d = cv.d
+    # end caps under the strips
+    for cx, cy, rr in ((ax, ay, r1), (bx, by, r2)):
+        if rr > 1.5:
+            d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr],
+                      fill=_shade_rgb(color, 0.78, 0.02, 0.0) + (255,))
+    for si in range(strips):
+        u = -1 + 2 * (si + 0.5) / strips
+        nz = math.sqrt(max(0.0, 1 - u * u))
+        nx, ny = px * u, py * u
+        ndl = nz * 0.72 - nx * 0.38 - ny * 0.30
+        w = min(1.0, max(0.0, ndl * 0.5 + 0.5))
+        diff = 0.30 + 1.10 * w * w * (0.45 + 0.55 * w)
+        diff *= 1 - 0.10 * max(0.0, ny)
+        ndh = min(1.0, max(0.0, nz * 0.94 - nx * 0.20 - ny * 0.16))
+        specf = ndh ** 26 * spec
+        rm = max(0.0, 1 - nz)
+        rimf = rm ** 3 * rim * max(0.0, 0.55 - nx * 0.8)
+        ang = math.asin(min(1.0, max(-1.0, u)))
+        for gi in range(segs):
+            t0, t1 = gi / segs, (gi + 1) / segs
+            tm = (t0 + t1) / 2
+            dmult = 1.0
+            if fabric > 0 or knit > 0:
+                folds = math.sin(ang * 4.0 + tm * 3.0 + fabric_phase) * nz
+                end_ao = min(1.0, max(0.0, 1 - tm * 7) ** 2
+                             + max(0.0, 1 - (1 - tm) * 7) ** 2)
+                wrinkle = math.sin(tm * length * 0.55 + fabric_phase) * end_ao
+                dmult = 1.0 + fabric * (0.085 * folds + 0.07 * wrinkle)
+                if knit > 0:
+                    dmult += knit * (0.07 * math.sin(
+                        tm * length * 0.85 + abs(ang) * 5.0 + fabric_phase)
+                        + 0.04 * math.sin(tm * length * 1.7))
+            end_ao = min(1.0, max(0.0, 1 - tm * 7) ** 2
+                         + max(0.0, 1 - (1 - tm) * 7) ** 2)
+            _df = diff * dmult * (1 - ao * end_ao * 0.55)
+            _rs = rimf + specf
+            col = (min(255, int(color[0] * _df + 175 * _rs)),
+                   min(255, int(color[1] * _df + 205 * _rs)),
+                   min(255, int(color[2] * _df + 255 * _rs)), 255)
+            # extend end segments by the cap radius along the axis
+            ext0 = r1 * 0.92 if gi == 0 else 0.0
+            ext1 = r2 * 0.92 if gi == segs - 1 else 0.0
+            x_a = ax + dx * t0 + px * r1 * u - dx / length * ext0
+            y_a = ay + dy * t0 + py * r1 * u - dy / length * ext0
+            x_b = ax + dx * t1 + px * r2 * u + dx / length * ext1
+            y_b = ay + dy * t1 + py * r2 * u + dy / length * ext1
+            d.line([(x_a, y_a), (x_b, y_b)], fill=col, width=width)
+    if seam > 0:                                # dashed stitch line
+        u = 0.52
+        nz = math.sqrt(max(0.0, 1 - u * u))
+        col = _shade_rgb(color, 0.45, 0.0, 0.0) + (255,)
+        dash = 8.0
+        s_pos = 0.0
+        while s_pos < length:
+            t0 = s_pos / length
+            t1 = min(1.0, (s_pos + dash) / length)
+            d.line([(ax + dx * t0 + px * r1 * u, ay + dy * t0 + py * r1 * u),
+                    (ax + dx * t1 + px * r2 * u, ay + dy * t1 + py * r2 * u)],
+                   fill=col, width=max(1, int(r_avg * 0.10)))
+            s_pos += dash * 1.9
+
+
+def sphere(cv, cam, centre, r_m, color, alpha=255, spec=0.20,
+           ao_bottom=0.16, fabric=0.0):
+    """Shaded sphere: concentric offset ellipses from shadow rim to
+    lit highlight (wrapped diffuse + specular + rim + underside AO)."""
+    c = cam.project(centre)
+    if not c or alpha <= 0:
+        return None
+    r = r_m * cam.scale(c[2])
+    if r > 340:
+        return c
+    if alpha < 255:
+        x0 = max(0, int(c[0] - r) - 2)
+        y0 = max(0, int(c[1] - r) - 2)
+        x1 = min(cv.width, int(c[0] + r) + 3)
+        y1 = min(cv.height, int(c[1] + r) + 3)
+        if x1 <= x0 or y1 <= y0:
+            return c
+        layer = Canvas(x1 - x0, y1 - y0)
+        layer.ox, layer.oy = x0, y0
+        sphere(layer, cam, centre, r_m, color, 255, spec, ao_bottom, fabric)
+        layer.img.putalpha(layer.img.split()[3].point(
+            lambda v: v * alpha // 255))
+        cv.img.paste(layer.img, (x0, y0), layer.img)
+        cv.refresh()
+        return c
+    ox, oy = getattr(cv, "ox", 0), getattr(cv, "oy", 0)
+    cx, cy = c[0] - ox, c[1] - oy
+    d = cv.d
+    steps = max(5, min(11, int(r / 3.5)))
+    for i in range(steps):
+        f = i / steps                           # 0 rim -> 1 highlight
+        rr = r * (1 - f * 0.82)
+        # centre drifts toward the light (upper left, camera side)
+        ex = cx - r * 0.34 * f
+        ey = cy - r * 0.30 * f
+        nz = math.sqrt(max(0.0, 1 - (1 - f) ** 2))
+        w = clamp((nz * 0.68 + 0.42 * 0.34 + 0.34 * 0.30) * 0.5 + 0.5
+                  - (1 - f) * 0.42)
+        diff = 0.30 + 1.12 * w * w * (0.5 + 0.5 * w)
+        if i == 0:
+            diff *= 0.72                        # shadow/rim edge
+        specf = (f ** 6) * spec
+        rimf = ((1 - f) ** 3) * 0.30 if i < 2 else 0.0
+        d.ellipse([ex - rr, ey - rr, ex + rr, ey + rr],
+                  fill=_shade_rgb(color, diff, rimf, specf) + (255,))
+    if ao_bottom > 0 and r > 8:                 # underside AO crescent
+        d.arc([cx - r * 0.92, cy - r * 0.55, cx + r * 0.92, cy + r * 0.98],
+              start=25, end=155, fill=(4, 5, 10, int(64 * ao_bottom / 0.16)),
+              width=max(1, int(r * 0.10)))
+    return c
+
+
+def shadow_blob(cv, cam, centre, rx_m, rz_m, alpha=140):
+    """Soft penumbra: wide faint layer + tighter darker core."""
+    a = alpha / 255.0
+    ground_ao(cv, cam, centre, rx_m * 1.38, rz_m * 1.38, alpha=a * 0.42)
+    ground_ao(cv, cam, centre, rx_m * 0.96, rz_m * 0.96, alpha=a * 0.62)
+
+
+# ---------------------------------------------------------------- figure
+def joints3d(pose, x_world, z_lane, facing=1, h=FH, base_y=0.0):
+    """Pose (units of figure height) -> 3D joints with depth lanes.
+
+    Leg IK knee bends forward, arm IK elbow bends back; hand distance
+    is clamped to joint limits so elbows never fold-collapse or
+    hyperextend.  Index 0 = far side (z +), 1 = near side (z -).
+    """
+    hip = (x_world + pose.hip_dx * h * facing, base_y + pose.hip_h * h, z_lane)
+    shoulder = (hip[0] + pose.lean * h * facing,
+                hip[1] + pose.shoulder_dy * h, z_lane)
+    head_r = h / 9.1
+    head = (shoulder[0] + (pose.head_dx * h + 0.015 * h) * facing,
+            shoulder[1] + 0.055 * h + head_r * 1.02 - pose.head_dy * h, z_lane)
+    J = {"hip": hip, "shoulder": shoulder, "head": head, "head_r": head_r,
+         "gaze": pose.gaze, "facing": facing, "h": h, "base_y": base_y}
+    for i in (0, 1):
+        zoff = 0.10 * h / FH if i == 0 else -0.10 * h / FH
+        foot2 = (pose.feet[i][0] * h, pose.feet[i][1] * h)
+        knee2, foot2e = ik((0, 0), foot2, 0.285 * h, 0.285 * h,
+                           bend=pose.knee_bend[i])
+        J[f"knee{i}"] = (hip[0] + knee2[0] * facing, hip[1] - knee2[1],
+                         z_lane + zoff)
+        J[f"foot{i}"] = (hip[0] + foot2e[0] * facing,
+                         max(base_y + 0.03, hip[1] - foot2e[1]), z_lane + zoff)
+        sh = (shoulder[0] + pose.shoulder_dx[i] * h * facing,
+              shoulder[1] + pose.shoulder_dy_i[i] * h, z_lane + zoff * 1.15)
+        hand2 = (pose.hands[i][0] * h, pose.hands[i][1] * h)
+        hx = hand2[0] - pose.shoulder_dx[i] * h
+        hy = hand2[1] - pose.shoulder_dy_i[i] * h
+        hd = math.hypot(hx, hy)
+        hc = min(max(hd, 0.108 * h), 0.330 * h)
+        if hd > 1e-6 and abs(hc - hd) > 1e-9:
+            hand2 = (pose.shoulder_dx[i] * h + hx * hc / hd,
+                     pose.shoulder_dy_i[i] * h + hy * hc / hd)
+        elbow2, hand2e = ik((0, 0), (hand2[0] - pose.shoulder_dx[i] * h,
+                                     hand2[1] - pose.shoulder_dy_i[i] * h),
+                            0.175 * h, 0.165 * h, bend=pose.elbow_bend[i])
+        J[f"sh{i}"] = sh
+        J[f"elbow{i}"] = (sh[0] + elbow2[0] * facing, sh[1] - elbow2[1],
+                          z_lane + zoff * 1.15)
+        J[f"hand{i}"] = (sh[0] + hand2e[0] * facing, sh[1] - hand2e[1],
+                         z_lane + zoff * 1.15)
+    return J
+
+
+def enhance_gait(pose, t, speed=1.0):
+    """Weight transfer: bounce synced to strikes, lean pulse, head
+    counter-bob, lateral sway (on top of the pose system's gait)."""
+    ph = t * 1.55
+    pose.hip_h += -0.014 * speed * math.cos(ph * 4 * math.pi) + 0.006 * speed
+    pose.lean += 0.018 * speed + 0.010 * speed * math.sin(ph * 2 * math.pi)
+    pose.head_dy += 0.008 * math.cos(ph * 4 * math.pi)
+    pose.hip_dx += 0.008 * math.sin(ph * 2 * math.pi)
+    return pose
+
+
+def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
+                  shoe=None, alpha=255, time=0.0, clothing=True,
+                  ghost=False):
+    """Shaded figure: far limbs darkened, torso vest with fabric folds
+    + chest band + hem flutter, shorts, joint spheres, AO creases,
+    foot-roll shoes with sole/laces, cap/scarf/band/glasses token,
+    shaded head with gaze eye."""
+    far = mix(color, (8, 10, 18), 0.45)
+    R = J["h"] / FH
+    if not ghost:
+        c = cam.project((J["hip"][0], J["base_y"] + 0.95 * R, J["hip"][2]))
+        if c:
+            paste_glow(cv, c[0], c[1], 0.8 * cam.scale(c[2]),
+                       (200, 225, 255), 0.16 * alpha / 255)
+    # painter order inside the figure: far limbs, torso, near limbs, head
+    capsule(cv, cam, J["sh0"], J["elbow0"], 0.052 * R, far, alpha)
+    capsule(cv, cam, J["elbow0"], J["hand0"], 0.044 * R, far, alpha)
+    capsule(cv, cam, J["hip"], J["knee0"], 0.075 * R, far, alpha)
+    capsule(cv, cam, J["knee0"], J["foot0"], 0.056 * R, far, alpha)
+    capsule(cv, cam, J["hip"], J["shoulder"], 0.105 * R, color, alpha)
+    capsule(cv, cam, J["sh0"], J["sh1"], 0.085 * R, color, alpha)
+    capsule(cv, cam, J["hip"], J["knee1"], 0.080 * R, color, alpha)
+    capsule(cv, cam, J["knee1"], J["foot1"], 0.060 * R, color, alpha)
+    capsule(cv, cam, J["sh1"], J["elbow1"], 0.056 * R, color, alpha)
+    capsule(cv, cam, J["elbow1"], J["hand1"], 0.047 * R, color, alpha)
+    if clothing and token:
+        vest = mix(color, token, 0.12)
+        flutter = 0.016 * R * math.sin(time * 9.0 + J["hip"][0] * 3.0) \
+            if alpha > 200 else 0.0
+        hip_v = (J["hip"][0] - J["facing"] * abs(flutter),
+                 J["hip"][1] + 0.10 * R + flutter * 0.4, J["hip"][2])
+        sh_v = (J["shoulder"][0], J["shoulder"][1] - 0.04 * R, J["shoulder"][2])
+        capsule(cv, cam, hip_v, sh_v, 0.108 * R, vest, alpha, fabric=1.0,
+                fabric_phase=J["hip"][0] * 2.0, seam=1.0, spec=0.07)
+        band_a = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.72 for i in range(3))
+        band_b = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.80 for i in range(3))
+        capsule(cv, cam, band_a, band_b, 0.110 * R, token, alpha,
+                fabric=0.8, fabric_phase=1.3, spec=0.07)
+        for i in (0, 1):                       # shorts with folds + stripe
+            mid = tuple(J["hip"][k] + (J[f"knee{i}"][k] - J["hip"][k]) * 0.30
+                        for k in range(3))
+            capsule(cv, cam, J["hip"], mid, 0.088 * R,
+                    mix(token, (10, 12, 20), 0.35 if i else 0.6), alpha,
+                    fabric=1.0, fabric_phase=i * 2.1 + J["hip"][0],
+                    seam=0.8, spec=0.06)
+            if i == 1 and alpha > 200:
+                capsule(cv, cam,
+                        (J["hip"][0], J["hip"][1] + 0.02 * R,
+                         J["hip"][2] - 0.075 * R),
+                        (mid[0], mid[1], mid[2] - 0.078 * R), 0.011 * R,
+                        (240, 244, 250), alpha, spec=0.05)
+    for k in ("knee0", "knee1", "elbow0", "elbow1"):
+        sphere(cv, cam, J[k], (0.074 if k.startswith("knee") else 0.060) * R,
+               color if k.endswith("1") else far, alpha)
+    if alpha > 200 and not ghost:              # AO: creases/hem/under-chin
+        for k, r_ao, a_ao in (("knee0", 0.085, 0.08), ("knee1", 0.09, 0.10),
+                              ("elbow0", 0.075, 0.07), ("elbow1", 0.08, 0.09),
+                              ("sh0", 0.10, 0.08), ("sh1", 0.11, 0.10)):
+            ao_blob(cv, cam, J[k], r_ao * R, a_ao)
+        ao_blob(cv, cam, (J["hip"][0], J["hip"][1] + 0.06 * R,
+                          J["hip"][2] - 0.04), 0.15 * R, 0.12, squash=0.72)
+    for i in (0, 1):
+        sphere(cv, cam, J[f"hand{i}"], 0.055 * R, color if i else far, alpha)
+        f, fwd = J[f"foot{i}"], J["facing"]
+        pitch = clamp((f[1] - J["base_y"] - 0.05) * 0.55, 0, 0.11)
+        sc = shoe or (color if i else far)
+        if i == 0:
+            sc = mix(sc, (8, 10, 18), 0.35)
+        capsule(cv, cam, (f[0] - 0.06 * fwd * R,
+                          max(J["base_y"] + 0.035, f[1] + pitch * 0.4), f[2]),
+                (f[0] + 0.13 * fwd * R,
+                 max(J["base_y"] + 0.030, f[1] - pitch), f[2]),
+                0.040 * R, sc, alpha, fabric=0.7, spec=0.22)
+        capsule(cv, cam, (f[0] - 0.06 * fwd * R,
+                          max(J["base_y"] + 0.022,
+                              f[1] + pitch * 0.4 - 0.035 * R), f[2]),
+                (f[0] + 0.14 * fwd * R,
+                 max(J["base_y"] + 0.018, f[1] - pitch - 0.035 * R), f[2]),
+                0.016 * R, (238, 240, 244) if i else (150, 154, 164),
+                alpha, spec=0.10)
+        if alpha > 200 and not ghost:          # laces
+            for li in range(3):
+                lx = f[0] + fwd * (0.015 + li * 0.045) * R
+                ly = max(J["base_y"] + 0.05,
+                         f[1] + 0.038 * R - pitch * (0.3 + li * 0.25))
+                capsule(cv, cam, (lx, ly, f[2] - 0.034 * R),
+                        (lx + fwd * 0.012 * R, ly + 0.004 * R,
+                         f[2] + 0.034 * R), 0.0085 * R,
+                        (245, 248, 252) if i else (170, 176, 188),
+                        alpha, spec=0.05)
+    if clothing and token and token_kind == "scarf":
+        _scarf(cv, cam, J, token, alpha, time)
+    capsule(cv, cam, J["shoulder"],
+            (J["head"][0], J["head"][1] - J["head_r"] * 0.5, J["head"][2]),
+            0.055 * R, color, alpha)
+    if alpha > 200 and not ghost:
+        ao_blob(cv, cam, (J["head"][0], J["head"][1] - J["head_r"] * 0.92,
+                          J["head"][2] - 0.03), J["head_r"] * 0.80, 0.15,
+                squash=0.62)
+    sphere(cv, cam, J["head"], J["head_r"], color, alpha)
+    hd, r = J["head"], J["head_r"]
+    gz = J["gaze"] * J["facing"]
+    if clothing and token and token_kind == "cap":
+        sphere(cv, cam, (hd[0], hd[1] + r * 0.52, hd[2]), r * 0.82, token,
+               alpha, fabric=1.0, spec=0.10)
+        sphere(cv, cam, (hd[0], hd[1] + r * 1.30, hd[2]), r * 0.16,
+               mix(token, (10, 12, 20), 0.25), alpha, fabric=0.6)
+        capsule(cv, cam, (hd[0], hd[1] + r * 0.24, hd[2]),
+                (hd[0] + gz * r * 1.28, hd[1] + r * 0.14, hd[2]), r * 0.16,
+                mix(token, (8, 10, 16), 0.45), alpha, spec=0.04)
+        capsule(cv, cam, (hd[0], hd[1] + r * 0.30, hd[2]),
+                (hd[0] + gz * r * 1.28, hd[1] + r * 0.22, hd[2]), r * 0.18,
+                token, alpha, fabric=1.0, seam=0.9, spec=0.08)
+    elif clothing and token and token_kind == "band":
+        # headband following the dome arc, not a straight bar
+        pts = [(hd[0] + math.cos(a) * r * 0.94,
+                hd[1] + math.sin(a) * r * 0.94, hd[2] - r * 0.18)
+               for a in (math.radians(v) for v in (168, 132, 96, 60, 24, -6))]
+        for pa, pb in zip(pts, pts[1:]):
+            capsule(cv, cam, pa, pb, r * 0.17, token, alpha,
+                    fabric=0.8, knit=0.6, spec=0.07)
+    elif clothing and token and token_kind == "glasses":
+        for sgn in (-1, 1):
+            sphere(cv, cam, (hd[0] + gz * r * 0.45 + sgn * r * 0.30,
+                             hd[1] + r * 0.02, hd[2] - r * 0.78),
+                   r * 0.24, (16, 18, 28), alpha, spec=0.35)
+        capsule(cv, cam, (hd[0] + gz * r * 0.45 - r * 0.30, hd[1] + r * 0.02,
+                          hd[2] - r * 0.78),
+                (hd[0] + gz * r * 0.45 + r * 0.30, hd[1] + r * 0.02,
+                 hd[2] - r * 0.78), r * 0.05, (16, 18, 28), alpha)
+    eye = (hd[0] + gz * r * 0.72, hd[1] - r * 0.05, hd[2] - r * 0.62)
+    sphere(cv, cam, eye, r * 0.13, (10, 12, 20), alpha)
+    return J
+
+
+def _scarf(cv, cam, J, scarf, alpha, time):
+    """Knit scarf: wrap + front drape + lagged trailing tail + fringe;
+    fabric sway grows toward the tip (follow-through)."""
+    R = J["h"] / FH
+    neck = (J["shoulder"][0], J["shoulder"][1] + 0.06 * R, J["shoulder"][2])
+    capsule(cv, cam, (neck[0] - 0.02, neck[1], neck[2] - 0.10 * R),
+            (neck[0] + 0.02, neck[1] + 0.03 * R, neck[2] + 0.10 * R),
+            0.075 * R, scarf, alpha, fabric=0.6, knit=1.0, spec=0.06)
+
+    def sway(k):
+        return (0.028 * R * math.sin(time * 3.4 - k * 0.85 + J["hip"][0] * 2.0)
+                * (0.4 + k * 0.35),
+                0.020 * R * math.sin(time * 4.6 - k * 1.1) * (0.4 + k * 0.3))
+
+    tail_end = drape_end = neck
+    for k in range(5):
+        sa, sb = sway(k), sway(k + 1)
+        a = (neck[0] - J["facing"] * (0.06 + k * 0.080) * R + sa[0],
+             neck[1] - k * 0.072 * R + sa[1], neck[2])
+        b = (neck[0] - J["facing"] * (0.14 + k * 0.080) * R + sb[0],
+             neck[1] - (k + 1) * 0.072 * R + sb[1], neck[2])
+        capsule(cv, cam, a, b, (0.040 - 0.002 * k) * R, scarf, alpha,
+                fabric=0.5, knit=1.0, fabric_phase=k * 1.7, spec=0.06)
+        tail_end = b
+    for k in range(3):
+        sa, sb = sway(k + 1), sway(k + 2)
+        a = (neck[0] + J["facing"] * 0.055 * R - sa[0] * 0.7,
+             neck[1] - 0.05 * R - k * 0.11 * R, neck[2] - 0.055 * R)
+        b = (neck[0] + J["facing"] * 0.075 * R - sb[0] * 0.7,
+             neck[1] - 0.05 * R - (k + 1) * 0.11 * R, neck[2] - 0.055 * R)
+        capsule(cv, cam, a, b, 0.036 * R, scarf, alpha, fabric=0.5,
+                knit=1.0, fabric_phase=2.0 + k * 1.7, spec=0.06)
+        drape_end = b
+    if alpha > 200:
+        for end, sgn in ((tail_end, -J["facing"]), (drape_end, 0)):
+            for fi in range(-2, 3):
+                tip = (end[0] + sgn * 0.055 * R
+                       + 0.012 * R * math.sin(time * 5.2 + fi),
+                       end[1] - 0.075 * R, end[2] + fi * 0.020 * R)
+                capsule(cv, cam, end, tip, 0.0075 * R,
+                        mix(scarf, (255, 220, 200), 0.18), alpha, spec=0.04)
+
+
+def figure_shadow(cv, cam, J, alpha=165):
+    """Layered penumbra cast shadow + ground AO + per-foot contact
+    cores (higher foot = larger, fainter, more offset core)."""
+    if J["base_y"] > 0.02:                     # on stairs: contact only
+        for i in (0, 1):
+            f = J[f"foot{i}"]
+            p = cam.project((f[0] + 0.05, J["base_y"] + 0.01, f[2]))
+            if p:
+                r = 0.16 * cam.scale(p[2])
+                cv.ellipse([p[0] - r, p[1] - r * 0.3, p[0] + r,
+                            p[1] + r * 0.3], (2, 3, 8, int(alpha * 0.55)))
+        return
+    cx = (J["foot0"][0] + J["foot1"][0]) / 2
+    shadow_blob(cv, cam, (cx + 0.28, 0, J["hip"][2] - 0.18), 0.88, 0.36, alpha)
+    ground_ao(cv, cam, (cx + 0.06, 0, J["hip"][2] - 0.05), 0.62, 0.30,
+              alpha=0.40 * alpha / 165)
+    for i in (0, 1):
+        f = J[f"foot{i}"]
+        hgt = clamp(f[1] - 0.03, 0, 0.85)
+        ground_ao(cv, cam, (f[0] + 0.05 + hgt * 0.22, 0, f[2] - hgt * 0.10),
+                  0.20 + hgt * 0.30, 0.11 + hgt * 0.16,
+                  alpha=(0.52 - hgt * 0.34) * alpha / 165)
+
+
+def motion_ghosts(cv, cam, J, color, facing):
+    """Translucent trailing limbs/torso on fast action (motion blur).
+    Limb capsules only, composited as one layer per trail."""
+    R = J["h"] / FH
+    far = mix(color, (8, 10, 18), 0.45)
+    for dx, a in ((-0.18, 22), (-0.09, 40)):
+        layer = Canvas(cv.width, cv.height)
+
+        def sh(p, dx=dx):
+            return (p[0] + dx * facing, p[1], p[2])
+        capsule(layer, cam, sh(J["hip"]), sh(J["knee0"]), 0.072 * R, far,
+                255, rim=0.15, spec=0.0)
+        capsule(layer, cam, sh(J["knee0"]), sh(J["foot0"]), 0.054 * R, far,
+                255, rim=0.15, spec=0.0)
+        capsule(layer, cam, sh(J["hip"]), sh(J["shoulder"]), 0.100 * R,
+                color, 255, rim=0.15, spec=0.0)
+        capsule(layer, cam, sh(J["hip"]), sh(J["knee1"]), 0.078 * R, color,
+                255, rim=0.15, spec=0.0)
+        capsule(layer, cam, sh(J["knee1"]), sh(J["foot1"]), 0.058 * R,
+                color, 255, rim=0.15, spec=0.0)
+        capsule(layer, cam, sh(J["sh1"]), sh(J["elbow1"]), 0.054 * R, color,
+                255, rim=0.15, spec=0.0)
+        capsule(layer, cam, sh(J["elbow1"]), sh(J["hand1"]), 0.045 * R,
+                color, 255, rim=0.15, spec=0.0)
+        bbox = layer.img.getbbox()
+        if bbox:
+            crop = layer.img.crop(bbox)
+            crop.putalpha(crop.split()[3].point(lambda v: v * a // 255))
+            cv.img.paste(crop, (bbox[0], bbox[1]), crop)
+    cv.refresh()
+
+
+# ------------------------------------------------------------------- sets
+def set_kind(scene):
+    """Generic set from literal semantics only.
+
+    Metaphorical steps stay flat (never a staircase); a crowd/stadium
+    appears only for a literal track/race; houses are a room for
+    indoor actions, a street otherwise.
+    """
+    text = " ".join(str(getattr(scene, k, "") or "")
+                    for k in ("narration", "title"))
+    if scene_is_stairs(scene):
+        return "stairs"
+    if scene_outcome(scene) or getattr(scene, "place", "") == "track" \
+            or literal_place(text) == "track":
+        return "track"
+    place = getattr(scene, "place", "village")
+    action = getattr(scene, "action", "stand")
+    if place == "house" and action in ("sit", "sleep", "stand", "think",
+                                       "talk", "point", "wave", "hold"):
+        return "room"
+    if place in ("city", "market", "school", "temple", "village", "house"):
+        return "street"
+    return "plain"
+
+
+def _ground(cv, cam, cx, warm, track=False):
+    for i in range(16):
+        z0 = -4.2 + i * 0.58
+        z1 = z0 + 0.60
+        k = i / 15
+        if track:
+            base = mix((30, 36, 62), (13, 17, 30), k)
+        else:
+            base = mix((52, 62, 84), (22, 28, 44), k)
+        if warm:
+            base = mix(base, (86, 72, 58), warm * 0.45)
+        cv.quad3(cam, [(cx - 42, 0, z0), (cx + 55, 0, z0),
+                       (cx + 55, 0, z1), (cx - 42, 0, z1)], base + (255,))
+    if track:
+        for z in (-3.3, -2.55, -1.85, -1.05, 0.78, 2.32, 3.9):
+            pa = cam.project((cx - 42, 0.01, z))
+            pb = cam.project((cx + 55, 0.01, z))
+            if pa and pb:
+                cv.line([pa, pb], (215, 226, 240, 95),
+                        min(4, max(2, 0.045 * cam.scale(pa[2]))))
+        m0 = int((cx - 30) / 10) * 10
+        for m in range(m0, m0 + 100, 10):       # cross lines every 10 m
+            pa = cam.project((m, 0.01, -1.85))
+            pb = cam.project((m, 0.01, 3.9))
+            if pa and pb:
+                cv.line([pa, pb], (180, 198, 220, 80), 2)
+        speck = _rng(41, 380 * 3)
+        for i in range(380):
+            x, z, r = speck[3 * i] * 90, speck[3 * i + 1] * 7 - 3.2, speck[3 * i + 2]
+            xx = cx + ((x - cx) % 90) - 25
+            p = cam.project((xx, 0.01, z))
+            if p and 0 < p[0] < cv.width and 0 < p[1] < cv.height:
+                ln = (0.3 + r * 0.8) * cam.scale(p[2]) * 0.4
+                cv.line([(p[0], p[1]), (p[0] + ln, p[1])],
+                        (170, 190, 220, int(8 + r * 20)), 2)
+    else:
+        x = cx - 14 + (-(cx % 1.4))
+        while x < cx + 15:                      # pavement slab joints
+            pa = cam.project((x, 0.012, -2.6))
+            pb = cam.project((x, 0.012, 2.4))
+            if pa and pb:
+                cv.line([pa, pb], (150, 165, 190, 65), 2)
+            x += 1.4
+        for z in (-2.6, 2.4):
+            pa = cam.project((cx - 16, 0.012, z))
+            pb = cam.project((cx + 16, 0.012, z))
+            if pa and pb:
+                cv.line([pa, pb], (170, 185, 210, 105), 3)
+
+
+_crowd_cache = {}
+
+
+def _crowd_layer(cv, cam, cx, t, cheer, warm):
+    """Tiered stands + volumetric crowd (bodies+arms+heads) on a DOF
+    layer, cached wide and shifted by parallax between rebuilds
+    (the blur is the expensive part; crowd depth moves slowly)."""
+    dist = -cam.pos[2]
+    key = (cv.width, cv.height, round(cheer * 4), round(warm * 4),
+           round(dist * 2))
+    entry = _crowd_cache.get(key)
+    if entry is None or abs(cx - entry[0]) >= 6.0:
+        if len(_crowd_cache) > 12:
+            _crowd_cache.clear()
+        entry = (cx, _build_crowd(cv, cam, cx, t, cheer, warm))
+        _crowd_cache[key] = entry
+    cx0, img = entry
+    dx = int(-(cx - cx0) * cam.f / (dist + 11.0))
+    cv.img.paste(img, (dx - 520, 0), img)
+    cv.refresh()
+    for i in range(9):                          # floodlights (live)
+        fx = cx - 32 + i * 9
+        p = cam.project((fx, 6.9, 15))
+        if p and -100 < p[0] < cv.width + 100:
+            paste_glow(cv, p[0], p[1], 0.055 * cv.width,
+                       (205, 228, 255), 0.5)
+            cv.ellipse([p[0] - 4, p[1] - 4, p[0] + 4, p[1] + 4],
+                       (240, 248, 255, 255))
+    for i in range(10):                         # ad boards (live)
+        bx = cx - 36 + i * 9 - (cx % 9)
+        pts = cv.quad3(cam, [(bx, 0, 5.4), (bx + 8.6, 0, 5.4),
+                             (bx + 8.6, 0.95, 5.4), (bx, 0.95, 5.4)],
+                       (14, 20, 36, 255) if int(round(bx / 9)) % 2
+                       else (18, 26, 44, 255))
+        if all(pts):
+            cv.line([pts[3], pts[2]], (70, 110, 150, 160), 2)
+
+
+def _build_crowd(cv, cam, cx, t, cheer, warm):
+    OX = 520
+    wide = Canvas(cv.width + 1040, cv.height)
+    for row in range(5):                        # stand tiers
+        z = 7.0 + row * 2.6
+        y = 1.2 + row * 1.55
+        shade = 16 + row * 4
+        pts = [cam.project(q) for q in
+               [(cx - 45, y, z), (cx + 55, y, z),
+                (cx + 55, y + 1.55, z + 2.6), (cx - 45, y + 1.55, z + 2.6)]]
+        if all(pts):
+            wide.poly([(q[0] + OX, q[1]) for q in pts],
+                      (shade, shade + 4, shade + 14, 255))
+    layer = Canvas(cv.width + 1040, cv.height)
+    near = Canvas(cv.width + 1040, cv.height)
+    palette = [(52, 58, 78), (70, 62, 72), (44, 66, 80), (84, 70, 62),
+               (58, 74, 66), (76, 58, 66)]
+    vals = _rng(7, 14 * 170 * 4)
+    idx = 0
+    for row in range(14):
+        z = 7.5 + row * 0.95
+        y = 1.6 + row * 0.62
+        for _ in range(170):
+            x = vals[idx] * 130 - 40
+            yy = y + vals[idx + 1] * 0.25
+            zz = z + vals[idx + 2] * 0.4
+            r = vals[idx + 3]
+            idx += 4
+            xx = cx + ((x - cx) % 130) - 35
+            bob = 0.06 * math.sin(t * (2 + 6 * cheer) + x * 3) if cheer > 0 \
+                else 0.02 * math.sin(t * 1.5 + x)
+            p = cam.project((xx, yy + bob, zz))
+            if not p or p[0] < -540 or p[0] > cv.width + 540 \
+                    or p[1] < 0 or p[1] > cv.height * 0.62:
+                continue
+            px = p[0] + OX
+            rad = max(1.2, 0.085 * cam.scale(p[2]))
+            base = palette[int(r * 997) % len(palette)]
+            lum = 0.42 + r * 0.42 + cheer * 0.30
+            col = tuple(min(255, int(c * lum)) for c in base) + (238,)
+            bw, bh = rad * 2.5, rad * 4.4
+            d = near.d if zz < 9.6 else layer.d
+            d.polygon([(px - bw / 2, p[1] + bh), (px + bw / 2, p[1] + bh),
+                       (px + bw * 0.34, p[1] + rad * 0.7),
+                       (px - bw * 0.34, p[1] + rad * 0.7)], fill=col)
+            if cheer > 0.02 and r > 0.55:      # raised arms
+                d.line([(px - bw * 0.32, p[1] + rad),
+                        (px - bw * (0.32 + 0.43 * cheer),
+                         p[1] + rad - rad * 3.2 * cheer)],
+                       fill=col, width=max(1, int(rad * 0.55)))
+                d.line([(px + bw * 0.32, p[1] + rad),
+                        (px + bw * (0.32 + 0.43 * cheer),
+                         p[1] + rad - rad * 3.2 * cheer)],
+                       fill=col, width=max(1, int(rad * 0.55)))
+            elif zz < 9.6:                      # resting arms
+                d.line([(px - bw * 0.36, p[1] + rad * 0.9),
+                        (px - bw * 0.44, p[1] + bh * 0.72)],
+                       fill=col, width=max(1, int(rad * 0.5)))
+                d.line([(px + bw * 0.36, p[1] + rad * 0.9),
+                        (px + bw * 0.44, p[1] + bh * 0.72)],
+                       fill=col, width=max(1, int(rad * 0.5)))
+            skin = tuple(min(255, int(c * (0.55 + r * 0.35)))
+                         for c in (150, 128, 112)) + (240,)
+            d.ellipse([px - rad, p[1] - rad * 1.15,
+                       px + rad, p[1] + rad * 1.05], fill=skin)
+            if zz < 9.6:
+                hair = (26, 22, 24, 245) if r < 0.75 else \
+                    tuple(min(255, int(c * 0.55)) for c in col[:3]) + (245,)
+                d.pieslice([px - rad, p[1] - rad * 1.2,
+                            px + rad, p[1] + rad * 0.55],
+                           180, 360, fill=hair)
+            if r > 0.965:                       # phone light
+                d.ellipse([px + rad * 1.6, p[1] - rad * 1.8,
+                           px + rad * 2.1, p[1] - rad * 1.3],
+                          fill=(225, 238, 255, 255))
+    wide.paste_layer(layer, blur=1.7)           # far crowd: heavy DOF
+    wide.paste_layer(near, blur=0.8)            # near rows: softer DOF
+    return wide.img
+
+
+def _distance_boards(cv, cam, cx):
+    from tara.stick_cinematic import caption_font
+    for m in range(50, 351, 50):
+        p = cam.project((m, 0, 4.6))
+        if p and -80 < p[0] < cv.width + 80:
+            s = cam.scale(p[2])
+            cv.d.rectangle([p[0] - 0.42 * s, p[1] - 1.05 * s,
+                            p[0] + 0.42 * s, p[1] - 0.35 * s],
+                           fill=(16, 22, 38, 255),
+                           outline=(110, 128, 158, 255), width=2)
+            font = caption_font(max(12, int(0.42 * s)), "50")[0]
+            cv.d.text((p[0], p[1] - 0.70 * s), str(m),
+                      fill=(215, 226, 242, 255), anchor="mm", font=font)
+
+
+def _finish_ribbon(cv, cam, x, alpha):
+    """Checkered strip + posts + gold ribbon across the lanes."""
+    if alpha <= 0.02:
+        return
+    a = int(230 * alpha)
+    for i in range(8):
+        for j in range(2):
+            z0 = -1.05 + i * 0.62
+            cv.quad3(cam, [(x - 0.3 + j * 0.3, 0.015, z0),
+                           (x + j * 0.3, 0.015, z0),
+                           (x + j * 0.3, 0.015, z0 + 0.62),
+                           (x - 0.3 + j * 0.3, 0.015, z0 + 0.62)],
+                     (228, 233, 242, a) if (i + j) % 2 == 0
+                     else (18, 22, 36, a))
+    for z in (-0.95, 1.55):
+        capsule(cv, cam, (x, 0, z), (x, 1.55, z), 0.035, (120, 132, 156),
+                alpha=a)
+        sphere(cv, cam, (x, 1.60, z), 0.07, GOLD, alpha=a)
+    sag = 0.04
+    pts = [cam.project(q) for q in
+           [(x, 1.30, -0.95), (x, 1.25 + sag, 0.3), (x, 1.30, 1.55),
+            (x, 1.20, 1.55), (x, 1.15 + sag, 0.3), (x, 1.20, -0.95)]]
+    if all(pts):
+        cv.poly(pts, GOLD + (a,))
+
+
+_building_cache = {}
+
+
+def _buildings(cv, cam, cx, place, warm):
+    """DOF background: city blocks / village houses / temple tower /
+    market awnings / school block, windows lit, parallax by depth.
+    Cached wide + shifted between rebuilds like the crowd layer."""
+    dist = -cam.pos[2]
+    key = (cv.width, cv.height, place, round(warm * 4), round(dist * 2))
+    entry = _building_cache.get(key)
+    if entry is not None and abs(cx - entry[0]) < 6.0:
+        dx = int(-(cx - entry[0]) * cam.f / (dist + 11.0))
+        cv.img.paste(entry[1], (dx - 520, 0), entry[1])
+        cv.refresh()
+        return
+    if len(_building_cache) > 12:
+        _building_cache.clear()
+    layer = Canvas(cv.width + 1040, cv.height)
+    OX = 520
+    vals = _rng(19, 220 * 3)
+    if place in ("village", "house"):
+        specs = [(-11, 5.5, 3.6, 10), (-5.5, 5, 4.2, 11.5), (0, 5.5, 3.4, 9.5),
+                 (5.5, 5, 4.4, 12), (11, 5.5, 3.8, 10.5)]
+    elif place == "temple":
+        specs = [(-10, 5, 4.5, 11), (-4.5, 4.5, 7.5, 12), (1, 5, 5, 10.5),
+                 (6.5, 4.5, 8.5, 12.5), (11.5, 5, 4.5, 11)]
+    else:
+        specs = [(-13, 7, 9, 11), (-6.5, 6, 12, 13), (0, 7, 8, 10.5),
+                 (6.5, 6, 13, 14), (12.5, 7, 10, 12)]
+    for i, (bx, bw, bh, z) in enumerate(specs):
+        # world-anchored wrap: buildings travel past at parallax depth
+        wx = cx + ((bx - cx) % 30) - 15
+        pts = [cam.project((wx, 0, z)), cam.project((wx + bw, 0, z)),
+               cam.project((wx + bw, bh, z)), cam.project((wx, bh, z))]
+        if not all(pts):
+            continue
+        shade = 34 + i * 5
+        body = mix((shade, shade + 5, shade + 16), (58, 44, 40), warm * 0.5)
+        layer.poly([(q[0] + OX, q[1]) for q in pts], body + (255,))
+        if place in ("village", "house"):       # pitched roof
+            roof = [cam.project((wx - 0.3, bh, z)),
+                    cam.project((wx + bw / 2, bh + 1.3, z)),
+                    cam.project((wx + bw + 0.3, bh, z))]
+            if all(roof):
+                layer.poly([(q[0] + OX, q[1]) for q in roof], mix((30, 24, 30), (70, 46, 38), warm * 0.5)
+                           + (255,))
+        if place == "temple":                   # stepped tower cap
+            for s_i in range(3):
+                inset = 0.5 + s_i * 0.55
+                cap = [cam.project((wx + inset, bh + s_i * 0.8, z)),
+                       cam.project((wx + bw - inset, bh + s_i * 0.8, z)),
+                       cam.project((wx + bw - inset - 0.4,
+                                    bh + (s_i + 1) * 0.8, z)),
+                       cam.project((wx + inset + 0.4, bh + (s_i + 1) * 0.8, z))]
+                if all(cap):
+                    layer.poly([(q[0] + OX, q[1]) for q in cap],
+                               mix(body, GOLD, 0.18) + (255,))
+        if place == "market":                   # awning stripe
+            awn = [cam.project((wx, 2.6, z - 0.4)),
+                   cam.project((wx + bw, 2.6, z - 0.4)),
+                   cam.project((wx + bw, 2.05, z - 1.4)),
+                   cam.project((wx, 2.05, z - 1.4))]
+            if all(awn):
+                layer.poly([(q[0] + OX, q[1]) for q in awn], ((150, 60, 54) if i % 2 else (46, 110, 104))
+                           + (255,))
+        for j in range(44):
+            u, v, r = vals[(i * 44 + j) * 3:(i * 44 + j) * 3 + 3]
+            if r <= 0.30:
+                continue
+            p = cam.project((wx + 0.5 + u * (bw - 1),
+                             0.9 + v * (bh - 1.8), z - 0.05))
+            if p:
+                s = max(2.0, 0.16 * cam.scale(p[2]))
+                layer.d.rectangle([p[0] + OX - s / 2, p[1] - s * 0.7,
+                                   p[0] + OX + s / 2, p[1] + s * 0.7],
+                                  fill=(246, 205, 130, int(80 + r * 110)))
+    wide = Canvas(cv.width + 1040, cv.height)
+    wide.paste_layer(layer, blur=1.6)
+    _building_cache[key] = (cx, wide.img)
+    cv.img.paste(wide.img, (-520, 0), wide.img)
+    cv.refresh()
+
+
+def _lamp(cv, cam, x, z=1.6, on=1.0):
+    capsule(cv, cam, (x, 0, z), (x, 3.1, z), 0.045, (38, 44, 58))
+    capsule(cv, cam, (x, 3.1, z), (x + 0.55, 3.28, z), 0.035, (38, 44, 58))
+    sphere(cv, cam, (x + 0.62, 3.22, z), 0.13, (255, 226, 170))
+    p = cam.project((x + 0.62, 3.22, z))
+    if p and on > 0:
+        paste_glow(cv, p[0], p[1], 0.9 * cam.scale(p[2]),
+                   (255, 205, 130), 0.5 * on)
+        g = cam.project((x + 0.62, 0.02, z - 0.4))
+        if g:
+            paste_glow(cv, g[0], g[1], 1.1 * cam.scale(g[2]),
+                       (255, 205, 130), 0.15 * on)
+
+
+def _tree(cv, cam, x, z=1.9, leaves=0.7, seed=5):
+    capsule(cv, cam, (x, 0, z), (x + 0.12, 1.7, z), 0.14, (42, 36, 34))
+    for a, b in (((x + 0.12, 1.7, z), (x - 0.95, 2.75, z)),
+                 ((x + 0.12, 1.7, z), (x + 1.0, 2.9, z)),
+                 ((x + 0.1, 1.35, z), (x - 0.8, 2.1, z)),
+                 ((x + 0.12, 1.85, z), (x + 0.25, 3.25, z))):
+        capsule(cv, cam, a, b, 0.045, (48, 40, 38))
+    if leaves > 0:
+        vals = _rng(seed, 90 * 3)
+        for i in range(int(90 * leaves)):
+            lx = x + (vals[3 * i] - 0.5) * 2.3
+            ly = 2.15 + vals[3 * i + 1] * 1.25
+            sphere(cv, cam, (lx, ly, z + (vals[3 * i + 2] - 0.5) * 0.5),
+                   0.075, (96, 138, 82) if i % 3 else (150, 168, 92))
+
+
+def _bench_back(cv, cam, cx, z, seat_y=0.46):
+    """Bench parts BEHIND sitters: backrest, rear legs, seat rear slats."""
+    wood, wood2, iron = (96, 66, 48), (78, 52, 38), (30, 34, 44)
+    for i, y in enumerate((0.78, 0.98, 1.16)):
+        capsule(cv, cam, (cx - 1.15, y, z + 0.34), (cx + 1.15, y, z + 0.34),
+                0.055, wood if i % 2 == 0 else wood2, fabric=0.4)
+    for sx in (-1.02, 1.02):
+        capsule(cv, cam, (cx + sx, seat_y, z + 0.34),
+                (cx + sx, 1.22, z + 0.34), 0.035, iron)
+        capsule(cv, cam, (cx + sx, 0.02, z + 0.30),
+                (cx + sx, seat_y, z + 0.30), 0.035, iron)
+    for dz in (-0.02, 0.20):                   # seat under thighs
+        capsule(cv, cam, (cx - 1.15, seat_y, z + dz),
+                (cx + 1.15, seat_y, z + dz), 0.052,
+                wood if dz == -0.02 else wood2, fabric=0.4)
+
+
+def _bench_front(cv, cam, cx, z, seat_y=0.46):
+    """Front seat slat + armrests + front legs, drawn AFTER sitters so
+    they occlude thighs/shins at the correct depth."""
+    wood, iron = (96, 66, 48), (30, 34, 44)
+    capsule(cv, cam, (cx - 1.15, seat_y, z - 0.24),
+            (cx + 1.15, seat_y, z - 0.24), 0.052, wood, fabric=0.4)
+    for sx in (-1.02, 1.02):
+        capsule(cv, cam, (cx + sx, 0.02, z - 0.28),
+                (cx + sx, seat_y, z - 0.28), 0.035, iron)
+        capsule(cv, cam, (cx + sx, 0.66, z - 0.30),
+                (cx + sx, 0.66, z + 0.34), 0.032, iron)
+        capsule(cv, cam, (cx + sx, seat_y, z - 0.30),
+                (cx + sx, 0.66, z - 0.30), 0.030, iron)
+
+
+def _room(cv, cam, cx, warm):
+    """Interior: back wall, lit window, door, picture, rug, floor."""
+    wall = mix((46, 44, 58), (72, 56, 50), warm)
+    cv.quad3(cam, [(cx - 7, 0, 3.4), (cx + 7, 0, 3.4),
+                   (cx + 7, 4.6, 3.4), (cx - 7, 4.6, 3.4)], wall + (255,))
+    cv.quad3(cam, [(cx - 2.0, 1.5, 3.35), (cx - 0.45, 1.5, 3.35),
+                   (cx - 0.45, 3.3, 3.35), (cx - 2.0, 3.3, 3.35)],
+             (168, 196, 226, 255))
+    p = cam.project((cx - 1.22, 2.4, 3.3))
+    if p:
+        paste_glow(cv, p[0], p[1], 1.5 * cam.scale(p[2]),
+                   (190, 215, 250), 0.30)
+    for x in (cx - 2.0, cx - 1.22, cx - 0.45):
+        capsule(cv, cam, (x, 1.5, 3.3), (x, 3.3, 3.3), 0.035, (30, 30, 38))
+    capsule(cv, cam, (cx - 2.0, 2.4, 3.3), (cx - 0.45, 2.4, 3.3),
+            0.035, (30, 30, 38))
+    cv.quad3(cam, [(cx + 1.25, 0, 3.35), (cx + 2.25, 0, 3.35),
+                   (cx + 2.25, 2.6, 3.35), (cx + 1.25, 2.6, 3.35)],
+             (70, 52, 42, 255))
+    sphere(cv, cam, (cx + 2.05, 1.25, 3.25), 0.05, (220, 190, 120))
+    cv.quad3(cam, [(cx + 0.2, 2.2, 3.35), (cx + 1.1, 2.2, 3.35),
+                   (cx + 1.1, 3.0, 3.35), (cx + 0.2, 3.0, 3.35)],
+             mix((60, 80, 110), GOLD, 0.25) + (255,))
+    for i in range(10):                         # floor boards
+        z0 = -3.4 + i * 0.72
+        base = mix((66, 50, 42), (40, 32, 34), i / 9)
+        cv.quad3(cam, [(cx - 8, 0, z0), (cx + 8, 0, z0),
+                       (cx + 8, 0, z0 + 0.74), (cx - 8, 0, z0 + 0.74)],
+                 base + (255,))
+    cv.quad3(cam, [(cx - 2.2, 0.015, -1.2), (cx + 2.2, 0.015, -1.2),
+                   (cx + 2.2, 0.015, 2.2), (cx - 2.2, 0.015, 2.2)],
+             (92, 58, 62, 255))
+    capsule(cv, cam, (cx - 7, 0.09, 3.38), (cx + 7, 0.09, 3.38),
+            0.045, (28, 28, 38))
+
+
+STAIR_STEPS, STAIR_W, STAIR_H = 7, 0.42, 0.22
+
+
+def stair_base_y(x_rel):
+    """Top surface height of the step under a relative x."""
+    step = clamp(int((x_rel + 1.47) // STAIR_W), 0, STAIR_STEPS - 1)
+    return step * STAIR_H
+
+
+def _stairs(cv, cam, cx):
+    for i in range(STAIR_STEPS):
+        y = i * STAIR_H
+        x = cx - 1.47 + i * STAIR_W
+        cv.quad3(cam, [(x, y, -0.8), (x + STAIR_W, y, -0.8),
+                       (x + STAIR_W, y, 0.9), (x, y, 0.9)], (80, 86, 104, 255))
+        cv.quad3(cam, [(x, y - STAIR_H, -0.8), (x, y, -0.8),
+                       (x, y, 0.9), (x, y - STAIR_H, 0.9)], (54, 60, 78, 255))
+        pa = cam.project((x, y + 0.005, -0.8))
+        pb = cam.project((x + STAIR_W, y + 0.005, -0.8))
+        if pa and pb:
+            cv.line([pa, pb], GOLD + (220,), 3)
+    capsule(cv, cam, (cx - 1.7, 0.95, -0.85),
+            (cx - 1.47 + STAIR_STEPS * STAIR_W, 0.95 + STAIR_STEPS * STAIR_H,
+             -0.85), 0.035, (150, 158, 174))
+    for i in range(0, STAIR_STEPS + 1, 2):
+        x = cx - 1.47 + i * STAIR_W
+        capsule(cv, cam, (x, i * STAIR_H, -0.85),
+                (x, 0.95 + i * STAIR_H, -0.85), 0.025, (130, 140, 160))
+
+
+def _particles(cv, cam, cx, t, kind):
+    vals = _rng(3, 42 * 3)
+    for i in range(42):
+        bx, by, r = vals[3 * i], vals[3 * i + 1], vals[3 * i + 2]
+        if kind == "rain":
+            x = cx - 5 + ((bx - t * 0.10) % 1.0) * 10
+            y = 4.4 - ((by * 4.4 + t * 2.6) % 4.4)
+            pa = cam.project((x, y, -1 + r * 3))
+            pb = cam.project((x - 0.05, y - 0.32, -1 + r * 3))
+            if pa and pb:
+                cv.line([pa, pb], (200, 215, 240, 95), 2)
+        else:
+            x = cx - 5 + ((bx - t * 0.045) % 1.0) * 10
+            y = 0.3 + by * 3.4 + math.sin(t * 0.7 + i) * 0.05
+            p = cam.project((x, y, -1 + r * 3))
+            if p and 0 < p[0] < cv.width and 0 < p[1] < cv.height:
+                rad = max(1.0, (0.008 + r * 0.014) * cam.scale(p[2]))
+                cv.ellipse([p[0] - rad, p[1] - rad, p[0] + rad, p[1] + rad],
+                           (200, 215, 240, int(30 + 45 * r)))
+
+
+# ------------------------------------------------------------------- prop
+def draw_prop3d(cv, cam, prop, hand, facing, alpha=255, time=0.0):
+    """Token prop held at the near hand, at the hand's depth so it
+    overlaps/occludes correctly against figures and set."""
+    x, y, z = hand
+    if prop == "umbrella":
+        capsule(cv, cam, (x, y - 0.30, z), (x, y + 0.62, z), 0.018,
+                (200, 205, 220), alpha)
+        for k in range(7):
+            a0 = math.pi * k / 7
+            a1 = math.pi * (k + 1) / 7
+            pts = [cam.project(q) for q in
+                   [(x, y + 0.78, z),
+                    (x + math.cos(a0) * 0.62, y + 0.62 + math.sin(a0) * 0.16, z),
+                    (x + math.cos(a1) * 0.62, y + 0.62 + math.sin(a1) * 0.16, z)]]
+            if all(pts):
+                cv.poly(pts, (198, 52, 48, alpha) if k % 2
+                        else (168, 40, 40, alpha))
+    elif prop in ("lamp", "lantern"):
+        p = cam.project(hand)
+        if p:
+            paste_glow(cv, p[0], p[1], 0.55 * cam.scale(p[2]),
+                       (244, 183, 64), 0.4 * alpha / 255)
+        capsule(cv, cam, (x, y - 0.13, z), (x, y + 0.13, z), 0.085,
+                GOLD, alpha, spec=0.3)
+        capsule(cv, cam, (x, y + 0.13, z), (x, y + 0.22, z), 0.02,
+                (90, 70, 40), alpha)
+    elif prop == "ball":
+        sphere(cv, cam, hand, 0.16, (198, 52, 48), alpha, spec=0.3)
+    elif prop == "book":
+        cv.quad3(cam, [(x - 0.14, y - 0.18, z), (x + 0.14, y - 0.18, z),
+                       (x + 0.14, y + 0.04, z), (x - 0.14, y + 0.04, z)],
+                 (45, 196, 182, alpha))
+        cv.quad3(cam, [(x - 0.12, y - 0.16, z - 0.01),
+                       (x + 0.12, y - 0.16, z - 0.01),
+                       (x + 0.12, y + 0.02, z - 0.01),
+                       (x - 0.12, y + 0.02, z - 0.01)],
+                 (238, 240, 244, alpha))
+    elif prop in ("basket", "bag", "box", "pot", "watering_can"):
+        cv.quad3(cam, [(x - 0.19, y - 0.02, z), (x + 0.19, y - 0.02, z),
+                       (x + 0.14, y - 0.30, z), (x - 0.14, y - 0.30, z)],
+                 (176, 116, 62, alpha))
+        capsule(cv, cam, (x - 0.16, y - 0.02, z), (x, y + 0.14, z),
+                0.02, (140, 92, 48), alpha)
+        capsule(cv, cam, (x, y + 0.14, z), (x + 0.16, y - 0.02, z),
+                0.02, (140, 92, 48), alpha)
+        if prop == "watering_can":
+            capsule(cv, cam, (x + 0.16 * facing, y - 0.10, z),
+                    (x + 0.42 * facing, y + 0.04, z), 0.035,
+                    (120, 150, 170), alpha)
+    elif prop == "kite":
+        kx = x + facing * 0.7
+        ky = y + 1.15 + math.sin(time * 2) * 0.06
+        pa, pb = cam.project(hand), cam.project((kx, ky, z + 0.4))
+        if pa and pb:
+            cv.line([pa, pb], (220, 226, 240, 190), 2)
+        cv.quad3(cam, [(kx, ky + 0.30, z + 0.4), (kx + 0.22, ky, z + 0.4),
+                       (kx, ky - 0.38, z + 0.4), (kx - 0.22, ky, z + 0.4)],
+                 GOLD + (alpha,))
+    elif prop == "stick":
+        capsule(cv, cam, (x, y + 0.10, z),
+                (x + facing * 0.12, y - 0.85, z), 0.028,
+                (176, 140, 90), alpha)
+    elif prop == "cup":
+        capsule(cv, cam, (x, y - 0.05, z), (x, y + 0.07, z), 0.055,
+                (236, 238, 242), alpha)
+        for k in range(3):
+            sphere(cv, cam, (x + math.sin(k * 1.8 + time * 2) * 0.02,
+                             y + 0.14 + k * 0.07, z), 0.022,
+                   (220, 230, 242), alpha=int(alpha * (0.35 - k * 0.09)))
+
+
+# -------------------------------------------------------------- continuity
+def entrance_factor(t, scene_index=0):
+    """Fade+slide-in factor 0..1 at a scene's first appearance.
+
+    Only the opening scene entrances: cast identity/position/colour
+    persist across later cuts (no pop-in at every scene boundary),
+    and within the entrance alpha/offset move in bounded steps.
+    """
+    if scene_index > 0:
+        return 1.0
+    return seg(float(t), 0.0, 0.55)
+
+
+# ----------------------------------------------------------------- render
+def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
+                             progress=0.0, zoom=1.0, warm=0.0,
+                             tableau=False, poster=False):
+    """One 3D cinematic frame (no HUD/captions; caller overlays those).
+
+    Returns (image, label_marks, info).  label_marks are
+    (design_x, design_head_top_y, name, colour) in 1080x1920 design
+    coords; info carries set kind / crowd / camera / figure screen
+    positions for verification.  Raises on render error -- no silent
+    fallback to a lesser renderer.
+    """
+    from tara.stick_growth import INK, INK2, scene_story_progress
+    index = int(getattr(scene, "scene_index", 0) or 0)
+    count = int(getattr(scene, "scene_count", 1) or 1)
+    energy = scene_energy(scene, index, count)
+    action = getattr(scene, "action", "stand") or "stand"
+    direction = -1 if getattr(scene, "direction", 1) < 0 else 1
+    idxs = list(getattr(scene, "figures", None) or [0])
+    outcome = scene_outcome(scene)
+    s_progress = scene_story_progress(scene, index, count, progress)
+    if poster and scene_outcome(scene):
+        # Poster sells the payoff: leader ahead at the finish,
+        # whichever scene the poster was requested from.
+        s_progress = 0.92
+    kind = set_kind(scene)
+    duration = max(0.5, float(getattr(scene, "duration", 0) or 4.0) + 0.9)
+
+    # ---- world placement: layout (design x) -> metres relative camera
+    layout_x, fig_h, _gy, _lanes = race_layout(
+        len(idxs), energy, action, direction, outcome, s_progress)
+    race = bool(outcome) and len(idxs) >= 2
+    if race:
+        state = race_state(s_progress, outcome)
+        cam_world = state["cam_m"]          # distance integral (m)
+        speeds = race_speeds(s_progress, outcome)
+    elif action == "run":
+        cam_world = t * (4.5 + 4.5 * energy) * direction
+        speeds = (7.5, 6.0)
+    elif action in ("walk", "carry", "hold"):
+        cam_world = t * 1.6 * direction
+        speeds = (1.6, 1.4)
+    else:
+        cam_world = t * 0.14 * direction    # gentle living drift
+        speeds = (0.0, 0.0)
+    if kind in ("room", "stairs") or poster:
+        cam_world = 0.0
+    rel_x = [(x - 540.0) / 260.0 for x in layout_x]
+    lanes_z = []
+    for n in range(len(idxs)):
+        if race:
+            lanes_z.append(-0.80 if n == 0 else 0.60 if n == 1
+                           else 0.3 * (n - 1))
+        elif len(idxs) == 1:
+            lanes_z.append(0.0)
+        else:
+            lanes_z.append(-0.42 + 0.55 * n)
+    if kind == "stairs":
+        hero_rel = -1.05 + clamp(progress) * 1.85
+        rel_x = [hero_rel - 0.58 * n for n in range(len(idxs))]
+    bench = action in ("sit", "sleep") and kind != "stairs"
+    if bench and len(idxs) >= 2:
+        rel_x = [-0.55 + 1.10 * n / max(1, len(idxs) - 1)
+                 for n in range(len(idxs))]
+        lanes_z = [0.0] * len(idxs)
+
+    # ---- camera: eased shot list -> distance/height, tracking cam_world
+    shots = shot_list(duration, len(idxs), energy)
+
+    def focus_x(focus):
+        if focus < 0 or not rel_x:
+            return 0.0
+        return rel_x[min(focus, len(rel_x) - 1)]
+
+    scale, focus_rel, _cy = camera_at(shots, t, focus_x)
+    if tableau:
+        scale, focus_rel = 1.2, 0.0
+    if poster:
+        scale, focus_rel = 1.0, 0.0
+    scale = clamp(scale * max(0.8, float(zoom or 1.0)), 0.8, 1.45)
+    base_dist = 4.6 if len(idxs) == 1 else 5.1 if len(idxs) == 2 else 5.8
+    dist = base_dist * 1.12 / scale
+    # hard framing: every figure's full extent stays in frame
+    need = max(abs(x - focus_rel) for x in rel_x) + 0.66
+    half_w_per_dist = math.tan(math.radians(26)) * (width / height)
+    dist = max(dist, need / half_w_per_dist)
+    look_y = 1.02 if kind != "stairs" else 1.18
+    cam_h = 1.38 + 0.35 * clamp((scale - 1.0), 0, 0.6)
+    if poster:
+        look_y, cam_h = 1.48, 1.74       # cast below the title block
+    cam = Camera((cam_world + focus_rel - 0.55, cam_h, -dist),
+                 (cam_world + focus_rel + 0.12, look_y, 0.4),
+                 width, height, fov_deg=52)
+    # Verify with real projection (near lane is closer than the
+    # framing plane): pull back until every figure's full extent,
+    # limbs included, is inside the frame -- payoff included.
+    for _ in range(4):
+        outside = False
+        for n in range(len(idxs)):
+            for extent in (-0.62, 0.62):
+                p = cam.project((cam_world + rel_x[n] + extent, 1.0,
+                                 lanes_z[n]))
+                if p and not (6 <= p[0] <= width - 6):
+                    outside = True
+        if not outside:
+            break
+        dist *= 1.10
+        cam = Camera((cam_world + focus_rel - 0.55, cam_h, -dist),
+                     (cam_world + focus_rel + 0.12, look_y, 0.4),
+                     width, height, fov_deg=52)
+
+    sky_top = mix(INK, (16, 18, 34), warm)
+    sky_bot = mix(INK2, (58, 42, 38), warm)
+    cv = Canvas(width, height, sky_top, sky_bot)
+    if warm > 0:
+        p = cam.project((cam_world, 1.1, 6))
+        if p:
+            paste_glow(cv, p[0], p[1], width * 0.75, (244, 170, 80),
+                       0.22 * warm)
+    crowd = False
+    if kind == "track":
+        cheer = clamp(energy - 0.35) + (0.5 if s_progress > 0.8 else 0.0)
+        _crowd_layer(cv, cam, cam_world, t, clamp(cheer), warm)
+        crowd = True
+        _ground(cv, cam, cam_world, warm, track=True)
+        _distance_boards(cv, cam, cam_world)
+        if race and s_progress > 0.55:
+            hero_rel = rel_x[0] if outcome == "hero_wins" else rel_x[1]
+            fx = cam_world + hero_rel + 1.5 * (1 - seg(s_progress, 0.55, 0.96)) \
+                + 0.35
+            _finish_ribbon(cv, cam, fx, seg(s_progress, 0.55, 0.7)
+                           * (1 - seg(s_progress, 0.97, 1.0) * 0.0))
+    elif kind == "room":
+        _room(cv, cam, cam_world, warm)
+    elif kind == "stairs":
+        _buildings(cv, cam, cam_world, "village", warm)
+        _ground(cv, cam, cam_world, warm)
+        _stairs(cv, cam, cam_world)
+    elif kind == "street":
+        _buildings(cv, cam, cam_world, getattr(scene, "place", "village"),
+                   warm)
+        _ground(cv, cam, cam_world, warm)
+        for base_x in (-4.6, 3.4):
+            lx = cam_world + ((base_x - cam_world) % 9.0) - 2.5
+            _lamp(cv, cam, lx, z=1.7)
+        tx = cam_world + ((2.2 - cam_world) % 11.0) - 3.0
+        _tree(cv, cam, tx, z=2.1, leaves=0.75)
+    else:                                       # plain / gradient fallback
+        layer = Canvas(width, height)
+        for i in range(4):
+            hx = cam_world + ((i * 7.0 - cam_world) % 28.0) - 12.0
+            pts = [cam.project((hx, 0, 13)), cam.project((hx + 5, 3.2, 13)),
+                   cam.project((hx + 10, 0, 13))]
+            if all(pts):
+                layer.poly(pts, mix((34, 46, 74), (74, 56, 58), warm) + (255,))
+        cv.paste_layer(layer, blur=1.4)
+        _ground(cv, cam, cam_world, warm)
+        _tree(cv, cam, cam_world + ((2.6 - cam_world) % 12.0) - 3.5,
+              z=2.2, leaves=0.8)
+        _lamp(cv, cam, cam_world + ((-3.8 - cam_world) % 10.0) - 2.0, z=1.8)
+    # spotlight pool under the action
+    p = cam.project((cam_world + focus_rel, 0.02, 0))
+    if p:
+        paste_glow(cv, p[0], p[1], 1.7 * cam.scale(p[2]),
+                   (190, 215, 255), 0.13 + 0.08 * energy)
+
+    # ---- figures + bench + prop in painter depth order (far first)
+    enter = entrance_factor(t, index) if not poster else 1.0
+    drawables = []          # (z, order, callable)
+    marks = []
+    fig_info = []
+    bench_cx = cam_world + (sum(rel_x) / len(rel_x)) if bench else None
+    if bench:
+        drawables.append((0.36, 0, lambda: _bench_back(cv, cam, bench_cx, 0.0)))
+        drawables.append((-0.26, 90,
+                          lambda: _bench_front(cv, cam, bench_cx, 0.0)))
+    for n, fi in enumerate(idxs):
+        fig = cast[fi % len(cast)]
+        fig_action = action
+        if race and fig_action in ("sit", "sleep", "stand", "point", "wave",
+                                   "think", "talk", "jump"):
+            fig_action = "run"      # race payoff: both keep running forward
+        if kind == "stairs" and fig_action in ("stand", "point", "wave",
+                                               "think", "talk"):
+            fig_action = "walk"
+        fig_energy = energy if n == 0 else clamp(energy * 0.82)
+        if race:
+            fig_energy = clamp(speeds[min(n, 1)] / 11.0, 0.35, 0.98)
+        pose = action_pose(fig_action, t + n * 0.37, fig_energy)
+        if fig_action == "run":
+            pose = enhance_gait(pose, t + n * 0.37, clamp(fig_energy))
+        if tableau and outcome == "hero_wins" and n == 1:
+            pose.head_dy += 0.02
+        if getattr(scene, "expression", "") == "sad":
+            pose.gaze = -1.0 if action == "run" else 0.3
+            pose.head_dy += 0.015
+        color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
+        accent = tuple(fig.color) if n == 0 else \
+            _TOKEN_COLORS[n % len(_TOKEN_COLORS)]
+        token_kind = _TOKEN_KINDS.get(getattr(fig, "accessory", ""), "cap")
+        shoe = _SHOE_COLORS[n % len(_SHOE_COLORS)]
+        h = FH * clamp(float(getattr(fig, "scale", 1.0) or 1.0), 0.96, 1.05)
+        x_world = cam_world + rel_x[n] - direction * (1 - enter) * 0.42
+        base_y = stair_base_y(rel_x[n]) if kind == "stairs" else 0.0
+        if bench:
+            base_y = 0.0
+            pose.hip_h = max(pose.hip_h, 0.30) if fig_action == "sleep" \
+                else 0.302
+        J = joints3d(pose, x_world, lanes_z[n], facing=direction, h=h,
+                     base_y=base_y)
+        alpha = int(255 * enter)
+        head_p = cam.project(J["head"])
+        if head_p:
+            marks.append((head_p[0] * 1080.0 / width,
+                          (head_p[1] - J["head_r"] * 1.5
+                           * cam.scale(head_p[2])) * 1920.0 / height,
+                          str(getattr(fig, "name", "") or "").upper()[:14],
+                          GOLD_TXT if n == 0 else color))
+            fig_info.append({"name": marks[-1][2], "x_px": head_p[0],
+                             "head_y_px": head_p[1], "alpha": alpha,
+                             "lane_z": lanes_z[n], "rel_x": rel_x[n],
+                             "base_y": base_y, "joints": J})
+        ghost = fig_action == "run" and fig_energy > 0.55 and alpha > 200
+
+        def draw_fig(J=J, color=color, accent=accent, token_kind=token_kind,
+                     shoe=shoe, alpha=alpha, ghost=ghost):
+            figure_shadow(cv, cam, J, alpha=int(165 * alpha / 255))
+            if ghost:
+                motion_ghosts(cv, cam, J, color, direction)
+            draw_figure3d(cv, cam, J, color, token=accent,
+                          token_kind=token_kind, shoe=shoe, alpha=alpha,
+                          time=t)
+        drawables.append((lanes_z[n], 10 + n, draw_fig))
+        if n == 0 and getattr(scene, "prop", ""):
+            hand = J["hand1"]
+            prop = scene.prop
+            drawables.append((hand[2] - 0.02, 80,
+                              lambda hand=hand, prop=prop, alpha=alpha:
+                              draw_prop3d(cv, cam, prop, hand, direction,
+                                          alpha=alpha, time=t)))
+    for _z, _order, fn in sorted(drawables, key=lambda d: (-d[0], d[1])):
+        fn()
+
+    weather = getattr(scene, "weather", "")
+    if weather == "rain":
+        _particles(cv, cam, cam_world, t, "rain")
+    elif getattr(scene, "time_of_day", "") == "night" or weather == "sun":
+        _particles(cv, cam, cam_world, t, "dust")
+    img = cv.finish(vignette=0.38, grade_warm=warm)
+    info = {"set_kind": kind, "crowd": crowd, "cam_world": cam_world,
+            "camera_dist": dist, "scale": scale, "enter": enter,
+            "figures": fig_info, "race": race}
+    return img, marks, info

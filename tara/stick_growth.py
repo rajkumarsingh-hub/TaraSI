@@ -1050,6 +1050,79 @@ def caption_chunk(text, progress):
     return phrases[-1]
 
 
+def caption_cue_schedule(texts, scene_count, total_seconds):
+    """One caption cue per scene, paced across the whole duration.
+
+    Generic captions-only pacing: phrase cues are distributed
+    one-per-scene (splitting the longest phrase when cues are fewer
+    than scenes, merging the smallest adjacent pair -- never the
+    payoff pair while an alternative exists -- when cues are more),
+    and scene time is allocated proportionally to phrase word count
+    with a minimum readable duration per cue and a hold on the final
+    payoff cue.  Total duration is preserved exactly; captions can
+    no longer compress into the final scene while early scenes idle.
+    Returns [{text, start, duration, end}] in story order.
+    """
+    scene_count = max(1, int(scene_count or 1))
+    total = max(0.5, float(total_seconds or 0.5))
+    base = [str(text or "").strip() for text in texts or []]
+    base = [text for text in base if text] or [""]
+    if len(base) == scene_count:
+        phrases = base            # one cue per scene, as planned
+    else:
+        phrases = []
+        for text in base:
+            phrases.extend(caption_phrases(text))
+        if not phrases:
+            phrases = [""]
+    while len(phrases) < scene_count:
+        # split the longest phrase at its midpoint
+        i = max(range(len(phrases)),
+                key=lambda k: len(phrases[k].split()))
+        words = phrases[i].split()
+        if len(words) < 2:
+            phrases.append(phrases[-1])
+            continue
+        mid = (len(words) + 1) // 2
+        phrases[i:i + 1] = [" ".join(words[:mid]), " ".join(words[mid:])]
+    while len(phrases) > scene_count:
+        # merge smallest adjacent pair; exclude the payoff pair
+        # (last two) while any other pair exists
+        limit = len(phrases) - 1
+        candidates = range(limit - 1) if limit > 1 else range(limit)
+        i = min(candidates,
+                key=lambda k: len(phrases[k].split())
+                + len(phrases[k + 1].split()))
+        phrases[i:i + 2] = [phrases[i] + " " + phrases[i + 1]]
+    weights = [max(1, len(p.split())) for p in phrases]
+    minimums = [clamp(0.9 + 0.28 * w, 1.2, 3.2) for w in weights]
+    minimums[-1] += 0.6                      # payoff hold
+    if sum(minimums) <= total:
+        extra = total - sum(minimums)
+        durations = [m + extra * w / sum(weights)
+                     for m, w in zip(minimums, weights)]
+    else:
+        # Total too short for every minimum: share proportionally to
+        # word count (final cue still gets its hold share) with a
+        # readable floor per cue, never starving the payoff.
+        share_weights = [w + (2.0 if i == len(weights) - 1 else 0.0)
+                         for i, w in enumerate(weights)]
+        floor = min(1.2, total / scene_count * 0.8)
+        durations = [floor] * scene_count
+        remaining = total - floor * scene_count
+        for i, w in enumerate(share_weights):
+            durations[i] += remaining * w / sum(share_weights)
+    schedule, cursor = [], 0.0
+    for text, duration in zip(phrases, durations):
+        schedule.append({"text": text, "start": round(cursor, 3),
+                         "duration": round(duration, 3),
+                         "end": round(cursor + duration, 3)})
+        cursor += duration
+    schedule[-1]["end"] = round(total, 3)
+    schedule[-1]["duration"] = round(total - schedule[-1]["start"], 3)
+    return schedule
+
+
 def tableau_shown(word_count, progress):
     """Words of payoff text revealed at scene progress.
 
@@ -1364,113 +1437,30 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     duration = max(0.5, float(getattr(scene, "duration", 0) or 4.0) + 0.9)
     tableau = count > 1 and index == count - 1 and theme == "warm"
     warm = seg(progress, 0.15, 0.9) if theme == "warm" else 0.0
-    ss = clamp(width / W * 1.3, 0.5, 1.25)
-    sky_top = mix(INK, (16, 18, 34), warm)
-    sky_bot = mix(INK2, (58, 42, 38), warm)
-    ctx = _Ctx(ss, sky_top, sky_bot)
-    direction = -1 if getattr(scene, "direction", 1) < 0 else 1
-    action = scene.action or "stand"
-    idxs = scene.figures or [0]
-    outcome = scene_outcome(scene)
-    s_progress = scene_story_progress(scene, index, count, progress)
-    # ground travel matched to gait cadence/stride (parallax speed)
-    if outcome and len(idxs) >= 2:
-        cam_d = race_state(s_progress, outcome)["cam_m"] * 110.0
-    elif action == "run":
-        cam_d = t * (520 + 420 * energy) * direction
-    elif action in ("walk", "carry", "hold"):
-        cam_d = t * 190 * direction
-    else:
-        cam_d = t * 26 * direction
-    _backdrop(ctx, scene, t, cam_d, warm, energy)
-    layout_x, fig_h, gy, lanes = race_layout(
-        len(idxs), energy, action, direction, outcome, s_progress)
-    positions = {}
-    layer = Image.new("RGBA", (ctx.cw, ctx.ch), (0, 0, 0, 0))
-    lctx = _Ctx.__new__(_Ctx)
-    lctx.ss, lctx.cw, lctx.ch = ss, ctx.cw, ctx.ch
-    lctx.img = layer
-    lctx.d = ImageDraw.Draw(layer, "RGBA")
-    shadows = []
-    label_marks = []   # (x, head_top_y, name, colour)
-    token_colors = (None, (45, 110, 255), (255, 90, 160), (45, 196, 182),
-                    (128, 62, 176), (35, 92, 168))
-    shoe_colors = (TEAL, GOLD, (255, 110, 190), TEAL, GOLD, TEAL)
-    # Back lane first, front lane last: passing figures overlap in
-    # depth order, never the front figure hidden behind the back one.
-    draw_order = sorted(range(len(idxs)),
-                        key=lambda n: lanes[n] if n < len(lanes) else 0.0)
-    for n in draw_order:
-        fi = idxs[n]
-        fig = cast[fi % len(cast)]
-        x = layout_x[n]
-        positions[fi] = x
-        fig_action = action
-        if outcome and len(idxs) >= 2 and \
-                fig_action in ("sit", "sleep", "stand", "point", "wave",
-                               "think", "talk", "jump"):
-            # Race incl. payoff: both keep running forward, speed
-            # differential decides; no slow tableau/swap.
-            fig_action = "run"
-        fig_energy = energy if n == 0 else clamp(energy * 0.82)
-        if outcome and len(idxs) >= 2:
-            speeds = race_speeds(s_progress, outcome)
-            fig_energy = clamp(speeds[min(n, 1)] / 11.0, 0.35, 0.98)
-        pose = action_pose(fig_action, t + n * 0.37, fig_energy)
-        if tableau and outcome == "hero_wins" and n == 1:
-            pose.head_dy += 0.02
-        if getattr(scene, "expression", "") == "sad":
-            pose.gaze = -1.0 if action == "run" else 0.3
-            pose.head_dy += 0.015
-        # Saturated, mutually distinct body colour per cast member:
-        # white hero, coral rival, then cyan/gold/... -- never grey.
-        color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
-        accent = tuple(fig.color) if n == 0 else token_colors[n % len(token_colors)]
-        # Same ground line for everyone (the old +28 rival offset read
-        # as a second, lower lane); near-equal heights so the rival is
-        # not diminished.
-        this_h = fig_h * clamp(float(getattr(fig, "scale", 1.0) or 1.0),
-                               0.96, 1.05)
-        # On a staircase each figure stands on its own step surface.
-        fig_gy = (stair_top(x) if scene_is_stairs(scene) else gy) \
-            + (lanes[n] if n < len(lanes) else 0.0)
-        head, _hip, _joints = draw_figure(
-            lctx, x, fig_gy, this_h, color, pose, facing=direction,
-            token=accent,
-            token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
-            shoe=shoe_colors[n % len(shoe_colors)])
-        shadows.append((x, fig_h * 0.30))
-        label_marks.append((x, head[1] - this_h / 9.1 * 1.12
-                            + (lanes[n] if n < len(lanes) else 0.0) * 0.6,
-                            str(getattr(fig, "name", "") or "").upper()[:14],
-                            GOLD_TXT if n == 0 else color))
-        if getattr(scene, "prop", "") and n == 0:
-            _prop(ctx, scene.prop, x + direction * fig_h * 0.22,
-                  gy - fig_h * 0.42, fig_h, t)
-    _composite(ctx, layer, gy, shadows)
+    idxs = list(getattr(scene, "figures", None) or [0])
+    # 3D cinematic renderer (perspective camera, shaded capsule
+    # figures, DOF crowd/buildings, depth-ordered props/bench).
+    # Raises on error: no silent fallback to the old 2D stage.
+    from tara.stick_cinematic3d import render_cinematic3d_scene
+    img, label_marks, _info = render_cinematic3d_scene(
+        cast, scene, t, width, height, progress=progress, zoom=zoom,
+        warm=warm, tableau=tableau)
     if len(idxs) >= 2 and getattr(scene, "hud", True):
+        hud_label_ctx = _Ctx.__new__(_Ctx)
+        hud_label_ctx.ss = width / W
+        hud_label_ctx.cw, hud_label_ctx.ch = width, height
+        hud_label_ctx.img = img
+        hud_label_ctx.d = ImageDraw.Draw(img, "RGBA")
+        placed = []
         for lx, top_y, name, col in label_marks:
             if name:
-                _figure_label(ctx, lx, top_y - 46, name, col)
-    shots = shot_list(duration, len(idxs), energy)
-
-    def focus_x(focus):
-        if focus < 0 or not positions:
-            return 540
-        return list(positions.values())[min(focus, len(positions) - 1)] + 36
-
-    scale, cx, cy = camera_at(shots, t, focus_x)
-    if tableau:
-        scale, cx, cy = 1.2, 540, 1040
-    effective = scale * max(0.8, float(zoom or 1.0))
-    if len(idxs) >= 2:
-        # Hard framing guarantee: cap the combined shot+zoom scale at
-        # the tightest crop containing every figure, centred on the
-        # cast -- through the finish, at any t/energy/direction.
-        max_scale, cx, cy, _l, _r = camera_framing(layout_x, fig_h)
-        effective = min(effective, max_scale)
-    img = ctx.finish(width, height, cam_scale=effective,
-                     cam_cx=cx, cam_cy=cy)
+                y = top_y - 46
+                while any(abs(lx - px) < 240 and abs(y - py) < 80
+                          for px, py in placed):
+                    y -= 84          # stagger, never overlap labels
+                placed.append((lx, y))
+                _figure_label(hud_label_ctx, lx, y, name, col)
+        img = hud_label_ctx.img
     # HUD after camera move: always readable / in safe area
     if getattr(scene, "hud", True):
         hud_ctx = _Ctx.__new__(_Ctx)
@@ -1526,48 +1516,35 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
     index = int(getattr(scene, "scene_index", 0) or 0)
     count = int(getattr(scene, "scene_count", 1) or 1)
     energy = max(0.55, scene_energy(scene, index, count))
-    ctx = _Ctx(1.0, mix(INK, (20, 24, 44), 0.4), mix(INK2, (66, 48, 42), 0.5))
-    _backdrop(ctx, scene, 1.2, 300, 0.45, energy)
-    layer = Image.new("RGBA", (ctx.cw, ctx.ch), (0, 0, 0, 0))
-    lctx = _Ctx.__new__(_Ctx)
-    lctx.ss, lctx.cw, lctx.ch = 1.0, ctx.cw, ctx.ch
-    lctx.img = layer
-    lctx.d = ImageDraw.Draw(layer, "RGBA")
     idxs = list(getattr(scene, "figures", None) or range(min(2, len(cast))))
     idxs = idxs[:3] or [0]
-    if len(idxs) == 1:
-        spots = [(540.0, 800.0)]
-    elif len(idxs) == 2:
-        # Poster sells the payoff: hero ahead on the track.
-        spots = ([(792.0, 720.0), (300.0, 700.0)]
-                 if scene_outcome(scene) == "hero_wins"
-                 else [(300.0, 720.0), (792.0, 700.0)])
-    else:
-        spots = [(215.0, 500.0), (540.0, 520.0), (865.0, 500.0)]
-    token_colors = (None, (45, 110, 255), (255, 90, 160))
-    shoe_colors = (TEAL, GOLD, (255, 110, 190))
-    shadows, marks = [], []
-    for n, fi in enumerate(idxs):
-        fig = cast[fi % len(cast)]
-        x, fig_h = spots[n]
-        pose = action_pose(scene.action or "run", 0.42 + n * 0.37,
-                           energy if n == 0 else clamp(energy * 0.82))
-        color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
-        accent = tuple(fig.color) if n == 0 else token_colors[n % len(token_colors)]
-        head, _hip, _j = draw_figure(
-            lctx, x, stair_top(x) if scene_is_stairs(scene) else 1560,
-            fig_h, color, pose, facing=1, token=accent,
-            token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
-            shoe=shoe_colors[n % len(shoe_colors)])
-        shadows.append((x, fig_h * 0.30))
-        marks.append((x, head[1] - fig_h / 9.1 * 1.12,
-                      str(getattr(fig, "name", "") or "").upper()[:14],
-                      GOLD_TXT if n == 0 else color))
-    _composite(ctx, layer, 1560, shadows)
+    # Poster uses the same 3D cinematic scene (whole cast, payoff
+    # positions from the race layout), title overlaid in design coords.
+    from tara.stick_cinematic3d import render_cinematic3d_scene
+    poster_scene = scene
+    saved_figures = getattr(scene, "figures", None)
+    try:
+        scene.figures = idxs
+        img, marks, _info = render_cinematic3d_scene(
+            cast, poster_scene, 1.2, width, height, progress=0.85,
+            warm=0.45, poster=True)
+    finally:
+        scene.figures = saved_figures
+    ctx = _Ctx.__new__(_Ctx)
+    ctx.ss = width / W
+    ctx.cw, ctx.ch = width, height
+    ctx.img = img.convert("RGB")
+    ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
     if len(idxs) >= 2:
+        placed = []
         for lx, top_y, name, col in marks:
             if name:
-                _figure_label(ctx, lx, top_y - 46, name, col)
+                y = top_y - 46
+                while any(abs(lx - px) < 240 and abs(y - py) < 80
+                          for px, py in placed):
+                    y -= 84
+                placed.append((lx, y))
+                _figure_label(ctx, lx, y, name, col)
     title = str(title or "Tiny Stories. Big Motivation.").strip()
     accent = accent_word(title)
     words = title.upper().split()
@@ -1599,7 +1576,7 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
     if tagline:
         ctx.text((540, 1785), str(tagline).upper(), 44,
                  (226, 234, 248, 255), spacing=8)
-    return ctx.finish(width, height)
+    return ctx.img
 
 
 # ------------------------------------------------------------------ score

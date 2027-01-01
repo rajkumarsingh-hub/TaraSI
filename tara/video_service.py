@@ -2369,6 +2369,29 @@ class VideoServiceMixin:
             audio_review["track_source"] = track_result["audio_source"]
             audio_review["single_file"] = True
             audio_review["speech_status"] = speech_review["status"]
+            if soundscape["status"] in {"unverified", "unavailable"}:
+                # Format-aware verdict: a captions-only/music-only
+                # export whose activeness score is present at measured
+                # loudness in range HAS a verified soundscape, even
+                # when no ambience cue was planned/rendered per scene
+                # (the -14.39 LUFS captions-only attention defect).
+                # Narration verifies through speech.  Only missing /
+                # silent / out-of-range audio stays attention.
+                from tara.soundscape import verify_soundscape
+                _manifest0 = project.get("manifest") or {}
+                _music_present = bool(
+                    _manifest0.get("stick_music") is not False
+                    and (any((sc.get("music") or {}).get("kind")
+                             for sc in (approved_scenes if scene_approved else []))
+                         or _manifest0.get("stick_render_mode")
+                         in ("growth", "drawn_to_growth")))
+                _verdict = verify_soundscape(
+                    _manifest0.get("stick_caption_format"),
+                    _music_present, audio_review, speech_review,
+                    ambience_requested=bool(
+                        _manifest0.get("ambience_requested")))
+                if _verdict["status"] == "verified":
+                    soundscape = {**soundscape, **_verdict}
             audio_review["soundscape"] = soundscape
             if soundscape["status"] in {"unverified", "unavailable"}:
                 # Never overwrite not_requested/unavailable: the export

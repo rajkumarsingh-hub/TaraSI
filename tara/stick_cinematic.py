@@ -957,3 +957,15 @@ def render_cinematic_frame(cast, scene, t, width=576, height=1024,
     if getattr(scene, "captions", False):
         img = _caption_pill(img, scene.narration, progress)
     return img
+
+
+def __getattr__(name):
+    # 3D cinematic engine lives in stick_cinematic3d; re-export its
+    # public technique API here (lazy: avoids an import cycle with
+    # stick_growth, which imports caption_font from this module).
+    if name in ("Camera", "Canvas", "capsule", "sphere", "joints3d",
+                "draw_figure3d", "figure_shadow", "motion_ghosts",
+                "set_kind", "entrance_factor", "render_cinematic3d_scene"):
+        from tara import stick_cinematic3d
+        return getattr(stick_cinematic3d, name)
+    raise AttributeError(name)
