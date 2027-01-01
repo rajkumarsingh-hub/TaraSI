@@ -353,7 +353,7 @@ def fingerprint(project):
             "source_brief", "character_profiles", "character_mapping_previews", "reference_characters",
             "brief_reference_image_ids", "brief_reference_video_ids", "lip_synced_requested",
             "narration_requested", "ambience_requested", "narration_volume", "ambience_volume",
-            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode", "stick_cast_mode", "stick_palette", "stick_render_mode", "stick_captions", "voice_preset")
+            "voice_style", "resolution", "production_timing", "zoom_direction", "image_mode", "stick_cast_mode", "stick_palette", "stick_render_mode", "stick_captions", "stick_caption_format", "stick_hud", "stick_music", "voice_preset")
     value = [project.get(k) for k in ("prompt", "target_duration", "aspect_ratio", "frame_rate")]
     value.append({k: manifest.get(k) for k in keys})
     return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
@@ -2221,6 +2221,8 @@ class VideoProduction:
                 or None)
         prev_direction = None
         continuity = {}
+        growth_counter = 0.0
+        growth_prev_energy = None
         for i in indices:
             check_stop(stop)
             scene = state["scenes"][i]
@@ -2257,6 +2259,27 @@ class VideoProduction:
                 palette = "colour"
                 stick_scene.palette = palette
             stick_scene.captions = bool(manifest.get("stick_captions"))
+            # Drawn to Growth settings: caption format drives voice /
+            # captions / music; HUD counters and the activeness score
+            # derive from the scene plan, never a hardcoded story.
+            from tara.stick_growth import (caption_format, format_has_captions,
+                                           format_has_voice, scene_energy,
+                                           scene_theme)
+            stick_scene.caption_format = caption_format(
+                manifest.get("stick_caption_format"),
+                captions=stick_scene.captions)
+            stick_scene.hud = manifest.get("stick_hud") is not False
+            stick_scene.music = manifest.get("stick_music") is not False
+            stick_scene.scene_index = i
+            stick_scene.scene_count = len(state["scenes"])
+            stick_scene.counter_start = growth_counter
+            manifest["stick_caption_format"] = stick_scene.caption_format
+            manifest["stick_hud"] = stick_scene.hud
+            manifest["stick_music"] = stick_scene.music
+            if stick_scene.render_style == "growth":
+                stick_scene.captions = format_has_captions(
+                    stick_scene.caption_format)
+                manifest["stick_captions"] = stick_scene.captions
             # Captions show the narration line only, never shot metadata.
             stick_scene.narration = " ".join(lines)
             stick_scene.camera = "dolly" if stick_scene.render_style in ("depth", "depth3d") else "pan"
@@ -2334,16 +2357,63 @@ class VideoProduction:
                         + (f", ~{eta:.0f}s left" if eta is not None else ""),
                         progress=(_i + done / max(1, total_frames))
                         / max(1, total_scenes))
+                audio_path = narration_slice
+                if stick_scene.render_style == "growth" and stick_scene.music:
+                    # Activeness-matched score for this scene; falter /
+                    # comeback derive from the previous scene's energy.
+                    from tara.stick_growth import (mix_score, render_score)
+                    energy = scene_energy(stick_scene, i,
+                                          len(state["scenes"]))
+                    score_wav = tmp / "score.wav"
+                    info = render_score(
+                        score_wav,
+                        [{"duration": duration + extra / fps,
+                          "energy": energy,
+                          "theme": scene_theme(stick_scene, i,
+                                               len(state["scenes"]))}],
+                        prev_energy=growth_prev_energy)
+                    mixed_wav = tmp / "mixed.wav"
+                    mix_score(
+                        narration_slice
+                        if format_has_voice(stick_scene.caption_format)
+                        else None,
+                        score_wav, mixed_wav,
+                        score_gain=0.32)
+                    audio_path = mixed_wav
+                    scene["music"] = {"kind": info["plan"][0]["kind"],
+                                      "bpm": info["plan"][0]["bpm"],
+                                      "energy": round(energy, 3)}
+                    growth_prev_energy = energy
                 render_video(cast, [stick_scene], target, width=width,
                              height=height, fps=fps, palette=palette,
-                             audio_path=narration_slice,
-                             progress=_progress, timeout=180)
+                             audio_path=audio_path,
+                             progress=_progress, timeout=300)
             prev_direction = stick_scene.direction
+            from tara.stick_growth import counter_value as _counter_value
+            growth_counter = _counter_value(stick_scene, duration, i)[0]
+            if stick_scene.render_style == "growth" and i == 0:
+                # 9:16 poster/thumbnail from the opening scene + title.
+                from tara.stick_growth import render_poster
+                title = (str(project.get("title") or "").strip()
+                         or stick_scene.narration
+                         or "Tiny Stories. Big Motivation.")
+                poster_path = root / "poster.png"
+                render_poster(cast, stick_scene, title,
+                              tagline=str(manifest.get("tagline") or "")
+                              ).save(poster_path)
+                scene["poster_asset"] = asset_stamp(poster_path)
+                state["poster"] = {"file": "poster.png",
+                                   "asset": scene["poster_asset"],
+                                   "title": title}
             scene["image_status"] = "approved"
             scene["image_asset"] = asset_stamp(poster)
             scene["image_review"] = f"{mode_label} frame (deterministic)."
             scene["text_check"] = {"status": "clear",
-                                   "reason": ("deterministic stick frame; "
+                                   "reason": ("deterministic growth frame; "
+                                              "HUD counters/labels and caption "
+                                              "pill are intentional"
+                                              if stick_scene.render_style == "growth"
+                                              else "deterministic stick frame; "
                                               "captions are the narration line"
                                               if stick_scene.captions else
                                               "deterministic doodle, no text drawn"),
@@ -2391,8 +2461,12 @@ class VideoProduction:
                 if start <= float(c["time_seconds"]) < end]
             local_manifest["story_plan"] = local_plan
             scene["audio_review"] = (
-                {"status": "deferred_to_export",
-                 "reason": "narration measured from TTS; verified once on final export"}
+                {"status": "not_requested",
+                 "reason": f"{stick_scene.caption_format} format: no voice"}
+                if stick_scene.render_style == "growth"
+                and not format_has_voice(stick_scene.caption_format)
+                else {"status": "deferred_to_export",
+                      "reason": "narration measured from TTS; verified once on final export"}
                 if local_plan["narration"] else {"status": "not_requested"})
             from tara.generation_record import build_generation_record
             scene["generation_record"] = build_generation_record(
@@ -2411,6 +2485,10 @@ class VideoProduction:
                         "cast_mode": mode, "palette": palette,
                         "render_mode": stick_scene.render_style,
                         "captions": stick_scene.captions,
+                        "caption_format": stick_scene.caption_format,
+                        "hud": stick_scene.hud, "music": stick_scene.music,
+                        "music_kind": (scene.get("music") or {}).get("kind"),
+                        "bpm": (scene.get("music") or {}).get("bpm"),
                         "action": stick_scene.action,
                         "place": stick_scene.place,
                         "prop": stick_scene.prop,

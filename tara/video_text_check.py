@@ -97,8 +97,21 @@ def text_check_policy(manifest: dict | None) -> dict | None:
     caption_texts = [str(cue.get("text") or "")
                      for cue in plan.get("narration") or []
                      if isinstance(cue, dict)]
+    from tara.stick_figure import render_mode
+    from tara.stick_growth import caption_format, format_has_captions
+    growth = render_mode((manifest or {}).get("stick_render_mode")) == "growth"
+    fmt = caption_format((manifest or {}).get("stick_caption_format"),
+                         captions=bool((manifest or {}).get("stick_captions")))
     return {"deterministic_stick": True,
-            "intentional_captions": bool((manifest or {}).get("stick_captions")),
+            "intentional_captions": bool(
+                (manifest or {}).get("stick_captions"))
+            or (growth and format_has_captions(fmt)),
+            # Growth HUD (counters/labels/gap pill) is intentional
+            # deterministic text in the top band, like the caption pill.
+            "intentional_hud": bool(
+                growth and (manifest or {}).get("stick_hud") is not False),
+            "hud_band_top": [0.0, 0.18],
+            "caption_format": fmt,
             # Caption pill centre is at ~92.5% frame height (from top),
             # below the feet so legs stay visible.
             "caption_band_top": [0.86, 0.99],
@@ -141,6 +154,28 @@ def _adjudicate(result: dict, policy: dict | None) -> dict:
         if centre is not None and 0.0 <= centre <= 0.16:
             return {**result, "status": "clear",
                     "reason": "intentional_stick_captions",
+                    "detector_reason": reason, "policy": policy}
+    if policy.get("intentional_hud"):
+        # HUD counters/labels: numbers, cast names, DISTANCE/STEP/LEVEL.
+        ocr_words = set(re.findall(r"[a-z0-9]+",
+                                   str(result.get("text") or "").casefold()))
+        hud_words = {"distance", "progress", "step", "level", "m"} | set(
+            re.findall(r"[a-z0-9]+",
+                       " ".join(policy.get("caption_texts") or []).casefold()))
+        if ocr_words and all(w.isdigit() or w in hud_words
+                             for w in ocr_words):
+            return {**result, "status": "clear",
+                    "reason": "intentional_growth_hud",
+                    "detector_reason": reason, "policy": policy}
+        box = result.get("box") if isinstance(result.get("box"), dict) else {}
+        try:
+            centre = float(box["y"]) + float(box["height"]) / 2
+        except (KeyError, TypeError, ValueError):
+            centre = None
+        # Vision boxes: bottom-left origin; HUD top band is y >= 0.82.
+        if centre is not None and centre >= 0.82:
+            return {**result, "status": "clear",
+                    "reason": "intentional_growth_hud",
                     "detector_reason": reason, "policy": policy}
     return result
 

@@ -2223,7 +2223,15 @@ class VideoServiceMixin:
                     and not project["manifest"].get("lip_synced_requested")):
                 from tara.culinary_narration import mix_culinary_narration
                 mix_culinary_narration(output_path, speech_manifest, float(project["target_duration"]), run_conform, self.settings)
-            speech_review = ({"status": "not_requested"} if fast else review_video_speech(
+            from tara.stick_figure import is_stick_figure as _is_stick_fmt
+            from tara.stick_growth import caption_format as _cap_fmt
+            _wordless = bool(_is_stick_fmt(project.get("manifest") or {})
+                             and _cap_fmt((project.get("manifest") or {})
+                                          .get("stick_caption_format"))
+                             != "narration")
+            speech_review = ({"status": "not_requested",
+                              "reason": "wordless stick format"}
+                             if fast or _wordless else review_video_speech(
                 output_path, speech_manifest, float(project["target_duration"])))
             if not scene_approved:
                 speech_review = repair_duplicate_speech(output_path, speech_manifest, float(project["target_duration"]), speech_review)

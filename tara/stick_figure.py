@@ -68,8 +68,11 @@ def is_stick_figure(manifest_or_style) -> bool:
 
 
 def render_mode(value) -> str:
-    """Canonical stick render mode: depth3d, depth, or doodle."""
-    value = str(value or "").strip().lower()
+    """Canonical stick render mode: growth, depth3d, depth, or doodle."""
+    value = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if value in {"growth", "drawn_to_growth", "drawn_growth", "shorts",
+                 "glow", "cinematic_glow"}:
+        return "growth"
     if value in {"depth3d", "threejs", "three_js", "real_3d"}:
         return "depth3d"
     return "depth" if value in {
@@ -78,7 +81,8 @@ def render_mode(value) -> str:
 
 def render_mode_label(value) -> str:
     mode = render_mode(value)
-    return ("Real 3D stick set (three.js)" if mode == "depth3d"
+    return ("Drawn to Growth glow stick (9:16 Shorts)" if mode == "growth"
+            else "Real 3D stick set (three.js)" if mode == "depth3d"
             else "3D cinematic depth stick" if mode == "depth"
             else "Tile-doodle stick")
 
@@ -144,6 +148,14 @@ class Scene:
     time_offset: float = 0.0       # per-scene pose/gait phase (variety)
     pose_variant: int = 0          # gesture/framing variant per scene
     set_variant: int = 0           # set-dressing variant per scene
+    caption_format: str = "narration"  # narration|captions_only|music_only
+    hud: bool = True               # counters/labels overlay (growth mode)
+    music: bool = True             # activeness-matched score (growth mode)
+    energy: float = None           # explicit activeness override 0..1
+    scene_index: int = 0
+    scene_count: int = 1
+    counter_start: float = 0.0     # cumulative HUD counter offset
+    title: str = ""                # poster/thumbnail title
 
 
 _FEMALE_CUES = ("she", "her", "girl", "woman", "female", "lady",
@@ -1238,6 +1250,11 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
     ``progress`` (0..1 through the scene) drives the parallax camera pan;
     ``zoom`` is the camera zoom factor.
     """
+    if getattr(scene, "render_style", "doodle") == "growth":
+        from tara.stick_growth import render_growth_frame
+        return render_growth_frame(
+            cast, scene, t, width, height, labels, zoom, progress,
+            palette=palette, previous_direction=previous_direction)
     if getattr(scene, "render_style", "doodle") in ("depth", "depth3d"):
         # Cinematic depth: bean-head billboard character in a 3D set.
         from tara.stick_cinematic import render_cinematic_frame

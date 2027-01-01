@@ -29,7 +29,7 @@ import lineThumbnail from './assets/video-styles/line-art.jpg'
 import whiteboardThumbnail from './assets/video-styles/whiteboard.jpg'
 import handwritingThumbnail from './assets/video-styles/handwriting.jpg'
 import explainerThumbnail from './assets/video-styles/animated-explainer.jpg'
-import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection, stickCastModes, readStickCastMode, isStickFigureStyle, type StickCastMode, stickPalettes, readStickPalette, type StickPalette, voicePresets, readVoicePreset, type VoicePreset, stickRenderModes, readStickRenderMode, type StickRenderMode } from './stillNarration'
+import { effectiveAudioOptions, effectiveVoiceStyle, isStillNarrationStyle, readZoomDirection, stillNarrationVoiceStyles, zoomDirections, type ZoomDirection, stickCastModes, readStickCastMode, isStickFigureStyle, type StickCastMode, stickPalettes, readStickPalette, type StickPalette, voicePresets, readVoicePreset, type VoicePreset, stickRenderModes, readStickRenderMode, type StickRenderMode, stickCaptionFormats, readStickCaptionFormat, type StickCaptionFormat } from './stillNarration'
 
 const visualStyles = [
   { id: 'cinematic_cartoon_3d', label: 'Cartoon', description: 'Playful shapes and exaggerated expressions.' },
@@ -352,6 +352,9 @@ export default function NewVideoPage({ mount }: Props) {
   const [stickRenderMode, setStickRenderMode] = useState<StickRenderMode>('doodle')
   const [voicePreset, setVoicePreset] = useState<VoicePreset>('deep_narrator')
   const [stickCaptions, setStickCaptions] = useState(false)
+  const [stickCaptionFormat, setStickCaptionFormat] = useState<StickCaptionFormat>('narration')
+  const [stickHud, setStickHud] = useState(true)
+  const [stickMusic, setStickMusic] = useState(true)
   // Still-image styles (comic book, line art, animated explainer) are
   // narrated stills with a zoom move: narration is required and lip-sync
   // never applies, whatever stale state another style left behind.
@@ -760,6 +763,9 @@ export default function NewVideoPage({ mount }: Props) {
       setStickPalette(readStickPalette(manifest.stick_palette))
       setStickRenderMode(readStickRenderMode(manifest.stick_render_mode))
       setStickCaptions(Boolean(manifest.stick_captions))
+      setStickCaptionFormat(readStickCaptionFormat(manifest.stick_caption_format))
+      setStickHud(manifest.stick_hud !== false)
+      setStickMusic(manifest.stick_music !== false)
       const briefIds = manifest.brief_character_ids || manifest.character_ids
       setSelectedIds(isStickFigureStyle(readVisualStyle(manifest.visual_style)) ? []
         : Array.isArray(briefIds) ? briefIds.filter((value: unknown): value is string => typeof value === 'string') : [])
@@ -1088,7 +1094,7 @@ export default function NewVideoPage({ mount }: Props) {
   }
 
   const buildRequest = () => ({
-    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, stick_render_mode: stickRenderMode, stick_captions: stickCaptions, voice_preset: voicePreset, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
+    prompt: effectiveBrief, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, stick_render_mode: stickRenderMode, stick_captions: stickCaptions, stick_caption_format: stickCaptionFormat, stick_hud: stickHud, stick_music: stickMusic, voice_preset: voicePreset, target_duration: Number(outputDuration), auto_duration: true, fit_length_to_script: !requestedFormat.duration, aspect_ratio: outputAspect,
     episode_source_id: episodeSourceId,
     brief_reference_video_ids: referenceVideoIds,
     brief_reference_image_ids: referenceImageIds,
@@ -1215,7 +1221,7 @@ export default function NewVideoPage({ mount }: Props) {
     const mappedIds = isStickFigureStyle(visualStyle) ? [] : storyPlan ? [...new Set(storyPlan.characters.map(role => mapping[role.name]).filter((id): id is string => Boolean(id) && characters.some(character => character.id === id)))] : selectedIds
     const finalPrompt = storyPlan ? mappedCastPrompt(promptText, storyPlan, mapping, characters) : promptText
     return {
-      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, stick_render_mode: stickRenderMode, stick_captions: stickCaptions, voice_preset: voicePreset, title: derivedTitle,
+      mode: 'prompt', input_mode: directInput ? 'video_prompt' : inputMode, category, video_format: videoFormat, visual_style: requestStyle, voice_style: effectiveVoice, zoom_direction: zoomDirection, image_mode: imageMode, stick_cast_mode: stickCastMode, stick_palette: stickPalette, stick_render_mode: stickRenderMode, stick_captions: stickCaptions, stick_caption_format: stickCaptionFormat, stick_hud: stickHud, stick_music: stickMusic, voice_preset: voicePreset, title: derivedTitle,
       use_selected_settings: inputMode === 'video_prompt',
       prompt: directInput ? suppliedScript : (storyPlan ? finalPrompt.trim() : effectiveBrief),
       source_brief: directInput ? '' : effectiveBrief,
@@ -1273,7 +1279,7 @@ export default function NewVideoPage({ mount }: Props) {
       })
     }, 350)
     return () => { cancelled = true; window.clearTimeout(timer) }
-  }, [phase, plan, projectId, draftSaved, characterMapping, characters, editablePrompt, mappingPreviews, stickCastMode, stickPalette, stickRenderMode, stickCaptions, voicePreset])
+  }, [phase, plan, projectId, draftSaved, characterMapping, characters, editablePrompt, mappingPreviews, stickCastMode, stickPalette, stickRenderMode, stickCaptions, stickCaptionFormat, stickHud, stickMusic, voicePreset])
 
   const applyDirectSettings = (project: Record<string, any>) => {
     if (!directInput) return
@@ -1451,7 +1457,7 @@ export default function NewVideoPage({ mount }: Props) {
     const sampleTitle = `${title || projectTitle()} · 10s comparison`.slice(0, 120)
     const sampleBrief = `Create a ten second excerpt with a clear visual action and continuous objects from this story: ${brief || title || projectTitle()}`
     const settings = { visualStyle, selectedIds: isStickFigureStyle(visualStyle) ? [] : selectedIds, aspect, fps, resolution, narrationEnabled, ambientSoundEnabled,
-      narrationVolume, ambienceVolume, lipSyncEnabled, selectedVideoLanguages, zoomDirection, stickCastMode, stickPalette, stickRenderMode, stickCaptions, voicePreset }
+      narrationVolume, ambienceVolume, lipSyncEnabled, selectedVideoLanguages, zoomDirection, stickCastMode, stickPalette, stickRenderMode, stickCaptions, stickCaptionFormat, stickHud, stickMusic, voicePreset }
     resetToNewProject()
     setTitle(sampleTitle); setBrief(sampleBrief); setDuration('10')
     setVisualStyle(settings.visualStyle); setSelectedIds(settings.selectedIds); setAspect(settings.aspect)
@@ -1459,7 +1465,7 @@ export default function NewVideoPage({ mount }: Props) {
     setAmbientSoundEnabled(settings.ambientSoundEnabled)
     setNarrationVolume(settings.narrationVolume); setAmbienceVolume(settings.ambienceVolume)
     setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages); setZoomDirection(settings.zoomDirection)
-    setStickCastMode(settings.stickCastMode); setStickPalette(settings.stickPalette); setStickRenderMode(settings.stickRenderMode); setStickCaptions(settings.stickCaptions); setVoicePreset(settings.voicePreset)
+    setStickCastMode(settings.stickCastMode); setStickPalette(settings.stickPalette); setStickRenderMode(settings.stickRenderMode); setStickCaptions(settings.stickCaptions); setStickCaptionFormat(settings.stickCaptionFormat); setStickHud(settings.stickHud); setStickMusic(settings.stickMusic); setVoicePreset(settings.voicePreset)
     publishProjectHeader(sampleTitle)
     setNotice('Review this 10 second brief, then generate its prompt. Use the same saved sample for both flows.')
   }
@@ -1675,6 +1681,15 @@ export default function NewVideoPage({ mount }: Props) {
               {stickRenderModes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
             <label><input type="checkbox" checked={stickCaptions} onChange={event => { setStickCaptions(event.target.checked); setDraftSaved(false) }} /> Captions (narration line)</label>
+            {stickRenderMode === 'growth' && <>
+              <label htmlFor="cat-video-stick-caption-format">Caption format</label>
+              <select id="cat-video-stick-caption-format" value={stickCaptionFormat} onChange={event => { setStickCaptionFormat(readStickCaptionFormat(event.target.value)); setDraftSaved(false) }}>
+                {stickCaptionFormats.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+              <small>English 9:16 Shorts look: bean-head glow figures, sprint/walk gait, camera close-ups, counters HUD, activeness-matched music and a poster thumbnail. Narration uses the installed deep narrator voice.</small>
+              <label><input type="checkbox" checked={stickHud} onChange={event => { setStickHud(event.target.checked); setDraftSaved(false) }} /> HUD counters &amp; labels</label>
+              <label><input type="checkbox" checked={stickMusic} onChange={event => { setStickMusic(event.target.checked); setDraftSaved(false) }} /> Activeness-matched music</label>
+            </>}
           </div>}
           {!isStickFigureStyle(visualStyle) && <div className="cat-video-field">
             <label htmlFor="cat-video-image-mode">Image model</label>
@@ -1793,7 +1808,7 @@ export default function NewVideoPage({ mount }: Props) {
             </div>}
           </div>}
           {isStickFigureStyle(visualStyle)
-            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple stick figures' : 'One stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette · {stickRenderModes.find(([id]) => id === stickRenderMode)?.[1]}{stickCaptions ? ' · captions on' : ''}{voicePreset ? ` · ${voicePresets.find(([id]) => id === voicePreset)?.[1]}` : ''}. No gallery character is used at all — the stick cast comes from your brief and these settings.</p></div>
+            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple stick figures' : 'One stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette · {stickRenderModes.find(([id]) => id === stickRenderMode)?.[1]}{stickCaptions ? ' · captions on' : ''}{stickRenderMode === 'growth' ? ` · ${stickCaptionFormats.find(([id]) => id === stickCaptionFormat)?.[1]}${stickHud ? ' · HUD' : ''}${stickMusic ? ' · music' : ''}` : ''}{voicePreset ? ` · ${voicePresets.find(([id]) => id === voicePreset)?.[1]}` : ''}. No gallery character is used at all — the stick cast comes from your brief and these settings.</p></div>
             : <CharacterMappingPanel story={plan} mapping={characterMapping} library={characters} activeRole={mappingRole}
             setActiveRole={setMappingRole} change={changeMapping} styleLabel={styleLabel} styleId={requestStyle}
             previews={mappingPreviews} onPreview={(key, id) => { setMappingPreviews(current => ({ ...current, [key]: id })); setDraftSaved(false) }}

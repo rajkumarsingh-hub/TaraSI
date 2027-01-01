@@ -28,6 +28,14 @@ def prepare_timing(project, root, settings, stop, progress=None):
             "Tara writes one narration line per scene.")
     if not cues:
         return project, scenes, False
+    # Wordless stick formats (captions-only / music-only): scene time
+    # comes from caption reading time, no voice is synthesized, and
+    # the speech mix is silence that the score replaces per scene.
+    from tara.stick_growth import caption_format as _caption_format
+    no_voice = bool(still and is_stick_figure(manifest)
+                    and _caption_format(manifest.get("stick_caption_format"),
+                                        captions=bool(manifest.get("stick_captions")))
+                    != "narration")
     folder = Path(root) / "speech"
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Voice prep is proportional to audio length: synthesize unique
@@ -54,8 +62,17 @@ def prepare_timing(project, root, settings, stop, progress=None):
         if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError("A voice clip has no usable duration.")
         return key, str(audio), seconds
+    if no_voice:
+        for key, cue, _visible in unique:
+            words = len(str(cue.get("text") or "").split())
+            lengths[key] = max(1.6, words / 2.4 + 0.6)  # reading time
+            files[key] = ""
+        if progress:
+            progress("Caption timing ready (no voice in this format)…",
+                     stage="voice", fraction=1.0)
     with ThreadPoolExecutor(max_workers=min(4, len(unique) or 1)) as pool:
-        for key, audio, seconds in pool.map(_one, enumerate(unique)):
+        for key, audio, seconds in pool.map(
+                _one, enumerate([] if no_voice else unique)):
             files[key], lengths[key] = audio, seconds
             done += 1
             if progress:
@@ -113,7 +130,18 @@ def prepare_timing(project, root, settings, stop, progress=None):
                   "story_plan": {**plan, "dialogues": [],
                                  "narration": timed[False]}}
         check_stop(stop)
-        scene_speech(speech, duration, folder, lambda cmd: run(cmd, stop), settings)
+        if no_voice:
+            import wave as _wave
+            with _wave.open(str(folder / "mix.wav"), "wb") as wav:
+                wav.setnchannels(2)
+                wav.setsampwidth(2)
+                wav.setframerate(48000)
+                wav.writeframes(b"\x00\x00\x00\x00"
+                                * int(duration * 48000))
+            updated_manifest["narration_requested"] = False
+        else:
+            scene_speech(speech, duration, folder,
+                         lambda cmd: run(cmd, stop), settings)
         return ({**project, "target_duration": duration,
                  "manifest": updated_manifest}, timeline, True)
 

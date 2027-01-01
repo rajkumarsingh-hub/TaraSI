@@ -8,7 +8,7 @@ import CharacterVisualStylePicker, { characterVisualStyle } from '../../src/Char
 import NewVideoPage from '../../src/NewVideoPage'
 import SceneProductionProgress from '../../src/SceneProductionProgress'
 import VideoGenerationPipeline from '../../src/VideoGenerationPipeline'
-import { effectiveAudioOptions, isStillNarrationStyle, readStickRenderMode, readVoicePreset, readZoomDirection } from '../../src/stillNarration'
+import { effectiveAudioOptions, isStillNarrationStyle, readStickRenderMode, readStickCaptionFormat, readVoicePreset, readZoomDirection } from '../../src/stillNarration'
 import { genderMismatch } from '../../src/videoCastMapping'
 
 afterEach(() => { cleanup(); document.body.replaceChildren(); vi.unstubAllGlobals() })
@@ -156,12 +156,16 @@ describe('New Video still-narration controls and payloads', () => {
 
 describe('stick depth, captions and voice presets', () => {
   it('normalises render mode and voice preset with no silent default', () => {
+    expect(readStickRenderMode('growth')).toBe('growth')
     expect(readStickRenderMode('depth')).toBe('depth')
+    expect(readStickCaptionFormat('captions_only')).toBe('captions_only')
+    expect(readStickCaptionFormat('music_only')).toBe('music_only')
+    expect(readStickCaptionFormat('bogus')).toBe('narration')
     expect(readStickRenderMode('bogus')).toBe('doodle')
     expect(readVoicePreset('deep_narrator')).toBe('deep_narrator')
     expect(readVoicePreset('energetic_hindi')).toBe('energetic_hindi')
-    expect(readVoicePreset(undefined)).toBe('')
-    expect(readVoicePreset('bogus')).toBe('')
+    expect(readVoicePreset(undefined)).toBe('deep_narrator')
+    expect(readVoicePreset('bogus')).toBe('deep_narrator')
   })
 
   it('female comic story suggests the matching gallery character', () => {
