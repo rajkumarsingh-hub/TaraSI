@@ -860,6 +860,7 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
                 manifest, _scenes, audio_review, speech_review)
             if _verdict["status"] == "verified":
                 soundscape = {**soundscape, **_verdict}
+                soundscape.pop("reason", None)
         if speech_review["status"] in {"unavailable", "mismatch", "timing_mismatch", "duplicate", "extraneous"}:
             audio_review["status"] = "unavailable"
         if soundscape["status"] in {"unverified", "unavailable"}:

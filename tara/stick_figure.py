@@ -157,6 +157,12 @@ class Scene:
     counter_start: float = 0.0     # cumulative HUD counter offset
     title: str = ""                # poster/thumbnail title
     outcome: str = ""              # hero_wins|hero_loses|"" story payoff
+    action_sequence: list = field(default_factory=list)  # brief beats
+    prev_action: str = ""          # previous beat (sit/stand transition)
+    show_bench: bool = False       # bench set visible this scene
+    bench_offset: float = 0.0      # bench rel. figure (ahead/behind)
+    caption_progress_base: float = None   # cue-spanning caption reveal
+    caption_progress_span: float = None
 
 
 _FEMALE_CUES = ("she", "her", "girl", "woman", "female", "lady",
@@ -262,26 +268,30 @@ def build_cast(mode, names=None, count=None, brief=""):
 
 _ACTION_WORDS = [
     ("water", r"\b(water|waters|watering|watered)\b"),
-    ("run", r"\b(run|runs|running|race|chase|hurried|rushed|sprint|sprinting)\b"),
-    ("walk", r"\b(walk|walks|walking|goes|went|travel|journey|path|returned|reached)\b"),
-    ("sit", r"\b(sit|sits|sitting|sat|rest|rested|waited)\b"),
-    ("point", r"\b(point|points|shows|look|saw|noticed)\b"),
-    ("wave", r"\b(wave|waves|hello|goodbye|greet|welcomed)\b"),
+    ("sit", r"\b(sit|sits|sitting|sat|seated|rest|rested|waited)\b"),
+    ("stand", r"\b(stand|stands|standing|stood|gets up|got up|rises|rose)\b"),
+    ("sleep", r"\b(sleep|sleeps|sleeping|slept|dream)\b"),
+    ("run", r"\b(run|runs|running|ran|chase|hurried|rushed|sprint|sprints|sprinting)\b"),
+    ("walk", r"\b(walk|walks|walking|walked|goes|went|travel|returned|reached|climb|climbs|climbing)\b"),
+    ("point", r"\b(point|points|pointing|shows|look|saw|noticed)\b"),
+    ("wave", r"\b(wave|waves|waving|hello|goodbye|greet|welcomed)\b"),
     ("carry", r"\b(carry|carries|carrying|bring|brings|brought|planted)\b"),
     ("hold", r"\b(hold|holds|holding|umbrella|opened)\b"),
     ("jump", r"\b(jump|jumps|hop|leap|celebrated)\b"),
     ("think", r"\b(think|thinks|wonder|idea|plan|decided)\b"),
     ("talk", r"\b(say|says|talk|talks|ask|asks|tell|tells|promised)\b"),
-    ("sleep", r"\b(sleep|sleeps|sleeping|dream)\b"),
 ]
 _PLACE_WORDS = [
+    ("bench", r"\bbench\b"),
     ("stairs", r"\b(stairs|staircase|stairway|flight of steps|steps up|up the steps)\b|\bclimb(?:s|ed|ing)?\s+(?:up\s+)?(?:the\s+)?(?:steps|stairs|staircase|ladder)\b"),
     ("track", r"\b(track|race|racing|sprint|sprinting|finish line)\b"),
+    ("room", r"\b(room|bedroom|kitchen|living room)\b"),
+    ("street", r"\b(street|road|pavement|sidewalk)\b"),
     ("temple", r"\b(temple|mosque|church|gurudwara|prayer)\b"),
     ("market", r"\b(market|shop|bazaar|store)\b"), ("school", r"\b(school|class|teacher)\b"),
-    ("city", r"\b(city|street|traffic|building)\b"), ("river", r"\b(river|lake|pond|bridge)\b"),
+    ("city", r"\b(city|traffic|building)\b"), ("river", r"\b(river|lake|pond|bridge)\b"),
     ("farm", r"\b(farm|field|crop|farmer|garden|planted|sapling)\b"),
-    ("house", r"\b(house|home|room|kitchen|door)\b"),
+    ("house", r"\b(house|home|door)\b"),
     ("village", r"\b(village|tree|park)\b"),
 ]
 _PROP_WORDS = ["watering_can", "umbrella", "ball", "book", "bag", "basket", "lantern", "box", "kite", "pot", "stick"]
@@ -328,7 +338,13 @@ def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
     continuity = {"prop": "", "place": "", "time_of_day": "", "weather": ""}
     for beat_index, (beat, role) in enumerate(zip(beats[:12], roles)):
         low = beat.lower()
-        action = next((a for a, pat in _ACTION_WORDS if re.search(pat, low)), "stand")
+        # Earliest action verb in the beat wins (sequence order),
+        # never a priority scan where "walk/path" outranks a later
+        # "sits on the bench" in the same shot text.
+        _found = [(m.start(), order, a)
+                  for order, (a, pat) in enumerate(_ACTION_WORDS)
+                  for m in [re.search(pat, low)] if m]
+        action = min(_found)[2] if _found else "stand"
         from tara.stick_growth import literal_stairs as _literal_stairs
         if _literal_stairs(beat) and action == "stand":
             action = "walk"   # literal climb is locomotion, not standing
@@ -374,14 +390,27 @@ def plan_scenes(brief, mode="single", names=None, count=None, palette=None):
             action = ("point", "wave", "think", "talk")[beat_index % 4]
         if scenes and expr == "neutral" and scenes[-1].expression == "neutral":
             expr = ("happy", "surprised", "neutral", "happy")[beat_index % 4]
-        scenes.append(Scene(narration=beat, action=action, expression=expr,
-                            place=place, prop=prop, weather=weather,
-                            time_of_day=tod, figures=figures, arc_role=role,
-                            direction=direction, palette=chosen_palette,
-                            backwards=backwards,
-                            time_offset=beat_index * 0.37,
-                            pose_variant=beat_index % 4,
-                            set_variant=(beat_index // 2) % 4))
+        scene = Scene(narration=beat, action=action, expression=expr,
+                      place=place, prop=prop, weather=weather,
+                      time_of_day=tod, figures=figures, arc_role=role,
+                      direction=direction, palette=chosen_palette,
+                      backwards=backwards,
+                      time_offset=beat_index * 0.37,
+                      pose_variant=beat_index % 4,
+                      set_variant=(beat_index // 2) % 4)
+        # Explicit brief action sequence (bench sit/stand/walk...)
+        # drives the plan deterministically when it names a
+        # physical place or a posture action; ordinary stories keep
+        # the sentence-derived plan above.
+        from tara.stick_growth import (apply_brief_semantics,
+                                       parse_brief_semantics)
+        sem_beats = parse_brief_semantics(brief)
+        if len(sem_beats) >= 2 and any(
+                b["place"] == "bench" or b["action"] in
+                ("sit", "stand", "sleep") for b in sem_beats):
+            apply_brief_semantics(scene, sem_beats, beat_index,
+                                  len(beats[:12]))
+        scenes.append(scene)
     return cast, scenes
 
 

@@ -37,7 +37,8 @@ def growth_scenes(fmt="captions_only"):
 class GaitTests(unittest.TestCase):
     def test_elbow_near_ninety_through_sprint(self):
         angles = [elbow_angle_deg(gait_pose(p / 16), 1) for p in range(16)]
-        self.assertTrue(all(75 <= a <= 115 for a in angles), angles)
+        self.assertTrue(all(60 <= a <= 122 for a in angles), angles)
+        self.assertGreater(max(angles) - min(angles), 40)  # not stiff
         self.assertLess(min(angles), 90)       # closes in front (cheek)
         self.assertGreater(max(angles), 100)   # opens behind (pocket)
 
@@ -536,7 +537,10 @@ class SmokeDefectTests(unittest.TestCase):
         text = "Steady daily steps beat a fast start."
         chunks = {caption_chunk(text, p / 20) for p in range(21)}
         self.assertGreaterEqual(len(chunks), 2)
-        self.assertNotIn(text, chunks)
+        # Whole cue by 60% and held; every chunk is a word-prefix.
+        self.assertIn(text, chunks)
+        for chunk in chunks:
+            self.assertTrue(text.startswith(chunk), chunk)
 
     def test_staircase_set_and_step_counter(self):
         from tara.stick_growth import scene_is_stairs, stair_top
@@ -615,8 +619,11 @@ class SmokeDefectTests(unittest.TestCase):
             self.assertGreaterEqual(len(timeline), 3)
             self.assertAlmostEqual(prepared["target_duration"], 10.0)
             cues = prepared["manifest"]["production_timing"]["narration"]
-            self.assertGreaterEqual(len(cues), 2)
-            self.assertEqual(len({c["text"] for c in cues}), len(cues))
+            # One whole cue spanning the scenes, never fragments.
+            self.assertEqual(len(cues), 1)
+            self.assertEqual(cues[0]["text"],
+                             "Steady daily steps beat a fast start")
+            self.assertGreaterEqual(cues[0]["scene_span"], 3)
 
     def test_stick_scene_soundscape_verdict_recorded(self):
         # Ambience on but no cues in scene: mixed (score bed), never

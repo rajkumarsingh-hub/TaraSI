@@ -1175,6 +1175,24 @@ class VideoProduction:
         final = (scenes[-1].get("outcome") if scenes else None)
         return outcome_issues(outcome, final)
 
+    @staticmethod
+    def _brief_semantics_issues(project, state):
+        """Explicit brief action/place beats must be shown in order.
+
+        A bench+sitting brief rendered as street walking is blocked
+        here instead of silently exporting (Mac bench smoke).
+        """
+        manifest = project.get("manifest") or {}
+        if not is_stick_figure(manifest):
+            return []
+        from tara.stick_growth import semantics_issues
+        records = [(s.get("semantics") or {}) for s in
+                   state.get("scenes") or []]
+        if not any(records):
+            return []
+        return semantics_issues(
+            str(manifest.get("source_brief") or ""), records)
+
     def _start(self, root, state, operation):
         if str(root) in self.jobs:
             raise ValueError("Wait for the current scene operation to finish.")
@@ -2418,10 +2436,18 @@ class VideoProduction:
             frames = scene["end"] - scene["start"]
             extra = 0   # hard-cut assembly: no crossfade tail
             shot = scene.get("shot") or {}
-            lines = [str(c.get("text") or "") for c in narration
-                     if float(c.get("time_seconds", -1)) < end
-                     and float(c.get("time_seconds", -1))
-                     + float(c.get("duration_seconds") or 0) > start]
+            # ONE caption cue per scene: the cue with the greatest
+            # overlap with this scene (a spanning cue continues
+            # across its scenes; two cues never join in one pill).
+            def _overlap(c):
+                c_start = float(c.get("time_seconds", -1))
+                c_end = c_start + float(c.get("duration_seconds")
+                                        or duration)
+                return max(0.0, min(end, c_end) - max(start, c_start))
+            _cue = max(narration, key=_overlap, default=None)
+            if _cue is not None and _overlap(_cue) <= 0:
+                _cue = None
+            lines = [str(_cue.get("text") or "")] if _cue else []
             text = " ".join(str(shot.get(k) or "") for k in
                             ("scene_title", "location", "action",
                              "environment")) + " " + " ".join(lines)
@@ -2477,6 +2503,15 @@ class VideoProduction:
                 manifest["stick_captions"] = stick_scene.captions
             # Captions show the narration line only, never shot metadata.
             stick_scene.narration = " ".join(lines)
+            # Cue-spanning caption reveal: progress runs across the
+            # whole cue, never restarting/fragmenting at a scene cut.
+            if _cue is not None:
+                _cue_dur = float(_cue.get("duration_seconds")
+                                 or duration) or duration
+                stick_scene.caption_progress_base = (
+                    start - float(_cue.get("time_seconds", start))) \
+                    / _cue_dur
+                stick_scene.caption_progress_span = duration / _cue_dur
             # Story outcome contract from brief + full narration: the
             # final scenes must visually show this payoff.
             stick_scene.outcome = story_outcome(" ".join([
@@ -2525,6 +2560,33 @@ class VideoProduction:
             if continuity.get("action") == stick_scene.action == "stand":
                 stick_scene.action = ("point", "wave", "think",
                                       "talk")[i % 4]
+            # Literal brief semantics drive the scene plan: an
+            # explicit action sequence at physical places (bench
+            # sit -> stand -> street walk) is mapped onto the timed
+            # scenes deterministically, overriding planner/metadata
+            # keyword guesses.  Shot action is the fallback source.
+            from tara.stick_growth import (apply_brief_semantics,
+                                           parse_brief_semantics)
+            _sem_beats = parse_brief_semantics(
+                str(manifest.get("source_brief") or ""))
+            if len(_sem_beats) < 2:
+                _shot_beats = parse_brief_semantics(
+                    str(shot.get("action") or ""))
+                if any(b["place"] == "bench" or b["action"] in
+                       ("sit", "sleep") for b in _shot_beats):
+                    _sem_beats = _shot_beats
+            if _sem_beats and (len(_sem_beats) >= 2 or any(
+                    b["place"] == "bench" or b["action"] in
+                    ("sit", "stand", "sleep") for b in _sem_beats)):
+                apply_brief_semantics(stick_scene, _sem_beats, i,
+                                      len(state["scenes"]))
+            scene["semantics"] = {
+                "action": stick_scene.action,
+                "place": stick_scene.place,
+                "action_sequence": list(
+                    getattr(stick_scene, "action_sequence", []) or []),
+                "show_bench": bool(
+                    getattr(stick_scene, "show_bench", False))}
             stick_scene.time_offset = i * 0.37
             continuity = {"prop": stick_scene.prop,
                           "place": stick_scene.place,
@@ -3110,6 +3172,14 @@ class VideoProduction:
                         "Story outcome not shown: " + "; ".join(outcome_issues)
                         + ". Regenerate the final scene so the payoff "
                           "happens on screen before export.")
+                semantics_issues = self._brief_semantics_issues(
+                    project, state)
+                if semantics_issues:
+                    raise ValueError(
+                        "Brief actions not shown: "
+                        + "; ".join(semantics_issues)
+                        + ". Regenerate the scenes so every required "
+                          "action/place happens on screen before export.")
                 for scene in state["scenes"]:
                     scene["video_status"] = "approved"
                 state.update(status="ready", message="Scenes approved and ready to export.")
@@ -3239,6 +3309,8 @@ class VideoProduction:
             if not self._ensure_stick_poster(root, state, project):
                 return None
             if self._story_outcome_issues(project, state):
+                return None
+            if self._brief_semantics_issues(project, state):
                 return None
             self._save(root, state)
         return root, state

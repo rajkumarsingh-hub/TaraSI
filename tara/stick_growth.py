@@ -279,6 +279,236 @@ def literal_place(text):
     return ""
 
 
+# ------------------------------------------- literal brief semantics
+# Generic action-sequence contract for every story/style: when the
+# brief explicitly sequences physical actions at physical places
+# ("walks in, sits on a bench, stands, walks away down the street")
+# that sequence -- not a planner paraphrase, not a priority-ordered
+# keyword scan of shot metadata -- drives the scene plan.  The Mac
+# bench smoke planned correct shots yet rendered only night-street
+# walking because "walk/path" outranked "sit" and "bench" was not a
+# place at all.  Beats are parsed in textual order, mapped onto the
+# timed scenes deterministically, and validated as a subsequence so
+# a missing required place/action is flagged, never silently lost.
+_SEMANTIC_ACTIONS = [
+    ("sit", r"\b(sit|sits|sitting|sat|seated)\b"),
+    ("stand", r"\b(stand|stands|standing|stood|gets up|got up|"
+              r"rises|rose|rising)\b"),
+    ("sleep", r"\b(sleep|sleeps|sleeping|slept|lies down|lay down|"
+              r"lying down)\b"),
+    ("run", r"\b(run|runs|running|ran|sprint|sprints|sprinting|"
+            r"races|racing|chases|chasing)\b"),
+    ("walk", r"\b(walk|walks|walking|walked|climb|climbs|climbing|"
+             r"climbed)\b"),
+    ("point", r"\b(point|points|pointing|pointed)\b"),
+    ("wave", r"\b(wave|waves|waving|waved)\b"),
+    ("carry", r"\b(carry|carries|carrying|carried)\b"),
+]
+# Specific object/place nouns win over the generic setting around
+# them: a "street bench" is a bench set on a street, not just street.
+_SEMANTIC_PLACES = [
+    ("bench", r"\bbench\b"),
+    ("stairs", r"\b(stairs|staircase|stairway|flight of steps)\b"),
+    ("track", r"\b(track|finish line|starting line)\b"),
+    ("room", r"\b(room|bedroom|kitchen|living room)\b"),
+    ("street", r"\b(street|road|pavement|sidewalk)\b"),
+]
+_PLACE_EQUIV = {"bench": {"bench"}, "street": {"street", "city"},
+                "room": {"room", "house"}, "stairs": {"stairs"},
+                "track": {"track"}}
+_ACTION_EQUIV = {"carry": {"carry", "hold"}, "walk": {"walk", "hold",
+                 "carry", "climb"}, "run": {"run"},
+                 "stand": {"stand", "point", "wave", "talk", "think"},
+                 "sit": {"sit"}, "sleep": {"sleep"},
+                 "point": {"point"}, "wave": {"wave"}}
+
+
+def _semantic_place(clause, fallback=""):
+    for place, pattern in _SEMANTIC_PLACES:
+        if re.search(pattern, clause, re.I):
+            return place
+    return fallback
+
+
+def parse_brief_semantics(text):
+    """Ordered [{action, place}] beats explicitly sequenced in text.
+
+    Clauses split on sentence/comma/then boundaries; each action
+    verb takes the place named in its clause, else the last place
+    named before it (a bench stays the place for "stands up from
+    it").  Consecutive duplicates collapse.  Metaphorical language
+    ("steady steps", "race against time") yields no beats: only
+    literal action verbs count, and a bare "race" noun is a place
+    cue for a run beat, never a beat by itself.
+    """
+    text = str(text or "")
+    if not text.strip():
+        return []
+    beats, last_place = [], ""
+    # Keep clause offsets so a leading setting ("on a quiet street:
+    # the figure walks in") seeds the place for the first action.
+    clauses = re.split(
+        r"(?<=[.!?;:])\s+|,\s+|\s+\bthen\b\s+|\s+\band then\b\s+|"
+        r"\s+\band\b\s+(?=(?:walks?|sits?|stands?|runs?|sprints?|"
+        r"points?|waves?|sleeps?|carries|climbs?)\b)", text)
+    for clause in clauses:
+        low = clause.lower()
+        if re.search(r"\bactions?\b", low) or re.fullmatch(
+                r"\s*(clear\s+)?(sit|stand|walk|run|point|wave|"
+                r"sleep|carry)\s*", low):
+            continue          # meta summary ("clear sit/stand actions")
+        found = []
+        for action, pattern in _SEMANTIC_ACTIONS:
+            for m in re.finditer(pattern, low):
+                found.append((m.start(), action))
+        found.sort()
+        clause_place = _semantic_place(low)
+        if not found:
+            if clause_place:
+                last_place = clause_place
+            continue
+        for _pos, action in found:
+            place = clause_place or last_place
+            # "climbs the stairs" is locomotion on stairs; a climb
+            # with no stairs named is not a literal beat.
+            if action == "walk" and re.search(
+                    r"\bclimb", low) and place != "stairs" \
+                    and not re.search(r"\bwalk", low):
+                continue
+            if beats and beats[-1]["action"] == action \
+                    and beats[-1]["place"] == place:
+                continue
+            beats.append({"action": action, "place": place})
+        if clause_place:
+            last_place = clause_place
+    # A run beat in a race brief is on the track even when the word
+    # "track" itself never appears.
+    if beats and _LITERAL_TRACK_RE.search(text) \
+            and not re.search(r"\brace against time\b", text, re.I):
+        for beat in beats:
+            if beat["action"] == "run" and not beat["place"]:
+                beat["place"] = "track"
+    return beats
+
+
+def semantics_for_scene(beats, index, count):
+    """Beat(s) deterministically assigned to scene ``index`` of count.
+
+    Fewer beats than scenes: each beat holds for its proportional
+    share of scenes.  More beats than scenes: consecutive beats
+    group into one scene's action sequence (rendered in order
+    within the scene) so none is dropped.
+    """
+    beats = list(beats or [])
+    count = max(1, int(count or 1))
+    index = min(max(0, int(index or 0)), count - 1)
+    if not beats:
+        return []
+    if len(beats) <= count:
+        return [beats[min(len(beats) - 1,
+                          int((index + 0.5) * len(beats) / count))]]
+    start = index * len(beats) // count
+    end = max(start + 1, (index + 1) * len(beats) // count)
+    return beats[start:end]
+
+
+def apply_brief_semantics(scene, beats, index, count):
+    """Stamp the assigned beat(s) onto a scene; returns the beats.
+
+    Sets action/place from the first beat, the full ordered
+    ``action_sequence`` when grouped, ``prev_action`` for sit/stand
+    transitions, and ``show_bench`` once a bench has entered the
+    story (it stays in frame behind a walk-away, never vanishes).
+    """
+    assigned = semantics_for_scene(beats, index, count)
+    if not assigned:
+        return []
+    first = assigned[0]
+    scene.action = first["action"]
+    if first["place"]:
+        scene.place = first["place"]
+    scene.action_sequence = [dict(b) for b in assigned]
+    # Previous beat in story order (for sit->stand / walk->sit
+    # transitions) is the beat before this scene's first beat.
+    flat = list(beats)
+    pos = flat.index(first) if first in flat else 0
+    scene.prev_action = flat[pos - 1]["action"] if pos > 0 else ""
+    # Bench enters the set on the approach beat before the first
+    # bench beat and stays for the walk-away after it.
+    bench_positions = [j for j, b in enumerate(flat)
+                       if b["place"] == "bench"]
+    bench_seen = bool(bench_positions) and \
+        pos >= bench_positions[0] - 1
+    scene.show_bench = bool(bench_seen)
+    scene.bench_offset = 0.0
+    if bench_seen and first["action"] == "walk":
+        # Walking in: bench ahead.  Walking away after sitting:
+        # bench behind.  Either way it is visible in the set.
+        scene.bench_offset = -1.05 if scene.prev_action in (
+            "stand", "sit") else 1.05
+    return assigned
+
+
+def semantics_issues(text, scene_records):
+    """Required beats missing from the rendered scene records.
+
+    scene_records: [{action, place, action_sequence?}] in order.
+    Each explicit beat must appear as an ordered subsequence; a
+    bench+sitting brief with no bench sit scene is an export-
+    blocking defect, not a silent street walk.
+    """
+    beats = parse_brief_semantics(text)
+    if not beats:
+        return []
+    rendered = []
+    for record in scene_records or []:
+        seq = (record or {}).get("action_sequence") or [record or {}]
+        for entry in seq:
+            rendered.append((str(entry.get("action") or ""),
+                             str(entry.get("place") or "")))
+    issues, cursor = [], 0
+    for beat in beats:
+        actions = _ACTION_EQUIV.get(beat["action"], {beat["action"]})
+        places = _PLACE_EQUIV.get(beat["place"], {beat["place"]}) \
+            if beat["place"] else None
+        hit = None
+        for j in range(cursor, len(rendered)):
+            action, place = rendered[j]
+            if action in actions and (places is None
+                                      or place in places):
+                hit = j
+                break
+        if hit is None:
+            where = f" on/in the {beat['place']}" if beat["place"] else ""
+            issues.append(
+                f"brief requires '{beat['action']}'{where} but no "
+                f"scene shows it in sequence")
+        else:
+            cursor = hit + 1
+    return issues
+
+
+def hud_relevant(scene, figures=1):
+    """Counters only for competition / literal counter stories.
+
+    A single non-race figure walking/sitting must never grow a
+    DISTANCE race HUD; a step counter appears only for a literal
+    staircase climb.  Labels and captions are separate overlays
+    and are not gated by this.
+    """
+    if effective_outcome(scene) in RACE_OUTCOMES:
+        return True
+    if scene_is_stairs(scene):
+        return True
+    text = " ".join(str(getattr(scene, k, "") or "")
+                    for k in ("narration", "title"))
+    if figures >= 2 and re.search(
+            r"\b(race|racing|compete|competition|versus|vs\.?|"
+            r"finish line|overtake|ahead|behind)\b", text, re.I):
+        return True
+    return False
+
+
 # ------------------------------------------------ continuous race motion
 # A race is continuous forward motion with a speed differential,
 # never a position swap: both always move forward, early leader
@@ -544,7 +774,7 @@ def gait_pose(phase, speed=1.0, arm_amp=1.0, stride=1.0, walk=False):
     amp = ((0.11 + 0.07 * s) if walk else (0.155 + 0.115 * s)) * stride
     lift_scale = (0.20 + 0.22 * s) if walk else (0.34 + 0.38 * s)
     upper, fore = 0.175, 0.165
-    alpha_amp = math.radians((16 + 10 * s) if walk else (27 + 17 * s)) \
+    alpha_amp = math.radians((20 + 12 * s) if walk else (32 + 18 * s)) \
         * clamp(arm_amp, 0, 1.2)
     alpha_mid = math.radians(-6 if walk else -10)
     for i in range(2):
@@ -553,7 +783,11 @@ def gait_pose(phase, speed=1.0, arm_amp=1.0, stride=1.0, walk=False):
         p.feet[i] = (fx, p.hip_h - lift)
         w = math.tanh(1.35 * -math.cos(u * 2 * math.pi)) / math.tanh(1.35)
         alpha = alpha_mid + alpha_amp * w
-        elbow_ang = math.radians(95 - 14 * w)
+        # Elbow bend varies strongly through the swing (tight ~64deg
+        # driving forward, open ~118deg sweeping back): stiff
+        # near-constant elbows read as horizontal mannequin arms.
+        elbow_ang = math.radians((98 - 20 * w) if walk
+                                 else (91 - 27 * w))
         ex, ey = upper * math.sin(alpha), upper * math.cos(alpha)
         beta = alpha + (math.pi - elbow_ang)
         hx = ex + fore * math.sin(beta)
@@ -736,6 +970,28 @@ def pose_quality(pose, action):
         if action != "jump" and not 0.46 <= pose.hip_h <= 0.60:
             issues.append(f"{action} hip_h {pose.hip_h:.3f} off standing")
     return issues
+
+
+def blend_pose(a, b, k):
+    """Interpolate two poses (sit->stand / stand->sit transitions)."""
+    k = clamp(k)
+    out = Pose()
+    out.hip_h = lerp(a.hip_h, b.hip_h, k)
+    out.hip_dx = lerp(a.hip_dx, b.hip_dx, k)
+    out.lean = lerp(a.lean, b.lean, k)
+    out.head_dx = lerp(a.head_dx, b.head_dx, k)
+    out.head_dy = lerp(a.head_dy, b.head_dy, k)
+    out.shoulder_dy = lerp(a.shoulder_dy, b.shoulder_dy, k)
+    out.gaze = lerp(a.gaze, b.gaze, k)
+    out.feet = [(lerp(a.feet[i][0], b.feet[i][0], k),
+                 lerp(a.feet[i][1], b.feet[i][1], k)) for i in range(2)]
+    out.hands = [(lerp(a.hands[i][0], b.hands[i][0], k),
+                  lerp(a.hands[i][1], b.hands[i][1], k)) for i in range(2)]
+    out.shoulder_dx = [lerp(a.shoulder_dx[i], b.shoulder_dx[i], k)
+                       for i in range(2)]
+    out.shoulder_dy_i = [lerp(a.shoulder_dy_i[i], b.shoulder_dy_i[i], k)
+                         for i in range(2)]
+    return out
 
 
 def sanitize_pose(pose, action):
@@ -1305,92 +1561,81 @@ def caption_phrases(text, max_words=4):
 
 
 def caption_chunk(text, progress):
-    """Phrase visible at progress; phrases replace each other in turn.
+    """Caption text visible at cue progress: a prefix of THIS cue.
 
-    Phrase screen time is weighted by word count and the last phrase
-    starts by 85% of the scene, so captions keep up with the action
-    instead of lagging a beat behind it.
+    One cue per scene, shown whole: words reveal in order within
+    the cue's own duration, complete by 60% of the cue, then hold.
+    The displayed text is therefore always a word-prefix (or the
+    whole) of the current cue -- never a fragment of the previous
+    or next cue, never a truncated tail phrase replacing the line
+    (the Mac race frames showed "promising at first." alone, then
+    both payoff lines together).  ``progress`` is cue progress:
+    for a cue spanning scenes the caller passes progress across
+    the whole cue, so the reveal never restarts at a scene cut.
     """
-    phrases = caption_phrases(text)
-    if not phrases:
+    words = str(text or "").split()
+    if not words:
         return ""
-    weights = [max(1, len(p.split())) for p in phrases]
-    total = sum(weights)
-    target = clamp(progress) / 0.92 * total
-    acc = 0.0
-    for phrase, weight in zip(phrases, weights):
-        acc += weight
-        if target < acc:
-            return phrase
-    return phrases[-1]
+    shown = tableau_shown(len(words), clamp(progress) / 0.60 * 0.55) \
+        if progress is not None else len(words)
+    # tableau_shown completes by 55% of its input; scaling above
+    # completes the reveal by 60% of the cue and holds after.
+    return " ".join(words[:max(1, shown)])
 
 
 def caption_cue_schedule(texts, scene_count, total_seconds):
-    """Caption cues paced across the whole duration, deduped.
+    """Per-scene caption entries paced across the whole duration.
 
-    Generic captions-only pacing: phrase cues are distributed
-    across scenes (splitting the longest phrase when cues are
-    fewer than scenes, merging the smallest adjacent pair -- never
-    the payoff pair while an alternative exists -- when cues are
-    more), scene time is allocated proportionally to phrase word
-    count with a minimum readable duration per cue and a hold on
-    the final payoff cue.  Consecutive identical cues (the payoff
-    line repeated in the last two scenes) merge into ONE cue whose
-    duration spans both scenes (``scenes`` = span), so the viewer
-    never sees the same caption restart.  Total duration is
-    preserved exactly.  Returns [{text, start, duration, end,
-    scenes}] in story order; spans sum to scene_count.
+    One whole cue per scene: a cue is NEVER split into phrase
+    fragments to fill scenes (the bench smoke split "A quiet
+    moment on / a busy street." across two scenes) and never
+    repeated as a new cue.  Fewer cues than scenes: a cue spans
+    consecutive scenes (extra scenes go to the longest cues) and
+    every spanned entry carries the same ``cue_index`` /
+    ``cue_start`` / ``cue_duration`` so the renderer reveals it
+    once across the span.  More cues than scenes: adjacent whole
+    cues merge into one scene block (payoff pair last).  Consecutive
+    identical cues dedupe into one spanning cue.  Returns one entry
+    per scene [{text, start, duration, end, scenes, cue_index,
+    cue_start, cue_duration}]; total duration preserved exactly.
     """
     scene_count = max(1, int(scene_count or 1))
     total = max(0.5, float(total_seconds or 0.5))
     base = [str(text or "").strip() for text in texts or []]
     base = [text for text in base if text] or [""]
-    if len(base) == scene_count:
-        phrases = base            # one cue per scene, as planned
-    else:
-        phrases = []
-        for text in base:
-            phrases.extend(caption_phrases(text))
-        if not phrases:
-            phrases = [""]
-    # dedupe consecutive identical cues, remembering scene span
-    spans = []
-    deduped = []
-    for phrase in phrases:
-        key = " ".join(phrase.split()).casefold()
-        if deduped and " ".join(deduped[-1].split()).casefold() == key:
+    cues, spans = [], []
+    for text in base:
+        if cues and " ".join(cues[-1].split()).casefold() == \
+                " ".join(text.split()).casefold():
             spans[-1] += 1
         else:
-            deduped.append(phrase)
+            cues.append(text)
             spans.append(1)
-    phrases = deduped
-    while sum(spans) < scene_count:
-        # split the longest phrase at its midpoint (never duplicate
-        # a one-word phrase to pad the schedule)
-        candidates = [k for k in range(len(phrases))
-                      if len(phrases[k].split()) >= 2]
-        if not candidates:
-            spans[-1] += scene_count - sum(spans)
-            break
-        i = max(candidates, key=lambda k: len(phrases[k].split()))
-        words = phrases[i].split()
-        mid = (len(words) + 1) // 2
-        phrases[i:i + 1] = [" ".join(words[:mid]), " ".join(words[mid:])]
-        if spans[i] > 1:
-            spans[i:i + 1] = [(spans[i] + 1) // 2, spans[i] // 2]
-        else:
-            spans[i:i + 1] = [1, 1]
-    while sum(spans) > scene_count and len(phrases) > 1:
-        # merge smallest adjacent pair into one scene; exclude the
-        # payoff pair (last two) while any other pair exists
-        limit = len(phrases) - 1
-        candidates = range(limit - 1) if limit > 1 else range(limit)
-        i = min(candidates,
-                key=lambda k: len(phrases[k].split())
-                + len(phrases[k + 1].split()))
-        phrases[i:i + 2] = [phrases[i] + " " + phrases[i + 1]]
-        spans[i:i + 2] = [max(1, spans[i] + spans[i + 1] - 1)]
-    weights = [max(1, len(p.split())) for p in phrases]
+    if len(cues) > scene_count:
+        # Merge smallest adjacent whole-cue pair until cues fit
+        # scenes; the payoff pair merges only as a last resort.
+        spans = [1] * len(cues)
+        while len(cues) > scene_count:
+            limit = len(cues) - 1
+            candidates = range(limit - 1) if limit > 1 else range(limit)
+            i = min(candidates,
+                    key=lambda k: len(cues[k].split())
+                    + len(cues[k + 1].split()))
+            cues[i:i + 2] = [cues[i] + " " + cues[i + 1]]
+            spans[i:i + 2] = [1]
+    else:
+        # Distribute spare scenes to the longest cues (they need
+        # the reading time); each spanned cue stays ONE cue.
+        spans = [1] * len(cues)
+        spare = scene_count - len(cues)
+        order = sorted(range(len(cues)),
+                       key=lambda k: -len(cues[k].split()))
+        k = 0
+        while spare > 0 and order:
+            spans[order[k % len(order)]] += 1
+            spare -= 1
+            k += 1
+    weights = [max(1, len(c.split())) for c in cues]
     minimums = [clamp(0.9 + 0.28 * w, 1.2, 3.2) * span
                 for w, span in zip(weights, spans)]
     minimums[-1] += 0.6                      # payoff hold
@@ -1399,22 +1644,30 @@ def caption_cue_schedule(texts, scene_count, total_seconds):
         durations = [m + extra * w / sum(weights)
                      for m, w in zip(minimums, weights)]
     else:
-        share_weights = [w + (2.0 if i == len(weights) - 1 else 0.0)
-                         for i, w in enumerate(weights)]
-        floor = min(1.2, total / max(1, len(phrases)) * 0.8)
-        durations = [floor] * len(phrases)
-        remaining = total - floor * len(phrases)
-        for i, w in enumerate(share_weights):
-            durations[i] += remaining * w / sum(share_weights)
+        share = [w + (2.0 if i == len(weights) - 1 else 0.0)
+                 for i, w in enumerate(weights)]
+        floor = min(1.2, total / max(1, len(cues)) * 0.8)
+        durations = [floor] * len(cues)
+        remaining = total - floor * len(cues)
+        for i, w in enumerate(share):
+            durations[i] += remaining * w / sum(share)
     schedule, cursor = [], 0.0
-    for text, duration, span in zip(phrases, durations, spans):
-        schedule.append({"text": text, "start": round(cursor, 3),
-                         "duration": round(duration, 3),
-                         "end": round(cursor + duration, 3),
-                         "scenes": span})
-        cursor += duration
+    for cue_index, (text, duration, span) in enumerate(
+            zip(cues, durations, spans)):
+        cue_start = cursor
+        for _ in range(span):
+            share_d = duration / span
+            schedule.append({
+                "text": text, "start": round(cursor, 3),
+                "duration": round(share_d, 3),
+                "end": round(cursor + share_d, 3), "scenes": span,
+                "cue_index": cue_index,
+                "cue_start": round(cue_start, 3),
+                "cue_duration": round(duration, 3)})
+            cursor += share_d
     schedule[-1]["end"] = round(total, 3)
-    schedule[-1]["duration"] = round(total - schedule[-1]["start"], 3)
+    schedule[-1]["duration"] = round(
+        total - schedule[-1]["start"], 3)
     return schedule
 
 
@@ -1497,7 +1750,10 @@ def caption_lines(ctx, chunk, max_w=920):
     for size in range(64, 39, -4):
         if ctx.text_w(chunk, size) <= max_w:
             return [chunk], size
-    for size in range(56, 35, -4):
+    # Wrap to at most 3 lines, shrinking as needed: EVERY word of
+    # the cue is shown (dropping leading words was a truncation
+    # defect), the pill just grows upward from the safe zone.
+    for size in range(56, 27, -4):
         lines, line = [], ""
         for w in words:
             trial = (line + " " + w).strip()
@@ -1508,14 +1764,13 @@ def caption_lines(ctx, chunk, max_w=920):
                 line = trial
         if line:
             lines.append(line)
-        if len(lines) <= 2 and all(ctx.text_w(l, size) <= max_w
+        if len(lines) <= 3 and all(ctx.text_w(l, size) <= max_w
                                    for l in lines):
             return lines, size
-    # Last resort: keep the last words that fit on two lines.
-    size = 36
-    kept = words[-8:]
-    mid = (len(kept) + 1) // 2
-    return [" ".join(kept[:mid]), " ".join(kept[mid:])], size
+    size = 28
+    per = (len(words) + 2) // 3
+    return [" ".join(words[i:i + per])
+            for i in range(0, len(words), per)][:3], size
 
 
 def hud_counter_values(scene, t, index, count):
@@ -1702,143 +1957,91 @@ def _hud_counters(ctx, cast, scene, t, progress, index, count):
         _draw_goal_bar(ctx, state)
 
 
+def caption_progress_for(scene, progress):
+    """Cue progress for a scene: across the whole cue when the
+    scene carries cue timing (spanning cues never restart)."""
+    base = getattr(scene, "caption_progress_base", None)
+    span = getattr(scene, "caption_progress_span", None)
+    if base is None or span is None:
+        return clamp(progress)
+    return clamp(float(base) + float(span) * clamp(progress))
+
+
+def _caption_pill(ctx, scene, progress, fmt):
+    """Caption pill: ALWAYS bottom safe-zone, every format/scene.
+
+    Tableau payoff included -- caption text never moves to the top
+    and never loses its pill (bench smoke late frames).  One cue,
+    word-prefix reveal complete by 60% of the cue, then hold.
+    Returns the displayed text ("" when no caption) for tests.
+    """
+    if not format_has_captions(fmt):
+        return ""
+    text = (getattr(scene, "narration", "") or "").strip()
+    if not text:
+        return ""
+    chunk = caption_chunk(text, caption_progress_for(scene, progress))
+    if not chunk:
+        return ""
+    accent = accent_word(text)
+    lines, size = caption_lines(ctx, chunk, max_w=920)
+    line_h = int(size * 1.28)
+    pill_h = line_h * len(lines) + 36
+    total = max(ctx.text_w(l, size) for l in lines)
+    # Bottom-anchored safe zone: pill bottom at 1840 design units
+    # (above the platform UI strip), growing upward if wrapped.
+    y = 1840 - pill_h / 2
+    x0 = max(24, 540 - total / 2 - 34)
+    x1 = min(W - 24, 540 + total / 2 + 34)
+    ctx.d.rounded_rectangle(
+        [x0 * ctx.ss, (y - pill_h / 2) * ctx.ss,
+         x1 * ctx.ss, (y + pill_h / 2) * ctx.ss],
+        radius=26 * ctx.ss, fill=(4, 6, 12, 238),
+        outline=(244, 183, 64, 90), width=max(1, int(2 * ctx.ss)))
+    ly = y - line_h * (len(lines) - 1) / 2
+    for line in lines:
+        words = line.split()
+        widths = [ctx.text_w(w + " ", size) for w in words]
+        x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
+        for w, ww in zip(words, widths):
+            col = GOLD_TXT if w.strip(".,!?").lower() == accent else WHITE
+            ctx.text((x, ly), w, size, col + (255,), anchor="lm")
+            x += ww
+        ly += line_h
+    return chunk
+
+
 def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
-    if tableau and len(scene.figures or [0]) < 2:
-        tableau = True
-    elif tableau:
-        # Payoff keeps distance HUD (final gap verifiable) and puts
-        # payoff text below the gap pill, never over counters.
-        _hud_counters(ctx, cast, scene, t, progress, index, count)
-        text = (getattr(scene, "narration", "") or "").strip()
-        if text and format_has_captions(fmt):
-            words = text.split()
-            shown = tableau_shown(len(words), progress)
-            accent = accent_word(text)
-            goal_state, _o = _goal_state_for_hud(scene, progress, index, count)
-            # Race payoff: text goes to the caption zone at the
-            # bottom so the finish gantry, crossing and figure
-            # labels in the centre frame are never covered by it.
-            lines, size, y, _b = tableau_layout(
-                ctx, text, top=1420 if goal_state is not None else 380)
-            if goal_state is not None and lines:
-                # dark backdrop so payoff text never fights track
-                # lines / warm grade behind it
-                bw = max(ctx.text_w(l, size) for l in lines) / 2 + 44
-                bh = int(size * 1.24) * len(lines)
-                ctx.d.rounded_rectangle(
-                    [(540 - bw) * ctx.ss, (y - size * 0.72) * ctx.ss,
-                     (540 + bw) * ctx.ss, (y + bh - size * 0.30) * ctx.ss],
-                    radius=30 * ctx.ss, fill=(4, 6, 12, 238),
-                    outline=(244, 183, 64, 90),
-                    width=max(1, int(2 * ctx.ss)))
-            idx = 0
-            for line in lines:
-                line_words = line.split()
-                widths = [ctx.text_w(w + " ", size) for w in line_words]
-                x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
-                for w, ww in zip(line_words, widths):
-                    if idx < shown:
-                        col = GOLD_TXT if w.strip(".,").lower() == accent else WHITE
-                        ctx.text((x, y), w, size, col + (255,), anchor="lm")
-                    x += ww; idx += 1
-                y += int(size * 1.24)
-        return
-    if tableau:
-        text = (getattr(scene, "narration", "") or "").strip()
-        if text and format_has_captions(fmt):
-            words = text.split()
-            shown = tableau_shown(len(words), progress)
-            accent = accent_word(text)
-            lines, size, y, _bottom = tableau_layout(ctx, text)
-            idx = 0
-            for line in lines:
-                line_words = line.split()
-                widths = [ctx.text_w(w + " ", size) for w in line_words]
-                x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
-                for w, ww in zip(line_words, widths):
-                    if idx < shown:
-                        col = GOLD_TXT if w.strip(".,").lower() == accent \
-                            else WHITE
-                        ctx.text((x, y), w, size, col + (255,), anchor="lm")
-                    x += ww
-                    idx += 1
-                y += int(size * 1.24)
-        return
-    # top scrim
-    for i in range(40):
-        ctx.rect([0, i * 10, W, i * 10 + 10],
-                 fill=(3, 5, 10, int(150 * (1 - i / 40))))
+    """Counters (competition/literal-counter only) + caption pill.
+
+    HUD gating: a single non-race figure gets NO distance/race HUD
+    (step counter only for a literal staircase); captions are
+    drawn regardless of counters/tableau, always in the bottom
+    pill.  The tableau payoff is the final cue in that same pill
+    as one block -- never top text, never two cues together.
+    """
     idxs = scene.figures or [0]
-    value, unit = counter_value(scene, t, index)
-    if len(idxs) >= 2:
-        names = [cast[i % len(cast)].name.upper()[:14] for i in idxs[:2]]
-        scene._hud_progress = progress
-        vals, unit = hud_counter_values(scene, t, index, count)
-        ctx.text((540, 52), "DISTANCE" if unit == "M" else "STEPS",
-                 34, MUTED + (255,), spacing=16)
-        cols = [WHITE, RIVAL]
-        for n, (name, val) in enumerate(zip(names, vals)):
-            cx = 272 if n == 0 else 808
-            ctx.text((cx, 104), name, 45,
-                     (GOLD_TXT if n == 0 else RIVAL) + (255,),
-                     spacing=2)
-            ctx.text((cx, 182), f"{val} {unit}" if unit == "M"
-                     else f"{val}", 100, cols[n] + (255,))
-        ctx.line([(540, 80), (540, 222)], (100, 114, 142, 170), 2)
-        if t > 0.05:
-            diff = vals[0] - vals[1]
-            label = hud_gap_label(names, vals, unit)
-            col = GOLD_TXT if diff >= 0 else RIVAL
-            w = ctx.text_w(label, 44) + 56
-            ctx.d.rounded_rectangle(
-                [(540 - w / 2) * ctx.ss, 240 * ctx.ss,
-                 (540 + w / 2) * ctx.ss, 304 * ctx.ss],
-                radius=32 * ctx.ss, fill=(8, 11, 20, 220),
-                outline=col + (220,), width=max(1, int(3 * ctx.ss)))
-            ctx.text((540, 273), label, 44, col + (255,), spacing=2)
-        state, outcome = _goal_state_for_hud(scene, progress, index, count)
-        if state is not None and len(vals) >= 2:
-            _draw_goal_bar(ctx, state)
-    else:
-        name = cast[idxs[0] % len(cast)].name.upper()[:18]
-        state, outcome = _goal_state_for_hud(scene, progress, index, count)
-        if state is not None:
-            # Solo race/time-trial counter IS the race distance, so it
-            # reaches finish_m on the crossing frame like the bar dot.
-            value, unit = state["hero_m"], "M"
-        ctx.text((540, 58), name, 44, GOLD_TXT + (255,), spacing=6)
-        ctx.text((540, 150), f"{int(value)} {unit}" if unit == "M"
-                 else f"STEP {int(value)} / {count}", 92, WHITE + (255,))
-        if state is not None:
-            _draw_goal_bar(ctx, state, y=330.0, solo=True)
-    # caption pill (never in music-only)
-    if format_has_captions(fmt) and getattr(scene, "narration", ""):
-        chunk = caption_chunk(scene.narration, progress)
-        if chunk:
-            accent = accent_word(scene.narration)
-            lines, size = caption_lines(ctx, chunk, max_w=920)
-            line_h = int(size * 1.28)
-            pill_h = line_h * len(lines) + 36
-            total = max(ctx.text_w(l, size) for l in lines)
-            y = min(1768 - pill_h / 2, 1840 - pill_h)  # safe zone
-            x0 = max(24, 540 - total / 2 - 34)
-            x1 = min(W - 24, 540 + total / 2 + 34)
-            ctx.d.rounded_rectangle(
-                [x0 * ctx.ss, (y - pill_h / 2) * ctx.ss,
-                 x1 * ctx.ss, (y + pill_h / 2) * ctx.ss],
-                radius=26 * ctx.ss, fill=(4, 6, 12, 238),
-                outline=(244, 183, 64, 90), width=max(1, int(2 * ctx.ss)))
-            ly = y - line_h * (len(lines) - 1) / 2
-            for line in lines:
-                words = line.split()
-                widths = [ctx.text_w(w + " ", size) for w in words]
-                x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
-                for w, ww in zip(words, widths):
-                    col = GOLD_TXT if w.strip(".,!?").lower() == accent \
-                        else WHITE
-                    ctx.text((x, ly), w, size, col + (255,), anchor="lm")
-                    x += ww
-                ly += line_h
+    if getattr(scene, "hud", True) and hud_relevant(scene, len(idxs)):
+        if len(idxs) >= 2:
+            _hud_counters(ctx, cast, scene, t, progress, index, count)
+        else:
+            for i in range(40):
+                ctx.rect([0, i * 10, W, i * 10 + 10],
+                         fill=(3, 5, 10, int(150 * (1 - i / 40))))
+            value, unit = counter_value(scene, t, index)
+            name = cast[idxs[0] % len(cast)].name.upper()[:18]
+            state, _outcome = _goal_state_for_hud(
+                scene, progress, index, count)
+            if state is not None:
+                value, unit = state["hero_m"], "M"
+            ctx.text((540, 58), name, 44, GOLD_TXT + (255,), spacing=6)
+            ctx.text((540, 150),
+                     f"{int(value)} {unit}" if unit == "M"
+                     else f"STEP {int(value)} / {count}",
+                     92, WHITE + (255,))
+            if state is not None:
+                _draw_goal_bar(ctx, state, y=330.0, solo=True)
+    return _caption_pill(ctx, scene, progress, fmt)
 
 
 # ---------------------------------------------------------------- render
@@ -1861,17 +2064,19 @@ def _figure_label(ctx, x, y, name, color):
 
 
 def label_layout(marks, widths, banner_rect=None, min_y=462.0):
-    """Place figure name labels without stacking or banner overlap.
+    """Place figure name labels: always present, never stacked.
 
     marks: (head_x, head_top_y, name, colour) design coords.
     Returns [(x, y, name, colour, head_x, head_top_y, visible)].
-    Labels keep a minimum centre separation (shifted sideways, not
-    stacked over each other's heads), stay below the HUD zone, and
-    a label that would cover the FINISH banner is suppressed (the
-    name is already in the HUD counters) rather than truncating
-    the banner text.  Shifted labels get a leader dot in the caller.
+    Every cast member in frame keeps a visible label: a label that
+    would cover the FINISH banner is OFFSET below/above it (with a
+    leader line in the caller), never removed (RIVAL label missing
+    at 9.9s).  Pairwise minimum separation holds on BOTH axes:
+    labels are separated sideways by (w1+w2)/2+26 or vertically by
+    84, whichever the frame allows, so overtake labels cannot
+    stack over each other's heads.
     """
-    placed = []
+    placed = []                     # (x, y, w)
     order = sorted(range(len(marks)), key=lambda i: marks[i][0])
     result = [None] * len(marks)
     for idx in order:
@@ -1883,22 +2088,30 @@ def label_layout(marks, widths, banner_rect=None, min_y=462.0):
             bx0, by0, bx1, by1 = banner_rect
             if (x - w / 2 < bx1 + 8 and x + w / 2 > bx0 - 8
                     and y - 34 < by1 + 8 and y + 34 > by0 - 8):
-                result[idx] = (x, y, name, col, hx, top_y, False)
-                continue                # never cover FINISH text
-        for _ in range(24):             # sideways separation first
+                # Offset, never suppress: below the banner if that
+                # stays above the heads' zone, else above it.
+                below = by1 + 46
+                y = below if below < top_y + 120 else max(min_y,
+                                                          by0 - 46)
+        for _ in range(40):
             clash = None
             for px, py, pw in placed:
-                if abs(y - py) < 80 and abs(x - px) < (w + pw) / 2 + 26:
-                    clash = (px, pw)
+                if abs(y - py) < 84 and abs(x - px) < (w + pw) / 2 + 26:
+                    clash = (px, py, pw)
                     break
             if clash is None:
                 break
-            px, pw = clash
+            px, py, pw = clash
             need = (w + pw) / 2 + 26
-            x = px + need if hx >= px else px - need
-            x = clamp(x, w / 2 + 16, W - w / 2 - 16)
-            if abs(x - px) < need - 1:  # no sideways room: stagger up
-                y -= 84
+            side = 1 if hx >= px else -1
+            moved = clamp(px + side * need, w / 2 + 16, W - w / 2 - 16)
+            if abs(moved - px) >= need - 1:
+                x = moved
+            else:
+                # No sideways room: stagger vertically (down first,
+                # it keeps labels near their heads; up if clamped).
+                y = py + 84 if py + 84 < 1500 else py - 84
+                y = max(y, min_y)
                 x = clamp(hx, w / 2 + 16, W - w / 2 - 16)
         visible = bool(name)
         if visible:
@@ -1914,8 +2127,10 @@ def _draw_labels(ctx, marks, banner_rect=None):
             marks, widths, banner_rect):
         if not visible:
             continue
-        if abs(x - hx) > 70:            # leader line + dot to the head
-            ctx.line([(x, y + 34), (hx, top_y - 6)], col + (200,), 3)
+        if abs(x - hx) > 40 or abs(y - (top_y - 46)) > 40:
+            # leader line + dot from label to its head
+            ctx.line([(x, y + 34 if y < top_y else y - 34),
+                      (hx, top_y - 6)], col + (200,), 3)
             ctx.ellipse([hx - 7, top_y - 13, hx + 7, top_y + 1],
                         fill=col + (255,))
         _figure_label(ctx, x, y, name, col)
@@ -1943,7 +2158,10 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     img, label_marks, _info = render_cinematic3d_scene(
         cast, scene, t, width, height, progress=progress, zoom=zoom,
         warm=warm, tableau=tableau)
-    if len(idxs) >= 2 and getattr(scene, "hud", True):
+    # Labels always present for cast in frame (offset, never
+    # suppressed over the banner); counters gated inside _hud;
+    # caption pill always bottom safe-zone.
+    if len(idxs) >= 2:
         hud_label_ctx = _Ctx.__new__(_Ctx)
         hud_label_ctx.ss = width / W
         hud_label_ctx.cw, hud_label_ctx.ch = width, height
@@ -1952,16 +2170,13 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
         banner = (_info.get("finish_screen") or {}).get("banner_rect")
         _draw_labels(hud_label_ctx, label_marks, banner)
         img = hud_label_ctx.img
-    # HUD after camera move: always readable / in safe area
-    if getattr(scene, "hud", True):
-        hud_ctx = _Ctx.__new__(_Ctx)
-        hud_ctx.ss = width / W
-        hud_ctx.cw, hud_ctx.ch = width, height
-        hud_ctx.img = img.convert("RGB")
-        hud_ctx.d = ImageDraw.Draw(hud_ctx.img, "RGBA")
-        _hud(hud_ctx, cast, scene, t, progress, index, count, fmt, tableau)
-        img = hud_ctx.img
-    return img
+    hud_ctx = _Ctx.__new__(_Ctx)
+    hud_ctx.ss = width / W
+    hud_ctx.cw, hud_ctx.ch = width, height
+    hud_ctx.img = img.convert("RGB")
+    hud_ctx.d = ImageDraw.Draw(hud_ctx.img, "RGBA")
+    _hud(hud_ctx, cast, scene, t, progress, index, count, fmt, tableau)
+    return hud_ctx.img
 
 
 def _prop(ctx, prop, x, y, h, t):

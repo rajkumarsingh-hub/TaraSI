@@ -721,6 +721,23 @@ def export_soundscape_verdict(manifest, scenes, audio_review,
                                 .get("ambience_requested")))
 
 
+def align_scene_soundscape_reviews(reviews, verdict):
+    """Per-scene reviews aligned with the export verdict.
+
+    Captions-only/music-only: the activeness score is the whole
+    soundscape, so once the export verdict verifies (score present,
+    loudness in range) every scene review is "verified" -- a stale
+    per-scene "mixed"/"unverified" list beside a verified top
+    verdict (Mac bc7bc2e) is a reporting defect, not a mix defect.
+    Other verdicts leave the per-scene list untouched.
+    """
+    verdict = verdict or {}
+    if verdict.get("status") == "verified" and \
+            verdict.get("format") in ("captions_only", "music_only"):
+        return ["verified"] * len(reviews or [])
+    return list(reviews or [])
+
+
 def dedupe_attention_reasons(reasons, soundscape_status=None):
     """Dedupe attention reasons; drop stale soundscape reasons once
     the final verdict verified/mixed/not-requested."""

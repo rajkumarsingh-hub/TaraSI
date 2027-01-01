@@ -828,10 +828,12 @@ def set_kind(scene):
         return "track"
     place = getattr(scene, "place", "village")
     action = getattr(scene, "action", "stand")
-    if place == "house" and action in ("sit", "sleep", "stand", "think",
-                                       "talk", "point", "wave", "hold"):
+    if place == "room" or (place == "house" and action in (
+            "sit", "sleep", "stand", "think", "talk", "point",
+            "wave", "hold")):
         return "room"
-    if place in ("city", "market", "school", "temple", "village", "house"):
+    if place in ("city", "market", "school", "temple", "village",
+                 "house", "bench", "street"):
         return "street"
     return "plain"
 
@@ -842,7 +844,7 @@ def _ground(cv, cam, cx, warm, track=False):
         z1 = z0 + 0.60
         k = i / 15
         if track:
-            base = mix((48, 56, 88), (26, 32, 54), k)
+            base = mix((62, 72, 108), (34, 42, 70), k)
         else:
             base = mix((52, 62, 84), (22, 28, 44), k)
         if warm:
@@ -854,7 +856,7 @@ def _ground(cv, cam, cx, warm, track=False):
             pa = cam.project((cx - 42, 0.01, z))
             pb = cam.project((cx + 55, 0.01, z))
             if pa and pb:
-                cv.line([pa, pb], (222, 232, 246, 150),
+                cv.line([pa, pb], (232, 240, 252, 195),
                         min(4, max(2, 0.045 * cam.scale(pa[2]))))
         # cross lines every 10 race metres, world-anchored absolute
         step = 10 * WORLD_SCALE
@@ -873,7 +875,7 @@ def _ground(cv, cam, cx, warm, track=False):
             if p and 0 < p[0] < cv.width and 0 < p[1] < cv.height:
                 ln = (0.3 + r * 0.8) * cam.scale(p[2]) * 0.4
                 cv.line([(p[0], p[1]), (p[0] + ln, p[1])],
-                        (180, 200, 230, int(14 + r * 30)), 2)
+                        (190, 210, 240, int(26 + r * 44)), 2)
     else:
         x = cx - 14 + (-(cx % 1.4))
         while x < cx + 15:                      # pavement slab joints
@@ -913,8 +915,8 @@ def _crowd_layer(cv, cam, cx, t, cheer, warm):
         fx = cx - 32 + i * 9
         p = cam.project((fx, 6.9, 15))
         if p and -100 < p[0] < cv.width + 100:
-            paste_glow(cv, p[0], p[1], 0.055 * cv.width,
-                       (205, 228, 255), 0.5)
+            paste_glow(cv, p[0], p[1], 0.085 * cv.width,
+                       (205, 228, 255), 0.75)
             cv.ellipse([p[0] - 4, p[1] - 4, p[0] + 4, p[1] + 4],
                        (240, 248, 255, 255))
     for i in range(10):                         # ad boards (live)
@@ -933,7 +935,7 @@ def _build_crowd(cv, cam, cx, t, cheer, warm):
     for row in range(5):                        # stand tiers
         z = 7.0 + row * 2.6
         y = 1.2 + row * 1.55
-        shade = 16 + row * 4
+        shade = 26 + row * 5
         pts = [cam.project(q) for q in
                [(cx - 45, y, z), (cx + 55, y, z),
                 (cx + 55, y + 1.55, z + 2.6), (cx - 45, y + 1.55, z + 2.6)]]
@@ -944,12 +946,12 @@ def _build_crowd(cv, cam, cx, t, cheer, warm):
     near = Canvas(cv.width + 1040, cv.height)
     palette = [(52, 58, 78), (70, 62, 72), (44, 66, 80), (84, 70, 62),
                (58, 74, 66), (76, 58, 66)]
-    vals = _rng(7, 14 * 170 * 4)
+    vals = _rng(7, 14 * 215 * 4)
     idx = 0
     for row in range(14):
         z = 7.5 + row * 0.95
         y = 1.6 + row * 0.62
-        for _ in range(170):
+        for _ in range(215):
             x = vals[idx] * 130 - 40
             yy = y + vals[idx + 1] * 0.25
             zz = z + vals[idx + 2] * 0.4
@@ -965,7 +967,7 @@ def _build_crowd(cv, cam, cx, t, cheer, warm):
             px = p[0] + OX
             rad = max(1.0, 0.060 * cam.scale(p[2]))
             base = palette[int(r * 997) % len(palette)]
-            lum = 0.30 + r * 0.30 + cheer * 0.22
+            lum = 0.48 + r * 0.42 + cheer * 0.22
             col = tuple(min(255, int(c * lum)) for c in base) + (238,)
             bw, bh = rad * 2.5, rad * 4.4
             d = near.d if zz < 9.6 else layer.d
@@ -988,7 +990,7 @@ def _build_crowd(cv, cam, cx, t, cheer, warm):
                 d.line([(px + bw * 0.36, p[1] + rad * 0.9),
                         (px + bw * 0.44, p[1] + bh * 0.72)],
                        fill=col, width=max(1, int(rad * 0.5)))
-            skin = tuple(min(255, int(c * (0.55 + r * 0.35)))
+            skin = tuple(min(255, int(c * (0.72 + r * 0.38)))
                          for c in (150, 128, 112)) + (240,)
             d.ellipse([px - rad, p[1] - rad * 1.15,
                        px + rad, p[1] + rad * 1.05], fill=skin)
@@ -1187,11 +1189,14 @@ def _ribbon_segment(cv, cam, x, broken, t, far_half):
     """
     z_post = GOAL_Z_FAR if far_half else GOAL_Z_NEAR
     z_mid = 0.1
-    drop = 0.55 * broken
-    pull = 0.55 * broken
+    pull = 0.78 * broken
     flutter = 0.04 * broken * math.sin(t * 11.0 + (2.0 if far_half else 0.0))
     z_end = z_mid + (z_post - z_mid) * pull
-    y_post, y_end = 1.28, 1.28 - drop + flutter
+    # After the break BOTH ends droop below chest height (post end
+    # included) so the ribbon never crosses the winner's torso in
+    # projection while it flutters back to its post.
+    y_post = 1.28 - 0.58 * broken
+    y_end = 1.28 - 0.82 * broken + flutter
     sag = 0.04 * (1 - broken)
     pts = [cam.project(q) for q in
            [(x, y_post, z_post),
@@ -1264,7 +1269,10 @@ def _crossing_confetti(cv, cam, x, age, direction):
     for i in range(26):
         r1, r2, r3, r4 = vals[4 * i:4 * i + 4]
         px = x + direction * (r1 - 0.35) * 1.3 * age
-        py = 1.55 + r2 * 0.65 + age * (0.35 + r3 * 0.35) - age * age * 1.5
+        # Capped below the banner plaque (drawn behind it too):
+        # confetti never covers the FINISH text.
+        py = min(1.92, 1.45 + r2 * 0.45
+                 + age * (0.25 + r3 * 0.25) - age * age * 1.5)
         pz = -1.2 + r4 * 2.6
         if py < 0.35:
             continue
@@ -1422,16 +1430,16 @@ def _bench_back(cv, cam, cx, z, seat_y=0.46):
     """Bench parts BEHIND sitters: backrest, rear legs, seat rear slats."""
     wood, wood2, iron = (96, 66, 48), (78, 52, 38), (30, 34, 44)
     for i, y in enumerate((0.78, 0.98, 1.16)):
-        capsule(cv, cam, (cx - 1.15, y, z + 0.34), (cx + 1.15, y, z + 0.34),
+        capsule(cv, cam, (cx - 0.88, y, z + 0.34), (cx + 0.88, y, z + 0.34),
                 0.055, wood if i % 2 == 0 else wood2, fabric=0.4)
-    for sx in (-1.02, 1.02):
+    for sx in (-0.76, 0.76):
         capsule(cv, cam, (cx + sx, seat_y, z + 0.34),
                 (cx + sx, 1.22, z + 0.34), 0.035, iron)
         capsule(cv, cam, (cx + sx, 0.02, z + 0.30),
                 (cx + sx, seat_y, z + 0.30), 0.035, iron)
     for dz in (-0.02, 0.20):                   # seat under thighs
-        capsule(cv, cam, (cx - 1.15, seat_y, z + dz),
-                (cx + 1.15, seat_y, z + dz), 0.052,
+        capsule(cv, cam, (cx - 0.88, seat_y, z + dz),
+                (cx + 0.88, seat_y, z + dz), 0.052,
                 wood if dz == -0.02 else wood2, fabric=0.4)
 
 
@@ -1439,9 +1447,9 @@ def _bench_front(cv, cam, cx, z, seat_y=0.46):
     """Front seat slat + armrests + front legs, drawn AFTER sitters so
     they occlude thighs/shins at the correct depth."""
     wood, iron = (96, 66, 48), (30, 34, 44)
-    capsule(cv, cam, (cx - 1.15, seat_y, z - 0.24),
-            (cx + 1.15, seat_y, z - 0.24), 0.052, wood, fabric=0.4)
-    for sx in (-1.02, 1.02):
+    capsule(cv, cam, (cx - 0.88, seat_y, z - 0.24),
+            (cx + 0.88, seat_y, z - 0.24), 0.052, wood, fabric=0.4)
+    for sx in (-0.76, 0.76):
         capsule(cv, cam, (cx + sx, 0.02, z - 0.28),
                 (cx + sx, seat_y, z - 0.28), 0.035, iron)
         capsule(cv, cam, (cx + sx, 0.66, z - 0.30),
@@ -1647,6 +1655,19 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     count = int(getattr(scene, "scene_count", 1) or 1)
     energy = scene_energy(scene, index, count)
     action = getattr(scene, "action", "stand") or "stand"
+    # Grouped brief beats render in order within the scene: the
+    # sub-action at this progress is the pose/set driver, so a
+    # sit->stand->walk sequence grouped into fewer scenes still
+    # shows every beat instead of only the first.
+    sequence = [b for b in (getattr(scene, "action_sequence", None)
+                            or []) if isinstance(b, dict)]
+    seq_prev_action = getattr(scene, "prev_action", "") or ""
+    if len(sequence) > 1:
+        seg_idx = min(len(sequence) - 1,
+                      int(clamp(progress) * len(sequence)))
+        action = sequence[seg_idx].get("action") or action
+        if seg_idx > 0:
+            seq_prev_action = sequence[seg_idx - 1].get("action", "")
     direction = -1 if getattr(scene, "direction", 1) < 0 else 1
     idxs = list(getattr(scene, "figures", None) or [0])
     outcome = effective_outcome(scene)
@@ -1719,8 +1740,26 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         travel = 2.05 if outcome in RACE_OUTCOMES else 1.70
         hero_rel = -0.95 + clamp(progress) * travel
         rel_x = [hero_rel - 0.52 * n for n in range(len(idxs))]
-    bench = action in ("sit", "sleep") and kind != "stairs" and not race
-    if bench and len(idxs) >= 2:
+    if race and len(idxs) == 2:
+        # Overtake separation: when the metre gap closes, lanes
+        # spread in depth and the leader staggers slightly ahead
+        # in x (true to the counters) so bodies/labels never tangle
+        # into one figure at the pass.
+        gap_m = state["hero_m"] - state["rival_m"]
+        close = math.exp(-((gap_m / 2.0) ** 2))
+        lanes_z = [LANE_Z[0] * (1.0 + 1.35 * close),
+                   LANE_Z[1] * (1.0 + 1.35 * close)]
+        # Stagger scales with the signed gap (zero at a level draw,
+        # smooth through the pass, leader always ahead in x).
+        stagger = 0.16 * close * math.tanh(gap_m / 1.0) * direction
+        rel_x[0] += stagger
+        rel_x[1] -= stagger
+    bench = (action in ("sit", "sleep")
+             or getattr(scene, "place", "") == "bench"
+             or getattr(scene, "show_bench", False)
+             or any(b.get("place") == "bench" for b in sequence)) \
+        and kind != "stairs" and not race
+    if bench and action in ("sit", "sleep") and len(idxs) >= 2:
         rel_x = [-0.55 + 1.10 * n / max(1, len(idxs) - 1)
                  for n in range(len(idxs))]
         lanes_z = [0.0] * len(idxs)
@@ -1766,7 +1805,7 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
             "start_rel": goal_rel_x(goal["start_m"], state["cam_m"],
                                     direction),
             "broken": seg(s_progress, goal["crossing_progress"],
-                          goal["crossing_progress"] + 0.035)
+                          goal["crossing_progress"] + 0.02)
             if winner_crossed else 0.0,
             "winner_crossed": winner_crossed}
     look_y = 1.00 if kind != "stairs" else 1.12
@@ -1795,6 +1834,37 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         if not outside:
             break
         dist *= 1.09
+        cam = make_cam(dist)
+    if poster and race and goal_geo is not None:
+        # Poster framing must not put the near gantry post through
+        # the hero or the FINISH plaque: search small camera-focus
+        # offsets (world stays fixed) for the best post separation
+        # that keeps the whole cast in frame.
+        fx = goal_geo["finish_world_x"]
+        base_focus = focus_rel
+        best = None
+        for step in range(-10, 11):
+            focus_rel = base_focus + step * 0.06 * direction
+            cam = make_cam(dist)
+            post = cam.project((fx, 1.4, GOAL_Z_NEAR))
+            hero = cam.project((cam_world + rel_x[0], 1.4, lanes_z[0]))
+            plaque = cam.project((fx, 2.42, 0.1))
+            if not (post and hero and plaque):
+                continue
+            in_frame = all(
+                (lambda p: p and 0.04 * width < p[0] < 0.96 * width)(
+                    cam.project((cam_world + rel_x[n], 1.0, lanes_z[n])))
+                for n in range(len(idxs)))
+            if not in_frame:
+                continue
+            plaque_half = max(0.13 * width, 0.55 * cam.scale(plaque[2]))
+            score = min(abs(post[0] - hero[0]) / (0.10 * width),
+                        abs(post[0] - plaque[0]) / plaque_half)
+            # Prefer the smallest shift achieving clear separation.
+            rank = (min(score, 1.0), -abs(step))
+            if best is None or rank > best[0]:
+                best = (rank, focus_rel)
+        focus_rel = best[1] if best else base_focus
         cam = make_cam(dist)
 
     sky_top = mix(INK, (16, 18, 34), warm)
@@ -1861,7 +1931,19 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     drawables = []          # (z, order, callable)
     marks = []
     fig_info = []
-    bench_cx = cam_world + (sum(rel_x) / len(rel_x)) if bench else None
+    bench_offset = float(getattr(scene, "bench_offset", 0.0) or 0.0)
+    if bench and action == "walk" and bench_offset:
+        # Approaching (offset ahead, closing) or leaving (offset
+        # behind, receding): bench stays in the set either way.
+        bench_offset *= (1.0 - 0.55 * clamp(progress)) \
+            if bench_offset * direction > 0 else \
+            (1.0 + 0.55 * clamp(progress))
+    elif bench and action not in ("sit", "sleep", "stand"):
+        bench_offset = bench_offset or 1.05 * direction
+    else:
+        bench_offset = 0.0
+    bench_cx = cam_world + (sum(rel_x) / len(rel_x)) + bench_offset \
+        if bench else None
     if goal_geo is not None:
         fx = goal_geo["finish_world_x"]
         broken = goal_geo["broken"]
@@ -1875,13 +1957,18 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
                                                   t, False)))
         drawables.append((GOAL_Z_NEAR, 60,
                           lambda: _finish_near_post(cv, cam, fx)))
-        if banner_geo is not None:
-            drawables.append((GOAL_Z_NEAR - 0.1, 70,
-                              lambda: _draw_banner_plaque(cv, banner_geo)))
+        # Plaque + checker are redrawn frontmost after confetti
+        # below: neither post nor confetti may split/cover them.
     if bench:
-        drawables.append((0.36, 0, lambda: _bench_back(cv, cam, bench_cx, 0.0)))
-        drawables.append((-0.26, 90,
-                          lambda: _bench_front(cv, cam, bench_cx, 0.0)))
+        # Walking past/away: bench sits behind the figure's lane so
+        # the seat never slices through the legs; sitting/standing
+        # it is centred under/behind the figure.
+        bench_z = 0.55 if action == "walk" else \
+            0.18 if action == "stand" else 0.0
+        drawables.append((bench_z + 0.36, 0,
+                          lambda: _bench_back(cv, cam, bench_cx, bench_z)))
+        drawables.append((bench_z - 0.26, 90,
+                          lambda: _bench_front(cv, cam, bench_cx, bench_z)))
     for n, fi in enumerate(idxs):
         fig = cast[fi % len(cast)]
         fig_action = action
@@ -1896,6 +1983,21 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         if race:
             fig_energy = clamp(speeds[min(n, 1)] / 11.0, 0.35, 0.98)
         pose = action_pose(fig_action, t + n * 0.37, fig_energy)
+        # Posture transitions are seen, not cut: stand after sit
+        # rises from the bench over the first 60% of the scene;
+        # sit after walk/stand lowers onto it over the first 45%.
+        if n == 0 and not race:
+            from tara.stick_growth import blend_pose
+            if fig_action == "stand" and seq_prev_action in (
+                    "sit", "sleep"):
+                pose = blend_pose(
+                    action_pose(seq_prev_action, t, fig_energy), pose,
+                    seg(progress, 0.05, 0.65))
+            elif fig_action in ("sit", "sleep") and seq_prev_action in (
+                    "walk", "stand", "run", "carry"):
+                pose = blend_pose(
+                    action_pose("stand", t, fig_energy), pose,
+                    seg(progress, 0.05, 0.50))
         if fig_action == "run":
             pose = enhance_gait(pose, t + n * 0.37, clamp(fig_energy))
         if tableau and outcome == "hero_wins" and n == 1:
@@ -1903,8 +2005,15 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         if getattr(scene, "expression", "") == "sad":
             pose.gaze = -1.0 if action == "run" else 0.3
             pose.head_dy += 0.015
-        pose = sanitize_pose(pose, fig_action)
-        issues = pose_quality(pose, fig_action)
+        transitioning = n == 0 and not race and (
+            (fig_action == "stand" and seq_prev_action in ("sit", "sleep")
+             and progress < 0.65)
+            or (fig_action in ("sit", "sleep")
+                and seq_prev_action in ("walk", "stand", "run", "carry")
+                and progress < 0.50))
+        if not transitioning:
+            pose = sanitize_pose(pose, fig_action)
+        issues = [] if transitioning else pose_quality(pose, fig_action)
         color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
         accent = tuple(fig.color) if n == 0 else \
             _TOKEN_COLORS[n % len(_TOKEN_COLORS)]
@@ -1916,7 +2025,7 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
             # not dwarf the rival): compensate figure height by
             # lane depth so both read the same size (<=6% diff),
             # proportions within each figure unchanged.
-            h *= clamp((dist + lanes_z[n]) / dist, 0.86, 1.16)
+            h *= clamp((dist + lanes_z[n]) / dist, 0.75, 1.30)
         x_world = cam_world + rel_x[n] - direction * (1 - enter) * 0.42
         base_y = stair_base_y(rel_x[n]) if kind == "stairs" else 0.0
         ground_fn = (lambda wx: stair_base_y(wx - cam_world)) \
@@ -1969,6 +2078,13 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         age = (s_progress - goal["crossing_progress"]) / 0.09
         _crossing_confetti(cv, cam, goal_geo["finish_world_x"],
                            age, direction)
+    if goal_geo is not None:
+        # Frontmost finish furniture: checker strip redrawn over
+        # the near post's ground crossing, FINISH plaque over
+        # posts/confetti -- text and checker never split.
+        _checker_strip(cv, cam, goal_geo["finish_world_x"], 1.0)
+        if banner_geo is not None:
+            _draw_banner_plaque(cv, banner_geo)
     weather = getattr(scene, "weather", "")
     if weather == "rain":
         _particles(cv, cam, cam_world, t, "rain")
@@ -1976,6 +2092,8 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         _particles(cv, cam, cam_world, t, "dust")
     img = cv.finish(vignette=0.38, grade_warm=warm)
     info = {"set_kind": kind, "crowd": crowd, "cam_world": cam_world,
+            "bench": bool(bench), "bench_cx": bench_cx,
+            "action": action, "lanes_z": list(lanes_z),
             "camera_dist": dist, "scale": scale, "enter": enter,
             "figures": fig_info, "race": race, "outcome": outcome,
             "story_progress": s_progress, "goal": goal,

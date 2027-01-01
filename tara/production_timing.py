@@ -112,23 +112,38 @@ def prepare_timing(project, root, settings, stop, progress=None):
         caption_schedule = caption_cue_schedule(
             [str(c.get("text") or "") for c, _v in cues],
             len(scenes), total_seconds)
+        # One narration cue per distinct caption cue: a cue spanning
+        # scenes stays ONE cue (unique in the manifest, revealed
+        # once across the span), never split fragments or repeats.
+        unique_entries, seen_cues = [], set()
+        for entry in caption_schedule:
+            if entry["cue_index"] not in seen_cues:
+                seen_cues.add(entry["cue_index"])
+                unique_entries.append(entry)
         cues = [({**cues[min(i, len(cues) - 1)][0],
                   "text": entry["text"],
-                  "time_seconds": entry["start"],
-                  "duration_seconds": entry["duration"],
+                  "time_seconds": entry["cue_start"],
+                  "duration_seconds": entry["cue_duration"],
                   "scene_span": entry.get("scenes", 1)}, False)
-                for i, entry in enumerate(caption_schedule)]
+                for i, entry in enumerate(unique_entries)]
         for cue, visible in cues:
             lengths[_cue_key(cue, visible)] = max(
                 1.6, len(str(cue.get("text") or "").split()) / 2.4 + 0.6)
     groups = [[] for _ in scenes]
     if no_voice and caption_schedule:
-        scene_index = 0
-        for entry, (cue, visible) in zip(caption_schedule, cues):
-            if scene_index < len(groups):
+        # The cue belongs to the first scene of its span; later
+        # spanned scenes show the same cue continuing (renderer
+        # reads cue timing), not a restarted fragment.
+        cue_by_index = {entry["cue_index"]: cue
+                        for entry, (cue, _v) in zip(
+                            [e for e in caption_schedule
+                             if e["start"] == e["cue_start"]], cues)}
+        for scene_index, entry in enumerate(caption_schedule):
+            if entry["start"] == entry["cue_start"] \
+                    and scene_index < len(groups):
+                cue = cue_by_index[entry["cue_index"]]
                 groups[scene_index].append(
-                    (cue, visible, lengths[_cue_key(cue, visible)]))
-            scene_index += entry.get("scenes", 1)
+                    (cue, False, lengths[_cue_key(cue, False)]))
     else:
         for cue, visible in cues:
             at = float(cue["time_seconds"])
@@ -149,12 +164,8 @@ def prepare_timing(project, root, settings, stop, progress=None):
             # Caption reveal speed adapts inside each planned scene.
             total_frames = sum(max(1, s["end"] - s["start"])
                                for s in scenes)
-            counts = []
-            for entry in caption_schedule:
-                span = max(1, entry.get("scenes", 1))
-                per = max(1, round(entry["duration"] * fps / span))
-                counts.extend([per] * span)
-            counts = counts[:len(scenes)]
+            counts = [max(1, round(entry["duration"] * fps))
+                      for entry in caption_schedule[:len(scenes)]]
             # Preserve the planned total exactly (rounding drift
             # lands on the longest scene, never the payoff hold).
             drift = total_frames - sum(counts)
@@ -163,19 +174,15 @@ def prepare_timing(project, root, settings, stop, progress=None):
                               key=lambda k: counts[k]) if len(counts) > 1 else 0
                 counts[longest] = max(1, counts[longest] + drift)
             positions = []
-            scene_index = 0
-            for entry in caption_schedule:
-                span = max(1, entry.get("scenes", 1))
-                for offset in range(span):
-                    group = groups[scene_index + offset] \
-                        if scene_index + offset < len(groups) else []
-                    lead = min(0.3, entry["duration"] * 0.08) \
-                        if offset == 0 else 0.0
-                    step = max(0.0, (entry["duration"] / span - lead)
-                               / max(1, len(group)))
-                    positions.append([lead + step * k
-                                      for k in range(len(group))])
-                scene_index += span
+            for scene_index, entry in enumerate(caption_schedule):
+                group = groups[scene_index] \
+                    if scene_index < len(groups) else []
+                lead = min(0.3, entry["cue_duration"] * 0.08) \
+                    if entry["start"] == entry["cue_start"] else 0.0
+                step = max(0.0, (entry["duration"] - lead)
+                           / max(1, len(group)))
+                positions.append([lead + step * k
+                                  for k in range(len(group))])
         else:
             counts, positions = layout_narration(
                 scenes,

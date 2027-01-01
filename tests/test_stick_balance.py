@@ -190,7 +190,9 @@ class OverlapProbeTests(unittest.TestCase):
         banner = (400, 560, 700, 640)
         placed = label_layout([(540, 660, "MAYA", (1, 2, 3))], [170],
                               banner_rect=banner)
-        self.assertFalse(placed[0][6])        # suppressed, not covering
+        # Offset below the banner, never suppressed/removed.
+        self.assertTrue(placed[0][6])
+        self.assertGreater(placed[0][1] - 34, banner[3])
 
     def test_caption_never_truncated_mid_phrase(self):
         for text in ("Steady steps beat a fast start in the race",
@@ -200,10 +202,16 @@ class OverlapProbeTests(unittest.TestCase):
                 last = phrase.split()[-1].strip(".,!?").lower()
                 self.assertNotIn(last, ("a", "the", "in", "of", "to"),
                                  phrase)
+        # Whole cue shown (prefix reveal, complete by 60%, hold):
+        # never a tail fragment replacing the line.
         self.assertEqual(
             caption_chunk("Steady steps beat a fast start in the race",
                           0.95),
-            "start in the race")
+            "Steady steps beat a fast start in the race")
+        self.assertEqual(
+            caption_chunk("Steady steps beat a fast start in the race",
+                          0.6),
+            "Steady steps beat a fast start in the race")
         self.assertEqual(tableau_shown(9, 0.55), 9)
         self.assertEqual(tableau_shown(9, 0.75), 9)
 
@@ -281,13 +289,15 @@ class MacBaselineDefectTests(unittest.TestCase):
                  "Consistency wins over speed in the end.",
                  "Consistency wins over speed in the end."]
         schedule = caption_cue_schedule(texts, 5, 10.0)
-        shown = [e["text"] for e in schedule]
-        self.assertEqual(shown.count(texts[-1]), 1)
+        # One distinct payoff cue spanning two scenes (per-scene
+        # entries share cue_index/cue timing, revealed once).
+        payoff = [e for e in schedule if e["text"] == texts[-1]]
+        self.assertEqual(len({e["cue_index"] for e in payoff}), 1)
         self.assertEqual(schedule[-1]["scenes"], 2)
-        self.assertEqual(sum(e["scenes"] for e in schedule), 5)
+        self.assertEqual(len(schedule), 5)
         self.assertAlmostEqual(schedule[-1]["end"], 10.0, places=2)
-        self.assertGreater(schedule[-1]["duration"],
-                           schedule[0]["duration"])
+        self.assertGreater(schedule[-1]["cue_duration"],
+                           schedule[0]["cue_duration"])
 
     def test_finish_enters_only_when_camera_close(self):
         from tara.stick_cinematic3d import CHECKER_HALF_W

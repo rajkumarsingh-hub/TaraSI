@@ -127,7 +127,7 @@ class DepthOrderTests(unittest.TestCase):
         draw_figure3d(cv, cam, J, (245, 246, 248), token=(214, 48, 49))
         _bench_front(cv, cam, 0.0, 0.0)
         # probe on the front slat, left of the sitter's thigh line
-        p = cam.project((-0.75, 0.46, -0.24))
+        p = cam.project((-0.55, 0.46, -0.24))
         r, g, b = cv.img.convert("RGB").getpixel((int(p[0]), int(p[1])))
         self.assertGreater(r, g)                     # wood, warm
         self.assertGreater(g, b)

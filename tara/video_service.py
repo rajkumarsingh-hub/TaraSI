@@ -2384,6 +2384,17 @@ class VideoServiceMixin:
                     audio_review, speech_review)
                 if _verdict["status"] == "verified":
                     soundscape = {**soundscape, **_verdict}
+                    # No stale "need attention" reason beside a
+                    # verified verdict; per-scene reviews align.
+                    soundscape.pop("reason", None)
+                    from tara.soundscape import (
+                        align_scene_soundscape_reviews)
+                    if quality_review.get("scene_soundscape_reviews"):
+                        quality_review["scene_soundscape_reviews"] = \
+                            align_scene_soundscape_reviews(
+                                quality_review[
+                                    "scene_soundscape_reviews"],
+                                _verdict)
             audio_review["soundscape"] = soundscape
             if soundscape["status"] in {"unverified", "unavailable"}:
                 # Never overwrite not_requested/unavailable: the export
