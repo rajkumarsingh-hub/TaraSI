@@ -6,7 +6,8 @@ import wave
 from pathlib import Path
 
 from tara.stick_figure import plan_scenes, render_frame, render_mode
-from tara.stick_growth import (bpm_for_energy, caption_chunk, caption_format,
+from tara.stick_growth import (bpm_for_energy, canonical_caption_settings,
+                               caption_chunk, caption_format, caption_lines,
                                camera_at, counter_value, elbow_angle_deg,
                                format_has_captions, format_has_voice,
                                gait_pose, mix_score, render_poster,
@@ -74,10 +75,13 @@ class DirectorTests(unittest.TestCase):
     def test_shot_list_alternates_wide_and_closeup(self):
         shots = shot_list(9.2, figures=2, energy=0.9)
         scales = [s[1] for s in shots]
-        self.assertTrue(any(s > 1.7 for s in scales))  # close-up
-        self.assertTrue(any(s < 1.3 for s in scales))  # wide
-        scale, cx, _cy = camera_at(shots, 0.0, lambda f: 540 if f < 0 else 336)
-        self.assertGreater(scale, 1.3)
+        # Multi-cast: opening establishes both, close-ups stay gentle
+        # enough that the rival is never cropped out of the story.
+        self.assertEqual(shots[0][2], -1)
+        self.assertTrue(all(s <= 1.55 for s in scales), scales)
+        self.assertTrue(any(s < 1.1 for s in scales))  # wide / both
+        single = shot_list(9.2, figures=1, energy=0.9)
+        self.assertTrue(any(s[1] > 1.7 for s in single))  # hero close-up
 
     def test_counter_increases_with_distance(self):
         _cast, scenes = growth_scenes()
@@ -94,6 +98,30 @@ class DirectorTests(unittest.TestCase):
         self.assertFalse(format_has_captions("music_only"))
         self.assertEqual(caption_format("bogus", captions=False), "music_only")
         self.assertIn("runs", caption_chunk("Maya runs fast today", 0.4))
+
+    def test_canonical_caption_settings_no_mismatch(self):
+        self.assertEqual(canonical_caption_settings("captions_only", False),
+                         ("captions_only", True))
+        self.assertEqual(canonical_caption_settings("music_only", True),
+                         ("music_only", False))
+        self.assertEqual(canonical_caption_settings("narration", False),
+                         ("narration", True))
+
+    def test_caption_lines_never_clip(self):
+        from tara.stick_growth import _Ctx, INK, INK2
+        ctx = _Ctx(0.533, INK, INK2)
+        chunk = "extraordinarily determined competitors keep running"
+        lines, size = caption_lines(ctx, chunk, max_w=920)
+        self.assertLessEqual(len(lines), 2)
+        for line in lines:
+            self.assertLessEqual(ctx.text_w(line, size), 920, line)
+
+    def test_rival_visible_in_opening_frame(self):
+        cast, scenes = growth_scenes()
+        img = render_frame(cast, scenes[0], 0.4, 288, 512, progress=0.2)
+        right = img.crop((170, 180, 288, 430))
+        bright = sum(1 for px in right.getdata() if sum(px) > 420)
+        self.assertGreater(bright, 120)  # rival body, not just HUD
 
     def test_render_mode_growth(self):
         self.assertEqual(render_mode("drawn_to_growth"), "growth")
@@ -199,6 +227,39 @@ class WiringTests(unittest.TestCase):
             self.assertFalse(prepared["manifest"]["narration_requested"])
             self.assertTrue((Path(tmp) / "speech" / "mix.wav").is_file())
             self.assertEqual(len(timeline), 2)
+
+    def test_captions_only_keeps_planned_duration(self):
+        # Regression: 10s plan became 26.5s from reading-time layout.
+        from unittest import mock
+        from tara import production_timing
+        shots = [{"start_seconds": i * 2, "end_seconds": i * 2 + 2,
+                  "action": "run"} for i in range(5)]
+        narration = [{"time_seconds": i * 2 + 0.3,
+                      "text": "Maya keeps running faster every single "
+                              "day without looking sideways at all"}
+                     for i in range(5)]
+        project = {
+            "id": "x", "frame_rate": 24, "target_duration": 10.0,
+            "aspect_ratio": "9:16", "prompt": BRIEF,
+            "manifest": {"visual_style": "stick_figure",
+                         "stick_render_mode": "growth",
+                         "stick_caption_format": "captions_only",
+                         "stick_captions": False,
+                         "narration_requested": True,
+                         "story_plan": {"shots": shots,
+                                        "narration": narration,
+                                        "dialogues": []}}}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("tara.scene_speech._synthesize_cue",
+                           side_effect=AssertionError("TTS must not run")):
+            prepared, timeline, measured = production_timing.prepare_timing(
+                project, Path(tmp), settings=None,
+                stop=__import__('threading').Event())
+            self.assertTrue(measured)
+            self.assertAlmostEqual(prepared["target_duration"], 10.0)
+            self.assertEqual(sum(s["end"] - s["start"] for s in timeline),
+                             240)
+            self.assertTrue(prepared["manifest"]["stick_captions"])
 
 
 if __name__ == "__main__":

@@ -31,11 +31,14 @@ def prepare_timing(project, root, settings, stop, progress=None):
     # Wordless stick formats (captions-only / music-only): scene time
     # comes from caption reading time, no voice is synthesized, and
     # the speech mix is silence that the score replaces per scene.
-    from tara.stick_growth import caption_format as _caption_format
+    from tara.stick_growth import canonical_caption_settings
+    _fmt, _caps = canonical_caption_settings(
+        manifest.get("stick_caption_format"),
+        bool(manifest.get("stick_captions")))
+    manifest = {**manifest, "stick_caption_format": _fmt,
+                "stick_captions": _caps}
     no_voice = bool(still and is_stick_figure(manifest)
-                    and _caption_format(manifest.get("stick_caption_format"),
-                                        captions=bool(manifest.get("stick_captions")))
-                    != "narration")
+                    and _fmt != "narration")
     folder = Path(root) / "speech"
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Voice prep is proportional to audio length: synthesize unique
@@ -106,10 +109,24 @@ def prepare_timing(project, root, settings, stop, progress=None):
         # Scene duration is derived from measured narration + breath.
         # The voice is never sped up and lines never overlap.
         from tara.still_narration import layout_narration
-        counts, positions = layout_narration(
-            scenes,
-            [[(cue, seconds) for cue, _visible, seconds in group]
-             for group in groups], fps)
+        if no_voice:
+            # Wordless formats keep the planned timeline exactly: the
+            # plan duration is the contract (a 10s plan must not become
+            # 26s of reading-time + per-scene lead/breath/minimum).
+            # Caption reveal speed adapts inside each planned scene.
+            counts = [max(1, s["end"] - s["start"]) for s in scenes]
+            positions = []
+            for scene, group in zip(scenes, groups):
+                span = max(0.1, (scene["end"] - scene["start"]) / fps)
+                lead = min(0.3, span * 0.08)
+                step = max(0.0, (span - lead) / max(1, len(group)))
+                positions.append([lead + step * k
+                                  for k in range(len(group))])
+        else:
+            counts, positions = layout_narration(
+                scenes,
+                [[(cue, seconds) for cue, _visible, seconds in group]
+                 for group in groups], fps)
         timed, timeline, cursor = {True: [], False: []}, [], 0
         for scene, group, starts, count in zip(scenes, groups, positions, counts):
             for (cue, visible, _seconds), at in zip(group, starts):
@@ -124,6 +141,8 @@ def prepare_timing(project, root, settings, stop, progress=None):
                   "dialogues": [], "narration": timed[False],
                   "dialogue_intervals": []}
         updated_manifest = {**project["manifest"], "production_timing": timing,
+                            "stick_caption_format": _fmt,
+                            "stick_captions": _caps,
                             "narration_requested": True,
                             "lip_synced_requested": False}
         speech = {**manifest, "prepared_speech_files": files,

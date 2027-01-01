@@ -8,10 +8,10 @@ type Scene = {
   identity_score?: Record<string, number | string>; lip_review?: Record<string, number | string>
   lip_diagnostic?: { status: string; correlation?: number; offset_ms?: number; face_coverage?: number }
   boundary_review?: { status: string; output_score?: { identity: number; physical_continuity: number; framing: number } }
-  image_note?: string; video_note?: string; revision?: number
+  image_note?: string; video_note?: string; revision?: number; image_asset?: unknown; video_asset?: unknown
 }
 type Design = { id: string; name: string; kind: string }
-type Production = { status: string; message?: string; scenes: Scene[]; designs?: Design[]; duration?: number; pipeline?: ScenePipeline }
+type Production = { status: string; message?: string; scenes: Scene[]; designs?: Design[]; duration?: number; pipeline?: ScenePipeline; poster?: { file: string; title?: string } }
 type Ref = { id: string; name: string; kind: string; suffix: string; use_audio?: boolean }
 type Props = { projectId: string; busy: boolean; plannedDuration?: number; onExport: () => void; onFresh: () => void; onDuration: (value: string) => void }
 
@@ -57,6 +57,10 @@ export default function VideoSceneReview({ projectId, busy, plannedDuration, onE
     if (production?.duration) onDuration(String(Number(production.duration.toFixed(2))))
   }, [production?.duration, onDuration])
 
+  useEffect(() => { setSceneIndex(0); setStage('image'); setPreview(''); setError('') }, [projectId])
+  useEffect(() => {
+    if (production?.scenes.length && sceneIndex >= production.scenes.length) setSceneIndex(0)
+  }, [production?.scenes.length, sceneIndex])
   useEffect(() => {
     setNote(''); setFiles([]); setAllScenes(false); setMixAudio(false)
     setCarryContinuity(true); setFileKey(k => k + 1)
@@ -108,7 +112,7 @@ export default function VideoSceneReview({ projectId, busy, plannedDuration, onE
       if (live) setPreview('data:' + result.mime + ';base64,' + result.data)
     }).catch(reason => { if (live) setError(reason instanceof Error ? reason.message : 'Preview unavailable.') })
     return () => { live = false }
-  }, [projectId, sceneIndex, stage, Boolean(available), revision])
+  }, [projectId, sceneIndex, stage, Boolean(available), revision, production?.status, JSON.stringify(scene?.image_asset || ''), JSON.stringify(scene?.video_asset || '')])
 
   const perform = async (action: string, extra: Record<string, unknown> = {}) => {
     setWorking(true); setError('')
@@ -179,6 +183,7 @@ export default function VideoSceneReview({ projectId, busy, plannedDuration, onE
       </div>
       {preview ? stage === 'image' ? <img className="cat-scene-review-preview" src={preview} alt={'Scene ' + (sceneIndex+1)} />
         : <video className="cat-scene-review-preview" src={preview} controls playsInline /> : <p>Preview not available yet.</p>}
+      {production?.poster?.file && <p>Poster thumbnail: {production.poster.file}{production.poster.title ? ' · ' + production.poster.title : ''}</p>}
       {scene && <p>{stage === 'image' ? scene.image_review : scene.video_review}</p>}
       {stage === 'video' && scene?.audio_review?.status && <p>Speech review: {scene.audio_review.status.replaceAll('_', ' ')}</p>}
       {stage === 'video' && scene?.soundscape?.status && <p>Soundscape: {scene.soundscape.status.replaceAll('_', ' ')}{scene.soundscape.reason ? ' · ' + scene.soundscape.reason : ''}</p>}

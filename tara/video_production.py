@@ -970,7 +970,7 @@ class VideoProduction:
     def _public(self, state, project=None):
         if not state:
             return {"status": "empty", "scenes": []}
-        return {**{k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration", "preflight", "retake_plan")},
+        return {**{k: state.get(k) for k in ("status", "message", "scenes", "fingerprint", "designs", "duration", "preflight", "retake_plan", "poster")},
                 "pipeline": scene_pipeline(state, project)}
 
     def _save(self, root, state):
@@ -993,6 +993,11 @@ class VideoProduction:
                     root / f"clip-{i}.mp4", scene.get("video_asset")):
                 scene.update(video_status="pending", video_review="")
                 changed = True
+        poster = state.get("poster") or {}
+        if poster and not asset_valid(root / "poster.png",
+                                      poster.get("asset")):
+            state.pop("poster", None)
+            changed = True
         if changed:
             state.update(status="interrupted", message="Some scene files changed or are missing. Resume to prepare them again.")
             self._save(root, state)
@@ -2223,6 +2228,7 @@ class VideoProduction:
         continuity = {}
         growth_counter = 0.0
         growth_prev_energy = None
+        poster_candidate = None  # (index, cast, scene, title)
         for i in indices:
             check_stop(stop)
             scene = state["scenes"][i]
@@ -2311,6 +2317,7 @@ class VideoProduction:
             stick_scene.duration = max(
                 0.1, (frames + extra) / fps - 0.9)
             target = root / f"clip-{i}.mp4"
+            (root / f"preview-{i}.mp4").unlink(missing_ok=True)
             poster = root / f"scene-{i}.png"
             render_frame(cast, stick_scene, 0.5 + stick_scene.time_offset, width, height,
                          palette=palette,
@@ -2391,6 +2398,12 @@ class VideoProduction:
             prev_direction = stick_scene.direction
             from tara.stick_growth import counter_value as _counter_value
             growth_counter = _counter_value(stick_scene, duration, i)[0]
+            if stick_scene.render_style == "growth" and \
+                    (poster_candidate is None or i == 0):
+                poster_candidate = (i, cast, stick_scene,
+                                    str(project.get("title") or "").strip()
+                                    or stick_scene.narration
+                                    or "Tiny Stories. Big Motivation.")
             if stick_scene.render_style == "growth" and i == 0:
                 # 9:16 poster/thumbnail from the opening scene + title.
                 from tara.stick_growth import render_poster
@@ -2501,8 +2514,28 @@ class VideoProduction:
                 + ("captions are the narration line."
                    if stick_scene.captions else "no text drawn."))
             self._save(root, state)
+        # Poster must exist for every growth project, even when this run
+        # only re-rendered later scenes (indices without scene 0) or a
+        # previous poster was deleted: render it from the opening
+        # candidate instead of silently leaving no poster.png.
+        if poster_candidate is not None:
+            _pi, _pcast, _pscene, _ptitle = poster_candidate
+            poster_path = root / "poster.png"
+            if _pi == 0 or not poster_path.is_file() or \
+                    not state.get("poster"):
+                from tara.stick_growth import render_poster
+                render_poster(_pcast, _pscene, _ptitle,
+                              tagline=str(manifest.get("tagline") or "")
+                              ).save(poster_path)
+                state["poster"] = {"file": "poster.png",
+                                   "asset": asset_stamp(poster_path),
+                                   "title": _ptitle}
+                if state["scenes"]:
+                    state["scenes"][0]["poster_asset"] = \
+                        state["poster"]["asset"]
         state.update(status="video_review",
                      message="Review the stick scenes before export.")
+        self._save(root, state)
 
     def action(self, data):
         project_id = str(data.get("project_id") or "")
@@ -2560,7 +2593,7 @@ class VideoProduction:
                                 if key in prior:
                                     scene[key] = prior[key]
                     if root.is_dir():
-                        for pattern in ("scene-*.png", "clip-*.mp4", "preview-*.mp4"):
+                        for pattern in ("scene-*.png", "clip-*.mp4", "preview-*.mp4", "poster.png"):
                             for path in root.glob(pattern):
                                 path.unlink(missing_ok=True)
                         for folder in ("anchors", "designs", "speech"):
@@ -2582,6 +2615,11 @@ class VideoProduction:
                 indices = [i for i, s in enumerate(state["scenes"]) if s["image_status"] not in {"ready", "approved"}]
                 if is_stick_figure(project["manifest"]):
                     pending = [i for i, s in enumerate(state["scenes"]) if s["video_status"] not in {"ready", "approved"}]
+                    from tara.stick_figure import render_mode as _rm
+                    if not pending and state["scenes"] and \
+                            _rm(project["manifest"].get("stick_render_mode")) == "growth" and \
+                            not (root / "poster.png").is_file():
+                        pending = [0]  # regenerate opening scene + poster
                     if pending:
                         self._start(root, state, lambda stop: self._stick_clips(project, root, state, pending, stop))
                     else:
@@ -2671,6 +2709,8 @@ class VideoProduction:
                 if kind == "image":
                     path = root / f"scene-{i}.png"
                     if not path.is_file():
+                        path = root / "poster.png"  # approval fallback
+                    if not path.is_file():
                         raise ValueError("Scene image is unavailable.")
                     return {"mime": "image/jpeg", "data": encoded_image(path, 900)}
                 if kind == "video":
@@ -2678,11 +2718,16 @@ class VideoProduction:
                     if not source.is_file():
                         raise ValueError("Scene animation is unavailable.")
                     preview = root / f"preview-{i}.mp4"
-                    if not preview.exists():
-                        run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", source, "-vf",
-                             "scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=12",
-                             "-c:v", "libx264", "-crf", "30", "-preset", "fast", "-c:a", "aac", "-b:a", "64k",
-                             "-movflags", "+faststart", preview])
+                    stale = (not preview.is_file() or
+                             preview.stat().st_mtime < source.stat().st_mtime)
+                    if stale:
+                        try:
+                            run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", source, "-vf",
+                                 "scale=480:480:force_original_aspect_ratio=decrease:force_divisible_by=2,fps=12",
+                                 "-c:v", "libx264", "-crf", "30", "-preset", "fast", "-c:a", "aac", "-b:a", "64k",
+                                 "-movflags", "+faststart", preview])
+                        except Exception:
+                            preview = source  # playable original beats none
                     return {"mime": "video/mp4", "data": base64.b64encode(preview.read_bytes()).decode()}
                 raise ValueError("Choose an image or video preview.")
             if action in {"revise_image", "revise_video"}:

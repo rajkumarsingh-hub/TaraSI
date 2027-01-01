@@ -27,7 +27,7 @@ CAPTION_FORMATS = ("narration", "captions_only", "music_only")
 INK = (6, 8, 14)
 INK2 = (13, 18, 30)
 WHITE = (250, 251, 253)
-GREY = (150, 156, 168)
+GREY = (198, 206, 220)  # rival must read clearly on the dark stage
 GOLD = (244, 183, 64)
 GOLD_TXT = (250, 199, 92)
 MUTED = (158, 166, 182)
@@ -53,6 +53,18 @@ def format_has_voice(fmt):
 
 def format_has_captions(fmt):
     return caption_format(fmt) in ("narration", "captions_only")
+
+
+def canonical_caption_settings(fmt, captions=True):
+    """One source of truth: format decides captions, never a stale toggle.
+
+    captions_only/narration always draw captions; music_only never does.
+    Planner, manifest, timing and renderer must all use this pair so a
+    plan can never say "captions off" while the renderer draws them
+    (or vice versa).
+    """
+    canonical = caption_format(fmt, captions=bool(captions))
+    return canonical, format_has_captions(canonical)
 
 
 def clamp(v, a=0.0, b=1.0):
@@ -638,17 +650,21 @@ def shot_list(duration, figures=1, energy=0.5):
     duration = max(0.5, float(duration or 0.5))
     n = max(1, round(duration / 2.3))
     shots = []
+    multi = figures >= 2
     for i in range(n):
         t0 = duration * i / n
         if i == 0:
-            scale, focus = 1.38, 0
+            # Opening must establish BOTH figures in a multi-cast scene;
+            # a tight hero close-up hides the rival entirely.
+            scale, focus = (1.05, -1) if multi else (1.38, 0)
         elif i % 2 == 1:
-            scale, focus = 1.14, -1                    # wide / both
+            scale, focus = (1.0, -1) if multi else (1.14, -1)  # wide/both
         else:
-            scale = 1.82 + 0.18 * clamp(energy)
+            scale = (1.42 + 0.10 * clamp(energy)) if multi else \
+                1.82 + 0.18 * clamp(energy)
             focus = (i // 2) % max(1, figures)         # close-up, rotate cast
         if i == n - 1 and energy > 0.7:
-            scale, focus = 1.9, 0                      # finish push-in
+            scale, focus = (1.28, -1) if multi else (1.9, 0)  # finish: both visible
         shots.append((round(t0, 3), round(scale, 3), focus))
     return shots
 
@@ -704,6 +720,40 @@ def counter_value(scene, t, index=0):
     return float(index + 1), "STEP"
 
 
+def caption_lines(ctx, chunk, max_w=920):
+    """Fit caption text inside the pill: shrink, then wrap to 2 lines.
+
+    Returns (lines, size).  Every line measures <= max_w design units,
+    so the pill (line + padding) can never clip at the frame edges,
+    however long the planner's line is.
+    """
+    words = str(chunk or "").split()
+    if not words:
+        return [], 64
+    for size in range(64, 39, -4):
+        if ctx.text_w(chunk, size) <= max_w:
+            return [chunk], size
+    for size in range(56, 35, -4):
+        lines, line = [], ""
+        for w in words:
+            trial = (line + " " + w).strip()
+            if line and ctx.text_w(trial, size) > max_w:
+                lines.append(line)
+                line = w
+            else:
+                line = trial
+        if line:
+            lines.append(line)
+        if len(lines) <= 2 and all(ctx.text_w(l, size) <= max_w
+                                   for l in lines):
+            return lines, size
+    # Last resort: keep the last words that fit on two lines.
+    size = 36
+    kept = words[-8:]
+    mid = (len(kept) + 1) // 2
+    return [" ".join(kept[:mid]), " ".join(kept[mid:])], size
+
+
 def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
     if tableau:
         text = (getattr(scene, "narration", "") or "").strip()
@@ -713,20 +763,24 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
             accent = accent_word(text)
             # wrap to <=4 words/line, word-by-word reveal, gold accent
             lines = [" ".join(words[i:i + 4]) for i in range(0, len(words), 4)]
+            size = 84
+            while size > 40 and any(ctx.text_w(l, size) > 940
+                                    for l in lines[:3]):
+                size -= 6
             y = 300
             idx = 0
             for line in lines[:3]:
                 line_words = line.split()
-                widths = [ctx.text_w(w + " ", 84) for w in line_words]
-                x = 540 - (sum(widths) - ctx.text_w(" ", 84)) / 2
+                widths = [ctx.text_w(w + " ", size) for w in line_words]
+                x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
                 for w, ww in zip(line_words, widths):
                     if idx < shown:
                         col = GOLD_TXT if w.strip(".,").lower() == accent \
                             else WHITE
-                        ctx.text((x, y), w, 84, col + (255,), anchor="lm")
+                        ctx.text((x, y), w, size, col + (255,), anchor="lm")
                     x += ww
                     idx += 1
-                y += 104
+                y += int(size * 1.24)
         return
     # top scrim
     for i in range(40):
@@ -773,22 +827,29 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
         chunk = caption_chunk(scene.narration, progress)
         if chunk:
             accent = accent_word(scene.narration)
-            words = chunk.split()
-            size = 64
-            while size > 36 and ctx.text_w(chunk, size) > 920:
-                size -= 6
-            widths = [ctx.text_w(w + " ", size) for w in words]
-            total = sum(widths) - ctx.text_w(" ", size)
-            y = 1708
+            lines, size = caption_lines(ctx, chunk, max_w=920)
+            line_h = int(size * 1.28)
+            pill_h = line_h * len(lines) + 36
+            total = max(ctx.text_w(l, size) for l in lines)
+            y = 1768 - pill_h / 2          # pill bottom inside safe area
+            x0 = max(24, 540 - total / 2 - 34)
+            x1 = min(W - 24, 540 + total / 2 + 34)
             ctx.d.rounded_rectangle(
-                [(540 - total / 2 - 34) * ctx.ss, (y - 52) * ctx.ss,
-                 (540 + total / 2 + 34) * ctx.ss, (y + 52) * ctx.ss],
-                radius=26 * ctx.ss, fill=(4, 6, 12, 168))
-            x = 540 - total / 2
-            for w, ww in zip(words, widths):
-                col = GOLD_TXT if w.strip(".,!?").lower() == accent else WHITE
-                ctx.text((x, y), w, size, col + (255,), anchor="lm")
-                x += ww
+                [x0 * ctx.ss, (y - pill_h / 2) * ctx.ss,
+                 x1 * ctx.ss, (y + pill_h / 2) * ctx.ss],
+                radius=26 * ctx.ss, fill=(4, 6, 12, 185),
+                outline=(244, 183, 64, 90), width=max(1, int(2 * ctx.ss)))
+            ly = y - line_h * (len(lines) - 1) / 2
+            for line in lines:
+                words = line.split()
+                widths = [ctx.text_w(w + " ", size) for w in words]
+                x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2
+                for w, ww in zip(words, widths):
+                    col = GOLD_TXT if w.strip(".,!?").lower() == accent \
+                        else WHITE
+                    ctx.text((x, ly), w, size, col + (255,), anchor="lm")
+                    x += ww
+                ly += line_h
 
 
 # ---------------------------------------------------------------- render
@@ -837,7 +898,7 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
     shadows = []
     for n, fi in enumerate(idxs):
         fig = cast[fi % len(cast)]
-        x = 540 if len(idxs) == 1 else 300 + 480 * n / max(1, len(idxs) - 1)
+        x = 540 if len(idxs) == 1 else 345 + 390 * n / max(1, len(idxs) - 1)
         # locomotion: hero holds frame, rival drifts by energy gap
         if len(idxs) >= 2 and action in ("run", "walk", "carry", "hold"):
             x += (0 if n == 0 else (0.5 - energy) * 160) * direction
@@ -850,7 +911,7 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
         color = WHITE if n == 0 else GREY
         token = tuple(fig.color) if n == 0 else mix(tuple(fig.color),
                                                     (90, 90, 100), 0.35)
-        draw_figure(lctx, x, gy + (70 if n else 0), fig_h * fig.scale,
+        draw_figure(lctx, x, gy + (28 if n else 0), fig_h * fig.scale,
                     color, pose, facing=direction, token=token,
                     token_kind=_TOKEN_KINDS.get(fig.accessory, "cap"),
                     shoe=TEAL if n == 0 else None)
@@ -858,7 +919,7 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
         if getattr(scene, "prop", "") and n == 0:
             _prop(ctx, scene.prop, x + direction * fig_h * 0.22,
                   gy - fig_h * 0.42, fig_h, t)
-    _composite(ctx, layer, gy + 70, shadows)
+    _composite(ctx, layer, gy + 28, shadows)
     shots = shot_list(duration, len(idxs), energy)
 
     def focus_x(focus):

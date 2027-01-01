@@ -4,7 +4,7 @@ from __future__ import annotations
 from tara.video_styles import video_style, style_direction
 from tara.still_narration import is_still_narration, zoom_direction as _zoom_direction
 from tara.stick_figure import cast_mode as _stick_cast_mode, is_stick_figure, palette_mode as _stick_palette, render_mode as _stick_render_mode
-from tara.stick_growth import caption_format as _stick_caption_format
+from tara.stick_growth import canonical_caption_settings as _stick_caption_settings
 from tara.image_model import normalize_image_mode as _image_mode
 
 from tara.diagnostics import log_event, log_exception
@@ -1493,7 +1493,7 @@ class VideoProjects:
             "video_languages": list(data.get("video_languages", [])),
             "narration_requested": bool(data.get("narration", False)) or ((is_still_narration(video_style(data.get("visual_style"))) or is_stick_figure(video_style(data.get("visual_style")))) and not data.get("character_video")),
             "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": _stick_render_mode(data.get("stick_render_mode")), "stick_captions": bool(data.get("stick_captions")), "stick_caption_format": _stick_caption_format(data.get("stick_caption_format"), captions=bool(data.get("stick_captions"))), "stick_hud": data.get("stick_hud") is not False, "stick_music": data.get("stick_music") is not False,
+            "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": _stick_render_mode(data.get("stick_render_mode")), **dict(zip(("stick_caption_format", "stick_captions"), _stick_caption_settings(data.get("stick_caption_format"), bool(data.get("stick_captions"))))), "stick_hud": data.get("stick_hud") is not False, "stick_music": data.get("stick_music") is not False,
         "image_mode": _image_mode(data.get("image_mode")),
             "image_mode": _image_mode(data.get("image_mode")),
             "narration_volume": normalize_volume(data.get("narration_volume"), "Narration volume"),
@@ -3531,7 +3531,7 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
         "resolution": data.get("resolution", "320p"),
         "narration_requested": bool(data.get("narration", False)) or (is_still_narration(selected_style) or is_stick_figure(selected_style)),
         "zoom_direction": _zoom_direction(data.get("zoom_direction")),
-        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": _stick_render_mode(data.get("stick_render_mode")), "stick_captions": bool(data.get("stick_captions")), "stick_caption_format": _stick_caption_format(data.get("stick_caption_format"), captions=bool(data.get("stick_captions"))), "stick_hud": data.get("stick_hud") is not False, "stick_music": data.get("stick_music") is not False,
+        "stick_cast_mode": _stick_cast_mode(data.get("stick_cast_mode")), "stick_palette": _stick_palette(data.get("stick_palette")), "stick_render_mode": _stick_render_mode(data.get("stick_render_mode")), **dict(zip(("stick_caption_format", "stick_captions"), _stick_caption_settings(data.get("stick_caption_format"), bool(data.get("stick_captions"))))), "stick_hud": data.get("stick_hud") is not False, "stick_music": data.get("stick_music") is not False,
         "voice_style": voice_choice(data.get("voice_style")), "voice_preset": _voice_preset_id(data.get("voice_preset")),
         "ambience_requested": bool(data.get("ambience", False)),
         "subtitles_requested": bool(data.get("subtitles", False)),
@@ -3628,7 +3628,11 @@ def _generate_video_story_plan_uncached(settings, data: dict, character_profiles
             "(narration=deep narrator voice + captions, captions_only="
             "wordless captions + music, music_only=no voice, no captions; "
             "English lines, one clear action per scene, final scene is "
-            "the warm moral tableau).")
+            "the warm moral tableau). Caption lines are the narration "
+            f"lines themselves: at most {max(8, int(duration_seconds * 2.4))} "
+            "words in total across all scenes so captions fit the "
+            f"{duration_seconds:g}-second plan at reading speed; one "
+            "short line per scene, never a separate caption text.")
     audio_line = (
         f"narration={'on' if details['narration_requested'] else 'off'}, "
         f"lip-sync={'on' if details['lip_synced_requested'] else 'off'}, "
