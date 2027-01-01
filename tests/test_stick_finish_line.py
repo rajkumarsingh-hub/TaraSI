@@ -130,17 +130,27 @@ class WorldGoalTests(unittest.TestCase):
                          race_goal("hero_wins")["finish_m"])
 
     def test_approach_and_crossing_visible(self):
+        # True world anchor: at 75% the finish is still ~18 m ahead,
+        # off-frame to the travel side (HUD bar + boards establish
+        # the goal); it enters through the frame edge as the camera
+        # approaches and is fully framed/readable at the crossing.
         approach = info_at(0.75)["finish_screen"]
-        self.assertTrue(approach["visible"], approach)
-        self.assertGreater(approach["alpha"], 0.9)
+        self.assertFalse(approach["visible"], approach)
+        self.assertGreater(approach["x_px"], 288)
         near = info_at(0.85)["finish_screen"]
         crossing = info_at(0.94)
-        self.assertLess(approach["rel_x"], 1.5)
+        self.assertGreater(approach["rel_x"], near["rel_x"])
         self.assertGreater(near["rel_x"], crossing["finish_screen"]
                            ["rel_x"])
-        # gantry grows in perspective as the runners close on it
-        self.assertGreater(crossing["finish_screen"]["height_px"],
-                           approach["height_px"])
+        # finish world x is constant; screen x moves monotonically
+        # toward/behind the racers as the camera tracks forward
+        self.assertAlmostEqual(approach["world_x"],
+                               crossing["finish_screen"]["world_x"])
+        self.assertGreater(approach["x_px"], near["x_px"])
+        self.assertGreater(near["x_px"],
+                           crossing["finish_screen"]["x_px"])
+        self.assertTrue(crossing["finish_screen"]["visible"])
+        self.assertGreater(crossing["finish_screen"]["alpha"], 0.9)
         # winner figure and finish line coincide on the crossing frame
         hero_rel = crossing["figures"][0]["rel_x"]
         self.assertAlmostEqual(hero_rel,

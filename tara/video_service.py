@@ -2377,19 +2377,11 @@ class VideoServiceMixin:
                 # (the -14.39 LUFS captions-only attention defect).
                 # Narration verifies through speech.  Only missing /
                 # silent / out-of-range audio stays attention.
-                from tara.soundscape import verify_soundscape
-                _manifest0 = project.get("manifest") or {}
-                _music_present = bool(
-                    _manifest0.get("stick_music") is not False
-                    and (any((sc.get("music") or {}).get("kind")
-                             for sc in (approved_scenes if scene_approved else []))
-                         or _manifest0.get("stick_render_mode")
-                         in ("growth", "drawn_to_growth")))
-                _verdict = verify_soundscape(
-                    _manifest0.get("stick_caption_format"),
-                    _music_present, audio_review, speech_review,
-                    ambience_requested=bool(
-                        _manifest0.get("ambience_requested")))
+                from tara.soundscape import export_soundscape_verdict
+                _verdict = export_soundscape_verdict(
+                    project.get("manifest") or {},
+                    approved_scenes if scene_approved else [],
+                    audio_review, speech_review)
                 if _verdict["status"] == "verified":
                     soundscape = {**soundscape, **_verdict}
             audio_review["soundscape"] = soundscape
@@ -2432,6 +2424,19 @@ class VideoServiceMixin:
             # gate decision, not hidden inside "attention".
             quality_review["degraded"] = degraded_subsystems(
                 soundscape, speech_review)
+            if quality_review.get("attention_reasons") is not None:
+                from tara.soundscape import dedupe_attention_reasons
+                quality_review["attention_reasons"] = \
+                    dedupe_attention_reasons(
+                        quality_review["attention_reasons"],
+                        soundscape.get("status"))
+                if not quality_review["attention_reasons"] \
+                        and not quality_review["degraded"] \
+                        and quality_review.get("status") == "attention" \
+                        and speech_review["status"] not in {
+                            "unavailable", "timing_mismatch", "duplicate",
+                            "extraneous", "mismatch"}:
+                    quality_review["status"] = "passed"
             audio_review["degraded"] = list(quality_review["degraded"])
             bind_review_to_output(quality_review, str(output_path))
             if not fast and (text_check.get("status") != "clear" or text_check.get("stream_check", {}).get("status") != "clear"):

@@ -586,16 +586,28 @@ def action_pose(action, t, energy=0.5):
         if action == "hold":
             p.hands = [(0.10, 0.10), (0.16, 0.02)]
         return p
+    if action == "climb":
+        # Stair climb: walk gait, forward lean into the steps, swing
+        # foot lifted clear of the next riser, arms counter-swinging.
+        p = gait_pose(t * (0.55 + 0.25 * energy), speed=0.5,
+                      arm_amp=0.7, walk=True)
+        p.lean = 0.075
+        p.hip_h = 0.525
+        p.feet = [(fx, fy - 0.055 if fy < p.hip_h - 0.02 else fy)
+                  for fx, fy in p.feet]
+        return p
     p = Pose()
     sway = math.sin(t * 1.6) * 0.006
     p.hip_dx = sway
     p.hands = [(-0.15, 0.24), (0.16, 0.23)]  # relaxed at sides
     p.feet = [(-0.09, 0.54), (0.11, 0.54)]
     if action == "sit":
-        p.hip_h = 0.30
-        p.feet = [(0.16, 0.30), (0.24, 0.30)]
-        p.hands = [(-0.05, 0.16), (0.14, 0.15)]
-        p.lean = 0.05
+        # Seat surface at hip_h: thighs forward near-horizontal,
+        # shins near-vertical, feet flat on the floor, torso upright.
+        p.hip_h = 0.302
+        p.feet = [(0.20, 0.302), (0.27, 0.302)]
+        p.hands = [(0.06, 0.19), (0.15, 0.18)]
+        p.lean = 0.03
     elif action == "jump":
         cyc = (t * 0.8) % 1.0
         air = math.sin(math.pi * clamp(cyc / 0.7)) if cyc < 0.7 else 0.0
@@ -616,15 +628,134 @@ def action_pose(action, t, energy=0.5):
         p.hands = [(-0.14, 0.14 + 0.03 * math.sin(t * 3.1)),
                    (0.18, 0.12 + 0.03 * math.sin(t * 3.1 + 1.7))]
     elif action == "sleep":
-        p.hip_h = 0.34
-        p.lean = 0.22
-        p.head_dy = 0.05
-        p.feet = [(0.18, 0.34), (0.26, 0.34)]
-        p.hands = [(0.02, 0.18), (0.12, 0.16)]
+        # Reclined rest on the seat: hips on the seat, torso leaned
+        # BACK, head settled, feet on the floor -- never a forward
+        # seated slump that reads as sitting/leaning awake.
+        p.hip_h = 0.302
+        p.lean = -0.11
+        p.head_dx = -0.01
+        p.head_dy = 0.025
+        p.gaze = 0.3
+        p.feet = [(0.20, 0.302), (0.27, 0.302)]
+        p.hands = [(0.0, 0.20), (0.10, 0.19)]
     elif action == "water":
         p.lean = 0.10
         p.hands = [(0.16, 0.16), (0.24, 0.10 + 0.02 * math.sin(t * 2.2))]
     return p
+
+
+# ------------------------------------------------------------ pose gates
+_LOCOMOTION = ("run", "walk", "carry", "hold", "climb")
+
+
+def _pose_joints(pose):
+    """Pose-space joints (x forward, y up, units of figure height)."""
+    hip = (pose.hip_dx, pose.hip_h)
+    shoulder = (pose.hip_dx + pose.lean, pose.hip_h + pose.shoulder_dy)
+    out = {"hip": hip, "shoulder": shoulder, "knees": [], "feet": [],
+           "elbows": [], "hands": []}
+    for i in (0, 1):
+        knee_d, _f = ik((0, 0), pose.feet[i], 0.285, 0.285,
+                        bend=pose.knee_bend[i])
+        out["knees"].append((hip[0] + knee_d[0], hip[1] - knee_d[1]))
+        out["feet"].append((hip[0] + pose.feet[i][0],
+                            hip[1] - pose.feet[i][1]))
+        sh = (shoulder[0] + pose.shoulder_dx[i],
+              shoulder[1] + pose.shoulder_dy_i[i])
+        elbow_d, _h = ik((0, 0),
+                         (pose.hands[i][0] - pose.shoulder_dx[i],
+                          pose.hands[i][1] - pose.shoulder_dy_i[i]),
+                         0.175, 0.165, bend=pose.elbow_bend[i])
+        out["elbows"].append((sh[0] + elbow_d[0], sh[1] - elbow_d[1]))
+        out["hands"].append((shoulder[0] + pose.hands[i][0],
+                             shoulder[1] - pose.hands[i][1]))
+    return out
+
+
+def _angle_from_down(a, b):
+    """Angle (deg) of segment a->b away from straight down."""
+    return math.degrees(math.atan2(abs(b[0] - a[0]), -(b[1] - a[1])))
+
+
+def pose_quality(pose, action):
+    """Automated pose gates; returns a list of defect strings ([]=ok).
+
+    Generic for every action/cast/story: locomotion must never read
+    as seated (hip height, thigh fold, feet alternating below the
+    hips), knees fold forward and elbows back, torso lean is
+    bounded, run hands stay cheek-to-pocket, sitting happens only
+    on a seat surface with thighs horizontal / shins vertical /
+    feet on the floor, and sleep is reclined, not a seated lean.
+    """
+    issues = []
+    J = _pose_joints(pose)
+    thigh = [_angle_from_down(J["hip"], J["knees"][i]) for i in (0, 1)]
+    shin = [_angle_from_down(J["knees"][i], J["feet"][i]) for i in (0, 1)]
+    for i in (0, 1):                    # fold directions
+        mid_leg_x = (J["hip"][0] + J["feet"][i][0]) / 2
+        if J["knees"][i][0] < mid_leg_x - 0.02:
+            issues.append(f"knee{i} folds backward")
+        sh_x = J["shoulder"][0] + pose.shoulder_dx[i]
+        mid_arm_x = (sh_x + J["hands"][i][0]) / 2
+        if action in _LOCOMOTION and J["elbows"][i][0] > mid_arm_x + 0.06:
+            issues.append(f"elbow{i} folds forward")
+    if action in _LOCOMOTION:
+        if not 0.48 <= pose.hip_h <= 0.58:
+            issues.append(f"locomotion hip_h {pose.hip_h:.3f} seated/high")
+        if pose.hip_h < 0.45 and min(thigh) > 60:
+            issues.append("seated pose during locomotion")
+        if not -0.03 <= pose.lean <= 0.11:
+            issues.append(f"locomotion lean {pose.lean:.3f} unbounded")
+        fx = [f[0] for f in pose.feet]
+        if max(fx) < -0.02:   # passing moment: lead foot ~under hip
+            issues.append("no foot reaches forward of the hip")
+        if min(fx) > 0.16:
+            issues.append("both feet ahead of the hip (seated reach)")
+        if action == "run":
+            for i in (0, 1):            # cheek-to-pocket hand travel
+                hx, hy = pose.hands[i]
+                if not -0.28 <= hx <= 0.32 or not -0.08 <= hy <= 0.32:
+                    issues.append(f"run hand{i} outside cheek-to-pocket")
+    elif action in ("sit", "sleep"):
+        if not 0.26 <= pose.hip_h <= 0.36:
+            issues.append(f"{action} hip not on a seat surface")
+        for i in (0, 1):
+            if not 55 <= thigh[i] <= 110:
+                issues.append(f"{action} thigh{i} not near-horizontal")
+            if shin[i] > 42:
+                issues.append(f"{action} shin{i} not near-vertical")
+            if abs(J["feet"][i][1]) > 0.03:
+                issues.append(f"{action} foot{i} not on the floor")
+        if action == "sit" and not -0.03 <= pose.lean <= 0.08:
+            issues.append("sit torso lean unbounded")
+        if action == "sleep" and pose.lean > 0.0:
+            issues.append("sleep is a forward seated lean, not reclined")
+    else:
+        if not -0.04 <= pose.lean <= 0.12:
+            issues.append(f"{action} lean {pose.lean:.3f} unbounded")
+        if action != "jump" and not 0.46 <= pose.hip_h <= 0.60:
+            issues.append(f"{action} hip_h {pose.hip_h:.3f} off standing")
+    return issues
+
+
+def sanitize_pose(pose, action):
+    """Adjust pose parameters generically so gated-bad poses are
+    never emitted (clamp lean/hip/hands to the action's envelope)."""
+    if action in _LOCOMOTION:
+        pose.hip_h = clamp(pose.hip_h, 0.49, 0.57)
+        pose.lean = clamp(pose.lean, -0.02, 0.095)
+        pose.hands = [(clamp(hx, -0.26, 0.30), clamp(hy, -0.06, 0.30))
+                      for hx, hy in pose.hands]
+    elif action in ("sit", "sleep"):
+        pose.hip_h = 0.302
+        pose.lean = clamp(pose.lean, -0.14, 0.0) if action == "sleep" \
+            else clamp(pose.lean, -0.02, 0.06)
+        pose.feet = [(clamp(fx, 0.16, 0.30), pose.hip_h)
+                     for fx, _fy in pose.feet]
+    elif action != "jump":
+        pose.hip_h = clamp(pose.hip_h, 0.48, 0.58)
+        pose.lean = clamp(pose.lean, -0.03, 0.10)
+    return pose
 
 
 # ---------------------------------------------------------------- canvas
@@ -760,11 +891,11 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
     ss = ctx.ss
     hip = (x + pose.hip_dx * h * facing, gy - pose.hip_h * h)
     shoulder = (hip[0] + pose.lean * h * facing, hip[1] - pose.shoulder_dy * h)
-    head_r = h / 9.1
+    head_r = h / 12.6          # bean head ~1/6 of body height
     head = (shoulder[0] + (pose.head_dx * h + 0.015 * h) * facing,
-            shoulder[1] - 0.055 * h - head_r * 1.12 + pose.head_dy * h)
+            shoulder[1] - 0.045 * h - head_r * 1.14 + pose.head_dy * h)
     col = color + (int(255 * pose.alpha),)
-    torso_w, limb_w, shin_w = h * 0.108, h * 0.074, h * 0.056
+    torso_w, limb_w, shin_w = h * 0.060, h * 0.040, h * 0.032
     thigh = shin = 0.285 * h
     upper, fore = 0.175 * h, 0.165 * h
     far = mix(color, (10, 12, 20), 0.34) + (col[3],)
@@ -803,7 +934,7 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
         (exx, eyy), (hx, hy) = joints[("arm", i)]
         dl = math.hypot(hx - exx, hy - eyy) or 1.0
         ux, uy = (hx - exx) / dl, (hy - eyy) / dl
-        la, lb = h * (0.046 if i else 0.040), h * (0.034 if i else 0.029)
+        la, lb = h * (0.030 if i else 0.027), h * (0.022 if i else 0.020)
         cx, cy = hx + ux * la * 0.35, hy + uy * la * 0.35
         pts = [(cx + ux * math.cos(k / 14 * 2 * math.pi) * la
                 - uy * math.sin(k / 14 * 2 * math.pi) * lb,
@@ -818,7 +949,7 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
                   (fx - 0.030 * h * facing, fy + 0.013 * h)], fill=sc,
                  outline=edge, width=max(2.0, h * 0.008))
     _seg_draw(ctx, shoulder, (head[0], head[1] + head_r * 0.6),
-              h * 0.056, h * 0.05, col, outline=edge)
+              h * 0.032, h * 0.030, col, outline=edge)
     # Bean head: taller than wide, shadow crescent on the far side,
     # dark outline so a white head never merges with glow/backdrop.
     ctx.ellipse([head[0] - head_r, head[1] - head_r * 1.12,
@@ -843,21 +974,22 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
                          head[0] + head_r * 0.9, head[1] + head_r * 1.25],
                         fill=tc)
             ctx.poly([(head[0] - head_r * 0.6, head[1] + head_r),
-                      (head[0] - head_r * 2.1, head[1] + head_r * 1.7),
+                      (head[0] - head_r * 1.7, head[1] + head_r * 1.55),
                       (head[0] - head_r * 0.4, head[1] + head_r * 1.6)],
                      fill=tc)
-        else:  # cap, brim toward gaze: where they look is the story
+        else:  # cap: low crown on the bean, short down-angled brim
             gz = pose.gaze * facing
+            brow_y = head[1] - head_r * 0.62
             ctx.d.pieslice([(head[0] - head_r * 1.02) * ss,
-                            (head[1] - head_r * 1.18) * ss,
+                            (head[1] - head_r * 1.16) * ss,
                             (head[0] + head_r * 1.02) * ss,
-                            (head[1] + head_r * 0.8) * ss],
+                            (brow_y + head_r * 0.42) * ss],
                            start=180, end=360, fill=tc)
-            brim_y = head[1] - head_r * 0.22
-            ctx.poly([(head[0], brim_y - head_r * 0.16),
-                      (head[0] + gz * head_r * 1.85, brim_y + head_r * 0.05),
-                      (head[0] + gz * head_r * 1.8, brim_y + head_r * 0.34),
-                      (head[0], brim_y + head_r * 0.30)], fill=tc)
+            ctx.poly([(head[0] + gz * head_r * 0.30, brow_y - head_r * 0.10),
+                      (head[0] + gz * head_r * 1.62, brow_y + head_r * 0.16),
+                      (head[0] + gz * head_r * 1.58, brow_y + head_r * 0.34),
+                      (head[0] + gz * head_r * 0.30, brow_y + head_r * 0.16)],
+                     fill=tc)
     ex = head[0] + pose.gaze * facing * head_r * 0.52
     ey = head[1] + head_r * 0.05
     r = max(2.2, h * 0.011)
@@ -1147,7 +1279,10 @@ def caption_phrases(text, max_words=4):
 
     A single planner line stretched over a whole scene read as one
     caption for the entire video; phrases change through the scene
-    like channel captions (one short beat at a time).
+    like channel captions (one short beat at a time).  A phrase
+    never ends on a stopword ("...beat a" / "...fast in the"):
+    the break moves so every shown phrase is a complete beat, and
+    the final phrase is never a lone trailing word.
     """
     words = str(text or "").split()
     if not words:
@@ -1155,7 +1290,10 @@ def caption_phrases(text, max_words=4):
     phrases, current = [], []
     for word in words:
         current.append(word)
-        if len(current) >= max_words or word.endswith((",", ";", ":", ".", "!", "?")):
+        ends_clause = word.endswith((",", ";", ":", ".", "!", "?"))
+        stop_end = word.strip(".,!?\"'").lower() in _STOP
+        if (len(current) >= max_words and not stop_end) or \
+                (ends_clause and len(current) >= 2):
             phrases.append(current)
             current = []
     if current:
@@ -1188,17 +1326,20 @@ def caption_chunk(text, progress):
 
 
 def caption_cue_schedule(texts, scene_count, total_seconds):
-    """One caption cue per scene, paced across the whole duration.
+    """Caption cues paced across the whole duration, deduped.
 
     Generic captions-only pacing: phrase cues are distributed
-    one-per-scene (splitting the longest phrase when cues are fewer
-    than scenes, merging the smallest adjacent pair -- never the
-    payoff pair while an alternative exists -- when cues are more),
-    and scene time is allocated proportionally to phrase word count
-    with a minimum readable duration per cue and a hold on the final
-    payoff cue.  Total duration is preserved exactly; captions can
-    no longer compress into the final scene while early scenes idle.
-    Returns [{text, start, duration, end}] in story order.
+    across scenes (splitting the longest phrase when cues are
+    fewer than scenes, merging the smallest adjacent pair -- never
+    the payoff pair while an alternative exists -- when cues are
+    more), scene time is allocated proportionally to phrase word
+    count with a minimum readable duration per cue and a hold on
+    the final payoff cue.  Consecutive identical cues (the payoff
+    line repeated in the last two scenes) merge into ONE cue whose
+    duration spans both scenes (``scenes`` = span), so the viewer
+    never sees the same caption restart.  Total duration is
+    preserved exactly.  Returns [{text, start, duration, end,
+    scenes}] in story order; spans sum to scene_count.
     """
     scene_count = max(1, int(scene_count or 1))
     total = max(0.5, float(total_seconds or 0.5))
@@ -1212,48 +1353,65 @@ def caption_cue_schedule(texts, scene_count, total_seconds):
             phrases.extend(caption_phrases(text))
         if not phrases:
             phrases = [""]
-    while len(phrases) < scene_count:
-        # split the longest phrase at its midpoint
-        i = max(range(len(phrases)),
-                key=lambda k: len(phrases[k].split()))
+    # dedupe consecutive identical cues, remembering scene span
+    spans = []
+    deduped = []
+    for phrase in phrases:
+        key = " ".join(phrase.split()).casefold()
+        if deduped and " ".join(deduped[-1].split()).casefold() == key:
+            spans[-1] += 1
+        else:
+            deduped.append(phrase)
+            spans.append(1)
+    phrases = deduped
+    while sum(spans) < scene_count:
+        # split the longest phrase at its midpoint (never duplicate
+        # a one-word phrase to pad the schedule)
+        candidates = [k for k in range(len(phrases))
+                      if len(phrases[k].split()) >= 2]
+        if not candidates:
+            spans[-1] += scene_count - sum(spans)
+            break
+        i = max(candidates, key=lambda k: len(phrases[k].split()))
         words = phrases[i].split()
-        if len(words) < 2:
-            phrases.append(phrases[-1])
-            continue
         mid = (len(words) + 1) // 2
         phrases[i:i + 1] = [" ".join(words[:mid]), " ".join(words[mid:])]
-    while len(phrases) > scene_count:
-        # merge smallest adjacent pair; exclude the payoff pair
-        # (last two) while any other pair exists
+        if spans[i] > 1:
+            spans[i:i + 1] = [(spans[i] + 1) // 2, spans[i] // 2]
+        else:
+            spans[i:i + 1] = [1, 1]
+    while sum(spans) > scene_count and len(phrases) > 1:
+        # merge smallest adjacent pair into one scene; exclude the
+        # payoff pair (last two) while any other pair exists
         limit = len(phrases) - 1
         candidates = range(limit - 1) if limit > 1 else range(limit)
         i = min(candidates,
                 key=lambda k: len(phrases[k].split())
                 + len(phrases[k + 1].split()))
         phrases[i:i + 2] = [phrases[i] + " " + phrases[i + 1]]
+        spans[i:i + 2] = [max(1, spans[i] + spans[i + 1] - 1)]
     weights = [max(1, len(p.split())) for p in phrases]
-    minimums = [clamp(0.9 + 0.28 * w, 1.2, 3.2) for w in weights]
+    minimums = [clamp(0.9 + 0.28 * w, 1.2, 3.2) * span
+                for w, span in zip(weights, spans)]
     minimums[-1] += 0.6                      # payoff hold
     if sum(minimums) <= total:
         extra = total - sum(minimums)
         durations = [m + extra * w / sum(weights)
                      for m, w in zip(minimums, weights)]
     else:
-        # Total too short for every minimum: share proportionally to
-        # word count (final cue still gets its hold share) with a
-        # readable floor per cue, never starving the payoff.
         share_weights = [w + (2.0 if i == len(weights) - 1 else 0.0)
                          for i, w in enumerate(weights)]
-        floor = min(1.2, total / scene_count * 0.8)
-        durations = [floor] * scene_count
-        remaining = total - floor * scene_count
+        floor = min(1.2, total / max(1, len(phrases)) * 0.8)
+        durations = [floor] * len(phrases)
+        remaining = total - floor * len(phrases)
         for i, w in enumerate(share_weights):
             durations[i] += remaining * w / sum(share_weights)
     schedule, cursor = [], 0.0
-    for text, duration in zip(phrases, durations):
+    for text, duration, span in zip(phrases, durations, spans):
         schedule.append({"text": text, "start": round(cursor, 3),
                          "duration": round(duration, 3),
-                         "end": round(cursor + duration, 3)})
+                         "end": round(cursor + duration, 3),
+                         "scenes": span})
         cursor += duration
     schedule[-1]["end"] = round(total, 3)
     schedule[-1]["duration"] = round(total - schedule[-1]["start"], 3)
@@ -1265,12 +1423,13 @@ def tableau_shown(word_count, progress):
 
     Reveal is paced to the scene, not a fixed words/second rate: a
     long payoff line in a short final scene still shows every word
-    (including the win) by 85% of the scene.
+    (including the win) by 55% of the scene, so the payoff frame
+    never shows a phrase truncated mid-thought ("...fast in the").
     """
     if word_count <= 0:
         return 0
     return min(word_count,
-               max(1, int(clamp(progress) / 0.85 * word_count + 0.999)))
+               max(1, int(clamp(progress) / 0.55 * word_count + 0.999)))
 
 
 def tableau_layout(ctx, text, top=240):
@@ -1403,16 +1562,18 @@ def hud_gap_label(names, vals, unit):
     return "LEVEL"
 
 
-def goal_hud_geometry(state, y=352.0):
+def goal_hud_geometry(state, y=386.0):
     """Progress-to-finish bar geometry in 1080x1920 design coords.
 
     The bar scale runs to finish_m * 1.12 so the winner's dot is
     seen to pass the checkered flag, not stop on it.  Dot positions
     derive from the exact race distances behind the HUD counters
     (counter = int(distance)), so bar, counters and the world
-    finish line can never disagree.  The whole bar block sits below
-    the gap pill (ends y=304) and above the tableau payoff text
-    (starts y=380) and the caption pill (~y=1650+): no overlap.
+    finish line can never disagree.  Reserved zones, top to bottom:
+    START/FINISH text row, then the bar with dots and flag -- dots
+    ride ON the bar and can never overlap the text, at any distance.
+    The block sits below the gap pill (ends y=304) and above the
+    figure-label zone.
     """
     finish_m = float(state["finish_m"])
     x0, x1 = 150.0, 930.0
@@ -1421,45 +1582,51 @@ def goal_hud_geometry(state, y=352.0):
     def x_of(m):
         return x0 + (x1 - x0) * clamp(float(m) / scale_max)
 
-    return {"x0": x0, "x1": x1, "y": float(y), "finish_m": finish_m,
+    bar_y = y + 8.0
+    return {"x0": x0, "x1": x1, "y": float(y), "bar_y": bar_y,
+            "finish_m": finish_m,
             "flag_x": x_of(finish_m), "start_x": x_of(0.0),
             "hero_x": x_of(state["hero_m"]),
             "rival_x": x_of(state["rival_m"]),
-            "rect": (x0 - 16, y - 46, x1 + 16, y + 24)}
+            "text_rect": (x0 - 16, y - 58, x1 + 16, y - 18),
+            "dot_r": 13.0,
+            "rect": (x0 - 16, y - 70, x1 + 16, y + 30)}
 
 
-def _draw_goal_bar(ctx, state, y=352.0, solo=False):
+def _draw_goal_bar(ctx, state, y=386.0, solo=False):
     """START -> FINISH progress bar with hero/rival dots (t=0 on)."""
     g = goal_hud_geometry(state, y)
-    x0, x1, flag_x = g["x0"], g["x1"], g["flag_x"]
+    x0, x1, flag_x, bar_y = g["x0"], g["x1"], g["flag_x"], g["bar_y"]
     ctx.d.rounded_rectangle(
-        [(x0 - 16) * ctx.ss, (y - 46) * ctx.ss,
-         (x1 + 16) * ctx.ss, (y + 24) * ctx.ss],
+        [(x0 - 16) * ctx.ss, (y - 70) * ctx.ss,
+         (x1 + 16) * ctx.ss, (y + 30) * ctx.ss],
         radius=18 * ctx.ss, fill=(6, 9, 17, 205),
         outline=(110, 128, 158, 160), width=max(1, int(2 * ctx.ss)))
-    ctx.text((x0, y - 30), "START", 27, MUTED + (255,), anchor="lm")
-    ctx.text((x1, y - 30), f"FINISH {int(round(g['finish_m']))} M", 30,
+    # reserved text row: nothing else is drawn in this band
+    ctx.text((x0, y - 38), "START", 27, MUTED + (255,), anchor="lm")
+    ctx.text((x1, y - 38), f"FINISH {int(round(g['finish_m']))} M", 30,
              GOLD_TXT + (255,), anchor="rm")
-    ctx.line([(x0, y), (x1, y)], (120, 138, 168, 255), 7)
+    ctx.line([(x0, bar_y), (x1, bar_y)], (120, 138, 168, 255), 7)
     leader = max(g["hero_x"], g["rival_x"]) if not solo else g["hero_x"]
-    ctx.line([(x0, y), (leader, y)], GOLD + (255,), 7)
-    # checkered flag strip at the finish position on the bar
-    sq = 11.0
+    ctx.line([(x0, bar_y), (leader, bar_y)], GOLD + (255,), 7)
+    # checkered flag strip centred on the bar, below the text row
+    sq = 10.0
     for i in range(4):
         for j in range(2):
-            ctx.rect([flag_x - sq + j * sq, y - 22 + i * sq,
-                      flag_x + j * sq, y - 22 + (i + 1) * sq],
+            ctx.rect([flag_x - sq + j * sq, bar_y - 20 + i * sq,
+                      flag_x + j * sq, bar_y - 20 + (i + 1) * sq],
                      fill=(238, 242, 248, 255) if (i + j) % 2 == 0
                      else (14, 18, 30, 255))
     crossed = state.get("hero_crossed") or state.get("rival_crossed")
     if crossed:                          # payoff flash ring on the flag
-        ctx.ellipse([flag_x - 34, y - 34, flag_x + 34, y + 34],
+        ctx.ellipse([flag_x - 30, bar_y - 30, flag_x + 30, bar_y + 30],
                     outline=GOLD_TXT + (235,), width=5)
-    dots = [(g["hero_x"], y - 11, WHITE, GOLD_TXT)]
+    dots = [(g["hero_x"], bar_y - 10, WHITE, GOLD_TXT)]
     if not solo:
-        dots.append((g["rival_x"], y + 11, RIVAL, WHITE))
+        dots.append((g["rival_x"], bar_y + 10, RIVAL, WHITE))
     for dx, dy, fill, ring in dots:
-        ctx.ellipse([dx - 15, dy - 15, dx + 15, dy + 15],
+        r = g["dot_r"]
+        ctx.ellipse([dx - r, dy - r, dx + r, dy + r],
                     fill=fill + (255,), outline=ring + (255,), width=4)
     return g
 
@@ -1496,7 +1663,7 @@ def draw_goal_overlay(img, scene, progress=0.0):
     ctx.cw, ctx.ch = img.width, img.height
     ctx.img = img.convert("RGB")
     ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
-    _draw_goal_bar(ctx, state, y=300.0, solo=outcome == "time_trial"
+    _draw_goal_bar(ctx, state, y=386.0, solo=outcome == "time_trial"
                    or len(getattr(scene, "figures", None) or [0]) < 2)
     return ctx.img
 
@@ -1553,6 +1720,17 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
             # labels in the centre frame are never covered by it.
             lines, size, y, _b = tableau_layout(
                 ctx, text, top=1420 if goal_state is not None else 380)
+            if goal_state is not None and lines:
+                # dark backdrop so payoff text never fights track
+                # lines / warm grade behind it
+                bw = max(ctx.text_w(l, size) for l in lines) / 2 + 44
+                bh = int(size * 1.24) * len(lines)
+                ctx.d.rounded_rectangle(
+                    [(540 - bw) * ctx.ss, (y - size * 0.72) * ctx.ss,
+                     (540 + bw) * ctx.ss, (y + bh - size * 0.30) * ctx.ss],
+                    radius=30 * ctx.ss, fill=(4, 6, 12, 238),
+                    outline=(244, 183, 64, 90),
+                    width=max(1, int(2 * ctx.ss)))
             idx = 0
             for line in lines:
                 line_words = line.split()
@@ -1632,7 +1810,7 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
         ctx.text((540, 150), f"{int(value)} {unit}" if unit == "M"
                  else f"STEP {int(value)} / {count}", 92, WHITE + (255,))
         if state is not None:
-            _draw_goal_bar(ctx, state, y=272.0, solo=True)
+            _draw_goal_bar(ctx, state, y=330.0, solo=True)
     # caption pill (never in music-only)
     if format_has_captions(fmt) and getattr(scene, "narration", ""):
         chunk = caption_chunk(scene.narration, progress)
@@ -1642,13 +1820,13 @@ def _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau):
             line_h = int(size * 1.28)
             pill_h = line_h * len(lines) + 36
             total = max(ctx.text_w(l, size) for l in lines)
-            y = 1768 - pill_h / 2          # pill bottom inside safe area
+            y = min(1768 - pill_h / 2, 1840 - pill_h)  # safe zone
             x0 = max(24, 540 - total / 2 - 34)
             x1 = min(W - 24, 540 + total / 2 + 34)
             ctx.d.rounded_rectangle(
                 [x0 * ctx.ss, (y - pill_h / 2) * ctx.ss,
                  x1 * ctx.ss, (y + pill_h / 2) * ctx.ss],
-                radius=26 * ctx.ss, fill=(4, 6, 12, 185),
+                radius=26 * ctx.ss, fill=(4, 6, 12, 238),
                 outline=(244, 183, 64, 90), width=max(1, int(2 * ctx.ss)))
             ly = y - line_h * (len(lines) - 1) / 2
             for line in lines:
@@ -1679,6 +1857,68 @@ def _figure_label(ctx, x, y, name, color):
         radius=34 * ctx.ss, fill=(5, 7, 13, 218),
         outline=color + (255,), width=max(2, int(4 * ctx.ss)))
     ctx.text((x0 + w / 2, y), name, size, WHITE + (255,), spacing=2)
+    return (x0, y - 34, x0 + w, y + 34)
+
+
+def label_layout(marks, widths, banner_rect=None, min_y=462.0):
+    """Place figure name labels without stacking or banner overlap.
+
+    marks: (head_x, head_top_y, name, colour) design coords.
+    Returns [(x, y, name, colour, head_x, head_top_y, visible)].
+    Labels keep a minimum centre separation (shifted sideways, not
+    stacked over each other's heads), stay below the HUD zone, and
+    a label that would cover the FINISH banner is suppressed (the
+    name is already in the HUD counters) rather than truncating
+    the banner text.  Shifted labels get a leader dot in the caller.
+    """
+    placed = []
+    order = sorted(range(len(marks)), key=lambda i: marks[i][0])
+    result = [None] * len(marks)
+    for idx in order:
+        hx, top_y, name, col = marks[idx]
+        w = widths[idx]
+        x = clamp(hx, w / 2 + 16, W - w / 2 - 16)
+        y = max(top_y - 46, min_y)
+        if banner_rect and name:
+            bx0, by0, bx1, by1 = banner_rect
+            if (x - w / 2 < bx1 + 8 and x + w / 2 > bx0 - 8
+                    and y - 34 < by1 + 8 and y + 34 > by0 - 8):
+                result[idx] = (x, y, name, col, hx, top_y, False)
+                continue                # never cover FINISH text
+        for _ in range(24):             # sideways separation first
+            clash = None
+            for px, py, pw in placed:
+                if abs(y - py) < 80 and abs(x - px) < (w + pw) / 2 + 26:
+                    clash = (px, pw)
+                    break
+            if clash is None:
+                break
+            px, pw = clash
+            need = (w + pw) / 2 + 26
+            x = px + need if hx >= px else px - need
+            x = clamp(x, w / 2 + 16, W - w / 2 - 16)
+            if abs(x - px) < need - 1:  # no sideways room: stagger up
+                y -= 84
+                x = clamp(hx, w / 2 + 16, W - w / 2 - 16)
+        visible = bool(name)
+        if visible:
+            placed.append((x, y, w))
+        result[idx] = (x, y, name, col, hx, top_y, visible)
+    return result
+
+
+def _draw_labels(ctx, marks, banner_rect=None):
+    widths = [ctx.text_w(name, 42) + 44 if name else 0
+              for _x, _y, name, _c in marks]
+    for x, y, name, col, hx, top_y, visible in label_layout(
+            marks, widths, banner_rect):
+        if not visible:
+            continue
+        if abs(x - hx) > 70:            # leader line + dot to the head
+            ctx.line([(x, y + 34), (hx, top_y - 6)], col + (200,), 3)
+            ctx.ellipse([hx - 7, top_y - 13, hx + 7, top_y + 1],
+                        fill=col + (255,))
+        _figure_label(ctx, x, y, name, col)
 
 
 def render_growth_frame(cast, scene, t, width=576, height=1024,
@@ -1709,15 +1949,8 @@ def render_growth_frame(cast, scene, t, width=576, height=1024,
         hud_label_ctx.cw, hud_label_ctx.ch = width, height
         hud_label_ctx.img = img
         hud_label_ctx.d = ImageDraw.Draw(img, "RGBA")
-        placed = []
-        for lx, top_y, name, col in label_marks:
-            if name:
-                y = top_y - 46
-                while any(abs(lx - px) < 240 and abs(y - py) < 80
-                          for px, py in placed):
-                    y -= 84          # stagger, never overlap labels
-                placed.append((lx, y))
-                _figure_label(hud_label_ctx, lx, y, name, col)
+        banner = (_info.get("finish_screen") or {}).get("banner_rect")
+        _draw_labels(hud_label_ctx, label_marks, banner)
         img = hud_label_ctx.img
     # HUD after camera move: always readable / in safe area
     if getattr(scene, "hud", True):
@@ -1794,21 +2027,14 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
     ctx.img = img.convert("RGB")
     ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
     if len(idxs) >= 2:
-        placed = []
-        for lx, top_y, name, col in marks:
-            if name:
-                y = top_y - 46
-                while any(abs(lx - px) < 240 and abs(y - py) < 80
-                          for px, py in placed):
-                    y -= 84
-                placed.append((lx, y))
-                _figure_label(ctx, lx, y, name, col)
+        banner = (_info.get("finish_screen") or {}).get("banner_rect")
+        _draw_labels(ctx, marks, banner)
     title = str(title or "Tiny Stories. Big Motivation.").strip()
     accent = accent_word(title)
     words = title.upper().split()
     # Shrink the title until it fits above the cast in <=4 lines.
-    size = 118
-    while size > 64:
+    size = 104
+    while size > 60:
         lines, line = [], ""
         for w in words:
             if line and ctx.text_w(line + " " + w, size) > 950:
@@ -1818,11 +2044,11 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
                 line = (line + " " + w).strip()
         if line:
             lines.append(line)
-        if len(lines) <= 4:
+        if len(lines) <= 3:
             break
         size -= 10
-    y = 215
-    for line in lines[:4]:
+    y = 195
+    for line in lines[:3]:
         line_words = line.split()
         widths = [ctx.text_w(w + " ", size) for w in line_words]
         x = 540 - (sum(widths) - ctx.text_w(" ", size)) / 2

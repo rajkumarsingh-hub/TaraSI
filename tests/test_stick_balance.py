@@ -1,0 +1,316 @@
+"""Stick visual balance: stick-first proportions, pose gates,
+world-anchored finish, label/banner/caption overlap probes.
+
+Raj rejected the cinematic-3D figures as thick segmented
+mannequins with an oversized pan cap, and the finish gantry as
+glued to the racers (compressed mapping + pull-back), splitting
+the hero, truncating FINISH behind labels.  These gates pin the
+stick-first subtle-depth figure and the true world coordinates
+so neither can regress, for any cast/story/action.
+"""
+import unittest
+
+from tara.stick_cinematic3d import (FH, LANE_Z, PROPORTIONS, STAIR_H,
+                                    WORLD_SCALE, goal_rel_x, joints3d,
+                                    render_cinematic3d_scene, world_x)
+from tara.stick_figure import Figure, Scene
+from tara.stick_growth import (action_pose, caption_chunk,
+                               caption_phrases, goal_hud_geometry,
+                               label_layout, pose_quality, race_state,
+                               render_growth_frame, sanitize_pose,
+                               tableau_shown)
+
+CAST = [Figure("Maya", color=(214, 48, 49), accessory="cap"),
+        Figure("Rival", color=(45, 110, 255), accessory="scarf")]
+
+
+def race_scene(index=0, count=1, **kw):
+    scene = Scene(render_style="growth", caption_format="captions_only",
+                  captions=True, duration=2.0, figures=[0, 1],
+                  scene_index=index, scene_count=count, action="run",
+                  place="track", outcome="hero_wins",
+                  narration="Steady steps beat a fast start in the race")
+    scene.timeline_start = index / count
+    scene.timeline_end = (index + 1) / count
+    for key, value in kw.items():
+        setattr(scene, key, value)
+    return scene
+
+
+def info_at(progress, **kw):
+    _img, _marks, info = render_cinematic3d_scene(
+        CAST, race_scene(**kw), 1.6, 288, 512, progress=progress)
+    return info
+
+
+class ProportionGateTests(unittest.TestCase):
+    def test_stick_first_radii(self):
+        head_r = FH * PROPORTIONS["head_r_ratio"]
+        # thin sticks: limb radius well under head radius
+        self.assertLess(PROPORTIONS["thigh_r"] / head_r, 0.30)
+        self.assertLess(PROPORTIONS["upper_arm_r"] / head_r, 0.22)
+        self.assertLess(PROPORTIONS["shin_r"], PROPORTIONS["thigh_r"])
+        self.assertLess(PROPORTIONS["far_limb_scale"], 1.0)
+        # slim torso/vest/shorts, no mannequin barrel
+        self.assertLess(PROPORTIONS["vest_r"] * 2, 0.07 * FH)
+        self.assertLess(PROPORTIONS["shorts_r"], PROPORTIONS["vest_r"])
+
+    def test_bean_head_and_cap_ratios(self):
+        bean_h_ratio = 2.28 * PROPORTIONS["head_r_ratio"]
+        self.assertTrue(0.14 <= bean_h_ratio <= 0.20, bean_h_ratio)
+        self.assertLessEqual(PROPORTIONS["cap_crown_ratio"], 0.45)
+        self.assertLessEqual(PROPORTIONS["cap_brim_ratio"], 0.90)
+        J = joints3d(action_pose("run", 0.7, 0.8), 0.0, 0.0)
+        self.assertAlmostEqual(J["head_r"], FH / 12.6, places=6)
+
+
+class PoseGateTests(unittest.TestCase):
+    def test_all_actions_pass_gates_varied(self):
+        for action in ("run", "walk", "carry", "hold", "climb", "sit",
+                       "sleep", "stand", "point", "wave", "think",
+                       "talk", "jump", "water"):
+            for energy in (0.1, 0.5, 0.95):
+                for k in range(24):
+                    pose = sanitize_pose(
+                        action_pose(action, k * 0.17, energy), action)
+                    self.assertEqual(pose_quality(pose, action), [],
+                                     (action, energy, k))
+
+    def test_gates_reject_bad_poses(self):
+        seated_run = action_pose("run", 0.5, 0.8)
+        seated_run.hip_h = 0.30
+        seated_run.lean = 0.22
+        self.assertTrue(pose_quality(seated_run, "run"))
+        slumped_sleep = action_pose("sleep", 0.5)
+        slumped_sleep.lean = 0.22
+        self.assertTrue(any("reclined" in i
+                            for i in pose_quality(slumped_sleep, "sleep")))
+        floating_sit = action_pose("sit", 0.5)
+        floating_sit.feet = [(0.20, 0.10), (0.27, 0.10)]
+        self.assertTrue(pose_quality(floating_sit, "sit"))
+
+    def test_gait_feet_alternate_below_hips(self):
+        signs = []
+        for k in range(60):
+            pose = action_pose("run", k * 0.05, 0.8)
+            signs.append(pose.feet[0][0] > pose.feet[1][0])
+            self.assertTrue(0.48 <= pose.hip_h <= 0.58)
+        self.assertTrue(any(signs) and not all(signs))
+
+    def test_stairs_proportionate_and_feet_on_steps(self):
+        self.assertAlmostEqual(STAIR_H, 0.18, places=2)
+        self.assertLess(STAIR_H / FH, 0.12)
+        scene = race_scene(action="walk", place="stairs", outcome="",
+                           figures=[0],
+                           narration="He climbed the stairs to the door")
+        _img, _m, info = render_cinematic3d_scene(
+            CAST, scene, 1.2, 288, 512, progress=0.55)
+        fig = info["figures"][0]
+        self.assertEqual(fig["action"], "climb")
+        self.assertEqual(fig["pose_issues"], [])
+        J = fig["joints"]
+        grounds = [J["foot_ground0"], J["foot_ground1"]]
+        self.assertLessEqual(abs(grounds[0] - grounds[1]),
+                             STAIR_H + 1e-6)
+
+
+class WorldAnchorTests(unittest.TestCase):
+    def test_linear_world_scale_no_compression(self):
+        # equal metre gaps are equal world gaps everywhere
+        gaps = [goal_rel_x(m + 10, 0) - goal_rel_x(m, 0)
+                for m in (0, 25, 50, 65)]
+        for gap in gaps:
+            self.assertAlmostEqual(gap, 10 * WORLD_SCALE, places=9)
+        self.assertEqual(world_x(0), 0.0)
+
+    def test_finish_fixed_world_screen_monotonic(self):
+        infos = [info_at(p) for p in (0.80, 0.85, 0.90, 0.94, 0.97, 0.99)]
+        worlds = [i["finish_screen"]["world_x"] for i in infos]
+        self.assertTrue(all(w == worlds[0] for w in worlds), worlds)
+        xs = [i["finish_screen"]["x_px"] for i in infos]
+        self.assertEqual(xs, sorted(xs, reverse=True), xs)
+        starts = [info_at(p)["start_screen"]["world_x"]
+                  for p in (0.05, 0.5, 0.94)]
+        self.assertEqual(starts, [0.0, 0.0, 0.0])
+        self.assertTrue(info_at(0.05)["start_screen"]["visible"])
+
+    def test_crossing_hero_at_fixed_finish_posts_outside_lanes(self):
+        info = info_at(0.94)
+        fs = info["finish_screen"]
+        self.assertAlmostEqual(info["figures"][0]["world_x"],
+                               fs["world_x"], delta=0.02)
+        self.assertLess(info["figures"][1]["world_x"], fs["world_x"])
+        near_z, far_z = fs["post_z"]
+        self.assertLess(near_z, min(LANE_Z) - 0.5)
+        self.assertGreater(far_z, max(LANE_Z) + 0.5)
+        # banner fully inside frame, below HUD, readable alpha
+        self.assertGreater(fs["alpha"], 0.9)
+        bx0, by0, bx1, by1 = fs["banner_rect"]
+        self.assertTrue(0 <= bx0 < bx1 <= 1080, fs["banner_rect"])
+        self.assertGreater(by0, 416)          # below HUD goal bar
+        hero_head_top = info["figures"][0]["head_y_px"] * 1920 / 512 - 90
+        self.assertLess(by1, hero_head_top + 60)
+
+    def test_direction_mirrored_world(self):
+        infos = [info_at(p, direction=-1) for p in (0.85, 0.94, 0.99)]
+        worlds = [i["finish_screen"]["world_x"] for i in infos]
+        self.assertTrue(all(w == worlds[0] < 0 for w in worlds))
+        xs = [i["finish_screen"]["x_px"] for i in infos]
+        self.assertEqual(xs, sorted(xs), xs)  # approaches from left
+        self.assertLess(infos[1]["figures"][0]["world_x"], worlds[0])
+
+    def test_figure_height_balance(self):
+        for p in (0.05, 0.25, 0.5, 0.75, 0.94):
+            hero = info_at(p)["figures"][0]
+            self.assertTrue(0.30 <= hero["height_frac"] <= 0.46,
+                            (p, hero["height_frac"]))
+            self.assertEqual(hero["pose_issues"], [])
+
+
+class OverlapProbeTests(unittest.TestCase):
+    def test_hud_dots_never_overlap_text(self):
+        for k in range(21):
+            g = goal_hud_geometry(race_state(k / 20))
+            tx0, ty0, tx1, ty1 = g["text_rect"]
+            for dx, dy in ((g["hero_x"], g["bar_y"] - 10),
+                           (g["rival_x"], g["bar_y"] + 10),
+                           (g["flag_x"], g["bar_y"])):
+                self.assertFalse(
+                    tx0 - g["dot_r"] < dx < tx1 + g["dot_r"]
+                    and ty0 - g["dot_r"] < dy < ty1 + g["dot_r"],
+                    (k, dx, dy, g["text_rect"]))
+            self.assertGreater(g["rect"][1], 304)   # below gap pill
+
+    def test_labels_separated_and_banner_suppression(self):
+        marks = [(500, 700, "MAYA", (1, 2, 3)),
+                 (530, 710, "RIVAL", (4, 5, 6))]
+        placed = label_layout(marks, [170, 190])
+        self.assertTrue(all(p[6] for p in placed))
+        self.assertGreaterEqual(abs(placed[0][0] - placed[1][0]), 190)
+        banner = (400, 560, 700, 640)
+        placed = label_layout([(540, 660, "MAYA", (1, 2, 3))], [170],
+                              banner_rect=banner)
+        self.assertFalse(placed[0][6])        # suppressed, not covering
+
+    def test_caption_never_truncated_mid_phrase(self):
+        for text in ("Steady steps beat a fast start in the race",
+                     "He looked sideways and slowed down in the race",
+                     "Small steps every day grow into a big win"):
+            for phrase in caption_phrases(text):
+                last = phrase.split()[-1].strip(".,!?").lower()
+                self.assertNotIn(last, ("a", "the", "in", "of", "to"),
+                                 phrase)
+        self.assertEqual(
+            caption_chunk("Steady steps beat a fast start in the race",
+                          0.95),
+            "start in the race")
+        self.assertEqual(tableau_shown(9, 0.55), 9)
+        self.assertEqual(tableau_shown(9, 0.75), 9)
+
+    def test_crossing_banner_pixels_readable(self):
+        scene = race_scene(index=4, count=5)
+        _img, _m, info = render_cinematic3d_scene(
+            CAST, scene, 1.5, 576, 1024, progress=0.75)
+        fs = info["finish_screen"]
+        self.assertTrue(fs["visible"] and fs["alpha"] > 0.9)
+        img = render_growth_frame(CAST, scene, 1.5, 576, 1024,
+                                  progress=0.75)
+        bx0, by0, bx1, by1 = [int(v) for v in fs["banner_rect_px"]]
+        gold = sum(1 for y in range(by0, by1) for x in range(bx0, bx1)
+                   if (lambda px: px[0] > 180 and px[1] > 120
+                       and px[2] < 120)(img.getpixel((x, y))))
+        self.assertGreater(gold, 120)         # FINISH text in plaque
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class MacBaselineDefectTests(unittest.TestCase):
+    """2027-01-01 Mac baseline: soundscape attention at -14.46 LUFS,
+    duplicated payoff caption, early finish, hero/rival scale gap."""
+
+    def test_soundscape_verdict_all_metadata_shapes(self):
+        from tara.soundscape import (dedupe_attention_reasons,
+                                     export_soundscape_verdict)
+        shapes = [
+            ({"stick_caption_format": "captions_only",
+              "stick_render_mode": "growth"}, [],
+             {"present": True, "integrated_lufs": -14.46}),
+            ({"stick_caption_format": "captions-only",
+              "stick_render_mode": "drawn-to-growth"}, [],
+             {"present": True, "mean_volume_db": -18,
+              "peak_volume_db": -2}),
+            ({"caption_format": "captionsOnly"}, [{"music": True}],
+             {"present": True, "loudness": {"lufs": "-14.46 LUFS"}}),
+            ({}, [{"caption_format": "captions_only",
+                   "generation_record": {"params":
+                                         {"music_kind": "steady"}}}],
+             {"present": True, "mean_volume": -20,
+              "max_volume_db": -3}),
+            ({"stick_caption_format": "music_only",
+              "stick_music": True}, [],
+             {"present": True, "integrated_lufs": -14.46}),
+        ]
+        for manifest, scenes, review in shapes:
+            verdict = export_soundscape_verdict(
+                manifest, scenes, review, {"status": "not_requested"})
+            self.assertEqual(verdict["status"], "verified",
+                             (manifest, verdict))
+        # genuinely missing/silent audio still flags attention
+        bad = export_soundscape_verdict(
+            {"stick_caption_format": "captions_only"}, [],
+            {"present": False, "status": "missing"},
+            {"status": "not_requested"})
+        self.assertEqual(bad["status"], "unverified")
+        self.assertEqual(
+            dedupe_attention_reasons(
+                ["soundscape:unverified", "soundscape:unverified",
+                 "speech:x", "speech:x"], "verified"),
+            ["speech:x"])
+        self.assertEqual(
+            dedupe_attention_reasons(
+                ["soundscape:unverified"] * 2, "unverified"),
+            ["soundscape:unverified"])
+
+    def test_caption_duplicate_payoff_merged(self):
+        from tara.stick_growth import caption_cue_schedule
+        texts = ["He ran fast at the start",
+                 "Then he looked sideways",
+                 "Steady steps kept going",
+                 "Consistency wins over speed in the end.",
+                 "Consistency wins over speed in the end."]
+        schedule = caption_cue_schedule(texts, 5, 10.0)
+        shown = [e["text"] for e in schedule]
+        self.assertEqual(shown.count(texts[-1]), 1)
+        self.assertEqual(schedule[-1]["scenes"], 2)
+        self.assertEqual(sum(e["scenes"] for e in schedule), 5)
+        self.assertAlmostEqual(schedule[-1]["end"], 10.0, places=2)
+        self.assertGreater(schedule[-1]["duration"],
+                           schedule[0]["duration"])
+
+    def test_finish_enters_only_when_camera_close(self):
+        from tara.stick_cinematic3d import CHECKER_HALF_W
+        # checker strip is under a runner's feet only within ~1 m
+        self.assertLess(CHECKER_HALF_W / WORLD_SCALE, 1.0)
+        for p in (0.05, 0.25, 0.5, 0.65, 0.75):
+            fs = info_at(p)["finish_screen"]
+            self.assertGreater(fs["leader_to_go_m"], 15, p)
+            self.assertFalse(fs["visible"], (p, fs))
+        near = info_at(0.9)["finish_screen"]
+        self.assertLess(near["leader_to_go_m"], 15)
+        self.assertTrue(near["visible"])
+        # hero at ~65 m is nowhere near the checker strip
+        info = info_at(0.85)
+        self.assertGreater(
+            info["finish_screen"]["world_x"]
+            - info["figures"][0]["world_x"], 8 * WORLD_SCALE)
+        # start line only beside racers at the opening
+        self.assertTrue(info_at(0.05)["start_screen"]["visible"])
+        self.assertFalse(info_at(0.25)["start_screen"]["visible"])
+
+    def test_lane_screen_scale_equalised(self):
+        for p in (0.05, 0.25, 0.5, 0.75, 0.85, 0.94, 0.99):
+            hs = [f["height_frac"] for f in info_at(p)["figures"]]
+            diff = abs(hs[0] - hs[1]) / max(hs)
+            self.assertLessEqual(diff, 0.06, (p, hs))

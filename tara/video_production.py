@@ -2419,7 +2419,9 @@ class VideoProduction:
             extra = 0   # hard-cut assembly: no crossfade tail
             shot = scene.get("shot") or {}
             lines = [str(c.get("text") or "") for c in narration
-                     if start <= float(c.get("time_seconds", -1)) < end]
+                     if float(c.get("time_seconds", -1)) < end
+                     and float(c.get("time_seconds", -1))
+                     + float(c.get("duration_seconds") or 0) > start]
             text = " ".join(str(shot.get(k) or "") for k in
                             ("scene_title", "location", "action",
                              "environment")) + " " + " ".join(lines)

@@ -26,11 +26,34 @@ import math
 from tara.stick_growth import (FIGURE_COLORS, GOLD, GOLD_TXT, RACE_OUTCOMES,
                                RIVAL, TEAL, action_pose, camera_at, clamp,
                                effective_outcome, ik, literal_place, lerp,
-                               mix, race_goal, race_layout, race_speeds,
-                               race_state, scene_energy, scene_is_stairs,
+                               mix, pose_quality, race_goal, race_layout,
+                               race_speeds, race_state, sanitize_pose,
+                               scene_energy, scene_is_stairs,
                                scene_outcome, seg, shot_list)
 
 FH = 1.82                      # figure height, metres
+
+# Stick-first proportions (subtle depth only): thin stick limbs with
+# rounded caps and a soft cylindrical gradient, slim single-colour
+# vest/shorts, bean head ~1/6 of body height, cap sized to the head.
+# Radii are metres at FH; gates in tests pin these ratios so the
+# figure can never regress to a thick segmented mannequin.
+PROPORTIONS = {
+    "head_r_ratio": 1 / 12.6,          # bean height 2.28r ~ 0.18 FH
+    "thigh_r": 0.038, "shin_r": 0.030,
+    "upper_arm_r": 0.028, "forearm_r": 0.024,
+    "torso_r": 0.052, "vest_r": 0.056, "shorts_r": 0.044,
+    "neck_r": 0.026, "hand_r": 0.028, "shoe_r": 0.026,
+    "cap_crown_ratio": 0.42,           # crown height above brow / head_r
+    "cap_brim_ratio": 0.62,            # brim past crown edge / head_r
+    "far_limb_scale": 0.88,            # far limbs slightly thinner
+}
+# True world scale for races: 1 race metre = 0.16 world metres for
+# racers, start, finish, boards and camera alike (no compression).
+WORLD_SCALE = 0.16
+LANE_Z = (-0.55, 0.55)                 # hero near, rival far
+CHECKER_HALF_W = 0.14                  # world m; <1 race metre
+GOAL_Z_NEAR, GOAL_Z_FAR = -2.9, 2.2    # gantry posts outside lanes
 _TOKEN_COLORS = (None, (45, 110, 255), (255, 90, 160), (45, 196, 182),
                  (128, 62, 176), (35, 92, 168))
 _SHOE_COLORS = (TEAL, GOLD, (255, 110, 190), TEAL, GOLD, TEAL)
@@ -438,7 +461,8 @@ def shadow_blob(cv, cam, centre, rx_m, rz_m, alpha=140):
 
 
 # ---------------------------------------------------------------- figure
-def joints3d(pose, x_world, z_lane, facing=1, h=FH, base_y=0.0):
+def joints3d(pose, x_world, z_lane, facing=1, h=FH, base_y=0.0,
+             ground_y_fn=None):
     """Pose (units of figure height) -> 3D joints with depth lanes.
 
     Leg IK knee bends forward, arm IK elbow bends back; hand distance
@@ -448,20 +472,24 @@ def joints3d(pose, x_world, z_lane, facing=1, h=FH, base_y=0.0):
     hip = (x_world + pose.hip_dx * h * facing, base_y + pose.hip_h * h, z_lane)
     shoulder = (hip[0] + pose.lean * h * facing,
                 hip[1] + pose.shoulder_dy * h, z_lane)
-    head_r = h / 9.1
+    head_r = h * PROPORTIONS["head_r_ratio"]
     head = (shoulder[0] + (pose.head_dx * h + 0.015 * h) * facing,
-            shoulder[1] + 0.055 * h + head_r * 1.02 - pose.head_dy * h, z_lane)
+            shoulder[1] + 0.045 * h + head_r * 1.14 - pose.head_dy * h, z_lane)
     J = {"hip": hip, "shoulder": shoulder, "head": head, "head_r": head_r,
          "gaze": pose.gaze, "facing": facing, "h": h, "base_y": base_y}
     for i in (0, 1):
-        zoff = 0.10 * h / FH if i == 0 else -0.10 * h / FH
+        zoff = 0.055 * h / FH if i == 0 else -0.055 * h / FH
         foot2 = (pose.feet[i][0] * h, pose.feet[i][1] * h)
         knee2, foot2e = ik((0, 0), foot2, 0.285 * h, 0.285 * h,
                            bend=pose.knee_bend[i])
         J[f"knee{i}"] = (hip[0] + knee2[0] * facing, hip[1] - knee2[1],
                          z_lane + zoff)
-        J[f"foot{i}"] = (hip[0] + foot2e[0] * facing,
-                         max(base_y + 0.03, hip[1] - foot2e[1]), z_lane + zoff)
+        foot_x = hip[0] + foot2e[0] * facing
+        ground_y = ground_y_fn(foot_x) if ground_y_fn else base_y
+        J[f"foot_ground{i}"] = ground_y
+        J[f"foot{i}"] = (foot_x,
+                         max(ground_y + 0.025, hip[1] - foot2e[1]),
+                         z_lane + zoff)
         sh = (shoulder[0] + pose.shoulder_dx[i] * h * facing,
               shoulder[1] + pose.shoulder_dy_i[i] * h, z_lane + zoff * 1.15)
         hand2 = (pose.hands[i][0] * h, pose.hands[i][1] * h)
@@ -488,197 +516,252 @@ def enhance_gait(pose, t, speed=1.0):
     counter-bob, lateral sway (on top of the pose system's gait)."""
     ph = t * 1.55
     pose.hip_h += -0.014 * speed * math.cos(ph * 4 * math.pi) + 0.006 * speed
-    pose.lean += 0.018 * speed + 0.010 * speed * math.sin(ph * 2 * math.pi)
+    pose.lean += 0.008 * speed + 0.006 * speed * math.sin(ph * 2 * math.pi)
     pose.head_dy += 0.008 * math.cos(ph * 4 * math.pi)
     pose.hip_dx += 0.008 * math.sin(ph * 2 * math.pi)
     return pose
 
 
+def _bean_head(cv, cam, J, color, alpha):
+    """Bean head (taller than wide) with soft shading + simple face.
+
+    Returns (cx, cy, rx, ry) screen px, or None off-camera.  The
+    shading is concentric offset ellipses (subtle depth); the face
+    is one eye dot and a small smile arc on the gaze side.
+    """
+    c = cam.project(J["head"])
+    if not c:
+        return None
+    r = J["head_r"] * cam.scale(c[2])
+    rx, ry = r, r * 1.14
+    ox, oy = getattr(cv, "ox", 0), getattr(cv, "oy", 0)
+    cx, cy = c[0] - ox, c[1] - oy
+    d = cv.d
+    steps = max(5, min(10, int(r / 3.0)))
+    for i in range(steps):
+        f = i / steps
+        ex, ey = cx - rx * 0.30 * f, cy - ry * 0.28 * f
+        erx, ery = rx * (1 - f * 0.80), ry * (1 - f * 0.80)
+        w = clamp(0.62 + f * 0.55 - (1 - f) * 0.30)
+        diff = 0.42 + 0.78 * w * w
+        if i == 0:
+            diff *= 0.78                # soft rim/shadow edge
+        d.ellipse([ex - erx, ey - ery, ex + erx, ey + ery],
+                  fill=_shade_rgb(color, diff, (1 - f) ** 3 * 0.16,
+                                  f ** 6 * 0.10) + (alpha,))
+    gz = J["gaze"] * J["facing"]
+    eye_x, eye_y = cx + gz * rx * 0.48, cy - ry * 0.06
+    er = max(1.6, r * 0.11)
+    d.ellipse([eye_x - er, eye_y - er, eye_x + er, eye_y + er],
+              fill=(10, 12, 20, alpha))
+    # small smile arc under the eye, toward the gaze side
+    sx = cx + gz * rx * 0.30
+    d.arc([sx - rx * 0.34, cy + ry * 0.10, sx + rx * 0.34,
+           cy + ry * 0.52], start=25 if gz >= 0 else 115,
+          end=125 if gz >= 0 else 215, fill=(10, 12, 20, alpha),
+          width=max(1, int(r * 0.07)))
+    return cx, cy, rx, ry
+
+
+def _cap(cv, cam, J, token, alpha, head_px):
+    """Cap sized to the head: low crown following the bean curvature
+    (height <=0.45 head_r above the brow), short brim angled down
+    (<=0.9 head_r past the crown), panel seams, small button.
+    Never an oversized pan/dome with a handle brim."""
+    if not head_px:
+        return
+    cx, cy, rx, ry = head_px
+    r = rx
+    d = cv.d
+    brow_y = cy - ry * 0.62
+    crown_top = brow_y - PROPORTIONS["cap_crown_ratio"] * r
+    # crown: pieslice of an ellipse hugging the head top
+    d.pieslice([cx - rx * 1.03, crown_top - ry * 0.30,
+                cx + rx * 1.03, brow_y + ry * 0.55],
+               start=180, end=360, fill=token + (alpha,))
+    # shading crescent on the far side + panel seams
+    shade = mix(token, (8, 10, 16), 0.30)
+    for fx in (-0.55, 0.0, 0.55):
+        d.arc([cx - rx * 1.03 + fx * rx * 0.5, crown_top - ry * 0.30,
+               cx + rx * 1.03 + fx * rx * 0.5, brow_y + ry * 0.55],
+              start=195, end=345, fill=shade + (alpha,),
+              width=max(1, int(r * 0.045)))
+    gz = J["gaze"] * J["facing"]
+    brim = PROPORTIONS["cap_brim_ratio"] * r
+    x0 = cx + gz * rx * 0.35
+    tip_x = cx + gz * (rx * 0.92 + brim)
+    # brim: slight downward curve, thin, darker underside
+    d.polygon([(x0, brow_y - r * 0.10),
+               (cx + gz * rx * 0.95, brow_y - r * 0.04),
+               (tip_x, brow_y + r * 0.16),
+               (tip_x - gz * r * 0.06, brow_y + r * 0.30),
+               (x0, brow_y + r * 0.14)], fill=token + (alpha,))
+    d.line([(cx + gz * rx * 0.95, brow_y + r * 0.10),
+            (tip_x - gz * r * 0.06, brow_y + r * 0.30)],
+           fill=shade + (alpha,), width=max(1, int(r * 0.06)))
+    br = max(1.5, r * 0.09)            # small button
+    d.ellipse([cx - br, crown_top - br * 0.6, cx + br, crown_top + br],
+              fill=shade + (alpha,))
+
+
 def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                   shoe=None, alpha=255, time=0.0, clothing=True,
                   ghost=False):
-    """Shaded figure: far limbs darkened, torso vest with fabric folds
-    + chest band + hem flutter, shorts, joint spheres, AO creases,
-    foot-roll shoes with sole/laces, cap/scarf/band/glasses token,
-    shaded head with gaze eye."""
-    far = mix(color, (8, 10, 18), 0.45)
+    """Stick-first figure with subtle depth: thin stick limbs
+    (rounded caps, soft cylindrical gradient, far limbs thinner and
+    darker, NO ball joints or segmented mannequin parts), slim
+    single-colour vest + shorts with only a hem/fold line, bean
+    head with eye/smile, head-sized cap/scarf/band/glasses token,
+    small shoes.  Driven only by cast colour/token identity."""
+    P = PROPORTIONS
+    far = mix(color, (8, 10, 18), 0.38)
     R = J["h"] / FH
+    fs = P["far_limb_scale"]
     if not ghost:
         c = cam.project((J["hip"][0], J["base_y"] + 0.95 * R, J["hip"][2]))
         if c:
-            paste_glow(cv, c[0], c[1], 0.8 * cam.scale(c[2]),
-                       (200, 225, 255), 0.16 * alpha / 255)
-    # painter order inside the figure: far limbs, torso, near limbs, head
-    capsule(cv, cam, J["sh0"], J["elbow0"], 0.052 * R, far, alpha)
-    capsule(cv, cam, J["elbow0"], J["hand0"], 0.044 * R, far, alpha)
-    capsule(cv, cam, J["hip"], J["knee0"], 0.075 * R, far, alpha)
-    capsule(cv, cam, J["knee0"], J["foot0"], 0.056 * R, far, alpha)
-    capsule(cv, cam, J["hip"], J["shoulder"], 0.105 * R, color, alpha)
-    capsule(cv, cam, J["sh0"], J["sh1"], 0.085 * R, color, alpha)
-    capsule(cv, cam, J["hip"], J["knee1"], 0.080 * R, color, alpha)
-    capsule(cv, cam, J["knee1"], J["foot1"], 0.060 * R, color, alpha)
-    capsule(cv, cam, J["sh1"], J["elbow1"], 0.056 * R, color, alpha)
-    capsule(cv, cam, J["elbow1"], J["hand1"], 0.047 * R, color, alpha)
+            paste_glow(cv, c[0], c[1], 0.62 * cam.scale(c[2]),
+                       (200, 225, 255), 0.13 * alpha / 255)
+    soft = dict(rim=0.22, spec=0.06, ao=0.10)
+    # painter order: far limbs, torso, near limbs, head
+    capsule(cv, cam, J["sh0"], J["elbow0"], P["upper_arm_r"] * fs * R,
+            far, alpha, **soft)
+    capsule(cv, cam, J["elbow0"], J["hand0"], P["forearm_r"] * fs * R,
+            far, alpha, **soft)
+    capsule(cv, cam, J["hip"], J["knee0"], P["thigh_r"] * fs * R,
+            far, alpha, **soft)
+    capsule(cv, cam, J["knee0"], J["foot0"], P["shin_r"] * fs * R,
+            far, alpha, **soft)
+    capsule(cv, cam, J["hip"], J["shoulder"], P["torso_r"] * R,
+            color, alpha, **soft)
+    capsule(cv, cam, J["hip"], J["knee1"], P["thigh_r"] * R,
+            color, alpha, **soft)
+    capsule(cv, cam, J["knee1"], J["foot1"], P["shin_r"] * R,
+            color, alpha, **soft)
+    capsule(cv, cam, J["sh1"], J["elbow1"], P["upper_arm_r"] * R,
+            color, alpha, **soft)
+    capsule(cv, cam, J["elbow1"], J["hand1"], P["forearm_r"] * R,
+            color, alpha, **soft)
     if clothing and token:
-        vest = mix(color, token, 0.12)
-        flutter = 0.016 * R * math.sin(time * 9.0 + J["hip"][0] * 3.0) \
-            if alpha > 200 else 0.0
-        hip_v = (J["hip"][0] - J["facing"] * abs(flutter),
-                 J["hip"][1] + 0.10 * R + flutter * 0.4, J["hip"][2])
-        sh_v = (J["shoulder"][0], J["shoulder"][1] - 0.04 * R, J["shoulder"][2])
-        capsule(cv, cam, hip_v, sh_v, 0.108 * R, vest, alpha, fabric=1.0,
-                fabric_phase=J["hip"][0] * 2.0, seam=1.0, spec=0.07)
-        band_a = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.72 for i in range(3))
-        band_b = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.80 for i in range(3))
-        capsule(cv, cam, band_a, band_b, 0.110 * R, token, alpha,
-                fabric=0.8, fabric_phase=1.3, spec=0.07)
-        for i in (0, 1):                       # shorts with folds + stripe
-            mid = tuple(J["hip"][k] + (J[f"knee{i}"][k] - J["hip"][k]) * 0.30
+        # slim single-colour vest (no stripes/bands/segments): one
+        # hem line and one soft fold line only
+        hip_v = (J["hip"][0], J["hip"][1] + 0.07 * R, J["hip"][2])
+        sh_v = (J["shoulder"][0], J["shoulder"][1] - 0.02 * R,
+                J["shoulder"][2])
+        capsule(cv, cam, hip_v, sh_v, P["vest_r"] * R, token, alpha,
+                fabric=0.35, fabric_phase=J["hip"][0] * 2.0, spec=0.05,
+                rim=0.20, ao=0.08)
+        hem_a = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.06
+                      for i in range(3))
+        hem_b = tuple(hip_v[i] + (sh_v[i] - hip_v[i]) * 0.13
+                      for i in range(3))
+        capsule(cv, cam, hem_a, hem_b, P["vest_r"] * 1.01 * R,
+                mix(token, (8, 10, 16), 0.35), alpha, spec=0.04,
+                rim=0.15, ao=0.05)
+        fold_z = J["hip"][2] - P["vest_r"] * 0.92 * R
+        capsule(cv, cam, (hip_v[0] + 0.012 * R, hip_v[1] + 0.05 * R, fold_z),
+                (sh_v[0] + 0.012 * R, sh_v[1] - 0.05 * R, fold_z),
+                0.006 * R, mix(token, (8, 10, 16), 0.30), alpha,
+                spec=0.0, rim=0.0, ao=0.0)
+        for i in (0, 1):                # slim shorts, single colour
+            mid = tuple(J["hip"][k] + (J[f"knee{i}"][k] - J["hip"][k]) * 0.40
                         for k in range(3))
-            capsule(cv, cam, J["hip"], mid, 0.088 * R,
-                    mix(token, (10, 12, 20), 0.35 if i else 0.6), alpha,
-                    fabric=1.0, fabric_phase=i * 2.1 + J["hip"][0],
-                    seam=0.8, spec=0.06)
-            if i == 1 and alpha > 200:
-                capsule(cv, cam,
-                        (J["hip"][0], J["hip"][1] + 0.02 * R,
-                         J["hip"][2] - 0.075 * R),
-                        (mid[0], mid[1], mid[2] - 0.078 * R), 0.011 * R,
-                        (240, 244, 250), alpha, spec=0.05)
-    for k in ("knee0", "knee1", "elbow0", "elbow1"):
-        sphere(cv, cam, J[k], (0.074 if k.startswith("knee") else 0.060) * R,
-               color if k.endswith("1") else far, alpha)
-    if alpha > 200 and not ghost:              # AO: creases/hem/under-chin
-        for k, r_ao, a_ao in (("knee0", 0.085, 0.08), ("knee1", 0.09, 0.10),
-                              ("elbow0", 0.075, 0.07), ("elbow1", 0.08, 0.09),
-                              ("sh0", 0.10, 0.08), ("sh1", 0.11, 0.10)):
-            ao_blob(cv, cam, J[k], r_ao * R, a_ao)
-        ao_blob(cv, cam, (J["hip"][0], J["hip"][1] + 0.06 * R,
-                          J["hip"][2] - 0.04), 0.15 * R, 0.12, squash=0.72)
+            capsule(cv, cam, J["hip"], mid, P["shorts_r"] * R,
+                    mix(token, (10, 14, 26), 0.55 if i else 0.72), alpha,
+                    fabric=0.3, fabric_phase=i * 2.1, spec=0.04,
+                    rim=0.16, ao=0.08)
     for i in (0, 1):
-        sphere(cv, cam, J[f"hand{i}"], 0.055 * R, color if i else far, alpha)
+        sphere(cv, cam, J[f"hand{i}"], P["hand_r"] * R,
+               color if i else far, alpha, spec=0.08)
         f, fwd = J[f"foot{i}"], J["facing"]
-        pitch = clamp((f[1] - J["base_y"] - 0.05) * 0.55, 0, 0.11)
+        ground_y = J.get(f"foot_ground{i}", J["base_y"])
+        pitch = clamp((f[1] - ground_y - 0.04) * 0.5, 0, 0.07)
         sc = shoe or (color if i else far)
         if i == 0:
             sc = mix(sc, (8, 10, 18), 0.35)
-        capsule(cv, cam, (f[0] - 0.06 * fwd * R,
-                          max(J["base_y"] + 0.035, f[1] + pitch * 0.4), f[2]),
-                (f[0] + 0.13 * fwd * R,
-                 max(J["base_y"] + 0.030, f[1] - pitch), f[2]),
-                0.040 * R, sc, alpha, fabric=0.7, spec=0.22)
-        capsule(cv, cam, (f[0] - 0.06 * fwd * R,
-                          max(J["base_y"] + 0.022,
-                              f[1] + pitch * 0.4 - 0.035 * R), f[2]),
-                (f[0] + 0.14 * fwd * R,
-                 max(J["base_y"] + 0.018, f[1] - pitch - 0.035 * R), f[2]),
-                0.016 * R, (238, 240, 244) if i else (150, 154, 164),
-                alpha, spec=0.10)
-        if alpha > 200 and not ghost:          # laces
-            for li in range(3):
-                lx = f[0] + fwd * (0.015 + li * 0.045) * R
-                ly = max(J["base_y"] + 0.05,
-                         f[1] + 0.038 * R - pitch * (0.3 + li * 0.25))
-                capsule(cv, cam, (lx, ly, f[2] - 0.034 * R),
-                        (lx + fwd * 0.012 * R, ly + 0.004 * R,
-                         f[2] + 0.034 * R), 0.0085 * R,
-                        (245, 248, 252) if i else (170, 176, 188),
-                        alpha, spec=0.05)
+        capsule(cv, cam, (f[0] - 0.045 * fwd * R, f[1] + 0.012 * R
+                          + pitch * 0.4, f[2]),
+                (f[0] + 0.105 * fwd * R, f[1] + 0.008 * R - pitch, f[2]),
+                P["shoe_r"] * R, sc, alpha, fabric=0.3, spec=0.14,
+                rim=0.18, ao=0.06)
+        capsule(cv, cam, (f[0] - 0.045 * fwd * R,
+                          f[1] - 0.016 * R + pitch * 0.4, f[2]),
+                (f[0] + 0.11 * fwd * R, f[1] - 0.018 * R - pitch, f[2]),
+                0.010 * R, (238, 240, 244) if i else (150, 154, 164),
+                alpha, spec=0.06, rim=0.10, ao=0.04)
     if clothing and token and token_kind == "scarf":
         _scarf(cv, cam, J, token, alpha, time)
     capsule(cv, cam, J["shoulder"],
-            (J["head"][0], J["head"][1] - J["head_r"] * 0.5, J["head"][2]),
-            0.055 * R, color, alpha)
-    if alpha > 200 and not ghost:
-        ao_blob(cv, cam, (J["head"][0], J["head"][1] - J["head_r"] * 0.92,
-                          J["head"][2] - 0.03), J["head_r"] * 0.80, 0.15,
-                squash=0.62)
-    sphere(cv, cam, J["head"], J["head_r"], color, alpha)
-    hd, r = J["head"], J["head_r"]
-    gz = J["gaze"] * J["facing"]
-    if clothing and token and token_kind == "cap":
-        sphere(cv, cam, (hd[0], hd[1] + r * 0.52, hd[2]), r * 0.82, token,
-               alpha, fabric=1.0, spec=0.10)
-        sphere(cv, cam, (hd[0], hd[1] + r * 1.30, hd[2]), r * 0.16,
-               mix(token, (10, 12, 20), 0.25), alpha, fabric=0.6)
-        capsule(cv, cam, (hd[0], hd[1] + r * 0.24, hd[2]),
-                (hd[0] + gz * r * 1.28, hd[1] + r * 0.14, hd[2]), r * 0.16,
-                mix(token, (8, 10, 16), 0.45), alpha, spec=0.04)
-        capsule(cv, cam, (hd[0], hd[1] + r * 0.30, hd[2]),
-                (hd[0] + gz * r * 1.28, hd[1] + r * 0.22, hd[2]), r * 0.18,
-                token, alpha, fabric=1.0, seam=0.9, spec=0.08)
-    elif clothing and token and token_kind == "band":
-        # headband following the dome arc, not a straight bar
-        pts = [(hd[0] + math.cos(a) * r * 0.94,
-                hd[1] + math.sin(a) * r * 0.94, hd[2] - r * 0.18)
-               for a in (math.radians(v) for v in (168, 132, 96, 60, 24, -6))]
-        for pa, pb in zip(pts, pts[1:]):
-            capsule(cv, cam, pa, pb, r * 0.17, token, alpha,
-                    fabric=0.8, knit=0.6, spec=0.07)
-    elif clothing and token and token_kind == "glasses":
-        for sgn in (-1, 1):
-            sphere(cv, cam, (hd[0] + gz * r * 0.45 + sgn * r * 0.30,
-                             hd[1] + r * 0.02, hd[2] - r * 0.78),
-                   r * 0.24, (16, 18, 28), alpha, spec=0.35)
-        capsule(cv, cam, (hd[0] + gz * r * 0.45 - r * 0.30, hd[1] + r * 0.02,
-                          hd[2] - r * 0.78),
-                (hd[0] + gz * r * 0.45 + r * 0.30, hd[1] + r * 0.02,
-                 hd[2] - r * 0.78), r * 0.05, (16, 18, 28), alpha)
-    eye = (hd[0] + gz * r * 0.72, hd[1] - r * 0.05, hd[2] - r * 0.62)
-    sphere(cv, cam, eye, r * 0.13, (10, 12, 20), alpha)
+            (J["head"][0], J["head"][1] - J["head_r"] * 0.55, J["head"][2]),
+            P["neck_r"] * R, color, alpha, **soft)
+    head_px = _bean_head(cv, cam, J, color, alpha)
+    if clothing and token and head_px:
+        cx, cy, rx, ry = head_px
+        gz = J["gaze"] * J["facing"]
+        if token_kind == "cap":
+            _cap(cv, cam, J, token, alpha, head_px)
+        elif token_kind == "band":
+            # headband arc hugging the bean, sized to the head
+            cv.d.arc([cx - rx * 1.02, cy - ry * 1.02, cx + rx * 1.02,
+                      cy + ry * 0.55], start=185, end=355,
+                     fill=token + (alpha,), width=max(2, int(rx * 0.20)))
+        elif token_kind == "glasses":
+            for sgn in (-1, 1):
+                gx = cx + gz * rx * 0.42 + sgn * rx * 0.34
+                gy = cy - ry * 0.06
+                gr = rx * 0.26
+                cv.d.ellipse([gx - gr, gy - gr, gx + gr, gy + gr],
+                             outline=(16, 18, 28, alpha),
+                             width=max(1, int(rx * 0.07)))
+            cv.d.line([(cx + gz * rx * 0.42 - rx * 0.34, cy - ry * 0.06),
+                       (cx + gz * rx * 0.42 + rx * 0.34, cy - ry * 0.06)],
+                      fill=(16, 18, 28, alpha),
+                      width=max(1, int(rx * 0.06)))
     return J
 
 
 def _scarf(cv, cam, J, scarf, alpha, time):
-    """Knit scarf: wrap + front drape + lagged trailing tail + fringe;
-    fabric sway grows toward the tip (follow-through)."""
+    """Slim knit scarf: neck wrap + short trailing tail + drape,
+    sized to the figure (never a thick segmented collar)."""
     R = J["h"] / FH
-    neck = (J["shoulder"][0], J["shoulder"][1] + 0.06 * R, J["shoulder"][2])
-    capsule(cv, cam, (neck[0] - 0.02, neck[1], neck[2] - 0.10 * R),
-            (neck[0] + 0.02, neck[1] + 0.03 * R, neck[2] + 0.10 * R),
-            0.075 * R, scarf, alpha, fabric=0.6, knit=1.0, spec=0.06)
+    neck = (J["shoulder"][0], J["shoulder"][1] + 0.05 * R, J["shoulder"][2])
+    capsule(cv, cam, (neck[0] - 0.015, neck[1], neck[2] - 0.07 * R),
+            (neck[0] + 0.015, neck[1] + 0.02 * R, neck[2] + 0.07 * R),
+            0.042 * R, scarf, alpha, fabric=0.4, knit=0.7, spec=0.05,
+            rim=0.18, ao=0.06)
 
     def sway(k):
-        return (0.028 * R * math.sin(time * 3.4 - k * 0.85 + J["hip"][0] * 2.0)
-                * (0.4 + k * 0.35),
-                0.020 * R * math.sin(time * 4.6 - k * 1.1) * (0.4 + k * 0.3))
+        return (0.020 * R * math.sin(time * 3.4 - k * 0.85 + J["hip"][0] * 2.0)
+                * (0.4 + k * 0.3),
+                0.014 * R * math.sin(time * 4.6 - k * 1.1) * (0.4 + k * 0.25))
 
-    tail_end = drape_end = neck
-    for k in range(5):
+    for k in range(4):
         sa, sb = sway(k), sway(k + 1)
-        a = (neck[0] - J["facing"] * (0.06 + k * 0.080) * R + sa[0],
-             neck[1] - k * 0.072 * R + sa[1], neck[2])
-        b = (neck[0] - J["facing"] * (0.14 + k * 0.080) * R + sb[0],
-             neck[1] - (k + 1) * 0.072 * R + sb[1], neck[2])
-        capsule(cv, cam, a, b, (0.040 - 0.002 * k) * R, scarf, alpha,
-                fabric=0.5, knit=1.0, fabric_phase=k * 1.7, spec=0.06)
-        tail_end = b
+        a = (neck[0] - J["facing"] * (0.05 + k * 0.065) * R + sa[0],
+             neck[1] - k * 0.060 * R + sa[1], neck[2])
+        b = (neck[0] - J["facing"] * (0.115 + k * 0.065) * R + sb[0],
+             neck[1] - (k + 1) * 0.060 * R + sb[1], neck[2])
+        capsule(cv, cam, a, b, (0.026 - 0.002 * k) * R, scarf, alpha,
+                fabric=0.4, knit=0.7, fabric_phase=k * 1.7, spec=0.05,
+                rim=0.16, ao=0.05)
     for k in range(3):
-        sa, sb = sway(k + 1), sway(k + 2)
-        a = (neck[0] + J["facing"] * 0.055 * R - sa[0] * 0.7,
-             neck[1] - 0.05 * R - k * 0.11 * R, neck[2] - 0.055 * R)
-        b = (neck[0] + J["facing"] * 0.075 * R - sb[0] * 0.7,
-             neck[1] - 0.05 * R - (k + 1) * 0.11 * R, neck[2] - 0.055 * R)
-        capsule(cv, cam, a, b, 0.036 * R, scarf, alpha, fabric=0.5,
-                knit=1.0, fabric_phase=2.0 + k * 1.7, spec=0.06)
-        drape_end = b
-    if alpha > 200:
-        for end, sgn in ((tail_end, -J["facing"]), (drape_end, 0)):
-            for fi in range(-2, 3):
-                tip = (end[0] + sgn * 0.055 * R
-                       + 0.012 * R * math.sin(time * 5.2 + fi),
-                       end[1] - 0.075 * R, end[2] + fi * 0.020 * R)
-                capsule(cv, cam, end, tip, 0.0075 * R,
-                        mix(scarf, (255, 220, 200), 0.18), alpha, spec=0.04)
+        a = (neck[0] + J["facing"] * 0.045 * R,
+             neck[1] - 0.04 * R - k * 0.09 * R, neck[2] - 0.04 * R)
+        b = (neck[0] + J["facing"] * 0.060 * R,
+             neck[1] - 0.04 * R - (k + 1) * 0.09 * R, neck[2] - 0.04 * R)
+        capsule(cv, cam, a, b, 0.024 * R, scarf, alpha, fabric=0.4,
+                knit=0.7, fabric_phase=2.0 + k * 1.7, spec=0.05,
+                rim=0.16, ao=0.05)
 
 
 def figure_shadow(cv, cam, J, alpha=165):
     """Layered penumbra cast shadow + ground AO + per-foot contact
     cores (higher foot = larger, fainter, more offset core)."""
-    if J["base_y"] > 0.02:                     # on stairs: contact only
-        for i in (0, 1):
+    if J["base_y"] > 0.02 or J.get("foot_ground1", 0) > 0.02:
+        for i in (0, 1):                       # on stairs: contact only
             f = J[f"foot{i}"]
-            p = cam.project((f[0] + 0.05, J["base_y"] + 0.01, f[2]))
+            gy = J.get(f"foot_ground{i}", J["base_y"])
+            p = cam.project((f[0] + 0.05, gy + 0.01, f[2]))
             if p:
                 r = 0.16 * cam.scale(p[2])
                 cv.ellipse([p[0] - r, p[1] - r * 0.3, p[0] + r,
@@ -701,22 +784,22 @@ def motion_ghosts(cv, cam, J, color, facing):
     Limb capsules only, composited as one layer per trail."""
     R = J["h"] / FH
     far = mix(color, (8, 10, 18), 0.45)
-    for dx, a in ((-0.18, 22), (-0.09, 40)):
+    for dx, a in ((-0.15, 16), (-0.075, 30)):
         layer = Canvas(cv.width, cv.height)
 
         def sh(p, dx=dx):
             return (p[0] + dx * facing, p[1], p[2])
-        capsule(layer, cam, sh(J["hip"]), sh(J["knee0"]), 0.072 * R, far,
+        capsule(layer, cam, sh(J["hip"]), sh(J["knee0"]), 0.034 * R, far,
                 255, rim=0.15, spec=0.0)
-        capsule(layer, cam, sh(J["knee0"]), sh(J["foot0"]), 0.054 * R, far,
+        capsule(layer, cam, sh(J["knee0"]), sh(J["foot0"]), 0.027 * R, far,
                 255, rim=0.15, spec=0.0)
-        capsule(layer, cam, sh(J["hip"]), sh(J["shoulder"]), 0.100 * R,
+        capsule(layer, cam, sh(J["hip"]), sh(J["shoulder"]), 0.050 * R,
                 color, 255, rim=0.15, spec=0.0)
-        capsule(layer, cam, sh(J["hip"]), sh(J["knee1"]), 0.078 * R, color,
+        capsule(layer, cam, sh(J["hip"]), sh(J["knee1"]), 0.037 * R, color,
                 255, rim=0.15, spec=0.0)
-        capsule(layer, cam, sh(J["knee1"]), sh(J["foot1"]), 0.058 * R,
+        capsule(layer, cam, sh(J["knee1"]), sh(J["foot1"]), 0.029 * R,
                 color, 255, rim=0.15, spec=0.0)
-        capsule(layer, cam, sh(J["sh1"]), sh(J["elbow1"]), 0.054 * R, color,
+        capsule(layer, cam, sh(J["sh1"]), sh(J["elbow1"]), 0.027 * R, color,
                 255, rim=0.15, spec=0.0)
         capsule(layer, cam, sh(J["elbow1"]), sh(J["hand1"]), 0.045 * R,
                 color, 255, rim=0.15, spec=0.0)
@@ -759,7 +842,7 @@ def _ground(cv, cam, cx, warm, track=False):
         z1 = z0 + 0.60
         k = i / 15
         if track:
-            base = mix((30, 36, 62), (13, 17, 30), k)
+            base = mix((48, 56, 88), (26, 32, 54), k)
         else:
             base = mix((52, 62, 84), (22, 28, 44), k)
         if warm:
@@ -767,18 +850,21 @@ def _ground(cv, cam, cx, warm, track=False):
         cv.quad3(cam, [(cx - 42, 0, z0), (cx + 55, 0, z0),
                        (cx + 55, 0, z1), (cx - 42, 0, z1)], base + (255,))
     if track:
-        for z in (-3.3, -2.55, -1.85, -1.05, 0.78, 2.32, 3.9):
+        for z in (-1.65, -1.1, 0.0, 1.1, 1.65):   # lane boundaries
             pa = cam.project((cx - 42, 0.01, z))
             pb = cam.project((cx + 55, 0.01, z))
             if pa and pb:
-                cv.line([pa, pb], (215, 226, 240, 95),
+                cv.line([pa, pb], (222, 232, 246, 150),
                         min(4, max(2, 0.045 * cam.scale(pa[2]))))
-        m0 = int((cx - 30) / 10) * 10
-        for m in range(m0, m0 + 100, 10):       # cross lines every 10 m
-            pa = cam.project((m, 0.01, -1.85))
-            pb = cam.project((m, 0.01, 3.9))
+        # cross lines every 10 race metres, world-anchored absolute
+        step = 10 * WORLD_SCALE
+        m0 = int((cx - 12) / step) * step
+        for k in range(16):
+            m = m0 + k * step
+            pa = cam.project((m, 0.01, -1.1))
+            pb = cam.project((m, 0.01, 1.1))
             if pa and pb:
-                cv.line([pa, pb], (180, 198, 220, 80), 2)
+                cv.line([pa, pb], (190, 206, 228, 95), 2)
         speck = _rng(41, 380 * 3)
         for i in range(380):
             x, z, r = speck[3 * i] * 90, speck[3 * i + 1] * 7 - 3.2, speck[3 * i + 2]
@@ -787,7 +873,7 @@ def _ground(cv, cam, cx, warm, track=False):
             if p and 0 < p[0] < cv.width and 0 < p[1] < cv.height:
                 ln = (0.3 + r * 0.8) * cam.scale(p[2]) * 0.4
                 cv.line([(p[0], p[1]), (p[0] + ln, p[1])],
-                        (170, 190, 220, int(8 + r * 20)), 2)
+                        (180, 200, 230, int(14 + r * 30)), 2)
     else:
         x = cx - 14 + (-(cx % 1.4))
         while x < cx + 15:                      # pavement slab joints
@@ -877,9 +963,9 @@ def _build_crowd(cv, cam, cx, t, cheer, warm):
                     or p[1] < 0 or p[1] > cv.height * 0.62:
                 continue
             px = p[0] + OX
-            rad = max(1.2, 0.085 * cam.scale(p[2]))
+            rad = max(1.0, 0.060 * cam.scale(p[2]))
             base = palette[int(r * 997) % len(palette)]
-            lum = 0.42 + r * 0.42 + cheer * 0.30
+            lum = 0.30 + r * 0.30 + cheer * 0.22
             col = tuple(min(255, int(c * lum)) for c in base) + (238,)
             bw, bh = rad * 2.5, rad * 4.4
             d = near.d if zz < 9.6 else layer.d
@@ -916,63 +1002,61 @@ def _build_crowd(cv, cam, cx, t, cheer, warm):
                 d.ellipse([px + rad * 1.6, p[1] - rad * 1.8,
                            px + rad * 2.1, p[1] - rad * 1.3],
                           fill=(225, 238, 255, 255))
-    wide.paste_layer(layer, blur=1.7)           # far crowd: heavy DOF
-    wide.paste_layer(near, blur=0.8)            # near rows: softer DOF
+    wide.paste_layer(layer, blur=2.2)           # far crowd: heavy DOF
+    wide.paste_layer(near, blur=1.2)            # near rows: softer DOF
     return wide.img
 
 
 def _distance_boards(cv, cam, cx):
     from tara.stick_cinematic import caption_font
-    for m in range(50, 351, 50):
-        p = cam.project((m, 0, 4.6))
+    step = 50 * WORLD_SCALE
+    m0 = int((cx - 10) / step) * step
+    for k in range(4):
+        m = m0 + k * step
+        p = cam.project((m, 0, 2.65))
         if p and -80 < p[0] < cv.width + 80:
-            s = cam.scale(p[2])
-            cv.d.rectangle([p[0] - 0.42 * s, p[1] - 1.05 * s,
-                            p[0] + 0.42 * s, p[1] - 0.35 * s],
+            sc = cam.scale(p[2])
+            cv.d.rectangle([p[0] - 0.34 * sc, p[1] - 0.92 * sc,
+                            p[0] + 0.34 * sc, p[1] - 0.34 * sc],
                            fill=(16, 22, 38, 255),
                            outline=(110, 128, 158, 255), width=2)
-            font = caption_font(max(12, int(0.42 * s)), "50")[0]
-            cv.d.text((p[0], p[1] - 0.70 * s), str(m),
+            font = caption_font(max(11, int(0.34 * sc)), "50")[0]
+            cv.d.text((p[0], p[1] - 0.63 * sc), "50",
                       fill=(215, 226, 242, 255), anchor="mm", font=font)
 
 
 # ------------------------------------------------------- race goal world
-# Figures and goal share ONE compressed-metre mapping around the
-# tracking camera: rel_x(m) = direction * A * tanh((m - cam_m) / S).
-# Because the winner's figure and the finish line use the same
-# function of the same distance model, they coincide exactly on the
-# crossing frame (counter == finish_m), the finish approaches
-# monotonically from the travel side, the start line recedes behind,
-# and to-go boards pass by in countdown order -- no floating ribbon
-# glued ahead of the leader, no sudden appear/disappear: elements
-# enter/leave through the frame edge with a distance-haze fade, and
-# the gantry also sits deeper (smaller, higher) while far away, so
-# it grows in perspective as the runners close on it.
-GOAL_REL_A = 1.5
-GOAL_REL_S = 9.0
-GOAL_Z_NEAR, GOAL_Z_FAR = -1.45, 1.60   # gantry posts span the lanes
+# TRUE world coordinates, one scale for everything: a race distance
+# of m metres sits at world x = direction * m * WORLD_SCALE, the
+# start is fixed at 0, the finish is fixed at finish_m, and the
+# tracking camera moves through that world with lag/easing.  Screen
+# motion is therefore world-minus-camera: the finish enters through
+# the frame edge as the camera approaches, grows only by
+# perspective, and racers cross relative to the fixed line.  No
+# compressed mapping, no gantry glued to the racers, no post in a
+# lane splitting a body (posts sit outside the lane boundaries),
+# and the banner is a horizontal beam above head height whose
+# FINISH text is fully readable at the crossing.
+def world_x(metres, direction=1):
+    """Fixed world x of a race distance (start 0, finish finish_m)."""
+    return direction * float(metres) * WORLD_SCALE
 
 
 def goal_rel_x(metres, cam_m, direction=1):
-    """World x offset from the camera centre for a race distance."""
-    return direction * GOAL_REL_A * math.tanh((metres - cam_m) / GOAL_REL_S)
+    """World x offset from the camera centre for a race distance.
+
+    Linear in metres (true world scale): equal metre gaps are equal
+    world gaps everywhere on the course, start to finish.
+    """
+    return direction * (float(metres) - float(cam_m)) * WORLD_SCALE
 
 
-def _goal_alpha(dist_m):
-    """Distance-haze fade: full within 20 m, gone by 27 m."""
-    return 1.0 - seg(abs(dist_m), 20.0, 27.0)
-
-
-def _goal_z_shift(to_go_m):
-    """Extra depth while the finish is far: smaller/higher, growing
-    to full size at the crossing (perspective approach cue)."""
-    return clamp(to_go_m, 0.0, 24.0) * 0.055
-
-
-def _checker_strip(cv, cam, x, alpha, z0=GOAL_Z_NEAR, z1=GOAL_Z_FAR,
-                   half_w=0.30):
+def _checker_strip(cv, cam, x, alpha=1.0, z0=-1.1, z1=1.1,
+                   half_w=CHECKER_HALF_W):
     a = int(245 * alpha)
-    cells = 6
+    if a <= 4:
+        return
+    cells = 8
     for i in range(cells):
         za = z0 + (z1 - z0) * i / cells
         zb = z0 + (z1 - z0) * (i + 1) / cells
@@ -984,7 +1068,7 @@ def _checker_strip(cv, cam, x, alpha, z0=GOAL_Z_NEAR, z1=GOAL_Z_FAR,
                      else (16, 20, 34, a))
 
 
-def _world_text(cv, cam, pos, text, height_m, color, alpha):
+def _world_text(cv, cam, pos, text, height_m, color, alpha=1.0):
     from tara.stick_cinematic import caption_font
     p = cam.project(pos)
     if not p or alpha <= 0.02:
@@ -997,180 +1081,209 @@ def _world_text(cv, cam, pos, text, height_m, color, alpha):
     return p
 
 
-def _start_line(cv, cam, x, alpha):
-    """Checkered start strip + low posts + START label, at m=0."""
-    if alpha <= 0.02:
-        return
-    _checker_strip(cv, cam, x, alpha, z0=-1.35, z1=1.45, half_w=0.22)
-    a = int(240 * alpha)
-    for z in (-1.35, 1.45):
-        capsule(cv, cam, (x, 0, z), (x, 1.05, z), 0.032, (150, 162, 184),
-                alpha=a)
-        sphere(cv, cam, (x, 1.10, z), 0.055, (232, 237, 246), alpha=a)
-    _world_text(cv, cam, (x, 1.28, 0.05), "START", 0.20,
-                (215, 226, 242), alpha)
+def _start_line(cv, cam, x, direction=1):
+    """Ground checker at m=0 + small START board beside the track.
 
-
-def _finish_gantry_far(cv, cam, x, alpha, z_shift):
-    """Ground checker + far post + FINISH banner (behind figures).
-
-    The near post and ribbon are painter-sorted with the figures in
-    the caller so depth layering against the lanes stays correct.
+    No pole in any lane: the board stands on the far side (z=2.05),
+    outside the far lane boundary, and reads as a start marker as
+    the racers leave it behind.
     """
-    if alpha <= 0.02:
-        return
-    z0, z1 = GOAL_Z_NEAR + z_shift, GOAL_Z_FAR + z_shift
-    _checker_strip(cv, cam, x, alpha, z0=z0, z1=z1)
-    a = int(248 * alpha)
-    capsule(cv, cam, (x, 0, z1), (x, 2.38, z1), 0.045, (96, 108, 134),
-            alpha=a)
-    sphere(cv, cam, (x, 2.44, z1), 0.075, GOLD, alpha=a)
-    # Banner as a viewer-facing beam between the post tops (the
-    # x=const plane would read edge-on and diagonal); checkered trim
-    # along its lower edge, FINISH centred and readable.
-    near_top = cam.project((x, 2.32, z0))
-    far_top = cam.project((x, 2.32, z1))
-    mid = cam.project((x, 2.32, (z0 + z1) / 2))
-    if near_top and far_top and mid:
-        h_px = 0.40 * cam.scale(mid[2])
-        cv.poly([far_top, near_top, (near_top[0], near_top[1] + h_px),
-                 (far_top[0], far_top[1] + h_px)], (13, 18, 34, a))
-        cells = 12
-        for i in range(cells):
-            xa = far_top[0] + (near_top[0] - far_top[0]) * i / cells
-            xb = far_top[0] + (near_top[0] - far_top[0]) * (i + 1) / cells
-            ya = far_top[1] + (near_top[1] - far_top[1]) * i / cells
-            yb = far_top[1] + (near_top[1] - far_top[1]) * (i + 1) / cells
-            trim = h_px * 0.24
-            cv.poly([(xa, ya + h_px - trim), (xb, yb + h_px - trim),
-                     (xb, yb + h_px), (xa, ya + h_px)],
-                    (232, 237, 246, a) if i % 2 == 0 else (16, 20, 34, a))
-        cv.line([far_top, near_top], GOLD + (a,), 3)
-        from tara.stick_cinematic import caption_font
-        size = max(11, int(0.20 * cam.scale(mid[2])))
-        cv.d.text((far_top[0] + (near_top[0] - far_top[0]) * 0.38,
-                   (far_top[1] + near_top[1]) / 2 + h_px * 0.36),
-                  "FINISH", fill=GOLD_TXT + (a,), anchor="mm",
-                  font=caption_font(size, "FINISH")[0],
-                  stroke_width=max(1, size // 14),
-                  stroke_fill=(6, 8, 16, a))
+    _checker_strip(cv, cam, x, 1.0)
+    bx = x
+    for dx in (-0.34, 0.34):
+        capsule(cv, cam, (bx + dx, 0, 2.05), (bx + dx, 0.78, 2.05),
+                0.026, (110, 122, 148))
+    cv.quad3(cam, [(bx - 0.46, 0.78, 2.05), (bx + 0.46, 0.78, 2.05),
+                   (bx + 0.46, 1.24, 2.05), (bx - 0.46, 1.24, 2.05)],
+             (14, 20, 38, 248))
+    pa = cam.project((bx - 0.46, 1.24, 2.05))
+    pb = cam.project((bx + 0.46, 1.24, 2.05))
+    if pa and pb:
+        cv.line([pa, pb], GOLD + (248,), 3)
+    _world_text(cv, cam, (bx, 1.01, 2.02), "START", 0.24,
+                (232, 240, 252), 1.0)
 
 
-def _finish_near_post(cv, cam, x, alpha, z_shift):
-    if alpha <= 0.02:
-        return
-    z0 = GOAL_Z_NEAR + z_shift
-    a = int(248 * alpha)
-    capsule(cv, cam, (x, 0, z0), (x, 2.38, z0), 0.045, (110, 122, 148),
-            alpha=a)
-    sphere(cv, cam, (x, 2.44, z0), 0.075, GOLD, alpha=a)
+def _finish_gantry_far(cv, cam, x, direction=1):
+    """Checker strip + far post + horizontal FINISH banner.
 
-
-def _ribbon_segment(cv, cam, x, alpha, z_shift, broken, t, far_half):
-    """One half of the gold finish ribbon, anchored at its post.
-
-    Intact it spans to the lane centre at chest height; once the
-    winner crosses (``broken`` 0->1) the free end drops, pulls back
-    toward the post and flutters -- the crossing is seen, not cut.
+    Posts are outside the lanes (z=-2.9 / +2.2 vs lane boundaries
+    +/-1.7); the banner beam is horizontal in screen space between
+    the projected post tops, above head height, with FINISH centred
+    and checkered trim -- fully readable at the crossing, never
+    truncated behind a figure label (labels are suppressed over
+    the returned banner rect).  Returns banner geometry in px.
     """
-    if alpha <= 0.02:
+    _checker_strip(cv, cam, x, 1.0)
+    capsule(cv, cam, (x, 0, GOAL_Z_FAR), (x, 2.42, GOAL_Z_FAR), 0.032,
+            (96, 108, 134))
+    sphere(cv, cam, (x, 2.47, GOAL_Z_FAR), 0.055, GOLD)
+    near_top = cam.project((x, 2.42, GOAL_Z_NEAR))
+    far_top = cam.project((x, 2.42, GOAL_Z_FAR))
+    mid = cam.project((x, 2.42, 0.1))
+    if not (near_top and far_top and mid):
+        return None
+    # diagonal beam between the post tops (world-anchored), with a
+    # horizontal FINISH plaque at its midpoint: below the HUD zone,
+    # above head height, text never diagonal or truncated.  The
+    # plaque itself is drawn by the caller after the near post.
+    cv.line([far_top, near_top], (20, 26, 44, 248), 7)
+    cv.line([far_top, near_top], GOLD + (220,), 2)
+    sc = cam.scale(mid[2])
+    w_px, h_px = max(0.26 * cv.width, 1.05 * sc), 0.36 * sc
+    x0, x1 = mid[0] - w_px / 2, mid[0] + w_px / 2
+    y_top = mid[1] - h_px / 2 + 0.14 * sc  # below HUD zone
+    # never draw a truncated plaque: fade in only after the whole
+    # rect is inside the frame, as it moves away from the edge;
+    # while the gantry enters, posts/ribbon/checker carry it.
+    overflow = max(0.0, 10 - x0) + max(0.0, x1 - (cv.width - 10))
+    alpha = 0.0 if overflow > 0 else clamp(
+        min(x0 - 10, cv.width - 10 - x1) / (0.10 * cv.width))
+    return {"rect_px": (x0, y_top, x1, y_top + h_px), "alpha": alpha,
+            "scale": sc,
+            "near_post_x_px": near_top[0], "far_post_x_px": far_top[0]}
+
+
+def _draw_banner_plaque(cv, geo):
+    """FINISH plaque (drawn after posts/figures, below labels)."""
+    if not geo or geo["alpha"] <= 0.02:
         return
-    z_post = (GOAL_Z_FAR if far_half else GOAL_Z_NEAR) + z_shift
-    z_mid = 0.05 + z_shift
-    drop = 0.62 * broken
+    x0, y_top, x1, y_bot = geo["rect_px"]
+    h_px = y_bot - y_top
+    a = int(248 * geo["alpha"])
+    cv.poly([(x0, y_top), (x1, y_top), (x1, y_bot), (x0, y_bot)],
+            (13, 18, 34, a))
+    cells = 12
+    trim = h_px * 0.20
+    for i in range(cells):
+        xa = x0 + (x1 - x0) * i / cells
+        xb = x0 + (x1 - x0) * (i + 1) / cells
+        cv.poly([(xa, y_bot - trim), (xb, y_bot - trim),
+                 (xb, y_bot), (xa, y_bot)],
+                (232, 237, 246, a) if i % 2 == 0 else (16, 20, 34, a))
+    cv.line([(x0, y_top), (x1, y_top)], GOLD + (a,), 3)
+    from tara.stick_cinematic import caption_font
+    size = max(11, int(0.23 * geo["scale"]))
+    cv.d.text(((x0 + x1) / 2, y_top + h_px * 0.40), "FINISH",
+              fill=GOLD_TXT + (a,), anchor="mm",
+              font=caption_font(size, "FINISH")[0],
+              stroke_width=max(1, size // 14),
+              stroke_fill=(6, 8, 16, a))
+
+
+def _finish_near_post(cv, cam, x):
+    """Near gantry post, outside the near lane (painter-sorted)."""
+    capsule(cv, cam, (x, 0, GOAL_Z_NEAR), (x, 2.42, GOAL_Z_NEAR), 0.020,
+            (48, 56, 74))
+    sphere(cv, cam, (x, 2.46, GOAL_Z_NEAR), 0.045, GOLD)
+
+
+def _ribbon_segment(cv, cam, x, broken, t, far_half):
+    """One half of the finish ribbon at torso height, post-anchored.
+
+    Intact it spans to the lane centre; once the winner crosses
+    (``broken`` 0->1) the free end drops, pulls back toward its
+    post and flutters -- the crossing is seen, not cut.
+    """
+    z_post = GOAL_Z_FAR if far_half else GOAL_Z_NEAR
+    z_mid = 0.1
+    drop = 0.55 * broken
     pull = 0.55 * broken
-    flutter = 0.05 * broken * math.sin(t * 11.0 + (2.0 if far_half else 0.0))
+    flutter = 0.04 * broken * math.sin(t * 11.0 + (2.0 if far_half else 0.0))
     z_end = z_mid + (z_post - z_mid) * pull
-    y_post, y_end = 1.30, 1.30 - drop + flutter
-    sag = 0.05 * (1 - broken)
+    y_post, y_end = 1.28, 1.28 - drop + flutter
+    sag = 0.04 * (1 - broken)
     pts = [cam.project(q) for q in
            [(x, y_post, z_post),
             (x, (y_post + y_end) / 2 - sag, (z_post + z_end) / 2),
             (x, y_end, z_end),
-            (x, y_end - 0.13, z_end),
-            (x, (y_post + y_end) / 2 - sag - 0.13, (z_post + z_end) / 2),
-            (x, y_post - 0.13, z_post)]]
+            (x, y_end - 0.09, z_end),
+            (x, (y_post + y_end) / 2 - sag - 0.09, (z_post + z_end) / 2),
+            (x, y_post - 0.09, z_post)]]
     if all(pts):
-        cv.poly(pts, GOLD + (int(245 * alpha),))
+        cv.poly(pts, GOLD + (245,))
 
 
-def _to_go_boards(cv, cam, cam_world, cam_m, finish_m, direction):
-    """Countdown boards (50/40/30/20/10/5 m to go) beside the track,
-    world-anchored by the same mapping: they pass by in order."""
+def _to_go_boards(cv, cam, finish_m, direction):
+    """Countdown boards (50/40/30/20/10/5 m to go) beside the track
+    at their fixed world positions: they pass by in order as the
+    tracking camera moves through the world."""
     boards = []
-    candidates = []
-    for to_go in (50, 40, 30, 20, 10, 5):
-        m = finish_m - to_go
-        if m <= 0:
+    cands = [(finish_m - tg, tg) for tg in (50, 40, 30, 20, 10, 5)
+             if finish_m - tg > 0]
+    # nearest board ahead of the camera focus and nearest behind:
+    # world-anchored countdown without a clutter of boards
+    focus_world = cam.pos[0] + 0.35 * direction
+    ahead = [c for c in cands
+             if (world_x(c[0], direction) - focus_world) * direction >= 0]
+    behind = [c for c in cands
+              if (world_x(c[0], direction) - focus_world) * direction < 0]
+    chosen = set()
+    if ahead:
+        chosen.add(min(ahead)[1])
+    if behind:
+        chosen.add(max(behind)[1])
+    for m, to_go in cands:
+        x = world_x(m, direction)
+        p = cam.project((x, 0.82, 3.2))
+        drawn = bool(to_go in chosen and p
+                     and -70 < p[0] < cv.width + 70)
+        boards.append({"to_go_m": to_go, "world_x": x,
+                       "x_px": round(p[0], 1) if p else None,
+                       "drawn": drawn})
+        if not drawn:
             continue
-        # Boards use a tighter haze window than the gantry and only
-        # the nearest ahead + nearest behind are drawn: the compressed
-        # mapping would otherwise bunch every board into the frame.
-        alpha = 1.0 - seg(abs(m - cam_m), 11.0, 17.0)
-        x = cam_world + goal_rel_x(m, cam_m, direction)
-        p = cam.project((x, 1.30, 3.35))
-        entry = {"to_go_m": to_go, "alpha": round(alpha, 3),
-                 "x_px": round(p[0], 1) if p else None, "drawn": False}
-        boards.append(entry)
-        candidates.append((m - cam_m, to_go, m, alpha, x, p, entry))
-    ahead = [c for c in candidates if c[0] >= 0]
-    behind = [c for c in candidates if c[0] < 0]
-    chosen = ([min(ahead)] if ahead else []) + \
-        ([max(behind)] if behind else [])
-    for _diff, to_go, _m, alpha, x, p, entry in chosen:
-        if alpha <= 0.02 or not p or not (-90 < p[0] < cv.width + 90):
-            continue
-        entry["drawn"] = True
-        a = int(245 * alpha)
-        capsule(cv, cam, (x, 0, 3.35), (x, 0.95, 3.35), 0.03,
-                (96, 108, 134), alpha=a)
-        cv.quad3(cam, [(x - 0.40, 0.95, 3.35), (x + 0.40, 0.95, 3.35),
-                       (x + 0.40, 1.62, 3.35), (x - 0.40, 1.62, 3.35)],
-                 (14, 20, 38, a))
-        pa = cam.project((x - 0.40, 1.62, 3.35))
-        pb = cam.project((x + 0.40, 1.62, 3.35))
+        capsule(cv, cam, (x, 0, 3.2), (x, 0.55, 3.2), 0.024,
+                (96, 108, 134))
+        cv.quad3(cam, [(x - 0.32, 0.55, 3.2), (x + 0.32, 0.55, 3.2),
+                       (x + 0.32, 1.10, 3.2), (x - 0.32, 1.10, 3.2)],
+                 (14, 20, 38, 245))
+        pa = cam.project((x - 0.32, 1.10, 3.2))
+        pb = cam.project((x + 0.32, 1.10, 3.2))
         if pa and pb:
-            cv.line([pa, pb], GOLD + (a,), 3)
-        _world_text(cv, cam, (x, 1.38, 3.32), str(to_go), 0.32,
-                    (232, 240, 252), alpha)
-        _world_text(cv, cam, (x, 1.08, 3.32), "TO GO", 0.115,
-                    GOLD_TXT, alpha)
+            cv.line([pa, pb], GOLD + (245,), 3)
+        _world_text(cv, cam, (x, 0.92, 3.17), str(to_go), 0.25,
+                    (232, 240, 252), 1.0)
+        _world_text(cv, cam, (x, 0.68, 3.17), "TO GO", 0.09,
+                    GOLD_TXT, 1.0)
     return boards
 
 
 def _crossing_confetti(cv, cam, x, age, direction):
-    """Deterministic confetti + glow burst at the crossing (age 0..1)."""
+    """Subtle deterministic confetti above the finish (age 0..1):
+    small pieces falling around the gantry, never a clutter burst
+    over the winner's torso."""
     if age < 0 or age > 1:
         return
-    p = cam.project((x, 1.45, 0.05))
+    p = cam.project((x, 2.1, 0.1))
     if p:
-        paste_glow(cv, p[0], p[1], 1.15 * cam.scale(p[2]), (255, 205, 110),
-                   0.38 * (1 - age))
-    vals = _rng(97, 42 * 4)
+        paste_glow(cv, p[0], p[1], 0.8 * cam.scale(p[2]), (255, 205, 110),
+                   0.26 * (1 - age))
+    vals = _rng(97, 26 * 4)
     colors = (GOLD, TEAL, RIVAL, (240, 244, 252))
-    for i in range(42):
+    for i in range(26):
         r1, r2, r3, r4 = vals[4 * i:4 * i + 4]
-        px = x + direction * (r1 - 0.25) * 1.7 * age
-        py = 1.10 + r2 * 1.05 + age * (0.65 + r3 * 0.55) - age * age * 1.9
-        pz = -1.1 + r4 * 2.4
-        if py < 0.04:
+        px = x + direction * (r1 - 0.35) * 1.3 * age
+        py = 1.55 + r2 * 0.65 + age * (0.35 + r3 * 0.35) - age * age * 1.5
+        pz = -1.2 + r4 * 2.6
+        if py < 0.35:
             continue
         q = cam.project((px, py, pz))
         if not q or not (0 < q[0] < cv.width and 0 < q[1] < cv.height):
             continue
-        s = max(2.5, 0.062 * cam.scale(q[2]))
+        s = max(2.0, 0.040 * cam.scale(q[2]))
         spin = age * 9.0 + i
         dx, dy = math.cos(spin) * s, math.sin(spin) * s * 0.45
         cv.poly([(q[0] - dx, q[1] - dy), (q[0] + dx, q[1] - dy * 0.4),
                  (q[0] + dx * 0.6, q[1] + s * 0.7),
                  (q[0] - dx * 0.6, q[1] + s * 0.7)],
-                colors[i % len(colors)] + (int(240 * (1 - age * 0.75)),))
+                colors[i % len(colors)] + (int(225 * (1 - age * 0.75)),))
 
 
 def _stairs_finish_marker(cv, cam, cx, t):
     """Top-step goal for a literal-stairs competition only: checkered
     flag + FINISH label at the top step (no track gantry, no bar)."""
-    top_x = cx - 1.47 + STAIR_STEPS * STAIR_W      # top step right edge
+    top_x = cx - 1.36 + STAIR_STEPS * STAIR_W      # top step right edge
     top_y = (STAIR_STEPS - 1) * STAIR_H
     capsule(cv, cam, (top_x - 0.06, top_y, 0.72),
             (top_x - 0.06, top_y + 1.25, 0.72), 0.028, (150, 162, 184))
@@ -1184,11 +1297,11 @@ def _stairs_finish_marker(cv, cam, cx, t):
                            (xb, ya, 0.72), (xa, ya, 0.72)],
                      (232, 237, 246, 248) if (i + j) % 2 == 0
                      else (16, 20, 34, 248))
-    pa = cam.project((cx + 1.05, top_y + 0.012, -0.8))
-    pb = cam.project((cx + 1.47, top_y + 0.012, -0.8))
+    pa = cam.project((cx + 0.95, top_y + 0.012, -0.8))
+    pb = cam.project((cx + 1.36, top_y + 0.012, -0.8))
     if pa and pb:
         cv.line([pa, pb], GOLD + (245,), 4)
-    _world_text(cv, cam, (cx + 1.02, top_y + 1.52, 0.35), "FINISH", 0.24,
+    _world_text(cv, cam, (cx + 0.92, top_y + 1.52, 0.35), "FINISH", 0.24,
                 GOLD_TXT, 1.0)
 
 
@@ -1373,34 +1486,42 @@ def _room(cv, cam, cx, warm):
             0.045, (28, 28, 38))
 
 
-STAIR_STEPS, STAIR_W, STAIR_H = 7, 0.42, 0.22
+STAIR_STEPS, STAIR_W, STAIR_H = 8, 0.34, 0.18
+STAIR_LEFT = -1.36                     # first step left edge (rel cx)
 
 
 def stair_base_y(x_rel):
-    """Top surface height of the step under a relative x."""
-    step = clamp(int((x_rel + 1.47) // STAIR_W), 0, STAIR_STEPS - 1)
+    """Top surface height of the step under a relative x.
+
+    Rise 0.18 m against a 1.82 m figure: proportionate steps the
+    figure climbs one at a time, never a giant staircase prop.
+    """
+    step = clamp(int((x_rel - STAIR_LEFT) // STAIR_W), 0, STAIR_STEPS - 1)
     return step * STAIR_H
 
 
 def _stairs(cv, cam, cx):
     for i in range(STAIR_STEPS):
         y = i * STAIR_H
-        x = cx - 1.47 + i * STAIR_W
+        x = cx + STAIR_LEFT + i * STAIR_W
         cv.quad3(cam, [(x, y, -0.8), (x + STAIR_W, y, -0.8),
-                       (x + STAIR_W, y, 0.9), (x, y, 0.9)], (80, 86, 104, 255))
+                       (x + STAIR_W, y, 0.9), (x, y, 0.9)], (84, 90, 108, 255))
         cv.quad3(cam, [(x, y - STAIR_H, -0.8), (x, y, -0.8),
-                       (x, y, 0.9), (x, y - STAIR_H, 0.9)], (54, 60, 78, 255))
+                       (x, y, 0.9), (x, y - STAIR_H, 0.9)], (56, 62, 80, 255))
         pa = cam.project((x, y + 0.005, -0.8))
         pb = cam.project((x + STAIR_W, y + 0.005, -0.8))
         if pa and pb:
-            cv.line([pa, pb], GOLD + (220,), 3)
-    capsule(cv, cam, (cx - 1.7, 0.95, -0.85),
-            (cx - 1.47 + STAIR_STEPS * STAIR_W, 0.95 + STAIR_STEPS * STAIR_H,
-             -0.85), 0.035, (150, 158, 174))
-    for i in range(0, STAIR_STEPS + 1, 2):
-        x = cx - 1.47 + i * STAIR_W
-        capsule(cv, cam, (x, i * STAIR_H, -0.85),
-                (x, 0.95 + i * STAIR_H, -0.85), 0.025, (130, 140, 160))
+            cv.line([pa, pb], GOLD + (200,), 3)
+    # handrail on the FAR side (z=+0.95, behind the climber) so it
+    # never cuts across the figure's body
+    capsule(cv, cam, (cx + STAIR_LEFT - 0.18, 0.72, 1.35),
+            (cx + STAIR_LEFT + STAIR_STEPS * STAIR_W,
+             0.72 + (STAIR_STEPS - 1) * STAIR_H, 1.35), 0.024,
+            (110, 118, 136))
+    for i in range(0, STAIR_STEPS, 2):
+        x = cx + STAIR_LEFT + i * STAIR_W + STAIR_W / 2
+        capsule(cv, cam, (x, i * STAIR_H, 1.35),
+                (x, 0.72 + i * STAIR_H, 1.35), 0.018, (100, 108, 126))
 
 
 def _particles(cv, cam, cx, t, kind):
@@ -1538,58 +1659,75 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     kind = set_kind(scene)
     duration = max(0.5, float(getattr(scene, "duration", 0) or 4.0) + 0.9)
 
-    # ---- world placement: layout (design x) -> metres relative camera
+    # ---- true world placement: one scale for racers, start, finish,
+    # boards and camera.  cam_world is the tracking-camera centre in
+    # world metres; rel_x is each figure's world offset from it.
     layout_x, fig_h, _gy, _lanes = race_layout(
         len(idxs), energy, action, direction, outcome, s_progress)
-    race = outcome in RACE_OUTCOMES
+    race = outcome in RACE_OUTCOMES and kind != "stairs"
     state = None
+    focus_m = None
     if race:
         state = race_state(s_progress, outcome)
-        cam_world = state["cam_m"]          # distance integral (m)
+        cam_world = world_x(state["cam_m"], direction)
         speeds = race_speeds(s_progress, outcome)
+        # Tracking camera with lag + anticipation: it lags the leader
+        # early (racers run into frame) and eases its focus toward
+        # the finish as the leader closes, so the whole gantry is
+        # framed at the crossing without the goal ever being glued
+        # to the racers -- screen motion stays world-minus-camera.
+        leader_to_go = goal["finish_m"] - max(state["hero_m"],
+                                              state["rival_m"])
+        anticip = 1.0 - seg(leader_to_go, 4.0, 16.0)
+        focus_m = state["cam_m"] - 1.2 * (1.0 - anticip) \
+            + 1.1 * anticip
+        if poster:
+            # poster framing: winner clear of the near gantry post
+            focus_m = max(state["hero_m"], state["rival_m"]) - 0.5
     elif action == "run":
-        cam_world = t * (4.5 + 4.5 * energy) * direction
+        cam_world = t * (2.6 + 2.2 * energy) * direction
         speeds = (7.5, 6.0)
     elif action in ("walk", "carry", "hold"):
-        cam_world = t * 1.6 * direction
+        cam_world = t * 1.35 * direction
         speeds = (1.6, 1.4)
     else:
-        cam_world = t * 0.14 * direction    # gentle living drift
+        cam_world = t * 0.12 * direction    # gentle living drift
         speeds = (0.0, 0.0)
     if kind in ("room", "stairs") or (poster and not race):
         cam_world = 0.0
-    rel_x = [(x - 540.0) / 260.0 for x in layout_x]
-    if race and kind != "stairs":
-        # Figures use the same compressed-metre mapping as the goal,
-        # so figure, counter and finish line agree exactly.
-        rel_x[0] = goal_rel_x(state["hero_m"], state["cam_m"], direction)
-        if len(idxs) >= 2:
-            rel_x[1] = goal_rel_x(state["rival_m"], state["cam_m"],
-                                  direction)
+    rel_x = [(x - 540.0) / 300.0 for x in layout_x]
+    if race:
+        dists = [state["hero_m"], state["rival_m"]]
+        for n in range(min(len(idxs), 2)):
+            rel_x[n] = goal_rel_x(dists[n], state["cam_m"], direction)
+        for n in range(2, len(idxs)):
+            rel_x[n] = rel_x[1] - direction * 0.5 * (n - 1)
     lanes_z = []
     for n in range(len(idxs)):
         if race and len(idxs) == 1:
             lanes_z.append(0.0)
         elif race:
-            lanes_z.append(-0.80 if n == 0 else 0.60 if n == 1
-                           else 0.3 * (n - 1))
+            lanes_z.append(LANE_Z[0] if n == 0 else LANE_Z[1] if n == 1
+                           else 0.0)
         elif len(idxs) == 1:
             lanes_z.append(0.0)
         else:
-            lanes_z.append(-0.42 + 0.55 * n)
+            lanes_z.append(-0.35 + 0.45 * n)
     if kind == "stairs":
-        # A stairs competition climbs to the top-step goal; a plain
-        # climb keeps its gentler travel.
-        travel = 2.31 if race else 1.85
-        hero_rel = -1.05 + clamp(progress) * travel
-        rel_x = [hero_rel - 0.58 * n for n in range(len(idxs))]
+        # Climb across the proportionate steps; a stairs competition
+        # ends at the top-step goal, a plain climb travels gentler.
+        travel = 2.05 if outcome in RACE_OUTCOMES else 1.70
+        hero_rel = -0.95 + clamp(progress) * travel
+        rel_x = [hero_rel - 0.52 * n for n in range(len(idxs))]
     bench = action in ("sit", "sleep") and kind != "stairs" and not race
     if bench and len(idxs) >= 2:
         rel_x = [-0.55 + 1.10 * n / max(1, len(idxs) - 1)
                  for n in range(len(idxs))]
         lanes_z = [0.0] * len(idxs)
 
-    # ---- camera: eased shot list -> distance/height, tracking cam_world
+    # ---- camera: eased shot list -> distance, tracking the world.
+    # Figure height on main beats stays ~35-45% of frame: distance
+    # is bounded below and race close-ups are capped.
     shots = shot_list(duration, len(idxs), energy)
 
     def focus_x(focus):
@@ -1598,69 +1736,66 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         return rel_x[min(focus, len(rel_x) - 1)]
 
     scale, focus_rel, _cy = camera_at(shots, t, focus_x)
-    if race and kind != "stairs":
-        # No tight close-up while racing: both runners and the goal
-        # must stay readable in the same frame.
-        scale = min(scale, 1.02)
+    if race:
+        scale = min(scale, 1.08)
+        focus_rel = goal_rel_x(focus_m, state["cam_m"], direction)
     if tableau:
-        scale, focus_rel = (0.85 if race else 1.2), 0.0
+        scale = 0.92 if race else 1.15
+        if not race:
+            focus_rel = 0.0
     if poster:
-        scale, focus_rel = 1.0, 0.0
-    scale = clamp(scale * max(0.8, float(zoom or 1.0)), 0.8, 1.45)
-    base_dist = 4.6 if len(idxs) == 1 else 5.1 if len(idxs) == 2 else 5.8
-    dist = base_dist * 1.12 / scale
-    # hard framing: every figure's full extent stays in frame, and
-    # the start/finish goal is framed while it is within haze range
-    # (weighted by alpha so the pull-back itself never pops).
-    need = max(abs(x - focus_rel) for x in rel_x) + 0.66
+        scale = 0.95
+        if not race:
+            focus_rel = 0.0
+    scale = clamp(scale * max(0.8, float(zoom or 1.0)), 0.8, 1.30)
+    base_dist = 5.0 if len(idxs) == 1 else 5.05 if len(idxs) == 2 else 5.8
+    dist = base_dist * 1.10 / scale
+    if race:
+        # gentle pull-back as the finish approaches (eased by the
+        # leader's distance to go) so banner + both racers frame
+        dist += 0.30 * anticip
     goal_geo = None
-    if race and kind != "stairs" and goal:
-        finish_rel = goal_rel_x(goal["finish_m"], state["cam_m"], direction)
-        start_rel = goal_rel_x(goal["start_m"], state["cam_m"], direction)
-        finish_alpha = _goal_alpha(goal["finish_m"] - state["cam_m"])
-        start_alpha = _goal_alpha(state["cam_m"] - goal["start_m"])
-        for rel, alpha, margin in ((finish_rel, finish_alpha, 0.62),
-                                   (start_rel, start_alpha, 0.40)):
-            need = max(need, (abs(rel - focus_rel) + margin)
-                       * seg(alpha, 0.10, 0.65))
+    if race and goal:
         winner_crossed = state["rival_crossed"] \
             if outcome == "hero_loses" else state["hero_crossed"]
         goal_geo = {
-            "finish_rel": finish_rel, "start_rel": start_rel,
-            "finish_alpha": finish_alpha, "start_alpha": start_alpha,
-            "z_shift": _goal_z_shift(goal["finish_m"]
-                                     - max(state["hero_m"],
-                                           state["rival_m"])),
+            "finish_world_x": world_x(goal["finish_m"], direction),
+            "start_world_x": world_x(goal["start_m"], direction),
+            "finish_rel": goal_rel_x(goal["finish_m"], state["cam_m"],
+                                     direction),
+            "start_rel": goal_rel_x(goal["start_m"], state["cam_m"],
+                                    direction),
             "broken": seg(s_progress, goal["crossing_progress"],
                           goal["crossing_progress"] + 0.035)
             if winner_crossed else 0.0,
             "winner_crossed": winner_crossed}
-    half_w_per_dist = math.tan(math.radians(26)) * (width / height)
-    dist = max(dist, need / half_w_per_dist)
-    look_y = 1.02 if kind != "stairs" else 1.18
-    cam_h = 1.38 + 0.35 * clamp((scale - 1.0), 0, 0.6)
+    look_y = 1.00 if kind != "stairs" else 1.12
+    cam_h = 1.42 + 0.22 * clamp((scale - 1.0), 0, 0.6)
     if poster:
-        look_y, cam_h = 1.48, 1.74       # cast below the title block
-    cam = Camera((cam_world + focus_rel - 0.55, cam_h, -dist),
-                 (cam_world + focus_rel + 0.12, look_y, 0.4),
-                 width, height, fov_deg=52)
+        look_y, cam_h = 1.50, 1.72       # cast below the title block
+
+    def make_cam(d):
+        return Camera((cam_world + focus_rel - 0.75 * direction, cam_h, -d),
+                      (cam_world + focus_rel + 0.08 * direction, look_y, 0.4),
+                      width, height, fov_deg=52)
+
+    cam = make_cam(dist)
     # Verify with real projection (near lane is closer than the
-    # framing plane): pull back until every figure's full extent,
-    # limbs included, is inside the frame -- payoff included.
-    for _ in range(4):
+    # framing plane): pull back until every figure's extent, limbs
+    # included, is inside the frame -- payoff included.  The finish
+    # is NOT forced into frame: it enters naturally at the edge.
+    for _ in range(5):
         outside = False
         for n in range(len(idxs)):
-            for extent in (-0.62, 0.62):
+            for extent in (-0.48, 0.48):
                 p = cam.project((cam_world + rel_x[n] + extent, 1.0,
                                  lanes_z[n]))
                 if p and not (6 <= p[0] <= width - 6):
                     outside = True
         if not outside:
             break
-        dist *= 1.10
-        cam = Camera((cam_world + focus_rel - 0.55, cam_h, -dist),
-                     (cam_world + focus_rel + 0.12, look_y, 0.4),
-                     width, height, fov_deg=52)
+        dist *= 1.09
+        cam = make_cam(dist)
 
     sky_top = mix(INK, (16, 18, 34), warm)
     sky_bot = mix(INK2, (58, 42, 38), warm)
@@ -1672,19 +1807,17 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
                        0.22 * warm)
     crowd = False
     boards = []
+    banner_geo = None
     if kind == "track":
         cheer = clamp(energy - 0.35) + (0.5 if s_progress > 0.8 else 0.0)
         _crowd_layer(cv, cam, cam_world, t, clamp(cheer), warm)
         crowd = True
         _ground(cv, cam, cam_world, warm, track=True)
         if goal_geo is not None:
-            boards = _to_go_boards(cv, cam, cam_world, state["cam_m"],
-                                   goal["finish_m"], direction)
-            _start_line(cv, cam, cam_world + goal_geo["start_rel"],
-                        goal_geo["start_alpha"])
-            _finish_gantry_far(cv, cam, cam_world + goal_geo["finish_rel"],
-                               goal_geo["finish_alpha"],
-                               goal_geo["z_shift"])
+            boards = _to_go_boards(cv, cam, goal["finish_m"], direction)
+            _start_line(cv, cam, goal_geo["start_world_x"], direction)
+            banner_geo = _finish_gantry_far(
+                cv, cam, goal_geo["finish_world_x"], direction)
         else:
             _distance_boards(cv, cam, cam_world)
     elif kind == "room":
@@ -1693,7 +1826,7 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         _buildings(cv, cam, cam_world, "village", warm)
         _ground(cv, cam, cam_world, warm)
         _stairs(cv, cam, cam_world)
-        if race:
+        if outcome in RACE_OUTCOMES:
             _stairs_finish_marker(cv, cam, cam_world, t)
     elif kind == "street":
         _buildings(cv, cam, cam_world, getattr(scene, "place", "village"),
@@ -1720,8 +1853,8 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     # spotlight pool under the action
     p = cam.project((cam_world + focus_rel, 0.02, 0))
     if p:
-        paste_glow(cv, p[0], p[1], 1.7 * cam.scale(p[2]),
-                   (190, 215, 255), 0.13 + 0.08 * energy)
+        paste_glow(cv, p[0], p[1], 1.5 * cam.scale(p[2]),
+                   (190, 215, 255), 0.12 + 0.07 * energy)
 
     # ---- figures + bench + prop in painter depth order (far first)
     enter = entrance_factor(t, index) if not poster else 1.0
@@ -1730,19 +1863,21 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     fig_info = []
     bench_cx = cam_world + (sum(rel_x) / len(rel_x)) if bench else None
     if goal_geo is not None:
-        fx = cam_world + goal_geo["finish_rel"]
-        f_alpha, z_shift = goal_geo["finish_alpha"], goal_geo["z_shift"]
+        fx = goal_geo["finish_world_x"]
         broken = goal_geo["broken"]
-        # Ribbon halves + near post painter-sorted against the lanes.
-        drawables.append((0.85 + z_shift, 55,
-                          lambda: _ribbon_segment(cv, cam, fx, f_alpha,
-                                                  z_shift, broken, t, True)))
-        drawables.append((-0.78 + z_shift, 56,
-                          lambda: _ribbon_segment(cv, cam, fx, f_alpha,
-                                                  z_shift, broken, t, False)))
-        drawables.append((GOAL_Z_NEAR + z_shift, 60,
-                          lambda: _finish_near_post(cv, cam, fx, f_alpha,
-                                                    z_shift)))
+        # Ribbon halves + near post painter-sorted against the lanes;
+        # posts are outside the lanes so neither splits a body.
+        drawables.append((0.55, 55,
+                          lambda: _ribbon_segment(cv, cam, fx, broken,
+                                                  t, True)))
+        drawables.append((-0.55, 56,
+                          lambda: _ribbon_segment(cv, cam, fx, broken,
+                                                  t, False)))
+        drawables.append((GOAL_Z_NEAR, 60,
+                          lambda: _finish_near_post(cv, cam, fx)))
+        if banner_geo is not None:
+            drawables.append((GOAL_Z_NEAR - 0.1, 70,
+                              lambda: _draw_banner_plaque(cv, banner_geo)))
     if bench:
         drawables.append((0.36, 0, lambda: _bench_back(cv, cam, bench_cx, 0.0)))
         drawables.append((-0.26, 90,
@@ -1753,9 +1888,10 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         if race and fig_action in ("sit", "sleep", "stand", "point", "wave",
                                    "think", "talk", "jump"):
             fig_action = "run"      # race payoff: both keep running forward
-        if kind == "stairs" and fig_action in ("stand", "point", "wave",
-                                               "think", "talk"):
-            fig_action = "walk"
+        if kind == "stairs" and fig_action in ("walk", "run", "stand",
+                                               "point", "wave", "think",
+                                               "talk"):
+            fig_action = "climb"
         fig_energy = energy if n == 0 else clamp(energy * 0.82)
         if race:
             fig_energy = clamp(speeds[min(n, 1)] / 11.0, 0.35, 0.98)
@@ -1767,37 +1903,52 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         if getattr(scene, "expression", "") == "sad":
             pose.gaze = -1.0 if action == "run" else 0.3
             pose.head_dy += 0.015
+        pose = sanitize_pose(pose, fig_action)
+        issues = pose_quality(pose, fig_action)
         color = FIGURE_COLORS[n % len(FIGURE_COLORS)]
         accent = tuple(fig.color) if n == 0 else \
             _TOKEN_COLORS[n % len(_TOKEN_COLORS)]
         token_kind = _TOKEN_KINDS.get(getattr(fig, "accessory", ""), "cap")
         shoe = _SHOE_COLORS[n % len(_SHOE_COLORS)]
         h = FH * clamp(float(getattr(fig, "scale", 1.0) or 1.0), 0.96, 1.05)
+        if len(idxs) >= 2:
+            # Equalise screen scale across depth lanes (hero must
+            # not dwarf the rival): compensate figure height by
+            # lane depth so both read the same size (<=6% diff),
+            # proportions within each figure unchanged.
+            h *= clamp((dist + lanes_z[n]) / dist, 0.86, 1.16)
         x_world = cam_world + rel_x[n] - direction * (1 - enter) * 0.42
         base_y = stair_base_y(rel_x[n]) if kind == "stairs" else 0.0
-        if bench:
-            base_y = 0.0
-            pose.hip_h = max(pose.hip_h, 0.30) if fig_action == "sleep" \
-                else 0.302
+        ground_fn = (lambda wx: stair_base_y(wx - cam_world)) \
+            if kind == "stairs" else None
         J = joints3d(pose, x_world, lanes_z[n], facing=direction, h=h,
-                     base_y=base_y)
+                     base_y=base_y, ground_y_fn=ground_fn)
         alpha = int(255 * enter)
         head_p = cam.project(J["head"])
         if head_p:
             marks.append((head_p[0] * 1080.0 / width,
-                          (head_p[1] - J["head_r"] * 1.5
+                          (head_p[1] - J["head_r"] * 1.30
                            * cam.scale(head_p[2])) * 1920.0 / height,
                           str(getattr(fig, "name", "") or "").upper()[:14],
                           GOLD_TXT if n == 0 else color))
+            top_p = cam.project((J["head"][0],
+                                 J["head"][1] + J["head_r"] * 1.14,
+                                 J["head"][2]))
+            foot_p = cam.project((J["hip"][0], base_y, lanes_z[n]))
+            height_frac = ((foot_p[1] - top_p[1]) / height
+                           if top_p and foot_p else None)
             fig_info.append({"name": marks[-1][2], "x_px": head_p[0],
                              "head_y_px": head_p[1], "alpha": alpha,
                              "lane_z": lanes_z[n], "rel_x": rel_x[n],
-                             "base_y": base_y, "joints": J})
+                             "world_x": x_world, "base_y": base_y,
+                             "height_frac": height_frac,
+                             "pose_issues": issues, "action": fig_action,
+                             "joints": J})
         ghost = fig_action == "run" and fig_energy > 0.55 and alpha > 200
 
         def draw_fig(J=J, color=color, accent=accent, token_kind=token_kind,
                      shoe=shoe, alpha=alpha, ghost=ghost):
-            figure_shadow(cv, cam, J, alpha=int(165 * alpha / 255))
+            figure_shadow(cv, cam, J, alpha=int(150 * alpha / 255))
             if ghost:
                 motion_ghosts(cv, cam, J, color, direction)
             draw_figure3d(cv, cam, J, color, token=accent,
@@ -1816,7 +1967,7 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
 
     if goal_geo is not None and goal_geo["winner_crossed"]:
         age = (s_progress - goal["crossing_progress"]) / 0.09
-        _crossing_confetti(cv, cam, cam_world + goal_geo["finish_rel"],
+        _crossing_confetti(cv, cam, goal_geo["finish_world_x"],
                            age, direction)
     weather = getattr(scene, "weather", "")
     if weather == "rain":
@@ -1829,23 +1980,36 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
             "figures": fig_info, "race": race, "outcome": outcome,
             "story_progress": s_progress, "goal": goal,
             "boards": boards, "finish_screen": None,
-            "start_screen": None}
+            "start_screen": None, "world_scale": WORLD_SCALE,
+            "focus_m": focus_m}
     if goal_geo is not None:
-        fx = cam_world + goal_geo["finish_rel"]
-        zc = (GOAL_Z_NEAR + GOAL_Z_FAR) / 2 + goal_geo["z_shift"]
-        top = cam.project((fx, 2.44, zc))
-        base = cam.project((fx, 0.0, zc))
-        sx = cam_world + goal_geo["start_rel"]
-        start_p = cam.project((sx, 0.0, 0.05))
+        fx = goal_geo["finish_world_x"]
+        top = cam.project((fx, 2.48, 0.1))
+        base = cam.project((fx, 0.0, 0.1))
+        start_p = cam.project((goal_geo["start_world_x"], 0.0, 0.0))
+        banner_rect = None
+        if banner_geo and banner_geo["alpha"] > 0.35:
+            bx0, by0, bx1, by1 = banner_geo["rect_px"]
+            banner_rect = (bx0 * 1080.0 / width, by0 * 1920.0 / height,
+                           bx1 * 1080.0 / width, by1 * 1920.0 / height)
         info["finish_screen"] = {
-            "x_px": top[0] if top else None,
+            "x_px": base[0] if base else None,
             "top_y_px": top[1] if top else None,
             "base_y_px": base[1] if base else None,
             "height_px": (base[1] - top[1]) if top and base else None,
             "rel_x": goal_geo["finish_rel"],
-            "alpha": goal_geo["finish_alpha"],
-            "visible": bool(top and goal_geo["finish_alpha"] > 0.05
-                            and -40 < top[0] < width + 40),
+            "world_x": fx,
+            "cam_m": state["cam_m"],
+            "alpha": banner_geo["alpha"] if banner_geo else 0.0,
+            "banner_rect": banner_rect,
+            "banner_rect_px": banner_geo["rect_px"] if banner_geo else None,
+            "near_post_x_px": banner_geo["near_post_x_px"]
+            if banner_geo else None,
+            "far_post_x_px": banner_geo["far_post_x_px"]
+            if banner_geo else None,
+            "post_z": (GOAL_Z_NEAR, GOAL_Z_FAR),
+            "lane_z": LANE_Z,
+            "visible": bool(base and -40 < base[0] < width + 40),
             "broken": goal_geo["broken"],
             "winner_crossed": goal_geo["winner_crossed"],
             "hero_m": state["hero_m"], "rival_m": state["rival_m"],
@@ -1857,10 +2021,9 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         info["start_screen"] = {
             "x_px": start_p[0] if start_p else None,
             "rel_x": goal_geo["start_rel"],
-            "alpha": goal_geo["start_alpha"],
-            "visible": bool(start_p and goal_geo["start_alpha"] > 0.05
-                            and -40 < start_p[0] < width + 40)}
-    elif race and kind == "stairs":
+            "world_x": goal_geo["start_world_x"],
+            "visible": bool(start_p and -40 < start_p[0] < width + 40)}
+    elif outcome in RACE_OUTCOMES and kind == "stairs":
         info["finish_screen"] = {"visible": True, "stairs_top_step": True,
                                  "finish_m": goal["finish_m"] if goal else None}
     return img, marks, info

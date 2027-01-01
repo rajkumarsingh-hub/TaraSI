@@ -2012,6 +2012,13 @@ def build_subtitle_track(project: dict) -> str:
         if text and 0 <= start < duration:
             entries.append((start, text[:1000], str(item.get("speaker") or "").strip()))
     entries.sort(key=lambda item: item[0])
+    deduped = []
+    for entry in entries:
+        if deduped and entry[1].casefold() == deduped[-1][1].casefold() \
+                and entry[2] == deduped[-1][2]:
+            continue            # identical consecutive cue: merged
+        deduped.append(entry)
+    entries = deduped
     def timestamp(value: float) -> str:
         millis = max(0, round(value * 1000))
         hours, remainder = divmod(millis, 3_600_000)

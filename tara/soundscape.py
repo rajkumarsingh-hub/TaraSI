@@ -539,10 +539,23 @@ MEAN_VOLUME_RANGE_DB = (-32.0, -8.0)
 
 def _loudness_ok(audio_review):
     """(ok, reason) from measured audio review fields."""
-    review = audio_review or {}
+    review = dict(audio_review or {})
+    nested = review.get("loudness")
+    if isinstance(nested, dict):
+        for k, v in nested.items():
+            review.setdefault(k, v)
     if review.get("present") is False or review.get("status") == "missing":
         return False, "audio track missing"
-    lufs = review.get("integrated_lufs", review.get("lufs"))
+    lufs = None
+    for key in ("integrated_lufs", "lufs", "loudness_lufs",
+                "measured_i", "input_i", "integrated"):
+        if review.get(key) is not None:
+            lufs = review[key]
+            break
+    if isinstance(lufs, str):
+        import re as _re
+        m = _re.search(r"-?\d+(?:\.\d+)?", lufs)
+        lufs = float(m.group(0)) if m else lufs
     if lufs is not None:
         try:
             value = float(lufs)
@@ -551,8 +564,10 @@ def _loudness_ok(audio_review):
         if LUFS_RANGE[0] <= value <= LUFS_RANGE[1]:
             return True, f"integrated loudness {value:.2f} LUFS in range"
         return False, f"integrated loudness {value:.2f} LUFS out of range"
-    mean = review.get("mean_volume_db")
-    peak = review.get("peak_volume_db")
+    mean = review.get("mean_volume_db", review.get("mean_volume",
+                        review.get("mean_db")))
+    peak = review.get("peak_volume_db", review.get("max_volume_db",
+                        review.get("peak_db")))
     if mean is None and peak is None:
         return False, "no measured loudness"
     if mean is not None and float(mean) < -45:
@@ -607,3 +622,115 @@ def verify_soundscape(caption_format_value, music_present, audio_review,
     return {"status": "verified", "format": fmt,
             "method": "audio present; " + reason}
 
+
+
+# ------------------------------------------------- export verdict shapes
+# The Mac captions-only export stayed "soundscape:unverified" at
+# -14.46 LUFS despite the cloud verdict: the export paths resolved
+# format/music from too few metadata shapes (raw render-mode string,
+# scene music dict only), the parallel export never called the
+# verdict at all, and attention_reasons were built from per-scene
+# statuses before the verdict and never cleaned/deduped.  Resolve
+# every shape generically here and use it on both export paths.
+def _norm_token(value):
+    return "".join(ch for ch in str(value or "").lower()
+                   if ch.isalnum())
+
+
+def resolve_caption_format(manifest, scenes=None):
+    """Caption format from any export metadata shape."""
+    from tara.stick_growth import caption_format
+    manifest = manifest or {}
+    candidates = [manifest.get("stick_caption_format"),
+                  manifest.get("caption_format"),
+                  manifest.get("captions_format")]
+    for nest_key in ("story_plan", "plan", "stick"):
+        nest = manifest.get(nest_key)
+        if isinstance(nest, dict):
+            candidates += [nest.get("stick_caption_format"),
+                           nest.get("caption_format")]
+    for scene in scenes or []:
+        if not isinstance(scene, dict):
+            continue
+        candidates.append(scene.get("caption_format"))
+        params = ((scene.get("generation_record") or {})
+                  .get("params") or {})
+        candidates.append(params.get("caption_format"))
+    for value in candidates:
+        token = _norm_token(value)
+        if token in ("captionsonly", "captions", "captiononly"):
+            return "captions_only"
+        if token in ("musiconly", "music", "wordless"):
+            return "music_only"
+        if token in ("narration", "voice", "narrated"):
+            return "narration"
+        if value:
+            return caption_format(value)
+    return caption_format(None,
+                          captions=bool(manifest.get("stick_captions")))
+
+
+def music_present(manifest, scenes=None, audio_review=None,
+                  fmt=""):
+    """Score/music presence from any export metadata shape.
+
+    In a wordless format the activeness score is the only audio
+    source, so a present measured audio track is itself proof the
+    score is there, whatever the metadata recorded.
+    """
+    manifest = manifest or {}
+    if manifest.get("stick_music") is False \
+            or manifest.get("music") is False:
+        explicit_off = True
+    else:
+        explicit_off = False
+    for scene in scenes or []:
+        if not isinstance(scene, dict):
+            continue
+        music = scene.get("music")
+        if isinstance(music, dict) and music.get("kind"):
+            return True
+        if music is True or scene.get("music_kind"):
+            return True
+        params = ((scene.get("generation_record") or {})
+                  .get("params") or {})
+        if params.get("music_kind") or params.get("music") is True:
+            return True
+    mode = _norm_token(manifest.get("stick_render_mode")
+                       or manifest.get("render_mode"))
+    if mode in ("growth", "drawntogrowth", "drawngrowth", "shorts",
+                "glow", "cinematicglow") and not explicit_off:
+        return True
+    if manifest.get("score_present") or manifest.get("music_present"):
+        return True
+    if fmt in ("captions_only", "music_only") and not explicit_off:
+        review = audio_review or {}
+        if review.get("present") is True:
+            return True
+    return False
+
+
+def export_soundscape_verdict(manifest, scenes, audio_review,
+                              speech_review=None):
+    """Format-aware verdict resolving Mac/cloud metadata shapes."""
+    fmt = resolve_caption_format(manifest, scenes)
+    return verify_soundscape(
+        fmt, music_present(manifest, scenes, audio_review, fmt),
+        audio_review, speech_review,
+        ambience_requested=bool((manifest or {})
+                                .get("ambience_requested")))
+
+
+def dedupe_attention_reasons(reasons, soundscape_status=None):
+    """Dedupe attention reasons; drop stale soundscape reasons once
+    the final verdict verified/mixed/not-requested."""
+    out = []
+    for reason in reasons or []:
+        reason = str(reason)
+        if soundscape_status in ("verified", "mixed", "not_requested",
+                                 "muted") \
+                and reason.startswith("soundscape:"):
+            continue
+        if reason not in out:
+            out.append(reason)
+    return out

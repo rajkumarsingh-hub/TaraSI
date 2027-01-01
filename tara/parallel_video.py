@@ -848,6 +848,18 @@ def execute_export(payload: dict, cancelled: threading.Event) -> dict:
         check_cancel()
         report(75)
         audio_score, audio_review = score_video_audio(output, audio_requested or tracks["audio_source"] == "rendered")
+        if soundscape["status"] in {"unverified", "unavailable"}:
+            # Same format-aware verdict as the direct export path:
+            # captions-only/music-only score at measured loudness in
+            # range is a verified soundscape (Mac -14.46 LUFS defect:
+            # this path never called the verdict at all).
+            from tara.soundscape import export_soundscape_verdict
+            _scenes = ((manifest.get("story_plan") or {})
+                       .get("scenes") or [])
+            _verdict = export_soundscape_verdict(
+                manifest, _scenes, audio_review, speech_review)
+            if _verdict["status"] == "verified":
+                soundscape = {**soundscape, **_verdict}
         if speech_review["status"] in {"unavailable", "mismatch", "timing_mismatch", "duplicate", "extraneous"}:
             audio_review["status"] = "unavailable"
         if soundscape["status"] in {"unverified", "unavailable"}:

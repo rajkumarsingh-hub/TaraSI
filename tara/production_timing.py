@@ -114,16 +114,21 @@ def prepare_timing(project, root, settings, stop, progress=None):
             len(scenes), total_seconds)
         cues = [({**cues[min(i, len(cues) - 1)][0],
                   "text": entry["text"],
-                  "time_seconds": entry["start"]}, False)
+                  "time_seconds": entry["start"],
+                  "duration_seconds": entry["duration"],
+                  "scene_span": entry.get("scenes", 1)}, False)
                 for i, entry in enumerate(caption_schedule)]
         for cue, visible in cues:
             lengths[_cue_key(cue, visible)] = max(
                 1.6, len(str(cue.get("text") or "").split()) / 2.4 + 0.6)
     groups = [[] for _ in scenes]
     if no_voice and caption_schedule:
-        for index, (cue, visible) in enumerate(cues):
-            groups[index].append(
-                (cue, visible, lengths[_cue_key(cue, visible)]))
+        scene_index = 0
+        for entry, (cue, visible) in zip(caption_schedule, cues):
+            if scene_index < len(groups):
+                groups[scene_index].append(
+                    (cue, visible, lengths[_cue_key(cue, visible)]))
+            scene_index += entry.get("scenes", 1)
     else:
         for cue, visible in cues:
             at = float(cue["time_seconds"])
@@ -144,8 +149,12 @@ def prepare_timing(project, root, settings, stop, progress=None):
             # Caption reveal speed adapts inside each planned scene.
             total_frames = sum(max(1, s["end"] - s["start"])
                                for s in scenes)
-            counts = [max(1, round(entry["duration"] * fps))
-                      for entry in caption_schedule]
+            counts = []
+            for entry in caption_schedule:
+                span = max(1, entry.get("scenes", 1))
+                per = max(1, round(entry["duration"] * fps / span))
+                counts.extend([per] * span)
+            counts = counts[:len(scenes)]
             # Preserve the planned total exactly (rounding drift
             # lands on the longest scene, never the payoff hold).
             drift = total_frames - sum(counts)
@@ -154,12 +163,19 @@ def prepare_timing(project, root, settings, stop, progress=None):
                               key=lambda k: counts[k]) if len(counts) > 1 else 0
                 counts[longest] = max(1, counts[longest] + drift)
             positions = []
-            for entry, group in zip(caption_schedule, groups):
-                lead = min(0.3, entry["duration"] * 0.08)
-                step = max(0.0, (entry["duration"] - lead)
-                           / max(1, len(group)))
-                positions.append([lead + step * k
-                                  for k in range(len(group))])
+            scene_index = 0
+            for entry in caption_schedule:
+                span = max(1, entry.get("scenes", 1))
+                for offset in range(span):
+                    group = groups[scene_index + offset] \
+                        if scene_index + offset < len(groups) else []
+                    lead = min(0.3, entry["duration"] * 0.08) \
+                        if offset == 0 else 0.0
+                    step = max(0.0, (entry["duration"] / span - lead)
+                               / max(1, len(group)))
+                    positions.append([lead + step * k
+                                      for k in range(len(group))])
+                scene_index += span
         else:
             counts, positions = layout_narration(
                 scenes,
