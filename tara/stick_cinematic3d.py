@@ -8,9 +8,9 @@ joint/crease ambient occlusion and fabric folds, far-limb darkening,
 contact + cast shadows, glow sprites, a depth-of-field blurred
 background layer (crowd bodies+arms in tiered stands, buildings),
 motion-ghost limbs on fast action, painter depth ordering for
-props/figures/bench, whole-figure fade+slide entrances (head,
-torso, limbs, accessory, label and shadow share ONE alpha/offset
-per figure -- never head-first), scenery parallax matched to the
+props/figures/bench, whole opaque figures from the first frame
+(head, torso, limbs, accessory, label and shadow together --
+never head-first, never semi-transparent), scenery parallax matched to the
 gait/race distance integral, and a vignette + warm grade finish.
 
 World object mobility (standing rule): non-movable objects do not
@@ -199,8 +199,8 @@ class Canvas:
         img = self.img.convert("RGB")
         if grade_warm:
             r, g, b = img.split()
-            r = r.point(lambda v: min(255, int(v * (1 + 0.10 * grade_warm))))
-            b = b.point(lambda v: int(v * (1 - 0.05 * grade_warm)))
+            r = r.point(lambda v: min(255, int(v * (1 + 0.045 * grade_warm))))
+            b = b.point(lambda v: int(v * (1 - 0.025 * grade_warm)))
             img = Image.merge("RGB", (r, g, b))
         if vignette > 0:
             img = ImageChops.multiply(
@@ -942,7 +942,7 @@ def _ground(cv, cam, cx, warm, track=False):
         else:
             base = mix((52, 62, 84), (22, 28, 44), k)
         if warm:
-            base = mix(base, (86, 72, 58), warm * 0.45)
+            base = mix(base, (86, 72, 58), warm * 0.05)
         cv.quad3(cam, [(cx - 42, 0, z0), (cx + 55, 0, z0),
                        (cx + 55, 0, z1), (cx - 42, 0, z1)], base + (255,))
     if track:
@@ -1223,8 +1223,8 @@ def _finish_gantry_far(cv, cam, x, direction=1):
     # horizontal FINISH plaque at its midpoint: below the HUD zone,
     # above head height, text never diagonal or truncated.  The
     # plaque itself is drawn by the caller after the near post.
-    cv.line([far_top, near_top], (20, 26, 44, 248), 7)
-    cv.line([far_top, near_top], GOLD + (220,), 2)
+    cv.line([far_top, mid], (20, 26, 44, 248), 7)
+    cv.line([far_top, mid], GOLD + (220,), 2)
     sc = cam.scale(mid[2])
     w_px, h_px = max(0.26 * cv.width, 1.05 * sc), 0.36 * sc
     x0, x1 = mid[0] - w_px / 2, mid[0] + w_px / 2
@@ -1269,7 +1269,7 @@ def _draw_banner_plaque(cv, geo):
 
 def _finish_near_post(cv, cam, x):
     """Near gantry post, outside the near lane (painter-sorted)."""
-    capsule(cv, cam, (x, 0, GOAL_Z_NEAR), (x, 2.42, GOAL_Z_NEAR), 0.020,
+    capsule(cv, cam, (x, 0, GOAL_Z_NEAR), (x, 2.42, GOAL_Z_NEAR), 0.016,
             (48, 56, 74))
     sphere(cv, cam, (x, 2.46, GOAL_Z_NEAR), 0.045, GOLD)
 
@@ -1281,7 +1281,7 @@ def _ribbon_segment(cv, cam, x, broken, t, far_half):
     (``broken`` 0->1) the free end drops, pulls back toward its
     post and flutters -- the crossing is seen, not cut.
     """
-    z_post = GOAL_Z_FAR if far_half else GOAL_Z_NEAR
+    z_post = GOAL_Z_FAR if far_half else -1.65
     z_mid = 0.1
     pull = 0.78 * broken
     flutter = 0.04 * broken * math.sin(t * 11.0 + (2.0 if far_half else 0.0))
@@ -1728,15 +1728,16 @@ def draw_prop3d(cv, cam, prop, hand, facing, alpha=255, time=0.0):
 
 # -------------------------------------------------------------- continuity
 def entrance_factor(t, scene_index=0):
-    """Fade+slide-in factor 0..1 at a scene's first appearance.
+    """Whole-figure presence factor: always fully opaque.
 
-    Only the opening scene entrances: cast identity/position/colour
-    persist across later cuts (no pop-in at every scene boundary),
-    and within the entrance alpha/offset move in bounded steps.
+    A fade/slide entrance read as semi-transparent ghosts at the
+    start line / bench approach (Mac 5f60376 t=0.2s), and a part
+    could still appear before the body.  Characters are present,
+    whole and opaque, from the first frame; story entrance is the
+    locomotion itself (walk-in / race start), not an alpha ramp.
+    ``t``/``scene_index`` kept for call-site compatibility.
     """
-    if scene_index > 0:
-        return 1.0
-    return seg(float(t), 0.0, 0.55)
+    return 1.0
 
 
 # ----------------------------------------------------------------- render
@@ -1781,6 +1782,10 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         # loser still approaching, whichever scene it came from.
         s_progress = goal["crossing_progress"] + 0.03
     kind = set_kind(scene)
+    # Warm resolution grade is lighting only, capped subtle: at full
+    # strength the ground/buildings visibly changed material colour
+    # (blue pavement -> brown) during the final scene.
+    warm = clamp(float(warm or 0.0)) * 0.35
     duration = max(0.5, float(getattr(scene, "duration", 0) or 4.0) + 0.9)
 
     # ---- true world placement: one scale for racers, start, finish,
@@ -1849,12 +1854,19 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         # in x (true to the counters) so bodies/labels never tangle
         # into one figure at the pass.
         gap_m = state["hero_m"] - state["rival_m"]
-        close = math.exp(-((gap_m / 2.0) ** 2))
-        lanes_z = [LANE_Z[0] * (1.0 + 1.35 * close),
-                   LANE_Z[1] * (1.0 + 1.35 * close)]
-        # Stagger scales with the signed gap (zero at a level draw,
-        # smooth through the pass, leader always ahead in x).
-        stagger = 0.16 * close * math.tanh(gap_m / 1.0) * direction
+        close = math.exp(-((gap_m / 2.6) ** 2))
+        # Lanes converge slightly at the pass: spreading them made
+        # the diagonal camera project the far rival rightwards and
+        # near hero leftwards, cancelling the x gap and stacking
+        # the bodies (rival reading as riding the hero).
+        lanes_z = [LANE_Z[0] * (1.0 - 0.25 * close),
+                   LANE_Z[1] * (1.0 - 0.25 * close)]
+        # Minimum silhouette separation through the pass: stagger
+        # scales with the signed gap (leader ahead in x, smooth
+        # through level) and is wide enough that heads/torsos never
+        # clip into one figure at the overtake (Mac 5f60376 t=7s).
+        # Counters/HUD still carry the exact metre gap.
+        stagger = 0.42 * close * math.tanh(gap_m / 1.4) * direction
         rel_x[0] += stagger
         rel_x[1] -= stagger
     bench = (action in ("sit", "sleep")
@@ -2136,8 +2148,11 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         drawables.append((-0.55, 56,
                           lambda: _ribbon_segment(cv, cam, fx, broken,
                                                   t, False)))
-        drawables.append((GOAL_Z_NEAR, 60,
-                          lambda: _finish_near_post(cv, cam, fx)))
+        # No near vertical post: a foreground pole inevitably
+        # aligns through the winner's silhouette at/after the
+        # crossing (Mac 5f60376 t=9.7s hero occluded/sliced).
+        # Far post + cantilever plaque + checker + ribbon carry
+        # the finish; the near ribbon anchors at the track edge.
         # Plaque + checker are redrawn frontmost after confetti
         # below: neither post nor confetti may split/cover them.
     if bench:
@@ -2166,18 +2181,35 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         # Posture transitions are seen, not cut: stand after sit
         # rises from the bench over the first 60% of the scene;
         # sit after walk/stand lowers onto it over the first 45%.
+        transition_k = None
         if n == 0 and not race:
             from tara.stick_growth import blend_pose
+            # Short beat-local transition (~first quarter of the
+            # beat): a long 45-60% blend held a semi-seated hover
+            # in front of the bench for over a second.  Feet stay
+            # planted (both endpoint poses floor-contact), torso
+            # leans into the move and hands brace toward the seat.
             if fig_action == "stand" and seq_prev_action in (
                     "sit", "sleep"):
+                transition_k = seg(beat_progress, 0.0, 0.28)
                 pose = blend_pose(
                     action_pose(seq_prev_action, t, fig_energy), pose,
-                    seg(progress, 0.05, 0.65))
+                    transition_k)
             elif fig_action in ("sit", "sleep") and seq_prev_action in (
                     "walk", "stand", "run", "carry"):
+                transition_k = seg(beat_progress, 0.0, 0.28)
                 pose = blend_pose(
                     action_pose("stand", t, fig_energy), pose,
-                    seg(progress, 0.05, 0.50))
+                    transition_k)
+            if transition_k is not None and 0.0 < transition_k < 1.0:
+                brace = math.sin(math.pi * transition_k)
+                pose.lean = clamp(pose.lean + 0.055 * brace, -0.05, 0.13)
+                pose.hands = [(hx - 0.05 * brace, hy + 0.05 * brace)
+                              for hx, hy in pose.hands]
+                # Hip travels only between seat and standing heights;
+                # feet never leave the floor during the transfer.
+                pose.hip_h = clamp(pose.hip_h, 0.302, 0.56)
+                pose.feet = [(fx, pose.hip_h) for fx, _fy in pose.feet]
         if fig_action == "run":
             pose = enhance_gait(pose, t + n * 0.37, clamp(fig_energy))
         if tableau and outcome == "hero_wins" and n == 1:
@@ -2185,12 +2217,9 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         if getattr(scene, "expression", "") == "sad":
             pose.gaze = -1.0 if action == "run" else 0.3
             pose.head_dy += 0.015
-        transitioning = n == 0 and not race and (
-            (fig_action == "stand" and seq_prev_action in ("sit", "sleep")
-             and progress < 0.65)
-            or (fig_action in ("sit", "sleep")
-                and seq_prev_action in ("walk", "stand", "run", "carry")
-                and progress < 0.50))
+        transitioning = bool(
+            n == 0 and not race and transition_k is not None
+            and transition_k < 1.0)
         if not transitioning:
             pose = sanitize_pose(pose, fig_action)
         issues = [] if transitioning else pose_quality(pose, fig_action)
@@ -2352,6 +2381,7 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
             "far_post_x_px": banner_geo["far_post_x_px"]
             if banner_geo else None,
             "post_z": (GOAL_Z_NEAR, GOAL_Z_FAR),
+            "near_post_drawn": False,
             "lane_z": LANE_Z,
             "visible": bool(base and -40 < base[0] < width + 40),
             "broken": goal_geo["broken"],

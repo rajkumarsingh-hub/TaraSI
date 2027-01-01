@@ -99,6 +99,17 @@ def prepare_timing(project, root, settings, stop, progress=None):
             if still else
             "Measuring dialogue and allocating scene time…",
             stage="timing", fraction=0.5)
+    # Race caption/state alignment: detect the outcome exactly as
+    # the renderer will (brief + title + narration), so catch-up /
+    # overtake / win cues are timed against the race actually
+    # drawn, never ahead of it.
+    race_outcome = ""
+    if is_stick_figure(manifest) and cues:
+        from tara.stick_growth import timing_race_outcome
+        race_outcome = timing_race_outcome(" ".join([
+            str(manifest.get("source_brief") or ""),
+            str(project.get("title") or ""),
+            " ".join(str(c.get("text") or "") for c, _v in cues)]))
     caption_schedule = None
     if no_voice and cues and scenes:
         # Captions-only pacing: one cue per scene, scene time
@@ -111,7 +122,7 @@ def prepare_timing(project, root, settings, stop, progress=None):
                             for s in scenes) / fps
         caption_schedule = caption_cue_schedule(
             [str(c.get("text") or "") for c, _v in cues],
-            len(scenes), total_seconds)
+            len(scenes), total_seconds, outcome=race_outcome)
         # One narration cue per distinct caption cue: a cue spanning
         # scenes stays ONE cue (unique in the manifest, revealed
         # once across the span), never split fragments or repeats.
@@ -188,6 +199,30 @@ def prepare_timing(project, root, settings, stop, progress=None):
                 scenes,
                 [[(cue, seconds) for cue, _visible, seconds in group]
                  for group in groups], fps)
+            if race_outcome:
+                # Voice narration carries the same captions: delay
+                # race-event cues to the visual state by borrowing
+                # only silence (lead/breath slack), preserving the
+                # total frames and every voice clip untouched.
+                from tara.stick_growth import align_race_scene_counts
+                scene_texts = [
+                    " ".join(str(cue.get("text") or "")
+                             for cue, _visible, _seconds in group)
+                    for group in groups]
+                min_counts = []
+                for index, group in enumerate(groups):
+                    if group:
+                        need = 0.3 + sum(s for _c, _v, s in group) \
+                            + 0.35 * (len(group) - 1) \
+                            + (0.6 if index == len(groups) - 1
+                               else 0.25)
+                    else:
+                        need = 1.4 if index == len(groups) - 1 else 1.2
+                    min_counts.append(min(
+                        counts[index],
+                        max(1, math.ceil(need * fps))))
+                counts = align_race_scene_counts(
+                    counts, scene_texts, race_outcome, fps, min_counts)
         timed, timeline, cursor = {True: [], False: []}, [], 0
         for scene, group, starts, count in zip(scenes, groups, positions, counts):
             for (cue, visible, _seconds), at in zip(group, starts):

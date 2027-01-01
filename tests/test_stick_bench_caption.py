@@ -198,12 +198,16 @@ class FinishTests(unittest.TestCase):
         self.assertEqual(post_grey, [])
 
     def test_overtake_lane_separation(self):
-        # Story progress near the pass: lanes spread beyond base.
+        # Near the pass lanes converge slightly (diagonal camera
+        # otherwise cancels the x gap and stacks the bodies) while
+        # head screen separation stays clear.
         scene = self.race_scene(index=3)
         _img, _m, info = render_cinematic3d_scene(
-            CAST, scene, 1.0, 288, 512, progress=0.5)
-        self.assertGreater(abs(info["lanes_z"][0]), 0.55)
-        self.assertGreater(abs(info["lanes_z"][1]), 0.55)
+            CAST, scene, 1.0, 576, 1024, progress=0.95)
+        self.assertLess(abs(info["lanes_z"][0]), 0.55)
+        self.assertLess(abs(info["lanes_z"][1]), 0.55)
+        hero, rival = info["figures"]
+        self.assertGreater(abs(hero["x_px"] - rival["x_px"]), 40)
 
 
 class SoundscapeAlignmentTests(unittest.TestCase):

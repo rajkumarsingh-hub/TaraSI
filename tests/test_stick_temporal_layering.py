@@ -334,3 +334,76 @@ class MacBaselineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RemainingDefectTests(unittest.TestCase):
+    """Mac 5f60376 self-review: ghost entrance, semi-seated bench
+    transition, ground colour shift, race overlap / finish pole."""
+
+    def test_entrance_opaque_from_first_frame(self):
+        for t in (0.0, 0.1, 0.2, 0.4):
+            scene = make_scene(scene_index=0, figures=[0, 1],
+                               action="run", place="track",
+                               outcome="hero_wins",
+                               narration="Steady steps win the race")
+            scene.timeline_start, scene.timeline_end = 0.0, 1.0
+            _img, marks, info = render_cinematic3d_scene(
+                CAST, scene, t, 288, 512, progress=0.02)
+            self.assertEqual([f["alpha"] for f in info["figures"]],
+                             [255, 255], t)
+            self.assertEqual([m[4] for m in marks], [255, 255], t)
+            self.assertEqual(info["enter"], 1.0)
+
+    def test_bench_transition_short_and_floor_contact(self):
+        # Sit completes by 28% of the beat (no long semi-seated
+        # hover); stand likewise.  Feet stay on the floor throughout.
+        for index, seated in ((1, True), (2, False)):
+            for progress in (0.0, 0.14, 0.28, 0.4, 0.9):
+                _img, _m, info = bench_frame(index, progress)
+                J = info["figures"][0]["joints"]
+                for i in (0, 1):
+                    self.assertLessEqual(abs(J[f"foot{i}"][1] - 0.025),
+                                         0.03, (index, progress, i))
+                if progress >= 0.28:
+                    hip_y = J["hip"][1]
+                    if seated:
+                        self.assertLess(hip_y, 0.65, (index, progress))
+                    else:
+                        self.assertGreater(hip_y, 0.90, (index, progress))
+
+    def test_warm_grade_does_not_repaint_ground(self):
+        pixels = []
+        for warm in (0.0, 1.0):
+            beats = parse_brief_semantics(BENCH_BRIEF)
+            scene = make_scene(scene_index=3)
+            apply_brief_semantics(scene, beats, 3, 4)
+            img, _m, _info = render_cinematic3d_scene(
+                CAST[:1], scene, 1.0, 576, 1024, progress=0.9,
+                warm=warm)
+            pixels.append(img.getpixel((80, 850)))
+        delta = sum(abs(a - b) for a, b in zip(*pixels))
+        self.assertLess(delta, 60, pixels)   # lighting tint only
+
+    def _race_info(self, progress):
+        scene = make_scene(scene_index=0, scene_count=1, figures=[0, 1],
+                           action="run", place="track",
+                           outcome="hero_wins",
+                           narration="Steady steps beat a fast start")
+        scene.timeline_start, scene.timeline_end = 0.0, 1.0
+        return render_cinematic3d_scene(CAST, scene, 1.6, 576, 1024,
+                                        progress=progress)
+
+    def test_race_pass_heads_separated(self):
+        _img, _m, info = self._race_info(0.75)
+        hero, rival = info["figures"]
+        dist = math.hypot(hero["x_px"] - rival["x_px"],
+                          hero["head_y_px"] - rival["head_y_px"])
+        self.assertGreater(dist, 70, (hero, rival))
+        self.assertGreater(abs(hero["x_px"] - rival["x_px"]), 45)
+
+    def test_finish_hero_not_sliced_by_near_pole(self):
+        _img, _m, info = self._race_info(0.97)
+        self.assertFalse(info["finish_screen"]["near_post_drawn"])
+        # Winner past the line, rival short of it, both in frame.
+        hero, rival = info["figures"]
+        self.assertGreater(hero["x_px"], rival["x_px"] + 150)

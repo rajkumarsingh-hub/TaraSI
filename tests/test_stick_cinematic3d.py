@@ -136,11 +136,10 @@ class DepthOrderTests(unittest.TestCase):
 
 class ContinuityTests(unittest.TestCase):
     def test_entrance_bounded_no_pop(self):
+        # Whole opaque figure from frame 0: no fade (semi-transparent
+        # ghost entrance) and no part-before-body pop.
         factors = [entrance_factor(t / 24, 0) for t in range(0, 25)]
-        self.assertEqual(factors[0], 0.0)
-        self.assertEqual(factors[-1], 1.0)
-        for a, b in zip(factors, factors[1:]):
-            self.assertLessEqual(b - a, 0.12)        # bounded per frame
+        self.assertEqual(factors, [1.0] * 25)
         self.assertEqual(entrance_factor(0.0, 1), 1.0)   # persists at cuts
 
     def test_figure_alpha_and_position_continuous(self):

@@ -1733,7 +1733,510 @@ def caption_chunk(text, progress):
     return " ".join(str(text or "").split())
 
 
-def caption_cue_schedule(texts, scene_count, total_seconds):
+# ------------------------------------------- race caption/state alignment
+# Generic contract: a cue that narrates a race event (catching up,
+# overtaking, winning/losing, finishing level) must not start before
+# the rendered race state supports it.  The word-paced schedule put
+# "Continuously catches up" on screen while the gap was still
+# widening to ~9 m and "Overtakes the rival" while the rival was
+# still +7 m ahead (Mac race smoke, 2027-01-01): captions paced by
+# word count alone drift ahead of the speed curves.  Event times are
+# derived from the race model itself (race_speeds/race_distances),
+# never hardcoded, and cue durations are re-timed -- total, order,
+# whole cues and the payoff hold preserved -- so that:
+#   catch-up  starts only once the gap is actually narrowing,
+#   overtake  starts only once the pass is imminent (gap <= 4 m)
+#             and the pass itself lands inside the cue,
+#   win/lose  starts only once the winner is ahead and the finish
+#             crossing lands inside the cue,
+#   draw      the level crossing lands inside the cue.
+# hero_loses is the mirror image (the rival is the overtaker).
+# Opening thesis/hook lines ("Steady steps win the race." repeated
+# as the payoff), timeless aphorisms ("wins every time"), modal or
+# negated mentions are not event narration and stay unconstrained.
+_RACE_CONTEXT_RE = re.compile(
+    r"\b(race|racing|track|rival|opponent|competitor|sprint|"
+    r"sprinting|finish line|overtak\w*|catch(?:es|ing)? up|"
+    r"ahead|behind|runner|runners)\b|आगे निकल|दौड़", re.I)
+_RIVAL_ACTOR_RE = re.compile(
+    r"\b(rival|opponent|competitor|other runner|other one|"
+    r"fast starter|faster runner)\b|प्रतिद्वंद्वी", re.I)
+_HERO_ACTOR_RE = re.compile(
+    r"\b(hero|heroine|protagonist|he|she|him|her|his|hers)\b", re.I)
+_RACE_EVENT_PATTERNS = [
+    ("draw_finish", re.compile(
+        r"\b(dead heat|level finish|finish(?:es|ed)? together|"
+        r"cross(?:es|ed)? (?:the line )?together|both finish|"
+        r"tie[ds]? (?:in )?(?:the )?(?:race|finish)|"
+        r"(?:race|finish) (?:is |was |ends? in )?(?:a )?(?:draw|tie)|"
+        r"ends? in a (?:draw|tie))\b", re.I)),
+    ("fall_behind", re.compile(
+        r"\b(fall(?:s|ing)? behind|fell behind|drop(?:s|ped|ping)? "
+        r"behind|slip(?:s|ped|ping)? behind|losing ground|"
+        r"gap (?:is )?(?:widening|growing|opening))\b|पीछे रह", re.I)),
+    ("left_behind", re.compile(r"\bleft behind\b", re.I)),
+    ("level", re.compile(
+        r"\b(draws? level|pulls? level|comes? level|neck and neck|"
+        r"side by side|level with|draws? alongside|"
+        r"pulls? alongside)\b|बराबर आ", re.I)),
+    ("catch", re.compile(
+        r"\b(catch(?:es|ing)? up|caught up|closing (?:the )?"
+        r"(?:gap|distance)|closes? (?:the )?(?:gap|distance)|"
+        r"gap (?:is )?(?:closing|narrowing|shrinking)|"
+        r"narrow(?:s|ing)? (?:the )?(?:gap|distance)|"
+        r"gains? (?:ground )?on|gaining on|reels? (?:him|her|them|"
+        r"the rival|in)|draws? closer|drawing closer|gets? closer|"
+        r"getting closer|coming back|closes? in)\b|"
+        r"दूरी कम|करीब आ", re.I)),
+    ("overtake", re.compile(
+        r"\b(overtak\w+|pass(?:es|ed|ing)? (?:\w+ ){0,2}?"
+        r"(?:rival|opponent|competitor|him|her|them|ahead)|"
+        r"goes? past|gets? past|moves? ahead|pulls? ahead|"
+        r"surges? ahead|takes? (?:the )?lead|into the lead|"
+        r"in the lead now)\b|आगे निकल", re.I)),
+    ("ahead", re.compile(
+        r"\b((?:is|now|stays|remains|still) ahead|in front|"
+        r"leading the race|leads the race)\b|आगे है", re.I)),
+    ("behind", re.compile(
+        r"\b((?:is|now|stays|remains|still) behind|trailing|"
+        r"behind the (?:rival|opponent|leader))\b|पीछे है", re.I)),
+    ("win", re.compile(
+        r"\b(win|wins|won|winning|victory|triumph\w*|champion|"
+        r"finish(?:es|ed)? first|comes? first|came first|"
+        r"cross(?:es|ed)? (?:the )?(?:finish )?line (?:first|ahead)|"
+        r"beats? (?:the )?(?:rival|opponent|competitor|him|her|them|"
+        r"everyone|all))\b|जीत", re.I)),
+    ("lose", re.compile(
+        r"\b(lose|loses|lost|losing|defeat(?:ed|s)?|"
+        r"finish(?:es|ed)? last|comes? last|came last)\b|हार", re.I)),
+    ("cross", re.compile(
+        r"\b(cross(?:es|ed|ing)? (?:the )?(?:finish )?line|"
+        r"reach(?:es|ed)? the finish)\b", re.I)),
+]
+_APHORISM_RE = re.compile(
+    r"\b(every time|every race|always|each time|every day wins)\b",
+    re.I)
+_MODAL_BEFORE_RE = re.compile(
+    r"\b(will|can|could|would|wants? to|hopes? to|trying to|"
+    r"going to|dreams? of|to)\s+(?:\w+\s+)?$", re.I)
+_NEGATED_BEFORE_RE = re.compile(
+    r"\b(never|not|no|cannot|can't|couldn't|doesn't|didn't|"
+    r"won't|isn't|aren't)\s+(?:\w+\s+){0,2}$", re.I)
+
+
+def timing_race_outcome(text):
+    """Race outcome for caption timing, or '' when not a race story.
+
+    Mirrors the renderer's outcome detection (story_outcome over
+    brief + title + narration) so captions align with the race that
+    will actually be drawn, but a generic win/lose with no race
+    context (a scholarship, a chess game) is not a track race and
+    must not be re-timed against the speed curves.  Draw/time-trial
+    phrases are race-specific by construction.
+    """
+    text = str(text or "")
+    outcome = story_outcome(text)
+    if outcome in ("draw", "time_trial"):
+        return outcome
+    if outcome and _RACE_CONTEXT_RE.search(text):
+        return outcome
+    if not outcome and _RACE_CONTEXT_RE.search(text):
+        # Event narration with no win/lose word for story_outcome
+        # to find ("takes the lead", "crosses the line first"):
+        # infer the implied payoff so its cues still align.  This
+        # only fires when the renderer detected no outcome either,
+        # so it can never contradict the drawn race.
+        kinds = {kind for kind, _actor, _off
+                 in _race_cue_events(text)}
+        if "draw_finish" in kinds:
+            return "draw"
+        if "lose" in kinds or "left_behind" in kinds:
+            return "hero_loses"
+        if kinds & {"overtake", "win", "cross", "catch"}:
+            return "hero_wins"
+    return ""
+
+
+_race_event_cache = {}
+
+
+def race_event_progress(outcome):
+    """Story-progress fractions of the rendered race events.
+
+    Derived numerically from race_speeds/race_distances so the
+    caption contract follows the model if the curves change:
+    ``narrowing`` (overtaker first faster than the leader, so the
+    gap starts closing), ``imminent`` (gap first <= 4 m while
+    closing), ``pass`` (overtaker draws level/ahead) and
+    ``crossing`` (winner reaches the finish).  Draw/time-trial have
+    no pass; only the crossing is an event.
+    """
+    if outcome not in RACE_OUTCOMES:
+        return None
+    if outcome in _race_event_cache:
+        return dict(_race_event_cache[outcome])
+    events = {"crossing": RACE_CROSSING_PROGRESS}
+    if outcome in ("hero_wins", "hero_loses"):
+        hero_overtakes = outcome == "hero_wins"
+        narrowing = imminent = passed = None
+        for k in range(1001):
+            p = k / 1000.0
+            vh, vr = race_speeds(p, outcome)
+            overtaker_v, leader_v = (vh, vr) if hero_overtakes \
+                else (vr, vh)
+            if narrowing is None and overtaker_v > leader_v:
+                narrowing = p
+            if narrowing is not None:
+                hero_m, rival_m = race_distances(p, outcome)
+                gap = (rival_m - hero_m) if hero_overtakes \
+                    else (hero_m - rival_m)   # leader's lead, metres
+                if imminent is None and gap <= 4.0:
+                    imminent = p
+                if passed is None and gap <= 0.0:
+                    passed = p
+        events.update({
+            "narrowing": narrowing if narrowing is not None else 0.5,
+            "imminent": imminent if imminent is not None
+            else (passed if passed is not None else 0.75),
+            "pass": passed if passed is not None else 0.75})
+    _race_event_cache[outcome] = events
+    return dict(events)
+
+
+def _race_cue_events(text):
+    """[(kind, actor, offset_frac)] race events narrated by a cue.
+
+    ``actor`` is 'rival'/'hero' when the clause names one, else ''
+    (the eventual overtaker/winner is implied by the outcome).
+    ``offset_frac`` is where in the cue the event phrase sits, so a
+    merged multi-beat cue is judged by when the viewer reads the
+    event words, not only by the cue's first frame.
+    """
+    text = str(text or "")
+    words = text.split()
+    events, seen = [], set()
+    for kind, pattern in _RACE_EVENT_PATTERNS:
+        for match in pattern.finditer(text):
+            clause_start = max(text.rfind(sep, 0, match.start())
+                               for sep in ".,;:!?") + 1
+            prefix = text[clause_start:match.start()]
+            if _NEGATED_BEFORE_RE.search(prefix):
+                continue
+            if kind == "win" and (_APHORISM_RE.search(text)
+                                  or _MODAL_BEFORE_RE.search(prefix)):
+                continue
+            actor = ""
+            if _RIVAL_ACTOR_RE.search(prefix):
+                actor = "rival"
+            elif _HERO_ACTOR_RE.search(prefix):
+                actor = "hero"
+            # Passive: "overtaken/passed/beaten by the rival".
+            tail = text[match.end():match.end() + 24]
+            if re.match(r"\s+by\s+(?:the\s+)?(?:rival|opponent|"
+                        r"competitor)\b", tail, re.I):
+                actor = "rival"
+            if (kind, actor) in seen:
+                continue
+            seen.add((kind, actor))
+            # The event clause (subject included) is what the
+            # viewer reads; judge a merged cue by where that clause
+            # starts, not by the verb alone.
+            offset = len(text[:clause_start].split()) \
+                / max(1, len(words))
+            events.append((kind, actor, clamp(offset)))
+    return events
+
+
+def _race_cue_bounds(cues, durations, total, outcome):
+    """Per-cue (earliest_start, latest_start, earliest_end) bounds.
+
+    Seconds, ``None`` where a side is unconstrained.  A small margin
+    keeps the bounds true after production_timing quantises scene
+    durations to whole frames.
+    """
+    events_at = race_event_progress(outcome)
+    if not events_at or not cues:
+        return [None] * len(cues)
+    margin = min(0.12, total * 0.012)
+    grace = 0.04 * total
+    overtaker = "rival" if outcome == "hero_loses" else "hero"
+    leader = "hero" if overtaker == "rival" else "rival"
+    per_cue = [_race_cue_events(text) for text in cues]
+    bounds = []
+    for i, (text, duration, cue_events) in enumerate(
+            zip(cues, durations, per_cue)):
+        earliest = latest = earliest_end = None
+
+        def at(progress, offset=0.0, extra=margin):
+            return progress * total + extra - offset * duration
+
+        for kind, actor, offset in cue_events:
+            # Opening thesis/hook: a win line that the story then
+            # earns (later event cues, or the same line repeated as
+            # the payoff) is a promise, not event narration.
+            if i == 0 and kind == "win" and (
+                    any(per_cue[j] for j in range(1, len(cues)))
+                    or " ".join(text.split()).casefold() in
+                    [" ".join(c.split()).casefold()
+                     for c in cues[1:]]):
+                continue
+            who = actor or (leader if kind in (
+                "fall_behind", "left_behind", "lose") else overtaker)
+            e = l = ee = None
+            if outcome in ("hero_wins", "hero_loses"):
+                narrow = events_at["narrowing"]
+                imminent = events_at["imminent"]
+                passed = events_at["pass"]
+                crossing = events_at["crossing"]
+                if kind == "catch" and who == overtaker:
+                    e, l = at(narrow, offset), at(passed, offset,
+                                                  -margin)
+                elif kind == "level":
+                    e = at(max(narrow, passed - 0.06), offset)
+                    l = at(passed, offset, grace - margin)
+                    ee = at(passed, 0.0, margin * 0.5)
+                elif kind == "overtake" and who == overtaker:
+                    e = at(imminent, offset)
+                    l = at(passed, offset, grace - margin)
+                    ee = at(passed, 0.0, margin * 0.5)
+                elif kind == "overtake" and who == leader:
+                    l = at(narrow, offset, -margin)
+                elif kind == "ahead" and who == overtaker:
+                    e = at(passed, offset)
+                elif kind == "ahead" and who == leader:
+                    l = at(passed, offset, -margin)
+                elif kind == "behind" and who == overtaker:
+                    l = at(passed, offset, -margin)
+                elif kind == "behind" and who == leader:
+                    e = at(passed, offset)
+                elif kind == "fall_behind" and who == leader:
+                    e = at(narrow, offset)
+                    l = at(passed, offset, grace - margin)
+                elif kind == "fall_behind" and who == overtaker:
+                    l = at(narrow, offset, -margin)
+                elif kind == "left_behind" and who == leader:
+                    e = at(passed, offset)
+                elif kind == "win" and who == overtaker:
+                    e = at(passed, offset)
+                    ee = at(crossing, 0.0, margin * 0.5)
+                elif kind == "lose" and who == leader:
+                    e = at(passed, offset)
+                    ee = at(crossing, 0.0, margin * 0.5)
+                elif kind == "cross" and who == overtaker:
+                    e = at(passed, offset)
+                    ee = at(crossing, 0.0, margin * 0.5)
+                # Actor/outcome contradictions (the rival "catches
+                # up" in a hero win) describe no rendered event and
+                # are left unconstrained rather than distorting the
+                # schedule around an impossible beat.
+            else:  # draw / time_trial: only the crossing is an event
+                crossing = events_at["crossing"]
+                if kind in ("draw_finish", "win", "cross") and \
+                        not (outcome == "draw" and kind == "win"
+                             and actor == "rival"):
+                    window = min(duration, 0.25 * total)
+                    e = crossing * total - window + margin \
+                        - offset * duration
+                    ee = at(crossing, 0.0, margin * 0.5)
+            if e is not None:
+                earliest = e if earliest is None else max(earliest, e)
+            if l is not None:
+                latest = l if latest is None else min(latest, l)
+            if ee is not None:
+                earliest_end = ee if earliest_end is None \
+                    else max(earliest_end, ee)
+        if earliest is None and latest is None \
+                and earliest_end is None:
+            bounds.append(None)
+        else:
+            bounds.append((earliest, latest, earliest_end))
+    return bounds
+
+
+def _align_race_durations(cues, spans, durations, total, outcome,
+                          scene_count, floors_override=None):
+    """Re-time cue durations so race-event cues match the picture.
+
+    Total duration, cue order and whole cues are preserved; no cue
+    shrinks below a readable floor and the payoff cue keeps its hold
+    (and never becomes the runt of the schedule).  When the bounds
+    cannot all hold under those floors -- merged multi-beat cues in
+    fewer scenes than cues, a single all-in-one cue -- they are
+    relaxed proportionally toward the word-paced schedule, getting
+    as close as the floors allow instead of breaking them.
+    """
+    n = len(cues)
+    if n < 2 or outcome not in RACE_OUTCOMES:
+        return list(durations)
+    bounds = _race_cue_bounds(cues, durations, total, outcome)
+    if not any(bounds):
+        return list(durations)
+    d0 = [float(d) for d in durations]
+    starts0 = [0.0]
+    for d in d0:
+        starts0.append(starts0[-1] + d)
+    floors = []
+    for i, (text, span) in enumerate(zip(cues, spans)):
+        words = len(str(text).split())
+        floor = min(d0[i], max(1.0, 0.7 + 0.16 * words))
+        if total / max(1, scene_count) >= 2.0:
+            floor = min(d0[i], max(floor, 1.2 * span))
+        if floors_override is not None:
+            floor = min(d0[i], max(floor, float(floors_override[i])))
+        floors.append(floor)
+    payoff_floor = min(d0[-1], max(floors[-1], 0.14 * total))
+    floors[-1] = payoff_floor
+    if sum(floors) > total:      # degenerate: scale floors to fit
+        scale = total / sum(floors)
+        floors = [f * scale for f in floors]
+        payoff_floor = floors[-1]
+    max_share = max(d / max(1, s) for d, s in zip(d0, spans))
+    cap_share = max(max_share,
+                    payoff_floor / (0.6 * max(1, spans[-1])))
+    caps = [cap_share * max(1, s) for s in spans]
+    caps[-1] = total             # a longer payoff only helps
+
+    def relaxed(alpha):
+        out = []
+        for i, bound in enumerate(bounds):
+            if bound is None:
+                out.append((None, None, None))
+                continue
+            e, l, ee = bound
+            if e is not None and e > starts0[i]:
+                e = starts0[i] + alpha * (e - starts0[i])
+            if l is not None and l < starts0[i]:
+                l = starts0[i] + alpha * (l - starts0[i])
+            if ee is not None and ee > starts0[i + 1]:
+                ee = starts0[i + 1] + alpha * (ee - starts0[i + 1])
+            out.append((e, l, ee))
+        return out
+
+    def propagate(active, fixed=None):
+        lo = [0.0] * (n + 1)
+        hi = [total] * (n + 1)
+        lo[0] = hi[0] = 0.0
+        lo[n] = hi[n] = total
+        for i, (e, l, ee) in enumerate(active):
+            if e is not None and i > 0:
+                lo[i] = max(lo[i], e)
+            if l is not None and i > 0:
+                hi[i] = min(hi[i], l)
+            if ee is not None:
+                lo[i + 1] = max(lo[i + 1], ee)
+        for i, value in (fixed or {}).items():
+            lo[i] = hi[i] = value
+        for _ in range(n + 2):
+            for i in range(n):
+                lo[i + 1] = max(lo[i + 1], lo[i] + floors[i])
+                hi[i + 1] = min(hi[i + 1], hi[i] + caps[i])
+                lo[i] = max(lo[i], lo[i + 1] - caps[i])
+                hi[i] = min(hi[i], hi[i + 1] - floors[i])
+            if any(lo[i] > hi[i] + 1e-9 for i in range(n + 1)):
+                return None
+        return lo, hi
+
+    if propagate(relaxed(1.0)) is not None:
+        alpha = 1.0
+    else:
+        low_a, high_a = 0.0, 1.0
+        for _ in range(28):
+            mid = (low_a + high_a) / 2.0
+            if propagate(relaxed(mid)) is not None:
+                low_a = mid
+            else:
+                high_a = mid
+        alpha = low_a
+    active = relaxed(alpha)
+    starts = [0.0] * (n + 1)
+    starts[n] = total
+    fixed = {0: 0.0, n: total}
+    for i in range(1, n):
+        lo, hi = propagate(active, fixed)
+        starts[i] = clamp(starts0[i], lo[i], hi[i])
+        fixed[i] = starts[i]
+
+    def feasible(candidate):
+        if abs(candidate[0]) > 1e-9 or abs(candidate[n] - total) > 1e-9:
+            return False
+        for i in range(n):
+            gap = candidate[i + 1] - candidate[i]
+            if gap < floors[i] - 1e-9 or gap > caps[i] + 1e-9:
+                return False
+            e, l, ee = active[i]
+            if i > 0 and e is not None and candidate[i] < e - 1e-9:
+                return False
+            if i > 0 and l is not None and candidate[i] > l + 1e-9:
+                return False
+            if ee is not None and candidate[i + 1] < ee - 1e-9:
+                return False
+        return True
+
+    def deviation(candidate):
+        return sum(((candidate[i + 1] - candidate[i] - d0[i])
+                    / max(d0[i], 0.5)) ** 2 for i in range(n))
+
+    # Smooth the feasible starts back toward the word-paced pacing
+    # (coordinate moves that keep every bound/floor/cap true).
+    for step in (0.1, 0.05, 0.025, 0.0125):
+        for _ in range(60):
+            improved = False
+            for i in range(1, n):
+                for delta in (step, -step):
+                    trial = list(starts)
+                    trial[i] += delta
+                    if feasible(trial) and \
+                            deviation(trial) < deviation(starts) - 1e-12:
+                        starts = trial
+                        improved = True
+            if not improved:
+                break
+    return [starts[i + 1] - starts[i] for i in range(n)]
+
+
+def align_race_scene_counts(counts, scene_texts, outcome, fps,
+                            min_counts):
+    """Frame-count version for voice narration timing.
+
+    Same contract as the caption schedule, applied to measured
+    narration scenes: total frames preserved exactly, no scene
+    shrinks below ``min_counts`` (its voice clip plus lead/breath),
+    so delaying an event cue borrows only silence, never speech.
+    """
+    counts = [int(c) for c in counts]
+    if len(counts) < 2 or outcome not in RACE_OUTCOMES or fps <= 0:
+        return counts
+    total = sum(counts) / fps
+    durations = [c / fps for c in counts]
+    aligned = _align_race_durations(
+        list(scene_texts), [1] * len(counts), durations, total,
+        outcome, len(counts),
+        floors_override=[float(m) / fps for m in min_counts])
+    if aligned == durations:
+        return counts
+    starts, cursor = [], 0.0
+    for d in aligned:
+        starts.append(cursor)
+        cursor += d
+    frame_starts = [int(round(s * fps)) for s in starts]
+    frame_starts.append(sum(counts))
+    out = [frame_starts[i + 1] - frame_starts[i]
+           for i in range(len(counts))]
+    # Rounding must never eat into a voice clip: repay any scene
+    # below its minimum from the scene with the most slack.
+    for i in range(len(out)):
+        while out[i] < int(min_counts[i]):
+            donor = max(range(len(out)),
+                        key=lambda j: out[j] - int(min_counts[j]))
+            if donor == i or out[donor] <= int(min_counts[donor]):
+                return counts
+            out[donor] -= 1
+            out[i] += 1
+    return out
+
+
+def caption_cue_schedule(texts, scene_count, total_seconds,
+                         outcome=""):
     """Per-scene caption entries paced across the whole duration.
 
     One whole cue per scene: a cue is NEVER split into phrase
@@ -1748,6 +2251,11 @@ def caption_cue_schedule(texts, scene_count, total_seconds):
     identical cues dedupe into one spanning cue.  Returns one entry
     per scene [{text, start, duration, end, scenes, cue_index,
     cue_start, cue_duration}]; total duration preserved exactly.
+
+    Race stories (``outcome``, or detected from the cues when it
+    names a race) additionally re-time the word-paced durations so
+    catch-up/overtake/win/lose/draw cues never start before the
+    rendered race state supports them; see _align_race_durations.
     """
     scene_count = max(1, int(scene_count or 1))
     total = max(0.5, float(total_seconds or 0.5))
@@ -1801,6 +2309,14 @@ def caption_cue_schedule(texts, scene_count, total_seconds):
         remaining = total - floor * len(cues)
         for i, w in enumerate(share):
             durations[i] += remaining * w / sum(share)
+    race_outcome = str(outcome or "").strip().lower()
+    race_outcome = _OUTCOME_ALIASES.get(
+        race_outcome.replace("-", "_").replace(" ", "_"), race_outcome)
+    if race_outcome not in RACE_OUTCOMES:
+        race_outcome = timing_race_outcome(" ".join(cues))
+    if race_outcome in RACE_OUTCOMES:
+        durations = _align_race_durations(
+            cues, spans, durations, total, race_outcome, scene_count)
     schedule, cursor = [], 0.0
     for cue_index, (text, duration, span) in enumerate(
             zip(cues, durations, spans)):
