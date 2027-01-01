@@ -298,7 +298,7 @@ _PROP_SYNONYMS = [
     ("pot", r"\b(pot|sapling|plant)\b|गमला|पौधा"),
     ("box", r"\b(box|parcel|package)\b|डिब्बा|पार्सल"),
     ("watering_can", r"watering can|हजारा"),
-    ("stick", r"\b(stick|staff|cane)\b|लाठी"),
+    ("stick", r"\bstick(?![\s-]+figure)\b|\b(staff|cane)\b|लाठी"),
 ]
 _PROP_RELEASE_RE = re.compile(
     r"\b(put|puts|putting|set|sets|placed?|left|leaves|dropped?|"
