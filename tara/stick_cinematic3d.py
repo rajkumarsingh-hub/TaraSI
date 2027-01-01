@@ -8,9 +8,22 @@ joint/crease ambient occlusion and fabric folds, far-limb darkening,
 contact + cast shadows, glow sprites, a depth-of-field blurred
 background layer (crowd bodies+arms in tiered stands, buildings),
 motion-ghost limbs on fast action, painter depth ordering for
-props/figures/bench, fade+slide entrances (never a sudden pop),
-scenery parallax matched to the gait/race distance integral, and a
-vignette + warm grade finish.
+props/figures/bench, whole-figure fade+slide entrances (head,
+torso, limbs, accessory, label and shadow share ONE alpha/offset
+per figure -- never head-first), scenery parallax matched to the
+gait/race distance integral, and a vignette + warm grade finish.
+
+World object mobility (standing rule): non-movable objects do not
+move unless the story explicitly moves them.  Anchored objects
+(bench/tree/street lamp/building/house/mountain/door frame/
+stairs/track/start/finish/boards/furniture) keep fixed world
+coordinates in every scene; their screen motion is camera
+parallax only (screen = world - camera), never recentred per
+scene or glued to a character.  Movable objects move only on an
+explicit actor action with contact (carry/hold/push/pull/open/
+kick/drive; see stick_growth.classify_mobility).  Ambient motion
+(leaves/water/clouds) never translates an anchored object.  A
+sitting camera is locked, so a bench under a sitter is still.
 
 Everything is driven only by the brief-derived scene plan (action,
 place, literal-vs-metaphor semantics, outcome, energy) and the cast
@@ -54,6 +67,15 @@ WORLD_SCALE = 0.16
 LANE_Z = (-0.55, 0.55)                 # hero near, rival far
 CHECKER_HALF_W = 0.14                  # world m; <1 race metre
 GOAL_Z_NEAR, GOAL_Z_FAR = -2.9, 2.2    # gantry posts outside lanes
+# Anchored set geometry: fixed world coordinates for every story.
+# The bench never follows the character or the camera; the figure
+# walks to/from BENCH_WORLD_X and the camera alone moves its
+# screen position.  Room/stairs sets are likewise world-fixed.
+BENCH_WORLD_X, BENCH_Z, BENCH_SEAT_Y = 0.0, 0.0, 0.46
+ROOM_WORLD_X = 0.0                     # door at +1.75, window -1.22
+STAIR_WORLD_X = 0.0
+LAMP_PERIOD, LAMP_PHASE, LAMP_Z = 9.0, -4.6, 1.7
+TREE_PERIOD, TREE_PHASE, TREE_Z = 11.0, 2.2, 2.1
 _TOKEN_COLORS = (None, (45, 110, 255), (255, 90, 160), (45, 196, 182),
                  (128, 62, 176), (35, 92, 168))
 _SHOE_COLORS = (TEAL, GOLD, (255, 110, 190), TEAL, GOLD, TEAL)
@@ -606,13 +628,23 @@ def _cap(cv, cam, J, token, alpha, head_px):
 
 def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                   shoe=None, alpha=255, time=0.0, clothing=True,
-                  ghost=False):
+                  ghost=False, parts="all"):
     """Stick-first figure with subtle depth: thin stick limbs
     (rounded caps, soft cylindrical gradient, far limbs thinner and
     darker, NO ball joints or segmented mannequin parts), slim
     single-colour vest + shorts with only a hem/fold line, bean
     head with eye/smile, head-sized cap/scarf/band/glasses token,
-    small shoes.  Driven only by cast colour/token identity."""
+    small shoes.  Driven only by cast colour/token identity.
+
+    ``parts`` splits the figure for depth-sorted occlusion against
+    furniture: "torso" (arms/torso/vest/head/accessory) and "legs"
+    (thighs/shins/shorts/shoes), so a bench seat can paint between
+    them -- backrest -> torso/hips -> seat -> thighs/shins/feet --
+    and never slice across the legs.  "all" is the single-pass
+    figure used when no furniture interleaves.
+    """
+    want_torso = parts in ("all", "torso")
+    want_legs = parts in ("all", "legs")
     P = PROPORTIONS
     far = mix(color, (8, 10, 18), 0.38)
     R = J["h"] / FH
@@ -624,25 +656,30 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                        (200, 225, 255), 0.13 * alpha / 255)
     soft = dict(rim=0.22, spec=0.06, ao=0.10)
     # painter order: far limbs, torso, near limbs, head
-    capsule(cv, cam, J["sh0"], J["elbow0"], P["upper_arm_r"] * fs * R,
-            far, alpha, **soft)
-    capsule(cv, cam, J["elbow0"], J["hand0"], P["forearm_r"] * fs * R,
-            far, alpha, **soft)
-    capsule(cv, cam, J["hip"], J["knee0"], P["thigh_r"] * fs * R,
-            far, alpha, **soft)
-    capsule(cv, cam, J["knee0"], J["foot0"], P["shin_r"] * fs * R,
-            far, alpha, **soft)
-    capsule(cv, cam, J["hip"], J["shoulder"], P["torso_r"] * R,
-            color, alpha, **soft)
-    capsule(cv, cam, J["hip"], J["knee1"], P["thigh_r"] * R,
-            color, alpha, **soft)
-    capsule(cv, cam, J["knee1"], J["foot1"], P["shin_r"] * R,
-            color, alpha, **soft)
-    capsule(cv, cam, J["sh1"], J["elbow1"], P["upper_arm_r"] * R,
-            color, alpha, **soft)
-    capsule(cv, cam, J["elbow1"], J["hand1"], P["forearm_r"] * R,
-            color, alpha, **soft)
-    if clothing and token:
+    if want_torso:
+        capsule(cv, cam, J["sh0"], J["elbow0"],
+                P["upper_arm_r"] * fs * R, far, alpha, **soft)
+        capsule(cv, cam, J["elbow0"], J["hand0"],
+                P["forearm_r"] * fs * R, far, alpha, **soft)
+    if want_legs:
+        capsule(cv, cam, J["hip"], J["knee0"], P["thigh_r"] * fs * R,
+                far, alpha, **soft)
+        capsule(cv, cam, J["knee0"], J["foot0"], P["shin_r"] * fs * R,
+                far, alpha, **soft)
+    if want_torso:
+        capsule(cv, cam, J["hip"], J["shoulder"], P["torso_r"] * R,
+                color, alpha, **soft)
+    if want_legs:
+        capsule(cv, cam, J["hip"], J["knee1"], P["thigh_r"] * R,
+                color, alpha, **soft)
+        capsule(cv, cam, J["knee1"], J["foot1"], P["shin_r"] * R,
+                color, alpha, **soft)
+    if want_torso:
+        capsule(cv, cam, J["sh1"], J["elbow1"], P["upper_arm_r"] * R,
+                color, alpha, **soft)
+        capsule(cv, cam, J["elbow1"], J["hand1"],
+                P["forearm_r"] * R, color, alpha, **soft)
+    if clothing and token and want_torso:
         # slim single-colour vest (no stripes/bands/segments): one
         # hem line and one soft fold line only
         hip_v = (J["hip"][0], J["hip"][1] + 0.07 * R, J["hip"][2])
@@ -663,6 +700,7 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 (sh_v[0] + 0.012 * R, sh_v[1] - 0.05 * R, fold_z),
                 0.006 * R, mix(token, (8, 10, 16), 0.30), alpha,
                 spec=0.0, rim=0.0, ao=0.0)
+    if clothing and token and want_legs:
         for i in (0, 1):                # slim shorts, single colour
             mid = tuple(J["hip"][k] + (J[f"knee{i}"][k] - J["hip"][k]) * 0.40
                         for k in range(3))
@@ -671,8 +709,11 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                     fabric=0.3, fabric_phase=i * 2.1, spec=0.04,
                     rim=0.16, ao=0.08)
     for i in (0, 1):
-        sphere(cv, cam, J[f"hand{i}"], P["hand_r"] * R,
-               color if i else far, alpha, spec=0.08)
+        if want_torso:
+            sphere(cv, cam, J[f"hand{i}"], P["hand_r"] * R,
+                   color if i else far, alpha, spec=0.08)
+        if not want_legs:
+            continue
         f, fwd = J[f"foot{i}"], J["facing"]
         ground_y = J.get(f"foot_ground{i}", J["base_y"])
         pitch = clamp((f[1] - ground_y - 0.04) * 0.5, 0, 0.07)
@@ -689,6 +730,8 @@ def draw_figure3d(cv, cam, J, color, token=None, token_kind="cap",
                 (f[0] + 0.11 * fwd * R, f[1] - 0.018 * R - pitch, f[2]),
                 0.010 * R, (238, 240, 244) if i else (150, 154, 164),
                 alpha, spec=0.06, rim=0.10, ao=0.04)
+    if not want_torso:
+        return J
     if clothing and token and token_kind == "scarf":
         _scarf(cv, cam, J, token, alpha, time)
     capsule(cv, cam, J["shoulder"],
@@ -752,6 +795,57 @@ def _scarf(cv, cam, J, scarf, alpha, time):
         capsule(cv, cam, a, b, 0.024 * R, scarf, alpha, fabric=0.4,
                 knit=0.7, fabric_phase=2.0 + k * 1.7, spec=0.05,
                 rim=0.16, ao=0.05)
+
+
+def draw_figure_entrance(cv, cam, J, color, token=None,
+                         token_kind="cap", shoe=None, alpha=255,
+                         time=0.0, parts="all"):
+    """Draw one figure (or part group) with a SINGLE entrance alpha.
+
+    Root cause of the head-first entrance: the bean head/cap were
+    drawn straight onto the canvas as stacked translucent ellipses,
+    so their alpha accumulated and the head reached full opacity
+    frames before the capsule body (which composites via one
+    layer).  Here the whole figure renders opaque into a cropped
+    layer and composites once at ``alpha``: head, torso, limbs and
+    accessory share exactly one alpha and one position transform,
+    appearing in the same frame at the same opacity.
+    """
+    if alpha <= 0:
+        return
+    if alpha >= 255:
+        draw_figure3d(cv, cam, J, color, token=token,
+                      token_kind=token_kind, shoe=shoe, alpha=255,
+                      time=time, parts=parts)
+        return
+    pts = []
+    for key in ("head", "shoulder", "hip", "knee0", "knee1",
+                "foot0", "foot1", "elbow0", "elbow1", "hand0",
+                "hand1"):
+        q = cam.project(J[key])
+        if q:
+            pts.append(q)
+    if not pts:
+        return
+    pad = 0.55 * cam.scale(pts[0][2])     # cap brim/scarf/shoe room
+    x0 = max(0, int(min(q[0] for q in pts) - pad))
+    x1 = min(cv.width, int(max(q[0] for q in pts) + pad) + 1)
+    y0 = max(0, int(min(q[1] for q in pts) - pad))
+    y1 = min(cv.height, int(max(q[1] for q in pts) + pad) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return
+    layer = Canvas(x1 - x0, y1 - y0)
+    layer.ox, layer.oy = x0, y0
+    # Glow sprite inside draw_figure3d pastes at absolute coords;
+    # ghost=True suppresses it on the cropped entrance layer (the
+    # spotlight pool under the action already lights the figure).
+    draw_figure3d(layer, cam, J, color, token=token,
+                  token_kind=token_kind, shoe=shoe, alpha=255,
+                  time=time, ghost=True, parts=parts)
+    layer.img.putalpha(layer.img.split()[3].point(
+        lambda v: v * alpha // 255))
+    cv.img.paste(layer.img, (x0, y0), layer.img)
+    cv.refresh()
 
 
 def figure_shadow(cv, cam, J, alpha=165):
@@ -1426,8 +1520,12 @@ def _tree(cv, cam, x, z=1.9, leaves=0.7, seed=5):
                    0.075, (96, 138, 82) if i % 3 else (150, 168, 92))
 
 
-def _bench_back(cv, cam, cx, z, seat_y=0.46):
-    """Bench parts BEHIND sitters: backrest, rear legs, seat rear slats."""
+def _bench_back(cv, cam, cx, z, seat_y=BENCH_SEAT_Y):
+    """Bench parts BEHIND sitters: backrest, rear legs, seat rear
+    slats.  Painter order with the figure split: backrest ->
+    torso/hips -> seat/front -> thighs/shins/feet, so the seat
+    supports the hip (seat top = hip_y - thigh_r) and no slat or
+    rail ever slices across a leg."""
     wood, wood2, iron = (96, 66, 48), (78, 52, 38), (30, 34, 44)
     for i, y in enumerate((0.78, 0.98, 1.16)):
         capsule(cv, cam, (cx - 0.88, y, z + 0.34), (cx + 0.88, y, z + 0.34),
@@ -1443,9 +1541,12 @@ def _bench_back(cv, cam, cx, z, seat_y=0.46):
                 wood if dz == -0.02 else wood2, fabric=0.4)
 
 
-def _bench_front(cv, cam, cx, z, seat_y=0.46):
-    """Front seat slat + armrests + front legs, drawn AFTER sitters so
-    they occlude thighs/shins at the correct depth."""
+def _bench_front(cv, cam, cx, z, seat_y=BENCH_SEAT_Y):
+    """Seat front slat + armrests + front legs.  Painted AFTER the
+    torso/hips but BEFORE thighs/shins/feet: thighs rest in front
+    of the seat front edge, shins hang vertical in front of the
+    bench legs, feet on the floor -- the front rail sits below the
+    thighs and never overlaps the shins."""
     wood, iron = (96, 66, 48), (30, 34, 44)
     capsule(cv, cam, (cx - 0.88, seat_y, z - 0.24),
             (cx + 0.88, seat_y, z - 0.24), 0.052, wood, fabric=0.4)
@@ -1662,10 +1763,12 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     sequence = [b for b in (getattr(scene, "action_sequence", None)
                             or []) if isinstance(b, dict)]
     seq_prev_action = getattr(scene, "prev_action", "") or ""
+    beat_progress = clamp(progress)
     if len(sequence) > 1:
         seg_idx = min(len(sequence) - 1,
                       int(clamp(progress) * len(sequence)))
         action = sequence[seg_idx].get("action") or action
+        beat_progress = clamp(progress * len(sequence) - seg_idx)
         if seg_idx > 0:
             seq_prev_action = sequence[seg_idx - 1].get("action", "")
     direction = -1 if getattr(scene, "direction", 1) < 0 else 1
@@ -1763,6 +1866,50 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         rel_x = [-0.55 + 1.10 * n / max(1, len(idxs) - 1)
                  for n in range(len(idxs))]
         lanes_z = [0.0] * len(idxs)
+    # ---- anchored bench: fixed world x, figure travels to/from it.
+    # The bench NEVER follows the character/camera (old defect:
+    # bench_cx = cam_world + figure + offset glued it to the screen
+    # and it drifted even while sitting).  Approach: figure world x
+    # goes -2.3 -> bench; sit/stand: at the bench; walk-away:
+    # bench -> +2.3 (direction-signed).  Camera partially tracks
+    # locomotion (bench recedes/enters by parallax only) and is
+    # LOCKED while sitting/standing, so the bench is perfectly
+    # still under the sitter.  Scene cuts are matched: approach
+    # ends where sit begins, stand ends where walk-away begins.
+    bench_phase = ""
+    if bench and not poster:
+        leaving = seq_prev_action in ("sit", "sleep", "stand") or \
+            float(getattr(scene, "bench_offset", 0.0) or 0.0) < 0
+        travel = 2.3
+        if action in ("walk", "run", "carry", "hold") and leaving:
+            bench_phase = "leave"
+            mean_world = BENCH_WORLD_X + direction * travel * \
+                seg(beat_progress, 0.0, 1.0)
+            lane = -0.38 * seg(beat_progress, 0.0, 0.6)
+        elif action in ("walk", "run", "carry", "hold"):
+            bench_phase = "approach"
+            mean_world = BENCH_WORLD_X + direction * travel * \
+                (seg(beat_progress, 0.0, 1.0) - 1.0)
+            lane = -0.38 * (1.0 - seg(beat_progress, 0.4, 1.0))
+        else:
+            bench_phase = "at_bench"
+            mean_world = BENCH_WORLD_X
+            lane = 0.0
+        offsets = [r - sum(rel_x) / len(rel_x) for r in rel_x] \
+            if action in ("sit", "sleep") and len(idxs) >= 2 else \
+            [0.0] * len(idxs) if len(idxs) == 1 else \
+            [r - sum(rel_x) / len(rel_x) for r in rel_x]
+        fig_world = [mean_world + o for o in offsets]
+        # Partial tracking on locomotion; locked at the bench.
+        cam_world = BENCH_WORLD_X + 0.62 * (mean_world - BENCH_WORLD_X) \
+            if bench_phase in ("approach", "leave") else BENCH_WORLD_X
+        rel_x = [w - cam_world for w in fig_world]
+        if len(idxs) == 1:
+            lanes_z = [lane]
+        elif action in ("sit", "sleep"):
+            lanes_z = [0.0] * len(idxs)
+    anchored_lock = bool(bench and not poster) or \
+        kind in ("room", "stairs")
 
     # ---- camera: eased shot list -> distance, tracking the world.
     # Figure height on main beats stays ~35-45% of frame: distance
@@ -1786,6 +1933,14 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         scale = 0.95
         if not race:
             focus_rel = 0.0
+    if anchored_lock and not poster:
+        # Anchored set (bench/room/stairs): locked camera -- no
+        # shot-list zoom/pan/drift moving fixed objects on screen.
+        # Screen motion of anchored props is then exactly zero
+        # while sitting, and pure parallax while walking past.
+        scale, focus_rel = 1.0, 0.0
+        if kind in ("room", "stairs"):
+            cam_world = ROOM_WORLD_X if kind == "room" else STAIR_WORLD_X
     scale = clamp(scale * max(0.8, float(zoom or 1.0)), 0.8, 1.30)
     base_dist = 5.0 if len(idxs) == 1 else 5.05 if len(idxs) == 2 else 5.8
     dist = base_dist * 1.10 / scale
@@ -1878,6 +2033,23 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     crowd = False
     boards = []
     banner_geo = None
+    anchored = []           # fixed-world objects drawn this frame
+
+    def note_anchored(kind_name, world_x, z, y=0.0):
+        q = cam.project((world_x, y, z))
+        anchored.append({"kind": kind_name, "world_x": float(world_x),
+                         "z": float(z),
+                         "screen_x": q[0] if q else None,
+                         "screen_y": q[1] if q else None,
+                         "mobility": "anchored"})
+
+    def lattice(phase, period):
+        """Anchored repeating set dressing: fixed world positions
+        phase + k*period; only the camera moves them on screen
+        (pass-by parallax), they never translate or recentre."""
+        k0 = int((cam_world - 9.0 - phase) // period)
+        return [phase + k * period for k in range(k0, k0 + 4)
+                if abs(phase + k * period - cam_world) < 9.0]
     if kind == "track":
         cheer = clamp(energy - 0.35) + (0.5 if s_progress > 0.8 else 0.0)
         _crowd_layer(cv, cam, cam_world, t, clamp(cheer), warm)
@@ -1891,22 +2063,34 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         else:
             _distance_boards(cv, cam, cam_world)
     elif kind == "room":
-        _room(cv, cam, cam_world, warm)
+        _room(cv, cam, ROOM_WORLD_X, warm)
+        note_anchored("door", ROOM_WORLD_X + 1.75, 3.35, y=1.3)
+        note_anchored("window", ROOM_WORLD_X - 1.22, 3.35, y=2.4)
     elif kind == "stairs":
         _buildings(cv, cam, cam_world, "village", warm)
         _ground(cv, cam, cam_world, warm)
-        _stairs(cv, cam, cam_world)
+        _stairs(cv, cam, STAIR_WORLD_X)
+        note_anchored("stairs", STAIR_WORLD_X + STAIR_LEFT, 0.0)
         if outcome in RACE_OUTCOMES:
-            _stairs_finish_marker(cv, cam, cam_world, t)
+            _stairs_finish_marker(cv, cam, STAIR_WORLD_X, t)
     elif kind == "street":
-        _buildings(cv, cam, cam_world, getattr(scene, "place", "village"),
-                   warm)
+        # Backdrop identity is world continuity, not per-scene
+        # place wording: a bench on a street keeps the same houses
+        # as the approach/walk-away scenes (no building jump at
+        # the cut).  Only explicit city/market/school/temple sets
+        # change the backdrop.
+        backdrop = getattr(scene, "place", "village")
+        if backdrop not in ("city", "market", "school", "temple",
+                            "village", "house"):
+            backdrop = "village"
+        _buildings(cv, cam, cam_world, backdrop, warm)
         _ground(cv, cam, cam_world, warm)
-        for base_x in (-4.6, 3.4):
-            lx = cam_world + ((base_x - cam_world) % 9.0) - 2.5
-            _lamp(cv, cam, lx, z=1.7)
-        tx = cam_world + ((2.2 - cam_world) % 11.0) - 3.0
-        _tree(cv, cam, tx, z=2.1, leaves=0.75)
+        for lx in lattice(LAMP_PHASE, LAMP_PERIOD):
+            _lamp(cv, cam, lx, z=LAMP_Z)
+            note_anchored("street_lamp", lx, LAMP_Z, y=1.5)
+        for tx in lattice(TREE_PHASE, TREE_PERIOD):
+            _tree(cv, cam, tx, z=TREE_Z, leaves=0.75)
+            note_anchored("tree", tx, TREE_Z, y=1.5)
     else:                                       # plain / gradient fallback
         layer = Canvas(width, height)
         for i in range(4):
@@ -1917,9 +2101,12 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
                 layer.poly(pts, mix((34, 46, 74), (74, 56, 58), warm) + (255,))
         cv.paste_layer(layer, blur=1.4)
         _ground(cv, cam, cam_world, warm)
-        _tree(cv, cam, cam_world + ((2.6 - cam_world) % 12.0) - 3.5,
-              z=2.2, leaves=0.8)
-        _lamp(cv, cam, cam_world + ((-3.8 - cam_world) % 10.0) - 2.0, z=1.8)
+        for tx in lattice(2.6, 12.0):
+            _tree(cv, cam, tx, z=2.2, leaves=0.8)
+            note_anchored("tree", tx, 2.2, y=1.5)
+        for lx in lattice(-3.8, 10.0):
+            _lamp(cv, cam, lx, z=1.8)
+            note_anchored("street_lamp", lx, 1.8, y=1.5)
     # spotlight pool under the action
     p = cam.project((cam_world + focus_rel, 0.02, 0))
     if p:
@@ -1931,19 +2118,13 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     drawables = []          # (z, order, callable)
     marks = []
     fig_info = []
-    bench_offset = float(getattr(scene, "bench_offset", 0.0) or 0.0)
-    if bench and action == "walk" and bench_offset:
-        # Approaching (offset ahead, closing) or leaving (offset
-        # behind, receding): bench stays in the set either way.
-        bench_offset *= (1.0 - 0.55 * clamp(progress)) \
-            if bench_offset * direction > 0 else \
-            (1.0 + 0.55 * clamp(progress))
-    elif bench and action not in ("sit", "sleep", "stand"):
-        bench_offset = bench_offset or 1.05 * direction
-    else:
-        bench_offset = 0.0
-    bench_cx = cam_world + (sum(rel_x) / len(rel_x)) + bench_offset \
-        if bench else None
+    # Anchored bench at fixed world coordinates in EVERY scene
+    # (approach/sit/stand/walk-away): no camera/figure-relative
+    # offset, no depth jump between scenes.
+    bench_cx = BENCH_WORLD_X if bench else None
+    bench_z = BENCH_Z
+    if bench:
+        note_anchored("bench", BENCH_WORLD_X, BENCH_Z, y=BENCH_SEAT_Y)
     if goal_geo is not None:
         fx = goal_geo["finish_world_x"]
         broken = goal_geo["broken"]
@@ -1960,14 +2141,13 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
         # Plaque + checker are redrawn frontmost after confetti
         # below: neither post nor confetti may split/cover them.
     if bench:
-        # Walking past/away: bench sits behind the figure's lane so
-        # the seat never slices through the legs; sitting/standing
-        # it is centred under/behind the figure.
-        bench_z = 0.55 if action == "walk" else \
-            0.18 if action == "stand" else 0.0
+        # Depth-sorted occlusion: backrest (far) -> figure torso/
+        # hips -> seat/front -> figure thighs/shins/feet (near).
+        # Figure part drawables use lane z and lane-0.02 keys, so
+        # the seat key sits between them for every lane.
         drawables.append((bench_z + 0.36, 0,
                           lambda: _bench_back(cv, cam, bench_cx, bench_z)))
-        drawables.append((bench_z - 0.26, 90,
+        drawables.append((-0.01, 90,
                           lambda: _bench_front(cv, cam, bench_cx, bench_z)))
     for n, fi in enumerate(idxs):
         fig = cast[fi % len(cast)]
@@ -2026,7 +2206,12 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
             # lane depth so both read the same size (<=6% diff),
             # proportions within each figure unchanged.
             h *= clamp((dist + lanes_z[n]) / dist, 0.75, 1.30)
-        x_world = cam_world + rel_x[n] - direction * (1 - enter) * 0.42
+        # Whole-figure entrance: ONE slide offset + ONE alpha for
+        # head/torso/limbs/accessory/label/shadow.  Seated figures
+        # fade in place on the bench (no sliding across the seat).
+        slide = 0.0 if fig_action in ("sit", "sleep") else \
+            direction * (1 - enter) * 0.42
+        x_world = cam_world + rel_x[n] - slide
         base_y = stair_base_y(rel_x[n]) if kind == "stairs" else 0.0
         ground_fn = (lambda wx: stair_base_y(wx - cam_world)) \
             if kind == "stairs" else None
@@ -2039,7 +2224,7 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
                           (head_p[1] - J["head_r"] * 1.30
                            * cam.scale(head_p[2])) * 1920.0 / height,
                           str(getattr(fig, "name", "") or "").upper()[:14],
-                          GOLD_TXT if n == 0 else color))
+                          GOLD_TXT if n == 0 else color, alpha))
             top_p = cam.project((J["head"][0],
                                  J["head"][1] + J["head_r"] * 1.14,
                                  J["head"][2]))
@@ -2052,18 +2237,39 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
                              "world_x": x_world, "base_y": base_y,
                              "height_frac": height_frac,
                              "pose_issues": issues, "action": fig_action,
-                             "joints": J})
+                             "joints": J,
+                             "screen": {k: (lambda q: (q[0], q[1])
+                                            if q else None)(
+                                 cam.project(J[k]))
+                                 for k in ("head", "shoulder", "hip",
+                                           "knee0", "knee1", "foot0",
+                                           "foot1", "hand0", "hand1")}})
         ghost = fig_action == "run" and fig_energy > 0.55 and alpha > 200
 
         def draw_fig(J=J, color=color, accent=accent, token_kind=token_kind,
-                     shoe=shoe, alpha=alpha, ghost=ghost):
-            figure_shadow(cv, cam, J, alpha=int(150 * alpha / 255))
-            if ghost:
+                     shoe=shoe, alpha=alpha, ghost=ghost, parts="all"):
+            if parts == "all":
+                figure_shadow(cv, cam, J, alpha=int(150 * alpha / 255))
+            if ghost and parts == "all":
                 motion_ghosts(cv, cam, J, color, direction)
-            draw_figure3d(cv, cam, J, color, token=accent,
-                          token_kind=token_kind, shoe=shoe, alpha=alpha,
-                          time=t)
-        drawables.append((lanes_z[n], 10 + n, draw_fig))
+            draw_figure_entrance(cv, cam, J, color, token=accent,
+                                 token_kind=token_kind, shoe=shoe,
+                                 alpha=alpha, time=t, parts=parts)
+        if bench:
+            # Shadow under the bench, torso before the seat, legs
+            # after it (see bench painter keys above).
+            drawables.append((bench_z + 0.50, 5 + n,
+                              lambda J=J, alpha=alpha: figure_shadow(
+                                  cv, cam, J,
+                                  alpha=int(150 * alpha / 255))))
+            drawables.append((lanes_z[n], 10 + n,
+                              lambda draw_fig=draw_fig:
+                              draw_fig(parts="torso")))
+            drawables.append((lanes_z[n] - 0.02, 20 + n,
+                              lambda draw_fig=draw_fig:
+                              draw_fig(parts="legs")))
+        else:
+            drawables.append((lanes_z[n], 10 + n, draw_fig))
         if n == 0 and getattr(scene, "prop", ""):
             hand = J["hand1"]
             prop = scene.prop
@@ -2091,8 +2297,28 @@ def render_cinematic3d_scene(cast, scene, t, width=576, height=1024,
     elif getattr(scene, "time_of_day", "") == "night" or weather == "sun":
         _particles(cv, cam, cam_world, t, "dust")
     img = cv.finish(vignette=0.38, grade_warm=warm)
+    from tara.stick_growth import scene_mobility
+    bench_geo = None
+    if bench:
+        seat_p = cam.project((BENCH_WORLD_X, BENCH_SEAT_Y, BENCH_Z))
+        edge_l = cam.project((BENCH_WORLD_X - 0.88, BENCH_SEAT_Y,
+                              BENCH_Z))
+        edge_r = cam.project((BENCH_WORLD_X + 0.88, BENCH_SEAT_Y,
+                              BENCH_Z))
+        bench_geo = {"world_x": BENCH_WORLD_X, "z": BENCH_Z,
+                     "seat_y": BENCH_SEAT_Y,
+                     "seat_top_y": BENCH_SEAT_Y + 0.052,
+                     "screen_x": seat_p[0] if seat_p else None,
+                     "screen_y": seat_p[1] if seat_p else None,
+                     "phase": bench_phase, "mobility": "anchored",
+                     "screen_width_px": (edge_r[0] - edge_l[0])
+                     if edge_l and edge_r else None}
     info = {"set_kind": kind, "crowd": crowd, "cam_world": cam_world,
             "bench": bool(bench), "bench_cx": bench_cx,
+            "bench_geo": bench_geo, "anchored": anchored,
+            "camera_locked": bool(anchored_lock and not poster),
+            "mobility": getattr(scene, "mobility", None)
+            or scene_mobility(scene),
             "action": action, "lanes_z": list(lanes_z),
             "camera_dist": dist, "scale": scale, "enter": enter,
             "figures": fig_info, "race": race, "outcome": outcome,

@@ -161,6 +161,7 @@ class Scene:
     prev_action: str = ""          # previous beat (sit/stand transition)
     show_bench: bool = False       # bench set visible this scene
     bench_offset: float = 0.0      # bench rel. figure (ahead/behind)
+    mobility: dict = field(default_factory=dict)  # object mobility map
     caption_progress_base: float = None   # cue-spanning caption reveal
     caption_progress_span: float = None
 

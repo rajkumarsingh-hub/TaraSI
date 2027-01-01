@@ -534,13 +534,12 @@ class SmokeDefectTests(unittest.TestCase):
         self.assertEqual([f.name for f in cast], ["Maya", "Rival"])
 
     def test_caption_phrases_change_through_scene(self):
+        # Whole cue from the first frame (Mac 7fc2afa: word reveal
+        # read as fragments "Consistency beats" / "A quiet" at
+        # sampled frames).  Never a prefix fragment.
         text = "Steady daily steps beat a fast start."
         chunks = {caption_chunk(text, p / 20) for p in range(21)}
-        self.assertGreaterEqual(len(chunks), 2)
-        # Whole cue by 60% and held; every chunk is a word-prefix.
-        self.assertIn(text, chunks)
-        for chunk in chunks:
-            self.assertTrue(text.startswith(chunk), chunk)
+        self.assertEqual(chunks, {text})
 
     def test_staircase_set_and_step_counter(self):
         from tara.stick_growth import scene_is_stairs, stair_top

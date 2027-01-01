@@ -322,6 +322,157 @@ _ACTION_EQUIV = {"carry": {"carry", "hold"}, "walk": {"walk", "hold",
                  "sit": {"sit"}, "sleep": {"sleep"},
                  "point": {"point"}, "wave": {"wave"}}
 
+# ------------------------------------------- world object mobility
+# Standing rule (Raj): non-movable objects do not move unless the
+# story explicitly moves them.  Every world object is classified:
+#   anchored -- fixed world coordinates (bench, tree, street lamp,
+#     building, house, mountain, door frame, stairs, track, start/
+#     finish, boards, furniture).  Screen motion is camera parallax
+#     ONLY (screen = world - camera); the object never translates,
+#     recentres per scene, or follows a character.  Immovable kinds
+#     (tree/building/mountain/stairs/track/finish) stay anchored
+#     even if a verb like "push" is aimed at them.
+#   movable -- only on an explicit story action tied to an actor
+#     with contact: carries/holds a prop, pushes/pulls/drags a
+#     bench/chair/table, opens/closes a door leaf (frame anchored),
+#     kicks/throws/rolls a ball, drives/rides a vehicle, holds an
+#     umbrella.  Movement starts/stops with that action.
+#   ambient -- natural motion only (leaves sway, water flows,
+#     clouds drift slowly, rain falls); never translation of an
+#     anchored object.
+_ANCHORED_ALWAYS = ("tree", "building", "house", "mountain",
+                    "stairs", "track", "finish", "start", "board",
+                    "street_lamp", "door_frame")
+_ANCHORED_DEFAULT = ("bench", "chair", "table", "sofa", "desk",
+                     "bed", "furniture", "door")
+_OBJECT_LEXICON = [
+    ("street_lamp", r"\b(street ?lamp|lamp ?post|lamppost)\b"),
+    ("bench", r"\bbench\b"), ("tree", r"\btree\b"),
+    ("building", r"\b(building|buildings|tower|block)\b"),
+    ("house", r"\b(house|home|cottage)\b"),
+    ("mountain", r"\b(mountain|hill|cliff)\b"),
+    ("stairs", r"\b(stairs|staircase|stairway|steps)\b"),
+    ("track", r"\btrack\b"),
+    ("finish", r"\b(finish( line)?|gantry)\b"),
+    ("start", r"\b(start(ing)? line)\b"),
+    ("board", r"\b(boards?|signposts?|billboard)\b"),
+    ("chair", r"\bchair\b"), ("table", r"\btable\b"),
+    ("sofa", r"\b(sofa|couch)\b"), ("desk", r"\bdesk\b"),
+    ("bed", r"\bbed\b"), ("furniture", r"\bfurniture\b"),
+    ("door", r"\bdoor\b"), ("window", r"\bwindow\b"),
+    ("ball", r"\bball\b"), ("umbrella", r"\bumbrella\b"),
+    ("vehicle", r"\b(car|bus|bicycle|bike|train|boat)\b"),
+    ("leaves", r"\b(leaves|leaf)\b"), ("water", r"\b(water|river|stream)\b"),
+    ("clouds", r"\bclouds?\b"), ("rain", r"\brain\b"),
+]
+_PUSH_RE = r"\b(push|pushes|pushed|pull|pulls|pulled|drag|drags|dragged|move|moves|moved|shift|shifts|shifted|slides?|slid)\b"
+_CARRY_RE = r"\b(carry|carries|carrying|hold|holds|holding|held|pick|picks|picked|lift|lifts|lifted)\b"
+_KICK_RE = r"\b(kick|kicks|kicked|throw|throws|threw|roll|rolls|rolled|rolling|bounce|bounces|bounced)\b"
+_DOOR_RE = r"\b(open|opens|opened|opening|close|closes|closed|closing|shut|shuts)\b"
+_DRIVE_RE = r"\b(drive|drives|drove|driving|ride|rides|rode|riding)\b"
+
+
+def _verb_near(text, verb_re, obj_re, window=48):
+    """Verb and object in the same clause (either order, close)."""
+    for clause in re.split(r"[.!?;:,]|\bthen\b|\band\b", text):
+        if re.search(verb_re, clause) and re.search(obj_re, clause):
+            return True
+    return False
+
+
+def classify_mobility(text="", prop="", place=""):
+    """Mobility map {object: {mobility, reason}} for a brief/scene.
+
+    Anchored is the default for every set object; movable requires
+    the explicit actor action above in the text (or a held scene
+    prop, which moves only with the hand holding it).  A door leaf
+    is movable only when opened/closed in the story -- its frame
+    is always anchored.  A ball rolls only when kicked/thrown/
+    rolled (or carried); a bench moves only when pushed/pulled/
+    dragged; a tree never translates.
+    """
+    low = str(text or "").lower()
+    out = {}
+
+    def put(obj, mobility, reason):
+        # Anchored-always can never be upgraded by a verb.
+        if obj in _ANCHORED_ALWAYS:
+            mobility, reason = "anchored", "immovable set object"
+        prev = out.get(obj)
+        if prev and prev["mobility"] == "movable" and mobility != "movable":
+            return
+        out[obj] = {"mobility": mobility, "reason": reason}
+
+    for obj, pattern in _OBJECT_LEXICON:
+        if not re.search(pattern, low):
+            continue
+        if obj in ("leaves", "water", "clouds", "rain"):
+            put(obj, "ambient", "natural motion only, no translation "
+                "of anchored objects")
+        elif obj == "door":
+            put("door_frame", "anchored", "door frame is set geometry")
+            if _verb_near(low, _DOOR_RE, pattern):
+                put("door", "movable",
+                    "door leaf opened/closed by actor in story")
+            else:
+                put("door", "anchored",
+                    "door not opened in story: leaf stays shut/fixed")
+        elif obj == "ball":
+            if _verb_near(low, _KICK_RE, pattern):
+                put(obj, "movable", "ball kicked/thrown/rolled in story")
+            elif _verb_near(low, _CARRY_RE, pattern):
+                put(obj, "movable", "ball carried by actor (contact)")
+            else:
+                put(obj, "anchored", "ball at rest: no kick/carry")
+        elif obj == "vehicle":
+            if _verb_near(low, _DRIVE_RE, pattern):
+                put(obj, "movable", "vehicle driven/ridden in story")
+            else:
+                put(obj, "anchored", "parked vehicle: no drive action")
+        elif obj == "umbrella":
+            if _verb_near(low, _CARRY_RE + r"|\b(open|opens|opened)\b",
+                          pattern) or prop == "umbrella":
+                put(obj, "movable", "umbrella held by actor (contact)")
+            else:
+                put(obj, "anchored", "umbrella not held in story")
+        elif obj in _ANCHORED_DEFAULT:
+            if _verb_near(low, _PUSH_RE, pattern):
+                put(obj, "movable",
+                    "explicitly pushed/pulled/dragged by actor")
+            elif _verb_near(low, _CARRY_RE, pattern) and obj in (
+                    "chair", "table"):
+                put(obj, "movable", "carried by actor (contact)")
+            else:
+                put(obj, "anchored",
+                    "set furniture: no push/pull in story")
+        else:
+            put(obj, "anchored", "immovable set object")
+    # Place-implied set dressing is anchored even when unnamed.
+    implied = {"bench": ("bench", "street_lamp", "tree"),
+               "street": ("street_lamp", "tree", "building"),
+               "city": ("street_lamp", "building"),
+               "village": ("tree", "house"),
+               "room": ("door_frame", "door", "furniture"),
+               "house": ("door_frame", "door", "furniture"),
+               "stairs": ("stairs",), "track": ("track", "finish",
+                                                "start", "board")}
+    for obj in implied.get(str(place or ""), ()):
+        if obj not in out:
+            put(obj, "anchored", "place set dressing, world-anchored")
+    if prop:
+        # A scene prop is in the actor's hand: movable only with
+        # that contact, never on its own.
+        put(str(prop), "movable", "held prop: moves with actor hand")
+    return out
+
+
+def scene_mobility(scene, text=""):
+    """Planner mobility field for one scene (prop/place/narration)."""
+    combined = " ".join(str(x or "") for x in (
+        text, getattr(scene, "narration", ""), getattr(scene, "title", "")))
+    return classify_mobility(combined, prop=getattr(scene, "prop", ""),
+                             place=getattr(scene, "place", ""))
+
 
 def _semantic_place(clause, fallback=""):
     for place, pattern in _SEMANTIC_PLACES:
@@ -446,6 +597,12 @@ def apply_brief_semantics(scene, beats, index, count):
         # bench behind.  Either way it is visible in the set.
         scene.bench_offset = -1.05 if scene.prev_action in (
             "stand", "sit") else 1.05
+    # Mobility: anchored default; movable only on explicit action.
+    scene.mobility = scene_mobility(scene)
+    if scene.show_bench and "bench" not in scene.mobility:
+        scene.mobility["bench"] = {
+            "mobility": "anchored",
+            "reason": "bench in set: world-anchored, no push in story"}
     return assigned
 
 
@@ -1561,26 +1718,19 @@ def caption_phrases(text, max_words=4):
 
 
 def caption_chunk(text, progress):
-    """Caption text visible at cue progress: a prefix of THIS cue.
+    """Caption text visible at cue progress: the WHOLE cue.
 
-    One cue per scene, shown whole: words reveal in order within
-    the cue's own duration, complete by 60% of the cue, then hold.
-    The displayed text is therefore always a word-prefix (or the
-    whole) of the current cue -- never a fragment of the previous
-    or next cue, never a truncated tail phrase replacing the line
-    (the Mac race frames showed "promising at first." alone, then
-    both payoff lines together).  ``progress`` is cue progress:
-    for a cue spanning scenes the caller passes progress across
-    the whole cue, so the reveal never restarts at a scene cut.
+    One cue per scene, visible in full from the cue's first frame
+    and held for its whole duration.  Word-by-word reveal read as
+    fragments at sampled frames (Mac 7fc2afa: race 0.5s
+    "Consistency beats", 8.5s "Consistency", bench 0.5s "A quiet")
+    even though the reveal completed by 60% -- a viewer pausing or
+    sampling any early frame saw a broken sentence.  No reveal, no
+    fragment: the displayed text is always exactly the current cue,
+    never a prefix of it and never part of another cue.
+    ``progress`` is accepted for call-site compatibility.
     """
-    words = str(text or "").split()
-    if not words:
-        return ""
-    shown = tableau_shown(len(words), clamp(progress) / 0.60 * 0.55) \
-        if progress is not None else len(words)
-    # tableau_shown completes by 55% of its input; scaling above
-    # completes the reveal by 60% of the cue and holds after.
-    return " ".join(words[:max(1, shown)])
+    return " ".join(str(text or "").split())
 
 
 def caption_cue_schedule(texts, scene_count, total_seconds):
@@ -2050,16 +2200,23 @@ _TOKEN_KINDS = {"cap": "cap", "band": "band", "scarf": "scarf",
                 "flower": "band", "tie": "scarf"}
 
 
-def _figure_label(ctx, x, y, name, color):
-    """Name pill above a figure's head, in its body/accent colour."""
+def _figure_label(ctx, x, y, name, color, alpha=255):
+    """Name pill above a figure's head, in its body/accent colour.
+
+    ``alpha`` is the figure's whole-entrance alpha: the label fades
+    in WITH the figure, never at full opacity over an invisible
+    body (head/label-first entrance defect).
+    """
+    if alpha <= 0:
+        return (x, y - 34, x, y + 34)
     size = 42
     w = ctx.text_w(name, size) + 44
     x0 = clamp(x - w / 2, 16, W - w - 16)
     ctx.d.rounded_rectangle(
         [x0 * ctx.ss, (y - 34) * ctx.ss, (x0 + w) * ctx.ss, (y + 34) * ctx.ss],
-        radius=34 * ctx.ss, fill=(5, 7, 13, 218),
-        outline=color + (255,), width=max(2, int(4 * ctx.ss)))
-    ctx.text((x0 + w / 2, y), name, size, WHITE + (255,), spacing=2)
+        radius=34 * ctx.ss, fill=(5, 7, 13, int(218 * alpha / 255)),
+        outline=color + (alpha,), width=max(2, int(4 * ctx.ss)))
+    ctx.text((x0 + w / 2, y), name, size, WHITE + (alpha,), spacing=2)
     return (x0, y - 34, x0 + w, y + 34)
 
 
@@ -2080,7 +2237,7 @@ def label_layout(marks, widths, banner_rect=None, min_y=462.0):
     order = sorted(range(len(marks)), key=lambda i: marks[i][0])
     result = [None] * len(marks)
     for idx in order:
-        hx, top_y, name, col = marks[idx]
+        hx, top_y, name, col = marks[idx][:4]
         w = widths[idx]
         x = clamp(hx, w / 2 + 16, W - w / 2 - 16)
         y = max(top_y - 46, min_y)
@@ -2116,24 +2273,25 @@ def label_layout(marks, widths, banner_rect=None, min_y=462.0):
         visible = bool(name)
         if visible:
             placed.append((x, y, w))
-        result[idx] = (x, y, name, col, hx, top_y, visible)
+        alpha = int(marks[idx][4]) if len(marks[idx]) > 4 else 255
+        result[idx] = (x, y, name, col, hx, top_y, visible, alpha)
     return result
 
 
 def _draw_labels(ctx, marks, banner_rect=None):
-    widths = [ctx.text_w(name, 42) + 44 if name else 0
-              for _x, _y, name, _c in marks]
-    for x, y, name, col, hx, top_y, visible in label_layout(
+    widths = [ctx.text_w(mark[2], 42) + 44 if mark[2] else 0
+              for mark in marks]
+    for x, y, name, col, hx, top_y, visible, alpha in label_layout(
             marks, widths, banner_rect):
-        if not visible:
+        if not visible or alpha <= 0:
             continue
         if abs(x - hx) > 40 or abs(y - (top_y - 46)) > 40:
             # leader line + dot from label to its head
             ctx.line([(x, y + 34 if y < top_y else y - 34),
-                      (hx, top_y - 6)], col + (200,), 3)
+                      (hx, top_y - 6)], col + (int(200 * alpha / 255),), 3)
             ctx.ellipse([hx - 7, top_y - 13, hx + 7, top_y + 1],
-                        fill=col + (255,))
-        _figure_label(ctx, x, y, name, col)
+                        fill=col + (alpha,))
+        _figure_label(ctx, x, y, name, col, alpha=alpha)
 
 
 def render_growth_frame(cast, scene, t, width=576, height=1024,

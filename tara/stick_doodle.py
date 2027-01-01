@@ -591,10 +591,14 @@ def render_doodle_frame(cast, scene, t, width=576, height=1024, labels=False,
         H *= 0.88
     w = max(5, int(H * 0.030))
     direction = -1 if getattr(scene, "direction", 1) < 0 else 1
+    # Anchored set: background objects are world-fixed; only
+    # locomotion moves the camera past them (parallax).  A sitting/
+    # standing figure gets a locked camera -- the set never drifts
+    # behind a still character.
     if scene.action in ("walk", "run", "carry", "hold"):
         cam = -direction * (progress - 0.5) * W * 0.20
     else:
-        cam = (progress - 0.5) * W * 0.03
+        cam = 0.0
     ground = _background(draw, scene, t, cam, H, W, Hh, pal, w)
     fig_ground = ground + H * 0.30
     sway = math.sin(t * 1.8) * H * 0.01

@@ -1837,8 +1837,12 @@ export default function NewVideoPage({ mount }: Props) {
       {savedExports.at(-1)?.quality_review?.audio_review?.soundscape && <p role="status">
         {(() => {
           const soundscape = savedExports.at(-1)?.quality_review?.audio_review?.soundscape
-          return soundscape?.status === 'mixed' ? `Scene sounds mixed: ${soundscape.sounds?.join(', ') || 'planned sounds'}.`
-            : soundscape?.status === 'not_requested' ? 'Scene sounds off.'
+          // Align with the manifest verdict: 'verified' (score
+          // present, loudness in range) is a pass, never the stale
+          // "need attention: mix unavailable" fall-through.
+          return soundscape?.status === 'verified' ? 'Scene sounds verified.'
+            : soundscape?.status === 'mixed' ? `Scene sounds mixed: ${soundscape.sounds?.join(', ') || 'planned sounds'}.`
+            : soundscape?.status === 'not_requested' || soundscape?.status === 'muted' ? 'Scene sounds off.'
             : `Scene sounds need attention: ${soundscape?.reason || 'mix unavailable'}`
         })()}
       </p>}
