@@ -520,9 +520,9 @@ def _run_control_request(request_id: str, operation: str, request: dict) -> None
 def main() -> int:
     # Pillow's FreeType/HarfBuzz must load before PyAV's older HarfBuzz,
     # or caption rendering fails in the packaged worker (dyld binds by
-    # install name; see tara.stick_cinematic.preload_caption_dylibs).
+    # install name; see tara.stick_caption.preload_caption_dylibs).
     try:
-        from tara.stick_cinematic import preload_caption_dylibs
+        from tara.stick_caption import preload_caption_dylibs
 
         preload_caption_dylibs()
     except Exception:
@@ -543,7 +543,7 @@ def main() -> int:
             pass
         from PIL import Image
 
-        from tara.stick_cinematic import _caption_pill
+        from tara.stick_caption import _caption_pill
 
         probe = _caption_pill(Image.new("RGB", (576, 1024), (20, 20, 20)),
                               "दीपक जलाया", 0.5)
