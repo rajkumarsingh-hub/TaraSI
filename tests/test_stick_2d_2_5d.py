@@ -4,7 +4,7 @@ from tara.soundscape import music_present
 from tara.stick_2_5d import REFERENCE_CHARACTER, character_audit
 from tara.stick_figure import Scene, build_cast, render_frame, render_mode, render_mode_label
 from tara.stick_growth import render_poster
-from tara.video_text_check import text_check_policy
+from tara.video_text_check import _adjudicate, text_check_policy
 
 
 class DimensionModeTests(unittest.TestCase):
@@ -56,6 +56,20 @@ class DimensionModeTests(unittest.TestCase):
         policy = text_check_policy(manifest)
         self.assertTrue(policy["intentional_captions"])
         self.assertTrue(policy["intentional_hud"])
+
+    def test_2d_hud_start_finish_not_blocked_by_ocr_gate(self):
+        manifest = {"visual_style": "stick_figure",
+                    "stick_render_mode": "2d", "stick_hud": True,
+                    "stick_captions": True,
+                    "story_plan": {"characters": [{"name": "Hero"}],
+                                   "narration": [{"text": "Steady steps"}]}}
+        policy = text_check_policy(manifest)
+        self.assertTrue(policy["intentional_hud"])
+        for text in ("START", "FINISH 75", "75 TO GO"):
+            result = _adjudicate(
+                {"status": "text_detected", "text": text,
+                 "reason": "temporal_ocr"}, policy)
+            self.assertEqual(result["status"], "clear", text)
 
 
 if __name__ == "__main__":

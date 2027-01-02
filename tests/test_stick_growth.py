@@ -440,7 +440,7 @@ class WiringTests(unittest.TestCase):
             {"status": "text_detected", "text": "DISTANCE 42 M",
              "reason": "ocr"}, policy)
         self.assertEqual(result["status"], "clear")
-        self.assertEqual(result["reason"], "intentional_2_5d_hud")
+        self.assertEqual(result["reason"], "intentional_stick_hud")
 
     def test_deep_narrator_is_installed_default(self):
         from tara.voice_presets import preset_id

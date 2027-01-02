@@ -111,10 +111,12 @@ def text_check_policy(manifest: dict | None) -> dict | None:
             "intentional_captions": bool(
                 (manifest or {}).get("stick_captions"))
             or (growth and format_has_captions(fmt)),
-            # Growth HUD (counters/labels/gap pill) is intentional
-            # deterministic text in the top band, like the caption pill.
+            # Stick HUD (counters/labels/gap pill, START/FINISH) is
+            # intentional deterministic text in both 2D and 2.5D,
+            # like the caption pill. Gating it only for 2.5D made
+            # Tara's own 2D HUD fail its OCR export gate.
             "intentional_hud": bool(
-                growth and (manifest or {}).get("stick_hud") is not False),
+                (manifest or {}).get("stick_hud") is not False),
             "hud_band_top": [0.0, 0.18],
             "caption_format": fmt,
             # Caption pill centre is at ~92.5% frame height (from top),
@@ -165,14 +167,15 @@ def _adjudicate(result: dict, policy: dict | None) -> dict:
         # HUD counters/labels: numbers, cast names, DISTANCE/STEP/LEVEL.
         ocr_words = set(re.findall(r"[a-z0-9]+",
                                    str(result.get("text") or "").casefold()))
-        hud_words = {"distance", "progress", "step", "level", "m"} | set(
+        hud_words = {"distance", "progress", "step", "steps", "level", "m",
+                         "start", "finish", "to", "go", "hero", "rival"} | set(
             re.findall(r"[a-z0-9]+",
                        " ".join((policy.get("caption_texts") or [])
                                 + (policy.get("hud_texts") or [])).casefold()))
         if ocr_words and all(w.isdigit() or w in hud_words
                              for w in ocr_words):
             return {**result, "status": "clear",
-                    "reason": "intentional_2_5d_hud",
+                    "reason": "intentional_stick_hud",
                     "detector_reason": reason, "policy": policy}
         box = result.get("box") if isinstance(result.get("box"), dict) else {}
         try:
@@ -182,7 +185,7 @@ def _adjudicate(result: dict, policy: dict | None) -> dict:
         # Vision boxes: bottom-left origin; HUD top band is y >= 0.82.
         if centre is not None and centre >= 0.82:
             return {**result, "status": "clear",
-                    "reason": "intentional_2_5d_hud",
+                    "reason": "intentional_stick_hud",
                     "detector_reason": reason, "policy": policy}
     return result
 

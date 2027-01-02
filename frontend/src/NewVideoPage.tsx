@@ -1681,13 +1681,13 @@ export default function NewVideoPage({ mount }: Props) {
               {stickRenderModes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
             <label><input type="checkbox" checked={stickCaptions} onChange={event => { setStickCaptions(event.target.checked); setDraftSaved(false) }} /> Captions (narration line)</label>
+            <label><input type="checkbox" checked={stickHud} onChange={event => { setStickHud(event.target.checked); setDraftSaved(false) }} /> HUD counters &amp; labels</label>
             {stickRenderMode === '2_5d' && <>
               <label htmlFor="cat-video-stick-caption-format">Caption format</label>
               <select id="cat-video-stick-caption-format" value={stickCaptionFormat} onChange={event => { setStickCaptionFormat(readStickCaptionFormat(event.target.value)); setDraftSaved(false) }}>
                 {stickCaptionFormats.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
               </select>
               <small>2.5D clean reference look: small round head, one-weight limbs, whole-body colour, no clothing by default, layered parallax set, counters HUD, background ambience, activeness-matched music and a poster thumbnail. Narration uses the installed deep narrator voice.</small>
-              <label><input type="checkbox" checked={stickHud} onChange={event => { setStickHud(event.target.checked); setDraftSaved(false) }} /> HUD counters &amp; labels</label>
               <label><input type="checkbox" checked={stickMusic} onChange={event => { setStickMusic(event.target.checked); setDraftSaved(false) }} /> Activeness-matched music</label>
             </>}
           </div>}
