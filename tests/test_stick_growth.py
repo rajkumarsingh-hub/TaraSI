@@ -25,7 +25,7 @@ def growth_scenes(fmt="captions_only"):
     cast, scenes = plan_scenes(BRIEF, "multiple", count=2,
                                names=["Maya", "Rival"])
     for i, scene in enumerate(scenes):
-        scene.render_style = "growth"
+        scene.render_style = "2_5d"
         scene.scene_index = i
         scene.scene_count = len(scenes)
         scene.duration = 4.0
@@ -127,8 +127,8 @@ class DirectorTests(unittest.TestCase):
         self.assertGreater(bright, 120)  # rival body, not just HUD
 
     def test_render_mode_growth(self):
-        self.assertEqual(render_mode("drawn_to_growth"), "growth")
-        self.assertEqual(render_mode("growth"), "growth")
+        self.assertEqual(render_mode("drawn_to_growth"), "2_5d")
+        self.assertEqual(render_mode("growth"), "2_5d")
 
 
 class RenderTests(unittest.TestCase):
@@ -261,7 +261,7 @@ class PosterGuaranteeTests(unittest.TestCase):
         return path
 
     def test_poster_from_scene_frame_for_non_growth_styles(self):
-        for style in ("doodle", "depth", "depth3d"):
+        for style in ("2d", "2_5d"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 self._frame(root)
@@ -285,16 +285,16 @@ class PosterGuaranteeTests(unittest.TestCase):
             prod = self._production()
             state = {"scenes": [{}]}
             self.assertTrue(prod._ensure_stick_poster(
-                root, state, self._project("doodle")))
+                root, state, self._project("2d")))
             # File deleted, state kept: regenerate.
             (root / "poster.png").unlink()
             self.assertTrue(prod._ensure_stick_poster(
-                root, state, self._project("doodle")))
+                root, state, self._project("2d")))
             self.assertTrue((root / "poster.png").is_file())
             # State lost, file kept: adopt with a fresh asset stamp.
             state = {"scenes": [{}]}
             self.assertTrue(prod._ensure_stick_poster(
-                root, state, self._project("doodle")))
+                root, state, self._project("2d")))
             self.assertIn("asset", state["poster"])
             self.assertEqual(state["scenes"][0]["poster_asset"],
                              state["poster"]["asset"])
@@ -309,10 +309,10 @@ class PosterGuaranteeTests(unittest.TestCase):
             state = {"scenes": [{}, {}, {}]}
             candidate = (2, cast, scenes[2], "Sideways Slow", frame)
             ok = self._production()._ensure_stick_poster(
-                root, state, self._project("growth"), candidate=candidate)
+                root, state, self._project("2_5d"), candidate=candidate)
             self.assertTrue(ok)
             self.assertTrue((root / "poster.png").is_file())
-            self.assertEqual(state["poster"]["source"], "growth_poster")
+            self.assertEqual(state["poster"]["source"], "2_5d_poster")
 
     def test_growth_poster_failure_falls_back_to_scene_frame(self):
         from unittest import mock
@@ -325,7 +325,7 @@ class PosterGuaranteeTests(unittest.TestCase):
             with mock.patch("tara.stick_growth.render_poster",
                             side_effect=RuntimeError("font missing")):
                 ok = self._production()._ensure_stick_poster(
-                    root, state, self._project("growth"),
+                    root, state, self._project("2_5d"),
                     candidate=candidate, force=True)
             self.assertTrue(ok)
             self.assertEqual(state["poster"]["source"], "scene_frame")
@@ -335,7 +335,7 @@ class PosterGuaranteeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state = {"scenes": [{}]}
             self.assertFalse(self._production()._ensure_stick_poster(
-                Path(tmp), state, self._project("growth")))
+                Path(tmp), state, self._project("2_5d")))
 
     def test_figure_labels_are_intentional_hud_text(self):
         policy = text_check_policy({
@@ -354,7 +354,7 @@ class PosterGuaranteeTests(unittest.TestCase):
         # no poster on disk -> poster.png + state asset afterwards,
         # and the named two-person cast gets no invented third figure.
         from unittest import mock
-        for style in ("growth", "doodle"):
+        for style in ("2_5d", "2d"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "speech").mkdir()
@@ -440,7 +440,7 @@ class WiringTests(unittest.TestCase):
             {"status": "text_detected", "text": "DISTANCE 42 M",
              "reason": "ocr"}, policy)
         self.assertEqual(result["status"], "clear")
-        self.assertEqual(result["reason"], "intentional_growth_hud")
+        self.assertEqual(result["reason"], "intentional_2_5d_hud")
 
     def test_deep_narrator_is_installed_default(self):
         from tara.voice_presets import preset_id
@@ -550,7 +550,7 @@ class SmokeDefectTests(unittest.TestCase):
         # Metaphor scene: flat, no staircase. Literal scene: stairs.
         self.assertFalse(scene_is_stairs(scenes[0]))
         scene = scenes[1]
-        scene.render_style = "growth"
+        scene.render_style = "2_5d"
         scene.caption_format = "captions_only"
         scene.captions = True
         self.assertTrue(scene_is_stairs(scene))
@@ -643,7 +643,7 @@ class StoryOutcomeTests(unittest.TestCase):
             "Steady daily steps beat a fast start. He climbs the "
             "staircase.", "multiple", count=2, names=["English"])
         scene = scenes[0]
-        scene.render_style = "growth"
+        scene.render_style = "2_5d"
         scene.caption_format = "captions_only"
         scene.captions = True
         scene.scene_index = index

@@ -76,15 +76,15 @@ export type VoicePreset = typeof voicePresets[number][0]
 export function readVoicePreset(value: unknown): VoicePreset {
   return voicePresets.find(([id]) => id === value)?.[0] || 'deep_narrator'
 }
+// Raj paused 3D: users choose only 2D or 2.5D. Legacy growth/depth
+// manifests migrate to 2.5D; 3D code stays hidden, not deleted.
 export const stickRenderModes = [
-  ['growth', 'Drawn to Growth glow — dark stage, HUD counters, camera shots, score (9:16 Shorts)'],
-  ['doodle', '2D tile doodle'],
-  ['depth', '3D cinematic depth — bean character in a 3D set, colour'],
-  ['depth3d', 'Real 3D set (three.js) — camera, depth of field, shadows'],
+  ['2_5d', '2.5D — clean stick character, layered parallax set, HUD, captions, music'],
+  ['2d', '2D — flat tile doodle on paper'],
 ] as const
 export type StickRenderMode = typeof stickRenderModes[number][0]
 export function readStickRenderMode(value: unknown): StickRenderMode {
-  return value === 'growth' ? 'growth' : value === 'depth3d' ? 'depth3d' : value === 'depth' ? 'depth' : 'doodle'
+  return value === '2d' || value === 'doodle' || value === 'tile' ? '2d' : '2_5d'
 }
 
 export const stickCaptionFormats = [

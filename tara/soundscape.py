@@ -698,8 +698,9 @@ def music_present(manifest, scenes=None, audio_review=None,
             return True
     mode = _norm_token(manifest.get("stick_render_mode")
                        or manifest.get("render_mode"))
-    if mode in ("growth", "drawntogrowth", "drawngrowth", "shorts",
-                "glow", "cinematicglow") and not explicit_off:
+    if mode in ("2_5d", "25d", "growth", "drawntogrowth", "drawngrowth",
+                "shorts", "glow", "cinematicglow", "depth", "depth3d",
+                "3d") and not explicit_off:
         return True
     if manifest.get("score_present") or manifest.get("music_present"):
         return True

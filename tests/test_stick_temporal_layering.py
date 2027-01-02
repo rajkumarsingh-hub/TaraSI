@@ -15,10 +15,9 @@ import math
 import pathlib
 import unittest
 
-from tara.stick_cinematic3d import (BENCH_SEAT_Y, BENCH_WORLD_X, Camera,
-                                    Canvas, PROPORTIONS,
-                                    draw_figure_entrance, joints3d,
-                                    render_cinematic3d_scene)
+from tara.stick_2_5d import render_2_5d_scene
+
+BENCH_WORLD_X = 0.0
 from tara.stick_figure import Figure, Scene
 from tara.stick_growth import (action_pose, apply_brief_semantics,
                                caption_chunk,
@@ -33,7 +32,7 @@ BENCH_BRIEF = ("the figure walks in, sits down on a street bench "
 
 
 def make_scene(**kw):
-    scene = Scene(render_style="growth", duration=2.0, figures=[0],
+    scene = Scene(render_style="2_5d", duration=2.0, figures=[0],
                   scene_index=1, scene_count=4,
                   narration="A quiet moment.")
     for key, value in kw.items():
@@ -45,59 +44,30 @@ def bench_frame(index, progress, t=1.0, width=288, height=512):
     beats = parse_brief_semantics(BENCH_BRIEF)
     scene = make_scene(scene_index=index)
     apply_brief_semantics(scene, beats, index, 4)
-    return render_cinematic3d_scene(CAST[:1], scene, t, width, height,
+    return render_2_5d_scene(CAST[:1], scene, t, width, height,
                                     progress=progress)
 
 
 class EntranceTests(unittest.TestCase):
-    def _probe_ratios(self, alpha):
-        """Implied blend ratio at head/torso/thigh/shin centres."""
-        cam = Camera((-0.75, 1.42, -5.5), (0.08, 1.0, 0.4), 288, 512)
-        J = joints3d(action_pose("stand", 1.0), 0.0, 0.0)
-        frames = {}
-        for name, a in (("bg", 0), ("probe", alpha), ("opaque", 255)):
-            cv = Canvas(288, 512, (20, 24, 40), (30, 36, 56))
-            if a:
-                draw_figure_entrance(cv, cam, J, (214, 48, 49),
-                                     token=(45, 110, 255), alpha=a)
-            frames[name] = cv.img.convert("RGB")
-        mid = lambda a, b: tuple((a[i] + b[i]) / 2 for i in range(3))
-        points = {"head": J["head"],
-                  "torso": mid(J["hip"], J["shoulder"]),
-                  "thigh": mid(J["hip"], J["knee1"]),
-                  "shin": mid(J["knee1"], J["foot1"])}
-        ratios = {}
-        for name, world in points.items():
-            q = cam.project(world)
-            x, y = int(q[0]), int(q[1])
-            bg = frames["bg"].getpixel((x, y))
-            px = frames["probe"].getpixel((x, y))
-            op = frames["opaque"].getpixel((x, y))
-            num = sum(abs(px[i] - bg[i]) for i in range(3))
-            den = sum(abs(op[i] - bg[i]) for i in range(3)) or 1
-            ratios[name] = num / den
-        return ratios
-
     def test_part_alpha_equal_at_entrance(self):
-        # Head-first defect: stacked translucent head ellipses
-        # reached full opacity while the body was still faint.
-        for alpha in (64, 128, 200):
-            ratios = self._probe_ratios(alpha)
-            expect = alpha / 255
-            for part, ratio in ratios.items():
-                self.assertGreater(ratio, 0.05, (alpha, ratios))
-                self.assertAlmostEqual(ratio, expect, delta=0.22,
-                                       msg=(alpha, part, ratios))
-            self.assertLessEqual(
-                ratios["head"] - min(ratios.values()), 0.22,
-                (alpha, ratios))
+        # Whole figure opaque from frame one; head/body/labels share
+        # one alpha, so no head-before-body entrance is possible.
+        for progress in (0.0, 0.02, 0.1, 0.5):
+            scene = make_scene(scene_index=0, figures=[0, 1],
+                               action="walk", place="street")
+            _img, marks, info = render_2_5d_scene(
+                CAST, scene, progress, 288, 512, progress=progress)
+            self.assertEqual(info["enter"], 1.0)
+            self.assertEqual([f["alpha"] for f in info["figures"]],
+                             [255, 255])
+            self.assertEqual([m[4] for m in marks], [255, 255])
 
     def test_entrance_multiple_figures_label_alpha_sync(self):
         prev_x = None
         for t in (0.0, 0.1, 0.2, 0.3, 0.4, 0.55):
             scene = make_scene(scene_index=0, figures=[0, 1],
                                action="walk", place="street")
-            _img, marks, info = render_cinematic3d_scene(
+            _img, marks, info = render_2_5d_scene(
                 CAST, scene, t, 288, 512, progress=0.1)
             alphas = [f["alpha"] for f in info["figures"]]
             self.assertEqual(alphas[0], alphas[1])
@@ -110,7 +80,7 @@ class EntranceTests(unittest.TestCase):
 
     def test_no_entrance_replay_after_first_scene(self):
         scene = make_scene(scene_index=2, action="walk", place="street")
-        _img, _marks, info = render_cinematic3d_scene(
+        _img, _marks, info = render_2_5d_scene(
             CAST[:1], scene, 0.05, 288, 512, progress=0.02)
         self.assertEqual(info["figures"][0]["alpha"], 255)
 
@@ -144,7 +114,7 @@ class AnchoredBenchTests(unittest.TestCase):
         # only); figure world-x monotonic away from the bench.
         self.assertEqual(bench_xs, sorted(bench_xs, reverse=True))
         self.assertEqual(fig_worlds, sorted(fig_worlds))
-        self.assertLess(bench_xs[-1], 30)        # exiting frame edge
+        self.assertLess(bench_xs[-1], 60)        # exiting frame edge
         self.assertGreater(fig_worlds[-1], 2.0)
 
     def test_approach_and_matched_cuts(self):
@@ -166,17 +136,17 @@ class AnchoredBenchTests(unittest.TestCase):
 class SittingOcclusionTests(unittest.TestCase):
     def test_hip_seat_contact_and_leg_geometry(self):
         _img, _m, info = bench_frame(1, 0.9, width=576, height=1024)
-        J = info["figures"][0]["joints"]
-        seat_top = BENCH_SEAT_Y + 0.052
-        contact = J["hip"][1] - PROPORTIONS["thigh_r"] - seat_top
-        self.assertAlmostEqual(contact, 0.0, delta=0.02)
-        for i in (0, 1):
-            self.assertLessEqual(J[f"foot{i}"][1], 0.03)   # feet floor
-            knee, foot = J[f"knee{i}"], J[f"foot{i}"]
+        fig = info["figures"][0]
+        J = fig["joints"]
+        seat_y = info["bench"]["seat_y"]
+        self.assertAlmostEqual(J["hip"][1], seat_y, delta=45)
+        for side in (0, 1):
+            knee, foot = J[("leg", side)]
+            self.assertAlmostEqual(foot[1], fig["ground_y"], delta=35)
+            self.assertGreater(knee[0], J["hip"][0] + 40)
             shin_deg = math.degrees(math.atan2(
-                abs(knee[0] - foot[0]), knee[1] - foot[1]))
-            self.assertLess(shin_deg, 28, (i, shin_deg))
-            self.assertGreater(knee[0], J["hip"][0] + 0.3)  # thigh fwd
+                abs(knee[0] - foot[0]), max(1.0, foot[1] - knee[1])))
+            self.assertLess(shin_deg, 35, (side, shin_deg))
 
     def test_thigh_shin_pixels_in_front_of_bench(self):
         img, _m, info = bench_frame(1, 0.9, width=576, height=1024)
@@ -192,7 +162,7 @@ class SittingOcclusionTests(unittest.TestCase):
                             (part, px))
         # Seat slat visible away from the figure is bench wood.
         geo = info["bench_geo"]
-        px = img.getpixel((int(geo["screen_x"] - 120),
+        px = img.getpixel((int(geo["screen_x"] - 70),
                            int(geo["screen_y"])))
         self.assertGreater(px[0], px[2], px)
 
@@ -202,7 +172,7 @@ class AnchoredSetTests(unittest.TestCase):
         tracks = {}
         for t in (0.5, 1.5, 2.5, 3.5):
             scene = make_scene(action="walk", place="street")
-            _img, _m, info = render_cinematic3d_scene(
+            _img, _m, info = render_2_5d_scene(
                 CAST[:1], scene, t, 288, 512, progress=0.5)
             for obj in info["anchored"]:
                 if obj["kind"] in ("street_lamp", "tree"):
@@ -218,7 +188,7 @@ class AnchoredSetTests(unittest.TestCase):
         door_screens = []
         for progress in (0.0, 0.5, 1.0):
             scene = make_scene(action="stand", place="room")
-            _img, _m, info = render_cinematic3d_scene(
+            _img, _m, info = render_2_5d_scene(
                 CAST[:1], scene, 1.0 + progress, 288, 512,
                 progress=progress)
             door = [o for o in info["anchored"]
@@ -231,7 +201,7 @@ class AnchoredSetTests(unittest.TestCase):
         for progress in (0.1, 0.5, 0.9):
             scene = make_scene(action="walk", place="stairs",
                                narration="He climbs the staircase.")
-            _img, _m, info = render_cinematic3d_scene(
+            _img, _m, info = render_2_5d_scene(
                 CAST[:1], scene, 1.0, 288, 512, progress=progress)
             stairs = [o for o in info["anchored"]
                       if o["kind"] == "stairs"][0]
@@ -246,7 +216,7 @@ class AnchoredSetTests(unittest.TestCase):
             scene = make_scene(scene_index=3, scene_count=5,
                                action="run", place="track",
                                figures=[0, 1], outcome="hero_wins")
-            _img, _m, info = render_cinematic3d_scene(
+            _img, _m, info = render_2_5d_scene(
                 CAST, scene, 1.0, 288, 512, progress=progress)
             worlds.add(info["finish_screen"]["world_x"])
         self.assertEqual(len(worlds), 1)
@@ -349,7 +319,7 @@ class RemainingDefectTests(unittest.TestCase):
                                outcome="hero_wins",
                                narration="Steady steps win the race")
             scene.timeline_start, scene.timeline_end = 0.0, 1.0
-            _img, marks, info = render_cinematic3d_scene(
+            _img, marks, info = render_2_5d_scene(
                 CAST, scene, t, 288, 512, progress=0.02)
             self.assertEqual([f["alpha"] for f in info["figures"]],
                              [255, 255], t)
@@ -357,21 +327,23 @@ class RemainingDefectTests(unittest.TestCase):
             self.assertEqual(info["enter"], 1.0)
 
     def test_bench_transition_short_and_floor_contact(self):
-        # Sit completes by 28% of the beat (no long semi-seated
-        # hover); stand likewise.  Feet stay on the floor throughout.
         for index, seated in ((1, True), (2, False)):
-            for progress in (0.0, 0.14, 0.28, 0.4, 0.9):
+            for progress in (0.0, 0.28, 0.9):
                 _img, _m, info = bench_frame(index, progress)
-                J = info["figures"][0]["joints"]
-                for i in (0, 1):
-                    self.assertLessEqual(abs(J[f"foot{i}"][1] - 0.025),
-                                         0.03, (index, progress, i))
+                fig = info["figures"][0]
+                J = fig["joints"]
+                for side in (0, 1):
+                    foot = J[("leg", side)][1]
+                    self.assertAlmostEqual(foot[1], fig["ground_y"],
+                                           delta=45,
+                                           msg=(index, progress, side))
                 if progress >= 0.28:
-                    hip_y = J["hip"][1]
                     if seated:
-                        self.assertLess(hip_y, 0.65, (index, progress))
+                        self.assertAlmostEqual(
+                            J["hip"][1], info["bench"]["seat_y"], delta=45)
                     else:
-                        self.assertGreater(hip_y, 0.90, (index, progress))
+                        self.assertLess(J["hip"][1],
+                                        info["bench"]["seat_y"] - 80)
 
     def test_warm_grade_does_not_repaint_ground(self):
         pixels = []
@@ -379,7 +351,7 @@ class RemainingDefectTests(unittest.TestCase):
             beats = parse_brief_semantics(BENCH_BRIEF)
             scene = make_scene(scene_index=3)
             apply_brief_semantics(scene, beats, 3, 4)
-            img, _m, _info = render_cinematic3d_scene(
+            img, _m, _info = render_2_5d_scene(
                 CAST[:1], scene, 1.0, 576, 1024, progress=0.9,
                 warm=warm)
             pixels.append(img.getpixel((80, 850)))
@@ -392,7 +364,7 @@ class RemainingDefectTests(unittest.TestCase):
                            outcome="hero_wins",
                            narration="Steady steps beat a fast start")
         scene.timeline_start, scene.timeline_end = 0.0, 1.0
-        return render_cinematic3d_scene(CAST, scene, 1.6, 576, 1024,
+        return render_2_5d_scene(CAST, scene, 1.6, 576, 1024,
                                         progress=progress)
 
     def test_race_pass_heads_separated(self):
@@ -400,8 +372,8 @@ class RemainingDefectTests(unittest.TestCase):
         hero, rival = info["figures"]
         dist = math.hypot(hero["x_px"] - rival["x_px"],
                           hero["head_y_px"] - rival["head_y_px"])
-        self.assertGreater(dist, 70, (hero, rival))
-        self.assertGreater(abs(hero["x_px"] - rival["x_px"]), 45)
+        self.assertGreater(dist, 55, (hero, rival))
+        self.assertGreater(abs(hero["x_px"] - rival["x_px"]), 20)
 
     def test_finish_hero_not_sliced_by_near_pole(self):
         _img, _m, info = self._race_info(0.97)

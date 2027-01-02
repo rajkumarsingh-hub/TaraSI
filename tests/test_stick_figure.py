@@ -189,6 +189,7 @@ class StickFigureV3Tests(unittest.TestCase):
 
     def test_umbrella_opaque(self):
         cast, scenes = plan_scenes("Asha holds an umbrella in the rain.", "single")
+        scenes[0].render_style = "2d"
         img = render_frame(cast, scenes[0], 0.5, palette="colour")
         # Sample the canopy dome: solid red fill, never see-through.
         reds = 0
@@ -210,6 +211,7 @@ class StickFigureV3Tests(unittest.TestCase):
 
     def test_black_white_render_is_tile_doodle(self):
         cast, scenes = plan_scenes("Asha holds an umbrella in the rain.", "single")
+        scenes[0].render_style = "2d"
         colour = render_frame(cast, scenes[0], 0.5, palette="colour")
         bw = render_frame(cast, scenes[0], 0.5, palette="black_white")
         for x in range(0, 576, 37):
@@ -233,7 +235,7 @@ class StickDoodleTileTests(unittest.TestCase):
         self.assertEqual(detect_palette("Asha walks home."), "black_white")
         _cast, scenes = plan_scenes("Asha walks home.", "single")
         self.assertEqual(scenes[0].palette, "black_white")
-        self.assertEqual(scenes[0].render_style, "doodle")
+        self.assertEqual(scenes[0].render_style, "2_5d")
 
     def test_watering_can_action_and_prop(self):
         _cast, scenes = plan_scenes(
@@ -251,6 +253,7 @@ class StickDoodleTileTests(unittest.TestCase):
         cast, scenes = plan_scenes(
             "Asha waters a flower with a watering can in the garden.",
             "single")
+        scenes[0].render_style = "2d"
         img = render_frame(cast, scenes[0], 0.5)
         px = [img.getpixel((x, y)) for x in range(0, 576, 4)
               for y in range(0, 1024, 4)]
@@ -262,6 +265,7 @@ class StickDoodleTileTests(unittest.TestCase):
     def test_colour_doodle_keeps_black_outlines(self):
         cast, scenes = plan_scenes("Asha holds an umbrella in the rain.",
                                     "single")
+        scenes[0].render_style = "2d"
         img = render_frame(cast, scenes[0], 0.5, palette="colour")
         px = [img.getpixel((x, y)) for x in range(0, 576, 4)
               for y in range(0, 1024, 4)]
@@ -276,25 +280,24 @@ class StickDoodleTileTests(unittest.TestCase):
         src = inspect.getsource(production_timing.prepare_timing)
         self.assertIn("is_stick_figure", src)
 
-class StickDepthTests(unittest.TestCase):
-    def test_depth_render_and_captions(self):
+class Stick2_5DTests(unittest.TestCase):
+    def test_2_5d_render_and_captions(self):
         cast, scenes = demo_story()
-        sc = scenes[1]; sc.render_style="depth"; sc.palette="colour"; sc.captions=True; sc.camera="dolly"
+        sc = scenes[1]; sc.render_style="2_5d"; sc.palette="colour"; sc.captions=True; sc.camera="dolly"
         img = render_frame(cast, sc, 1.0, 288, 512, progress=0.5)
         self.assertEqual(img.size,(288,512))
         # caption pill sits below feet at ~92% frame height
         px = img.load(); dark=sum(1 for x in range(20,268,8) if sum(px[x,474])<240); self.assertGreater(dark,5)
-        # cinematic criteria: pure-white bean head + outfit colour torso
+        # exact clean character: white whole-body identity, no clothing
         colours = img.getcolors(maxcolors=1000000)
         present = {c for _n, c in colours}
         self.assertIn((255, 255, 255), present)
-        self.assertTrue(any(r > 150 and g < 90 and b < 90 for r, g, b in present))
 
 
 class StickCaptionModeTests(unittest.TestCase):
-    def test_captions_render_in_doodle_and_depth(self):
+    def test_captions_render_in_2d_and_2_5d(self):
         cast, scenes = demo_story()
-        for mode in ("doodle", "depth"):
+        for mode in ("2d", "2_5d"):
             scene = scenes[1]
             scene.render_style = mode
             scene.palette = "colour"
@@ -305,13 +308,15 @@ class StickCaptionModeTests(unittest.TestCase):
             dark = sum(1 for x in range(20, 268, 8) if sum(px[x, 474]) < 240)
             self.assertGreater(dark, 5, mode)
             scene.captions = False
+            scene.caption_format = "music_only"
             plain = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
-            self.assertNotEqual(list(img.getdata()), list(plain.getdata()), mode)
+            scene.caption_format = "narration"
+            self.assertNotEqual(img.tobytes(), plain.tobytes(), mode)
 
 
-class StickCinematicTests(unittest.TestCase):
+class StickCaptionFontTests(unittest.TestCase):
     def test_expressions_and_caption_font_scripts(self):
-        from tara.stick_cinematic import EXPRESSIONS, caption_font, expression_for
+        from tara.stick_caption import EXPRESSIONS, caption_font, expression_for
         self.assertEqual(len(EXPRESSIONS), 12)
         cast, scenes = demo_story()
         scene = scenes[0]
@@ -332,13 +337,13 @@ class StickCinematicTests(unittest.TestCase):
     def test_camera_never_static_and_character_framing(self):
         cast, scenes = demo_story()
         scene = scenes[0]
-        scene.render_style = "depth"
+        scene.render_style = "2_5d"
         scene.palette = "colour"
         scene.captions = False
         a = render_frame(cast, scene, 0.2, 288, 512, progress=0.05)
         b = render_frame(cast, scene, 1.4, 288, 512, progress=0.55)
-        self.assertNotEqual(list(a.getdata()), list(b.getdata()))
-        # White bean head occupies the upper-middle frame (35-60% height
+        self.assertNotEqual(a.tobytes(), b.tobytes())
+        # White clean head occupies the upper-middle frame (35-60% height
         # character): white pixels exist well above the caption band.
         px = b.load()
         white_rows = [y for y in range(512)
@@ -350,7 +355,7 @@ class StickCinematicTests(unittest.TestCase):
 class StickCaptionUnicodeTests(unittest.TestCase):
     def test_hindi_and_english_captions_render_both_modes(self):
         cast, scenes = demo_story()
-        for mode in ("doodle", "depth"):
+        for mode in ("2d", "2_5d"):
             for text in ("आशा बाज़ार गई और दीपक जलाया",
                          "Asha opened her red umbrella"):
                 scene = scenes[1]
@@ -375,24 +380,23 @@ class StickCaptionUnicodeTests(unittest.TestCase):
         cast, scenes = plan_scenes(
             "Ravi lit a lamp at night.", "single")
         scene = scenes[0]
-        scene.render_style = "depth"
+        scene.render_style = "2_5d"
         scene.palette = "colour"
         with_lamp = render_frame(cast, scene, 0.5, 288, 512, progress=0.3)
         scene.prop = ""
         without = render_frame(cast, scene, 0.5, 288, 512, progress=0.3)
-        self.assertNotEqual(list(with_lamp.getdata()),
-                            list(without.getdata()))
+        self.assertNotEqual(with_lamp.tobytes(), without.tobytes())
 
 
 class StickCaptionPoseSetVarietyTests(unittest.TestCase):
     def test_devanagari_shaping_and_compact_pill(self):
-        from tara.stick_cinematic import caption_shaping_available
+        from tara.stick_caption import caption_shaping_available
         # Cloud/Mac Pillow wheels bundle libraqm; if absent caption_font
         # must fail clearly for Devanagari rather than draw broken text.
         if caption_shaping_available():
             cast, scenes = plan_scenes("आशा बाज़ार गई।", "single")
             scene = scenes[0]
-            scene.render_style = "depth"; scene.palette = "colour"
+            scene.render_style = "2_5d"; scene.palette = "colour"
             scene.captions = True
             scene.narration = "क्षत्रिय ज्ञानी किरण ट्रेन में चढ़ा"
             img = render_frame(cast, scene, 1.0, 288, 512, progress=0.5)
@@ -411,7 +415,7 @@ class StickCaptionPoseSetVarietyTests(unittest.TestCase):
         self.assertGreaterEqual(len({sc.place for sc in scenes}), 4)
         frames = []
         for sc in scenes[:4]:
-            sc.render_style = "depth"; sc.palette = "colour"; sc.captions = False
+            sc.render_style = "2_5d"; sc.palette = "colour"; sc.captions = False
             frames.append(list(render_frame(cast, sc, 1.0, 192, 341,
                                             progress=0.4).getdata()))
         self.assertEqual(len({tuple(f) for f in frames}), 4)
@@ -445,7 +449,7 @@ class StickPlannerRepairTests(unittest.TestCase):
         self.assertNotIn("no subtitles", plan["shots"][0]["staging"])
 
     def test_ffmpeg_shaped_word(self):
-        from tara.stick_cinematic import _ffmpeg_shaped_word, ffmpeg_shaping_available
+        from tara.stick_caption import _ffmpeg_shaped_word, ffmpeg_shaping_available
         if not ffmpeg_shaping_available():
             self.skipTest("ffmpeg libharfbuzz unavailable")
         img = _ffmpeg_shaped_word("क्षत्रिय", 40, (255, 255, 255))

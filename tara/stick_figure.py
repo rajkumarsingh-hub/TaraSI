@@ -67,24 +67,35 @@ def is_stick_figure(manifest_or_style) -> bool:
     return style == STICK_STYLE
 
 
+# User-facing stick dimensions.  Raj paused 3D on 2027-01-01: the UI
+# and manifest expose only 2D / 2.5D.  Legacy 3D/growth values migrate
+# to 2.5D; stick 3D renderer code was deleted.
+STICK_RENDER_MODES = ("2d", "2_5d")
+DEFAULT_STICK_RENDER_MODE = "2_5d"
+
+
 def render_mode(value) -> str:
-    """Canonical stick render mode: growth, depth3d, depth, or doodle."""
+    """Canonical user-facing mode: ``2d`` or ``2_5d`` (default).
+
+    ``2d`` is the flat tile-doodle look. ``2_5d`` is the clean
+    reference-family character on layered parallax sets, with HUD,
+    captions, poster, ambience and activeness music retained.
+    Legacy growth/depth/depth3d manifests migrate to 2.5D;
+    stick 3D code was deleted and can be reimplemented later if required.
+    """
     value = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
-    if value in {"growth", "drawn_to_growth", "drawn_growth", "shorts",
-                 "glow", "cinematic_glow"}:
-        return "growth"
-    if value in {"depth3d", "threejs", "three_js", "real_3d"}:
-        return "depth3d"
-    return "depth" if value in {
-        "depth", "cinematic", "3d", "cinematic_depth"} else "doodle"
+    if value in {"2d", "2_d", "doodle", "tile", "tile_doodle", "flat"}:
+        return "2d"
+    return "2_5d"
 
 
 def render_mode_label(value) -> str:
-    mode = render_mode(value)
-    return ("Drawn to Growth glow stick (9:16 Shorts)" if mode == "growth"
-            else "Real 3D stick set (three.js)" if mode == "depth3d"
-            else "3D cinematic depth stick" if mode == "depth"
-            else "Tile-doodle stick")
+    return ("2D stick figure" if render_mode(value) == "2d"
+            else "2.5D clean stick figure")
+
+
+def is_2_5d(value) -> bool:
+    return render_mode(value) == "2_5d"
 
 
 def cast_mode(value) -> str:
@@ -141,7 +152,7 @@ class Scene:
     arc_role: str = "hook"
     direction: int = 1             # movement/facing: +1 right, -1 left
     palette: str = "black_white"
-    render_style: str = "doodle"  # doodle=tile 2D; depth=cinematic parallax world
+    render_style: str = "2_5d"  # user-facing: 2d | 2_5d (3D paused)
     camera: str = "dolly"  # dolly|pan|zoom_in|zoom_out|static
     captions: bool = False
     backwards: bool = False        # only when the brief explicitly asks
@@ -149,8 +160,8 @@ class Scene:
     pose_variant: int = 0          # gesture/framing variant per scene
     set_variant: int = 0           # set-dressing variant per scene
     caption_format: str = "narration"  # narration|captions_only|music_only
-    hud: bool = True               # counters/labels overlay (growth mode)
-    music: bool = True             # activeness-matched score (growth mode)
+    hud: bool = True               # counters/labels overlay (2.5D)
+    music: bool = True             # activeness-matched score (2.5D)
     energy: float = None           # explicit activeness override 0..1
     scene_index: int = 0
     scene_count: int = 1
@@ -1350,27 +1361,20 @@ def render_frame(cast, scene, t, width=576, height=1024, labels=False,
     ``progress`` (0..1 through the scene) drives the parallax camera pan;
     ``zoom`` is the camera zoom factor.
     """
-    if getattr(scene, "render_style", "doodle") == "growth":
-        from tara.stick_growth import render_growth_frame
-        return render_growth_frame(
+    style = render_mode(getattr(scene, "render_style", "2_5d"))
+    if style == "2_5d":
+        from tara.stick_growth import render_2_5d_frame
+        return render_2_5d_frame(
             cast, scene, t, width, height, labels, zoom, progress,
             palette=palette, previous_direction=previous_direction)
-    if getattr(scene, "render_style", "doodle") in ("depth", "depth3d"):
-        # Cinematic depth: bean-head billboard character in a 3D set.
-        from tara.stick_cinematic import render_cinematic_frame
-        from tara.stick_growth import draw_goal_overlay
-        return draw_goal_overlay(render_cinematic_frame(
-            cast, scene, t, width, height, labels, zoom, progress,
-            palette=palette, previous_direction=previous_direction),
-            scene, progress)
-    if getattr(scene, "render_style", "doodle") == "doodle":
+    if style == "2d":
         from tara.stick_doodle import render_doodle_frame
         img = render_doodle_frame(cast, scene, t, width, height, labels,
                                   zoom, progress, palette=palette,
                                   previous_direction=previous_direction)
         if getattr(scene, "captions", False):
-            from tara.stick_cinematic import _caption_pill
-            img = _caption_pill(img, scene.narration, progress)
+            from tara.stick_caption import caption_pill_2d
+            img = caption_pill_2d(img, scene.narration, progress)
         from tara.stick_growth import draw_goal_overlay
         return draw_goal_overlay(img, scene, progress)
     from PIL import Image, ImageDraw

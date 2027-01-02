@@ -868,19 +868,26 @@ def ik(root, target, l1, l2, bend=1):
     return mid, end
 
 
+# Measured reference-family body plan (units of figure height):
+# torso is a real segment, not a short connector between over-long
+# legs; arms hang to mid-thigh; hip height follows leg length.
+BODY = {"hip_h": 0.472, "torso": 0.285, "thigh": 0.255,
+        "shin": 0.255, "upper_arm": 0.155, "forearm": 0.145}
+
+
 class Pose:
     """Joint targets relative to hip, units of figure height h."""
 
     def __init__(self):
-        self.hip_h = 0.54
+        self.hip_h = BODY["hip_h"]
         self.hip_dx = 0.0
-        self.lean = 0.03
-        self.head_dx = 0.02
+        self.lean = 0.008
+        self.head_dx = 0.008
         self.head_dy = 0.0
-        self.shoulder_dy = 0.26
+        self.shoulder_dy = BODY["torso"]
         self.gaze = 1.0
-        self.feet = [(-0.10, 0.54), (0.12, 0.54)]
-        self.hands = [(-0.16, 0.18), (0.18, 0.16)]
+        self.feet = [(-0.075, BODY["hip_h"]), (0.085, BODY["hip_h"])]
+        self.hands = [(-0.105, 0.275), (0.115, 0.265)]
         self.shoulder_dx = [0.0, 0.0]      # counter-rotation offsets
         self.shoulder_dy_i = [0.0, 0.0]
         # bend=-1 joint forward (knee), bend=+1 joint back (elbow)
@@ -920,18 +927,18 @@ def gait_pose(phase, speed=1.0, arm_amp=1.0, stride=1.0, walk=False):
     p = Pose()
     s = clamp(speed, 0, 1.3)
     stance = 0.62 if walk else 0.38
-    p.lean = (0.014 + 0.014 * s if walk else 0.026 + 0.030 * s) \
-        + 0.014 * s * math.sin(phase * 2 * math.pi)
-    p.shoulder_dy = 0.26 + 0.010 * s * math.sin(phase * 2 * math.pi)
-    p.hip_h = (0.545 if walk else 0.532) - 0.008 * (1 - s) \
-        - (0.006 if walk else 0.015) * s * math.cos(phase * 4 * math.pi)
+    p.lean = (0.006 + 0.008 * s if walk else 0.014 + 0.016 * s) \
+        + 0.008 * s * math.sin(phase * 2 * math.pi)
+    p.shoulder_dy = BODY["torso"] + 0.006 * s * math.sin(phase * 2 * math.pi)
+    p.hip_h = (0.490 if walk else 0.480) - 0.006 * (1 - s) \
+        - (0.005 if walk else 0.012) * s * math.cos(phase * 4 * math.pi)
     p.hip_dx = 0.006 * math.sin(phase * 2 * math.pi)
-    p.head_dx = 0.022 + 0.016 * s
+    p.head_dx = 0.014 + 0.010 * s
     p.head_dy = -0.004 * math.cos(phase * 4 * math.pi)
-    amp = ((0.11 + 0.07 * s) if walk else (0.155 + 0.115 * s)) * stride
-    lift_scale = (0.20 + 0.22 * s) if walk else (0.34 + 0.38 * s)
-    upper, fore = 0.175, 0.165
-    alpha_amp = math.radians((20 + 12 * s) if walk else (32 + 18 * s)) \
+    amp = ((0.088 + 0.048 * s) if walk else (0.110 + 0.052 * s)) * stride
+    lift_scale = (0.16 + 0.18 * s) if walk else (0.26 + 0.30 * s)
+    upper, fore = BODY["upper_arm"], BODY["forearm"]
+    alpha_amp = math.radians((13 + 7 * s) if walk else (20 + 8 * s)) \
         * clamp(arm_amp, 0, 1.2)
     alpha_mid = math.radians(-6 if walk else -10)
     for i in range(2):
@@ -943,25 +950,92 @@ def gait_pose(phase, speed=1.0, arm_amp=1.0, stride=1.0, walk=False):
         # Elbow bend varies strongly through the swing (tight ~64deg
         # driving forward, open ~118deg sweeping back): stiff
         # near-constant elbows read as horizontal mannequin arms.
-        elbow_ang = math.radians((98 - 20 * w) if walk
-                                 else (91 - 27 * w))
+        elbow_ang = math.radians((112 - 16 * w) if walk
+                                 else (100 - 22 * w))
         ex, ey = upper * math.sin(alpha), upper * math.cos(alpha)
         beta = alpha + (math.pi - elbow_ang)
         hx = ex + fore * math.sin(beta)
         hy = ey + fore * math.cos(beta)
-        rot = 0.024 * (0.35 + 0.65 * s) * clamp(arm_amp, 0, 1.2)
-        p.shoulder_dx[i] = (0.014 if i else -0.014) + rot * w
-        p.shoulder_dy_i[i] = 0.008 * w
+        rot = 0.016 * (0.35 + 0.65 * s) * clamp(arm_amp, 0, 1.2)
+        p.shoulder_dx[i] = (0.008 if i else -0.008) + rot * w
+        p.shoulder_dy_i[i] = 0.006 * w
         p.hands[i] = (p.shoulder_dx[i] + hx, p.shoulder_dy_i[i] + hy)
     return p
+
+
+def gait_cycle_travel(speed=1.0, walk=False, stride=1.0, h=1.82):
+    """World metres the body must travel per gait cycle so the
+    stance foot is stationary on the ground (no moonwalk/skating):
+    stance foot travels 2*amp*h backward during the stance fraction
+    of the cycle, so body travel per cycle = 2*amp*h/stance."""
+    s = clamp(speed, 0, 1.3)
+    amp = ((0.088 + 0.048 * s) if walk else (0.110 + 0.052 * s)) * stride
+    stance = 0.62 if walk else 0.38
+    return 2.0 * amp * h / stance
+
+
+def gait_audit(walk=False, speed=1.0, body_speed=None, cycle_hz=None,
+               h=1.82, samples=64):
+    """Measured generic gait gate (Raj standing rule).
+
+    Samples a full cycle and measures: same-side hand/foot are in
+    opposite phase (hand forward when foot back), hands never cross
+    the torso centreline into each other, hip height stays in the
+    proportionate band (legs not over-long, hips not seated), leg
+    reach never exceeds segment length, and -- when body_speed and
+    cycle_hz are given -- stance-foot world speed ratio (moonwalk
+    detector: 0 = planted, >0.15 = sliding/moonwalking)."""
+    poses = [gait_pose(k / samples, speed=speed, walk=walk)
+             for k in range(samples)]
+    issues = []
+    opp = 0.0
+    for p in poses:
+        for i in (0, 1):
+            opp += -p.hands[i][0] * p.feet[i][0]
+    if opp <= 0:
+        issues.append("hands swing in phase with same-side legs")
+    cross = min(abs(p.hands[0][0] - p.hands[1][0]) for p in poses)
+    hand_span = max(max(hx for hx, _ in p.hands)
+                    - min(hx for hx, _ in p.hands) for p in poses)
+    if hand_span > 0.46:
+        issues.append(f"hand travel span {hand_span:.3f} crosses torso")
+    hip_lo = min(p.hip_h for p in poses)
+    hip_hi = max(p.hip_h for p in poses)
+    if not (0.44 <= hip_lo and hip_hi <= 0.51):
+        issues.append(f"hip height {hip_lo:.3f}-{hip_hi:.3f} disproportionate")
+    reach = max(math.hypot(fx, fy) for p in poses for fx, fy in p.feet)
+    leg_len = BODY["thigh"] + BODY["shin"]
+    if reach > leg_len:
+        issues.append(
+                f"leg reach {reach:.3f} exceeds segment length "
+                f"{leg_len:.3f}")
+    moonwalk = None
+    if body_speed is not None and cycle_hz:
+        required = gait_cycle_travel(speed, walk, h=h) * cycle_hz
+        moonwalk = abs(body_speed - required) / max(required, 1e-6)
+        if moonwalk > 0.15:
+            issues.append(
+                f"stance foot slides: body {body_speed:.2f} m/s vs "
+                f"gait-required {required:.2f} m/s (moonwalk)")
+    return {"ok": not issues, "issues": issues,
+            "opposite_phase": round(opp, 4),
+            "hand_min_separation": round(cross, 4),
+            "hand_span": round(hand_span, 4),
+            "hip_h_range": [round(hip_lo, 4), round(hip_hi, 4)],
+            "leg_reach": round(reach, 4),
+            "moonwalk_ratio": None if moonwalk is None
+            else round(moonwalk, 4),
+            "cycle_travel_m": round(gait_cycle_travel(speed, walk, h=h), 4)}
+
 
 
 def elbow_angle_deg(pose, i=1):
     """Interior elbow angle implied by a pose's hand target (degrees)."""
     sx, sy = pose.shoulder_dx[i], pose.shoulder_dy_i[i]
     hx, hy = pose.hands[i]
-    d = min(math.hypot(hx - sx, hy - sy), 0.34 * 0.999)
-    cosang = (0.175 ** 2 + 0.165 ** 2 - d ** 2) / (2 * 0.175 * 0.165)
+    d = min(math.hypot(hx - sx, hy - sy), 0.30 * 0.999)
+    cosang = ((BODY["upper_arm"] ** 2 + BODY["forearm"] ** 2 - d ** 2)
+              / (2 * BODY["upper_arm"] * BODY["forearm"]))
     return math.degrees(math.acos(clamp(cosang, -1, 1)))
 
 
@@ -982,28 +1056,36 @@ def action_pose(action, t, energy=0.5):
         # foot lifted clear of the next riser, arms counter-swinging.
         p = gait_pose(t * (0.55 + 0.25 * energy), speed=0.5,
                       arm_amp=0.7, walk=True)
-        p.lean = 0.075
-        p.hip_h = 0.525
+        p.lean = 0.058
+        p.hip_h = 0.468
         p.feet = [(fx, fy - 0.055 if fy < p.hip_h - 0.02 else fy)
                   for fx, fy in p.feet]
         return p
     p = Pose()
     sway = math.sin(t * 1.6) * 0.006
     p.hip_dx = sway
-    p.hands = [(-0.15, 0.24), (0.16, 0.23)]  # relaxed at sides
-    p.feet = [(-0.09, 0.54), (0.11, 0.54)]
+    p.hands = [(-0.105, 0.275), (0.115, 0.265)]  # relaxed at sides
+    p.feet = [(-0.075, BODY["hip_h"]), (0.085, BODY["hip_h"])]
+    if action == "stand":
+        # Upright, not hunched: shoulder over hip, head over shoulder,
+        # arms hanging with a soft elbow, feet under the hips.
+        p.lean = 0.002
+        p.head_dx = 0.003
+        p.hip_h = 0.502
+        p.feet = [(-0.020, 0.502), (0.030, 0.502)]
+        p.hands = [(-0.070, 0.290), (0.080, 0.280)]
     if action == "sit":
         # Seat surface at hip_h: thighs forward near-horizontal,
         # shins near-vertical, feet flat on the floor, torso upright.
         p.hip_h = 0.302
         p.feet = [(0.20, 0.302), (0.27, 0.302)]
-        p.hands = [(0.06, 0.19), (0.15, 0.18)]
-        p.lean = 0.03
+        p.hands = [(0.05, 0.20), (0.13, 0.19)]
+        p.lean = 0.012
     elif action == "jump":
         cyc = (t * 0.8) % 1.0
         air = math.sin(math.pi * clamp(cyc / 0.7)) if cyc < 0.7 else 0.0
-        p.hip_h = 0.54 + 0.16 * air
-        p.feet = [(-0.08, 0.54), (0.10, 0.52)]
+        p.hip_h = BODY["hip_h"] + 0.14 * air
+        p.feet = [(-0.07, BODY["hip_h"]), (0.09, 0.475)]
         p.hands = [(-0.20, -0.10 - 0.08 * air), (0.22, -0.12 - 0.08 * air)]
     elif action == "wave":
         p.hands = [(-0.16, 0.18),
@@ -1046,7 +1128,7 @@ def _pose_joints(pose):
     out = {"hip": hip, "shoulder": shoulder, "knees": [], "feet": [],
            "elbows": [], "hands": []}
     for i in (0, 1):
-        knee_d, _f = ik((0, 0), pose.feet[i], 0.285, 0.285,
+        knee_d, _f = ik((0, 0), pose.feet[i], BODY["thigh"], BODY["shin"],
                         bend=pose.knee_bend[i])
         out["knees"].append((hip[0] + knee_d[0], hip[1] - knee_d[1]))
         out["feet"].append((hip[0] + pose.feet[i][0],
@@ -1056,7 +1138,7 @@ def _pose_joints(pose):
         elbow_d, _h = ik((0, 0),
                          (pose.hands[i][0] - pose.shoulder_dx[i],
                           pose.hands[i][1] - pose.shoulder_dy_i[i]),
-                         0.175, 0.165, bend=pose.elbow_bend[i])
+                         BODY["upper_arm"], BODY["forearm"], bend=pose.elbow_bend[i])
         out["elbows"].append((sh[0] + elbow_d[0], sh[1] - elbow_d[1]))
         out["hands"].append((shoulder[0] + pose.hands[i][0],
                              shoulder[1] - pose.hands[i][1]))
@@ -1091,7 +1173,7 @@ def pose_quality(pose, action):
         if action in _LOCOMOTION and J["elbows"][i][0] > mid_arm_x + 0.06:
             issues.append(f"elbow{i} folds forward")
     if action in _LOCOMOTION:
-        if not 0.48 <= pose.hip_h <= 0.58:
+        if not 0.44 <= pose.hip_h <= 0.51:
             issues.append(f"locomotion hip_h {pose.hip_h:.3f} seated/high")
         if pose.hip_h < 0.45 and min(thigh) > 60:
             issues.append("seated pose during locomotion")
@@ -1124,7 +1206,9 @@ def pose_quality(pose, action):
     else:
         if not -0.04 <= pose.lean <= 0.12:
             issues.append(f"{action} lean {pose.lean:.3f} unbounded")
-        if action != "jump" and not 0.46 <= pose.hip_h <= 0.60:
+        if action == "stand" and not -0.015 <= pose.lean <= 0.035:
+            issues.append(f"stand lean {pose.lean:.3f} hunched/backward")
+        if action != "jump" and not 0.44 <= pose.hip_h <= 0.51:
             issues.append(f"{action} hip_h {pose.hip_h:.3f} off standing")
     return issues
 
@@ -1155,7 +1239,7 @@ def sanitize_pose(pose, action):
     """Adjust pose parameters generically so gated-bad poses are
     never emitted (clamp lean/hip/hands to the action's envelope)."""
     if action in _LOCOMOTION:
-        pose.hip_h = clamp(pose.hip_h, 0.49, 0.57)
+        pose.hip_h = clamp(pose.hip_h, 0.445, 0.505)
         pose.lean = clamp(pose.lean, -0.02, 0.095)
         pose.hands = [(clamp(hx, -0.26, 0.30), clamp(hy, -0.06, 0.30))
                       for hx, hy in pose.hands]
@@ -1166,8 +1250,10 @@ def sanitize_pose(pose, action):
         pose.feet = [(clamp(fx, 0.16, 0.30), pose.hip_h)
                      for fx, _fy in pose.feet]
     elif action != "jump":
-        pose.hip_h = clamp(pose.hip_h, 0.48, 0.58)
-        pose.lean = clamp(pose.lean, -0.03, 0.10)
+        pose.hip_h = clamp(pose.hip_h, 0.44, 0.51)
+        pose.lean = (clamp(pose.lean, -0.015, 0.035)
+                     if action == "stand"
+                     else clamp(pose.lean, -0.03, 0.10))
     return pose
 
 
@@ -1264,7 +1350,7 @@ def _vignette(cw, ch):
 def _font(size, text=""):
     key = ("font", size, any("\u0900" <= c <= "\u097f" for c in text))
     if key not in _cache:
-        from tara.stick_cinematic import caption_font
+        from tara.stick_caption import caption_font
         _cache[key] = caption_font(size, text or "Ag")[0]
     return _cache[key]
 
@@ -1309,8 +1395,8 @@ def draw_figure(ctx, x, gy, h, color, pose, facing=1, token=None,
             shoulder[1] - 0.045 * h - head_r * 1.14 + pose.head_dy * h)
     col = color + (int(255 * pose.alpha),)
     torso_w, limb_w, shin_w = h * 0.060, h * 0.040, h * 0.032
-    thigh = shin = 0.285 * h
-    upper, fore = 0.175 * h, 0.165 * h
+    thigh, shin = BODY["thigh"] * h, BODY["shin"] * h
+    upper, fore = BODY["upper_arm"] * h, BODY["forearm"] * h
     far = mix(color, (10, 12, 20), 0.34) + (col[3],)
     edge = OUTLINE + (col[3],)
     joints = {}
@@ -2660,9 +2746,9 @@ def _caption_pill(ctx, scene, progress, fmt):
     x0 = max(24, 540 - total / 2 - 34)
     x1 = min(W - 24, 540 + total / 2 + 34)
     ctx.d.rounded_rectangle(
-        [x0 * ctx.ss, (y - pill_h / 2) * ctx.ss,
-         x1 * ctx.ss, (y + pill_h / 2) * ctx.ss],
-        radius=26 * ctx.ss, fill=(4, 6, 12, 238),
+        [round(x0 * ctx.ss), round((y - pill_h / 2) * ctx.ss),
+         round(x1 * ctx.ss), round((y + pill_h / 2) * ctx.ss)],
+        radius=max(1, round(26 * ctx.ss)), fill=(4, 6, 12, 238),
         outline=(244, 183, 64, 90), width=max(1, int(2 * ctx.ss)))
     ly = y - line_h * (len(lines) - 1) / 2
     for line in lines:
@@ -2810,47 +2896,35 @@ def _draw_labels(ctx, marks, banner_rect=None):
         _figure_label(ctx, x, y, name, col, alpha=alpha)
 
 
-def render_growth_frame(cast, scene, t, width=576, height=1024,
+def render_2_5d_frame(cast, scene, t, width=576, height=1024,
                         labels=False, zoom=1.0, progress=0.0, palette=None,
                         previous_direction=None):
-    """One Drawn-to-Growth-style frame from a generic scene plan."""
+    """Clean 2.5D frame: layered parallax, HUD/captions retained."""
     from PIL import Image, ImageDraw
+    from tara.stick_2_5d import render_2_5d_scene
     index = int(getattr(scene, "scene_index", 0) or 0)
     count = int(getattr(scene, "scene_count", 1) or 1)
-    energy = scene_energy(scene, index, count)
     theme = scene_theme(scene, index, count)
     fmt = caption_format(getattr(scene, "caption_format", None),
                          captions=bool(getattr(scene, "captions", False)))
-    duration = max(0.5, float(getattr(scene, "duration", 0) or 4.0) + 0.9)
     tableau = count > 1 and index == count - 1 and theme == "warm"
     warm = seg(progress, 0.15, 0.9) if theme == "warm" else 0.0
-    idxs = list(getattr(scene, "figures", None) or [0])
-    # 3D cinematic renderer (perspective camera, shaded capsule
-    # figures, DOF crowd/buildings, depth-ordered props/bench).
-    # Raises on error: no silent fallback to the old 2D stage.
-    from tara.stick_cinematic3d import render_cinematic3d_scene
-    img, label_marks, _info = render_cinematic3d_scene(
+    img, marks, info = render_2_5d_scene(
         cast, scene, t, width, height, progress=progress, zoom=zoom,
         warm=warm, tableau=tableau)
-    # Labels always present for cast in frame (offset, never
-    # suppressed over the banner); counters gated inside _hud;
-    # caption pill always bottom safe-zone.
-    if len(idxs) >= 2:
-        hud_label_ctx = _Ctx.__new__(_Ctx)
-        hud_label_ctx.ss = width / W
-        hud_label_ctx.cw, hud_label_ctx.ch = width, height
-        hud_label_ctx.img = img
-        hud_label_ctx.d = ImageDraw.Draw(img, "RGBA")
-        banner = (_info.get("finish_screen") or {}).get("banner_rect")
-        _draw_labels(hud_label_ctx, label_marks, banner)
-        img = hud_label_ctx.img
-    hud_ctx = _Ctx.__new__(_Ctx)
-    hud_ctx.ss = width / W
-    hud_ctx.cw, hud_ctx.ch = width, height
-    hud_ctx.img = img.convert("RGB")
-    hud_ctx.d = ImageDraw.Draw(hud_ctx.img, "RGBA")
-    _hud(hud_ctx, cast, scene, t, progress, index, count, fmt, tableau)
-    return hud_ctx.img
+    ctx = _Ctx.__new__(_Ctx)
+    ctx.ss = width / W
+    ctx.cw, ctx.ch = width, height
+    ctx.img = img.convert("RGB")
+    ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
+    if labels or len(getattr(scene, "figures", None) or [0]) >= 2:
+        banner = None
+        finish_screen = info.get("finish_screen") or {}
+        if finish_screen.get("visible"):
+            banner = finish_screen.get("banner_rect")
+        _draw_labels(ctx, marks, banner)
+    _hud(ctx, cast, scene, t, progress, index, count, fmt, tableau)
+    return ctx.img
 
 
 def _prop(ctx, prop, x, y, h, t):
@@ -2898,14 +2972,12 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
     energy = max(0.55, scene_energy(scene, index, count))
     idxs = list(getattr(scene, "figures", None) or range(min(2, len(cast))))
     idxs = idxs[:3] or [0]
-    # Poster uses the same 3D cinematic scene (whole cast, payoff
-    # positions from the race layout), title overlaid in design coords.
-    from tara.stick_cinematic3d import render_cinematic3d_scene
     poster_scene = scene
     saved_figures = getattr(scene, "figures", None)
     try:
         scene.figures = idxs
-        img, marks, _info = render_cinematic3d_scene(
+        from tara.stick_2_5d import render_2_5d_scene
+        img, marks, _info = render_2_5d_scene(
             cast, poster_scene, 1.2, width, height, progress=0.85,
             warm=0.45, poster=True)
     finally:
@@ -2916,7 +2988,8 @@ def render_poster(cast, scene, title, tagline="", width=1080, height=1920):
     ctx.img = img.convert("RGB")
     ctx.d = ImageDraw.Draw(ctx.img, "RGBA")
     if len(idxs) >= 2:
-        banner = (_info.get("finish_screen") or {}).get("banner_rect")
+        banner = ((_info.get("finish_screen") or {}).get("banner_rect")
+                  if isinstance(_info, dict) else None)
         _draw_labels(ctx, marks, banner)
     title = str(title or "Tiny Stories. Big Motivation.").strip()
     accent = accent_word(title)

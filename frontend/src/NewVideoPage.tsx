@@ -37,7 +37,7 @@ const visualStyles = [
   { id: 'photorealistic_3d', label: 'Photorealistic', description: 'Natural materials and camera realism.' },
   { id: 'claymation', label: 'Claymation', description: 'Hand sculpted clay figures and textures.' },
   { id: 'comic_book', label: 'Comic book', description: 'Bold ink outlines and comic shading.' },
-  { id: 'stick_figure', label: 'Stick figure animation', description: 'Bold outline doodle stick characters on paper, like the tile — narration, no lip-sync.' },
+  { id: 'stick_figure', label: 'Stick figure animation', description: 'Choose 2D flat doodle or 2.5D clean layered stick animation — narration, no lip-sync.' },
   { id: 'line_art', label: 'Line art animation', description: 'Clean outlines with minimal shading.' },
   { id: 'whiteboard', label: 'Whiteboard animation', description: 'Drawings and notes revealed on a whiteboard.' },
   { id: 'handwriting', label: 'Handwriting animation', description: 'Handwritten strokes appearing on the page.' },
@@ -349,7 +349,7 @@ export default function NewVideoPage({ mount }: Props) {
   const [imageMode, setImageMode] = useState<'klein' | 'z' | 'hybrid'>('klein')
   const [stickCastMode, setStickCastMode] = useState<StickCastMode>('single')
   const [stickPalette, setStickPalette] = useState<StickPalette>('black_white')
-  const [stickRenderMode, setStickRenderMode] = useState<StickRenderMode>('doodle')
+  const [stickRenderMode, setStickRenderMode] = useState<StickRenderMode>('2_5d')
   const [voicePreset, setVoicePreset] = useState<VoicePreset>('deep_narrator')
   const [stickCaptions, setStickCaptions] = useState(false)
   const [stickCaptionFormat, setStickCaptionFormat] = useState<StickCaptionFormat>('narration')
@@ -1465,7 +1465,7 @@ export default function NewVideoPage({ mount }: Props) {
     setAmbientSoundEnabled(settings.ambientSoundEnabled)
     setNarrationVolume(settings.narrationVolume); setAmbienceVolume(settings.ambienceVolume)
     setLipSyncEnabled(settings.lipSyncEnabled); setSelectedVideoLanguages(settings.selectedVideoLanguages); setZoomDirection(settings.zoomDirection)
-    setStickCastMode(settings.stickCastMode); setStickPalette(settings.stickPalette); setStickRenderMode(settings.stickRenderMode); setStickCaptions(settings.stickCaptions); setStickCaptionFormat(settings.stickCaptionFormat); setStickHud(settings.stickHud); setStickMusic(settings.stickMusic); setVoicePreset(settings.voicePreset)
+    setStickCastMode(settings.stickCastMode); setStickPalette(settings.stickPalette); setStickRenderMode(readStickRenderMode(settings.stickRenderMode)); setStickCaptions(settings.stickCaptions); setStickCaptionFormat(settings.stickCaptionFormat); setStickHud(settings.stickHud); setStickMusic(settings.stickMusic); setVoicePreset(settings.voicePreset)
     publishProjectHeader(sampleTitle)
     setNotice('Review this 10 second brief, then generate its prompt. Use the same saved sample for both flows.')
   }
@@ -1676,17 +1676,17 @@ export default function NewVideoPage({ mount }: Props) {
               {stickPalettes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
             <small>Bold outline doodle on paper, like the stick figure tile — black &amp; white, colour, sepia, pastel or night. A palette named in your prompt is honoured too.</small>
-            <label htmlFor="cat-video-stick-render">Stick figure depth</label>
+            <label htmlFor="cat-video-stick-render">Stick figure dimension</label>
             <select id="cat-video-stick-render" value={stickRenderMode} onChange={event => { setStickRenderMode(readStickRenderMode(event.target.value)); setDraftSaved(false) }}>
               {stickRenderModes.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
             </select>
             <label><input type="checkbox" checked={stickCaptions} onChange={event => { setStickCaptions(event.target.checked); setDraftSaved(false) }} /> Captions (narration line)</label>
-            {stickRenderMode === 'growth' && <>
+            {stickRenderMode === '2_5d' && <>
               <label htmlFor="cat-video-stick-caption-format">Caption format</label>
               <select id="cat-video-stick-caption-format" value={stickCaptionFormat} onChange={event => { setStickCaptionFormat(readStickCaptionFormat(event.target.value)); setDraftSaved(false) }}>
                 {stickCaptionFormats.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
               </select>
-              <small>English 9:16 Shorts look: bean-head glow figures, sprint/walk gait, camera close-ups, counters HUD, activeness-matched music and a poster thumbnail. Narration uses the installed deep narrator voice.</small>
+              <small>2.5D clean reference look: small round head, one-weight limbs, whole-body colour, no clothing by default, layered parallax set, counters HUD, background ambience, activeness-matched music and a poster thumbnail. Narration uses the installed deep narrator voice.</small>
               <label><input type="checkbox" checked={stickHud} onChange={event => { setStickHud(event.target.checked); setDraftSaved(false) }} /> HUD counters &amp; labels</label>
               <label><input type="checkbox" checked={stickMusic} onChange={event => { setStickMusic(event.target.checked); setDraftSaved(false) }} /> Activeness-matched music</label>
             </>}
@@ -1808,7 +1808,7 @@ export default function NewVideoPage({ mount }: Props) {
             </div>}
           </div>}
           {isStickFigureStyle(visualStyle)
-            ? <div className="cat-video-card"><h3>Stick figure cast</h3><p>{stickCastMode === 'multiple' ? 'Multiple stick figures' : 'One stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette · {stickRenderModes.find(([id]) => id === stickRenderMode)?.[1]}{stickCaptions ? ' · captions on' : ''}{stickRenderMode === 'growth' ? ` · ${stickCaptionFormats.find(([id]) => id === stickCaptionFormat)?.[1]}${stickHud ? ' · HUD' : ''}${stickMusic ? ' · music' : ''}` : ''}{voicePreset ? ` · ${voicePresets.find(([id]) => id === voicePreset)?.[1]}` : ''}. No gallery character is used at all — the stick cast comes from your brief and these settings.</p></div>
+            ? <div className="cat-video-card"><h3>Stick figure preview</h3><p><strong>{stickRenderMode === '2_5d' ? '2.5D' : '2D'}</strong> · {stickCastMode === 'multiple' ? 'Multiple stick figures' : 'One stick figure'} · {stickPalettes.find(([id]) => id === stickPalette)?.[1]} palette · {stickRenderModes.find(([id]) => id === stickRenderMode)?.[1]}{stickCaptions ? ' · captions on' : ''}{stickRenderMode === '2_5d' ? ` · ${stickCaptionFormats.find(([id]) => id === stickCaptionFormat)?.[1]}${stickHud ? ' · HUD' : ''}${stickMusic ? ' · music' : ''}` : ''}{voicePreset ? ` · ${voicePresets.find(([id]) => id === voicePreset)?.[1]}` : ''}. No gallery character is used at all — the stick cast comes from your brief and these settings.</p></div>
             : <CharacterMappingPanel story={plan} mapping={characterMapping} library={characters} activeRole={mappingRole}
             setActiveRole={setMappingRole} change={changeMapping} styleLabel={styleLabel} styleId={requestStyle}
             previews={mappingPreviews} onPreview={(key, id) => { setMappingPreviews(current => ({ ...current, [key]: id })); setDraftSaved(false) }}

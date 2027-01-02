@@ -31,8 +31,12 @@ def good_evidence():
             "neck_gap_ratio": 0.05,
             "shoulder_sides_opposite": True,
             "hands_visible": True,
+            "near_arm_visible": True,
             "joints_within_limits": True,
             "proportions_ok": True,
+            "character_not_weird": True,
+            "accessory_proportion_ok": True,
+            "overlap_depth_ok": True,
         },
         "gait": {
             "knee_forward": True,
@@ -40,6 +44,9 @@ def good_evidence():
             "feet_contact": True,
             "skating": False,
             "pose_matches_action": True,
+            "hands_not_crossing": True,
+            "no_moonwalk": True,
+            "hips_proportionate": True,
         },
         "continuity": {
             "anchored_objects_moved": [],
@@ -174,14 +181,14 @@ class ScoreStickVideoTests(unittest.TestCase):
 
     def test_partial_evidence_caps_category(self):
         evidence = good_evidence()
-        # Only two of five anatomy checks verified (both pass): the
-        # category cannot reach 10, unverified is not a pass.
+        # Only two anatomy checks verified (both pass), critical
+        # character/accessory/depth evidence missing: fail-closed,
+        # category stays below the floor.
         evidence["anatomy"] = {"neck_gap_ratio": 0.05,
                                "hands_visible": True}
         result = score_stick_video(evidence)
         score = result["categories"]["anatomy_profile"]["score"]
-        self.assertLess(score, 10.0)
-        self.assertGreater(score, 5.0)
+        self.assertLess(score, 5.0)
 
     def test_bad_measurements_score_down(self):
         evidence = good_evidence()
@@ -327,3 +334,19 @@ class ExportGateIntegrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeirdCharacterGateTests(unittest.TestCase):
+    def test_weird_character_rejects_despite_good_scores(self):
+        evidence = good_evidence()
+        evidence["anatomy"]["character_not_weird"] = False
+        result = score_stick_video(evidence)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertLess(result["categories"]["anatomy_profile"]["score"], 5.0)
+
+    def test_accessory_and_depth_are_critical(self):
+        for key in ("accessory_proportion_ok", "overlap_depth_ok"):
+            evidence = good_evidence()
+            evidence["anatomy"][key] = False
+            self.assertEqual(score_stick_video(evidence)["verdict"],
+                             "reject", key)

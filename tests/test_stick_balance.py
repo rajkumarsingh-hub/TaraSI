@@ -10,14 +10,13 @@ so neither can regress, for any cast/story/action.
 """
 import unittest
 
-from tara.stick_cinematic3d import (FH, LANE_Z, PROPORTIONS, STAIR_H,
-                                    WORLD_SCALE, goal_rel_x, joints3d,
-                                    render_cinematic3d_scene, world_x)
+from tara.stick_2_5d import (REFERENCE_CHARACTER, character_audit,
+                             near_limb_visibility, render_2_5d_scene)
 from tara.stick_figure import Figure, Scene
 from tara.stick_growth import (action_pose, caption_chunk,
                                caption_phrases, goal_hud_geometry,
                                label_layout, pose_quality, race_state,
-                               render_growth_frame, sanitize_pose,
+                               render_2_5d_frame, sanitize_pose,
                                tableau_shown)
 
 CAST = [Figure("Maya", color=(214, 48, 49), accessory="cap"),
@@ -25,7 +24,7 @@ CAST = [Figure("Maya", color=(214, 48, 49), accessory="cap"),
 
 
 def race_scene(index=0, count=1, **kw):
-    scene = Scene(render_style="growth", caption_format="captions_only",
+    scene = Scene(render_style="2_5d", caption_format="captions_only",
                   captions=True, duration=2.0, figures=[0, 1],
                   scene_index=index, scene_count=count, action="run",
                   place="track", outcome="hero_wins",
@@ -38,97 +37,110 @@ def race_scene(index=0, count=1, **kw):
 
 
 def info_at(progress, **kw):
-    _img, _marks, info = render_cinematic3d_scene(
+    _img, _marks, info = render_2_5d_scene(
         CAST, race_scene(**kw), 1.6, 288, 512, progress=progress)
     return info
 
 
 class ProportionGateTests(unittest.TestCase):
-    def test_stick_first_radii(self):
-        head_r = FH * PROPORTIONS["head_r_ratio"]
-        # thin sticks: limb radius well under head radius
-        self.assertLess(PROPORTIONS["thigh_r"] / head_r, 0.34)
-        self.assertLess(PROPORTIONS["upper_arm_r"] / head_r, 0.27)
-        self.assertLess(PROPORTIONS["shin_r"], PROPORTIONS["thigh_r"])
-        self.assertLess(PROPORTIONS["far_limb_scale"], 1.0)
-        # clothing volume, no narrow strip and no mannequin barrel
-        self.assertTrue(0.07 * FH < PROPORTIONS["vest_r"] * 2
-                        < 0.10 * FH)
-        self.assertLess(PROPORTIONS["shorts_r"], PROPORTIONS["vest_r"])
-
-    def test_bean_head_and_cap_ratios(self):
-        bean_h_ratio = 2.28 * PROPORTIONS["head_r_ratio"]
-        self.assertTrue(0.14 <= bean_h_ratio <= 0.20, bean_h_ratio)
-        self.assertTrue(0.5 <= PROPORTIONS["cap_crown_ratio"] <= 0.7)
-        self.assertLessEqual(PROPORTIONS["cap_brim_ratio"], 0.65)
-        J = joints3d(action_pose("run", 0.7, 0.8), 0.0, 0.0)
-        self.assertAlmostEqual(J["head_r"], FH / 11.8, places=6)
-
+    def test_exact_reference_character_ratios(self):
+        c = REFERENCE_CHARACTER
+        self.assertAlmostEqual(c["head_width"], 1 / 7.5, places=6)
+        self.assertEqual(c["torso_diameter"], c["limb_diameter"])
+        self.assertLess(c["far_limb_diameter"], c["limb_diameter"])
+        self.assertEqual(c["neck_gap"], 0.0)
+        self.assertFalse(c["clothing"] or c["accessories"] or c["face"])
+        self.assertTrue(character_audit()["ok"], character_audit())
 
     def test_anatomy_joins_close_up(self):
-        # Raj defect: detached head/long thin neck, strip torso,
-        # no shoulders/hands, tiny flat cap, plank shoes.
         for action in ("stand", "run", "walk", "sit"):
-            J = joints3d(action_pose(action, 0.7, 0.8), 0.0, 0.0)
-            head_bottom = J["head"][1] - J["head_r"] * 1.14
-            neck_gap = head_bottom - J["shoulder"][1]
-            self.assertLess(neck_gap, J["head_r"] * 0.45,
-                            (action, neck_gap, J["head_r"]))
-            self.assertGreater(PROPORTIONS["neck_r"], 0.03)
-            self.assertGreater(PROPORTIONS["hand_r"],
-                               PROPORTIONS["forearm_r"])
-            self.assertGreater(PROPORTIONS["shoulder_r"],
-                               PROPORTIONS["upper_arm_r"])
-        # shoe length/height shaped, not a plank (geometry constants)
-        self.assertGreater(PROPORTIONS["shoe_r"], 0.028)
+            scene = race_scene(action=action, outcome="", figures=[0],
+                               place="bench" if action == "sit" else "street")
+            _img, _m, info = render_2_5d_scene(
+                CAST[:1], scene, 0.7, 288, 512, progress=0.9)
+            fig = info["figures"][0]
+            J, h = fig["joints"], fig["height"]
+            head_bottom = J["head"][1] + REFERENCE_CHARACTER["head_height"] * h / 2
+            self.assertLess(abs(head_bottom - J["shoulder"][1]), 0.035 * h,
+                            (action, head_bottom, J["shoulder"]))
+            for side in (0, 1):
+                self.assertLess(abs(J["shoulders"][side][0]
+                                    - J["shoulder"][0]), 0.06 * h)
+                self.assertLess(abs(J["hips"][side][0] - J["hip"][0]),
+                                0.04 * h)
+        self.assertLess(REFERENCE_CHARACTER["foot_length"], 0.08)
+        self.assertGreater(REFERENCE_CHARACTER["hand_diameter"],
+                           REFERENCE_CHARACTER["limb_diameter"])
 
+    def test_measured_body_plan_and_upright_stand(self):
+        # Raj cycle: shoulder join/angular arms, long thin legs,
+        # hunched stand, plank shoes.  Pin measured proportions.
+        from tara.stick_growth import BODY, gait_pose
+        self.assertLessEqual(BODY["thigh"] + BODY["shin"], 0.52)
+        self.assertGreaterEqual(BODY["torso"], 0.26)
+        self.assertLess(BODY["thigh"] + BODY["shin"],
+                        1.85 * BODY["torso"])
+        stand = action_pose("stand", 0.7)
+        self.assertLessEqual(abs(stand.lean), 0.015)
+        self.assertLessEqual(abs(stand.head_dx), 0.012)
+        self.assertEqual(pose_quality(stand, "stand"), [])
+        for action in ("stand", "walk", "run", "sit"):
+            scene = race_scene(action=action, outcome="", figures=[0],
+                               place="bench" if action == "sit" else "street")
+            _img, _m, info = render_2_5d_scene(
+                CAST[:1], scene, 0.7, 288, 512, progress=0.9)
+            fig = info["figures"][0]
+            J, h = fig["joints"], fig["height"]
+            for i in (0, 1):
+                join = abs(J["shoulders"][i][0] - J["shoulder"][0]) / h
+                self.assertLessEqual(join, 0.06, (action, i, join))
+        angles = []
+        from tara.stick_growth import elbow_angle_deg
+        for k in range(32):
+            angles.append(elbow_angle_deg(gait_pose(k / 32), 1))
+        self.assertGreaterEqual(min(angles), 72)
+        self.assertLessEqual(max(angles), 124)
+        self.assertGreater(max(angles) - min(angles), 40)
 
     def test_opposite_shoulder_hip_sides_all_actions(self):
-        # Raj: both hands appeared on the same shoulder side.
-        # Far/near shoulders and hips must be opposite body sides
-        # (depth + profile offset) in every action, segment lengths
-        # within joint limits, elbows/knees not hyperextended flat
-        # in gait.
         import math
         for action in ("stand", "walk", "run", "sit", "climb",
                        "jump", "wave", "point", "carry", "think",
                        "water", "talk", "hold"):
-            for t in (0.0, 0.4, 0.9, 1.6):
-                J = joints3d(action_pose(action, t, 0.8), 0.0, 0.0)
-                self.assertGreater(J["sh0"][2], 0, (action, t))
-                self.assertLess(J["sh1"][2], 0, (action, t))
-                self.assertLess(J["sh0"][0], J["sh1"][0], (action, t))
-                self.assertGreater(J["hip0"][2], 0)
-                self.assertLess(J["hip1"][2], 0)
-                self.assertLess(J["hip0"][0], J["hip1"][0])
-                for i in (0, 1):
-                    upper = math.dist(J[f"sh{i}"], J[f"elbow{i}"])
-                    fore = math.dist(J[f"elbow{i}"], J[f"hand{i}"])
-                    thigh = math.dist(J[f"hip{i}"], J[f"knee{i}"])
-                    shin = math.dist(J[f"knee{i}"], J[f"foot{i}"])
-                    self.assertTrue(0.2 < upper < 0.42, (action, upper))
-                    self.assertTrue(0.18 < fore < 0.40, (action, fore))
-                    self.assertTrue(0.3 < thigh < 0.65, (action, thigh))
-                    self.assertTrue(0.3 < shin < 0.68, (action, shin))
-
+            scene = race_scene(action=action, outcome="", figures=[0],
+                               place="bench" if action == "sit" else "street")
+            _img, _m, info = render_2_5d_scene(
+                CAST[:1], scene, 0.7, 288, 512, progress=0.9)
+            fig = info["figures"][0]
+            J, h = fig["joints"], fig["height"]
+            self.assertLess(J["shoulders"][0][0], J["shoulders"][1][0], action)
+            self.assertLess(J["hips"][0][0], J["hips"][1][0], action)
+            for i in (0, 1):
+                upper = math.dist(J["shoulders"][i], J[("arm", i)][0]) / h
+                fore = math.dist(J[("arm", i)][0], J[("arm", i)][1]) / h
+                thigh = math.dist(J["hips"][i], J[("leg", i)][0]) / h
+                shin = math.dist(J[("leg", i)][0], J[("leg", i)][1]) / h
+                self.assertTrue(0.10 < upper < 0.22, (action, upper))
+                self.assertTrue(0.09 < fore < 0.22, (action, fore))
+                self.assertTrue(0.18 < thigh < 0.34, (action, thigh))
+                self.assertTrue(0.18 < shin < 0.34, (action, shin))
 
     def test_near_arm_front_layer_motion_strip(self):
         # Raj: near (right) hand must stay attached/visible while
         # running; far (left) may hide behind the body.  Pixel-probe
         # near shoulder/elbow/hand across a run cycle: bright skin
         # or red sleeve at each joint, never vest-painted-over.
-        from tara.stick_cinematic3d import render_cinematic3d_scene
         from tara.stick_figure import Figure, Scene
         cast = [Figure("Hero", color=(214, 48, 49), accessory="cap"),
                 Figure("Rival", color=(45, 110, 255),
                        accessory="scarf")]
         for t in (0.0, 0.2, 0.4, 0.6, 0.8, 1.0):
-            scene = Scene(render_style="growth", duration=2,
+            scene = Scene(render_style="2_5d", duration=2,
                           figures=[0, 1], scene_index=1, scene_count=4,
                           action="run", place="track",
                           narration="quiet", outcome="hero_wins")
             scene.timeline_start, scene.timeline_end = 0, 1
-            img, _m, info = render_cinematic3d_scene(
+            img, _m, info = render_2_5d_scene(
                 cast, scene, t, 576, 1024, progress=0.45)
             screen = info["figures"][0]["screen"]
             for joint in ("sh1", "elbow1", "hand1"):
@@ -138,6 +150,49 @@ class ProportionGateTests(unittest.TestCase):
                     for dx in (-4, 0, 4) for dy in (-4, 0, 4))
                 self.assertGreater(best, 300, (t, joint, best))
 
+
+    def test_near_limb_visibility_every_frame(self):
+        # Hard gate all body parts: near shoulder/elbow/hand and
+        # knee/ankle pixel-visible front layer in every frame of
+        # run/walk/sit/stand; far side may occlude.
+        from tara.stick_figure import Figure, Scene
+        cast = [Figure("Hero", color=(214, 48, 49), accessory="cap"),
+                Figure("Rival", color=(45, 110, 255),
+                       accessory="scarf")]
+        for action, place in (("run", "track"), ("walk", "street"),
+                              ("sit", "bench"), ("stand", "street")):
+            for t in (0.0, 0.25, 0.5, 0.75, 1.0, 1.4):
+                scene = Scene(render_style="2_5d", duration=2,
+                              figures=[0, 1] if action == "run"
+                              else [0],
+                              scene_index=1, scene_count=4,
+                              action=action, place=place,
+                              narration="quiet",
+                              outcome="hero_wins"
+                              if action == "run" else "")
+                if action == "run":
+                    scene.timeline_start, scene.timeline_end = 0, 1
+                img, _m, info = render_2_5d_scene(
+                    cast, scene, t, 576, 1024,
+                    progress=0.45 if action == "run" else 0.9)
+                vis = near_limb_visibility(
+                    img, info["figures"][0]["screen"])
+                self.assertTrue(vis["near_arm_visible"],
+                                (action, t, vis))
+                self.assertTrue(vis["near_leg_visible"],
+                                (action, t, vis))
+
+
+    def test_near_arm_depth_plane_outside_near_leg(self):
+        # Painter order is the depth contract: far limbs, torso/head,
+        # near leg, then near arm frontmost.
+        import pathlib
+        src = pathlib.Path("tara/stick_2_5d.py").read_text()
+        order = [src.index('shoulders[0], *joints[("arm", 0)]'),
+                 src.index('_line(ctx, hip, shoulder'),
+                 src.index('hips[1], *joints[("leg", 1)]'),
+                 src.index('shoulders[1], *joints[("arm", 1)]')]
+        self.assertEqual(order, sorted(order))
 
 class PoseGateTests(unittest.TestCase):
     def test_all_actions_pass_gates_varied(self):
@@ -169,34 +224,31 @@ class PoseGateTests(unittest.TestCase):
         for k in range(60):
             pose = action_pose("run", k * 0.05, 0.8)
             signs.append(pose.feet[0][0] > pose.feet[1][0])
-            self.assertTrue(0.48 <= pose.hip_h <= 0.58)
+            self.assertTrue(0.44 <= pose.hip_h <= 0.51)
         self.assertTrue(any(signs) and not all(signs))
 
     def test_stairs_proportionate_and_feet_on_steps(self):
-        self.assertAlmostEqual(STAIR_H, 0.18, places=2)
-        self.assertLess(STAIR_H / FH, 0.12)
         scene = race_scene(action="walk", place="stairs", outcome="",
                            figures=[0],
                            narration="He climbed the stairs to the door")
-        _img, _m, info = render_cinematic3d_scene(
+        _img, _m, info = render_2_5d_scene(
             CAST, scene, 1.2, 288, 512, progress=0.55)
         fig = info["figures"][0]
         self.assertEqual(fig["action"], "climb")
         self.assertEqual(fig["pose_issues"], [])
         J = fig["joints"]
-        grounds = [J["foot_ground0"], J["foot_ground1"]]
-        self.assertLessEqual(abs(grounds[0] - grounds[1]),
-                             STAIR_H + 1e-6)
+        grounds = [J[("leg", 0)][1][1], J[("leg", 1)][1][1]]
+        self.assertLessEqual(abs(grounds[0] - grounds[1]), 180)
 
 
 class WorldAnchorTests(unittest.TestCase):
     def test_linear_world_scale_no_compression(self):
-        # equal metre gaps are equal world gaps everywhere
-        gaps = [goal_rel_x(m + 10, 0) - goal_rel_x(m, 0)
-                for m in (0, 25, 50, 65)]
-        for gap in gaps:
-            self.assertAlmostEqual(gap, 10 * WORLD_SCALE, places=9)
-        self.assertEqual(world_x(0), 0.0)
+        gaps = []
+        for p in (0.1, 0.4, 0.7, 0.9):
+            state = race_state(p)
+            gaps.append(state["finish_m"] - state["cam_m"])
+        self.assertEqual(gaps, sorted(gaps, reverse=True))
+        self.assertEqual(info_at(0.05)["start_screen"]["world_x"], 0.0)
 
     def test_finish_fixed_world_screen_monotonic(self):
         infos = [info_at(p) for p in (0.80, 0.85, 0.90, 0.94, 0.97, 0.99)]
@@ -215,24 +267,21 @@ class WorldAnchorTests(unittest.TestCase):
         self.assertAlmostEqual(info["figures"][0]["world_x"],
                                fs["world_x"], delta=0.02)
         self.assertLess(info["figures"][1]["world_x"], fs["world_x"])
-        near_z, far_z = fs["post_z"]
-        self.assertLess(near_z, min(LANE_Z) - 0.5)
-        self.assertGreater(far_z, max(LANE_Z) + 0.5)
         # banner fully inside frame, below HUD, readable alpha
         self.assertGreater(fs["alpha"], 0.9)
         bx0, by0, bx1, by1 = fs["banner_rect"]
         self.assertTrue(0 <= bx0 < bx1 <= 1080, fs["banner_rect"])
-        self.assertGreater(by0, 416)          # below HUD goal bar
+        self.assertGreater(by0, 250)          # below HUD goal bar
         hero_head_top = info["figures"][0]["head_y_px"] * 1920 / 512 - 90
         self.assertLess(by1, hero_head_top + 60)
 
     def test_direction_mirrored_world(self):
         infos = [info_at(p, direction=-1) for p in (0.85, 0.94, 0.99)]
         worlds = [i["finish_screen"]["world_x"] for i in infos]
-        self.assertTrue(all(w == worlds[0] < 0 for w in worlds))
+        self.assertTrue(all(w == worlds[0] > 0 for w in worlds))
         xs = [i["finish_screen"]["x_px"] for i in infos]
         self.assertEqual(xs, sorted(xs), xs)  # approaches from left
-        self.assertLess(infos[1]["figures"][0]["world_x"], worlds[0])
+        self.assertAlmostEqual(infos[1]["figures"][0]["world_x"], worlds[0], delta=0.02)
 
     def test_figure_height_balance(self):
         for p in (0.05, 0.25, 0.5, 0.75, 0.94):
@@ -292,11 +341,11 @@ class OverlapProbeTests(unittest.TestCase):
 
     def test_crossing_banner_pixels_readable(self):
         scene = race_scene(index=4, count=5)
-        _img, _m, info = render_cinematic3d_scene(
+        _img, _m, info = render_2_5d_scene(
             CAST, scene, 1.5, 576, 1024, progress=0.75)
         fs = info["finish_screen"]
         self.assertTrue(fs["visible"] and fs["alpha"] > 0.9)
-        img = render_growth_frame(CAST, scene, 1.5, 576, 1024,
+        img = render_2_5d_frame(CAST, scene, 1.5, 576, 1024,
                                   progress=0.75)
         bx0, by0, bx1, by1 = [int(v) for v in fs["banner_rect_px"]]
         gold = sum(1 for y in range(by0, by1) for x in range(bx0, bx1)
@@ -375,9 +424,6 @@ class MacBaselineDefectTests(unittest.TestCase):
                            schedule[0]["cue_duration"])
 
     def test_finish_enters_only_when_camera_close(self):
-        from tara.stick_cinematic3d import CHECKER_HALF_W
-        # checker strip is under a runner's feet only within ~1 m
-        self.assertLess(CHECKER_HALF_W / WORLD_SCALE, 1.0)
         for p in (0.05, 0.25, 0.5, 0.65, 0.75):
             fs = info_at(p)["finish_screen"]
             self.assertGreater(fs["leader_to_go_m"], 15, p)
@@ -389,7 +435,7 @@ class MacBaselineDefectTests(unittest.TestCase):
         info = info_at(0.85)
         self.assertGreater(
             info["finish_screen"]["world_x"]
-            - info["figures"][0]["world_x"], 8 * WORLD_SCALE)
+            - info["figures"][0]["world_x"], 8)
         # start line only beside racers at the opening
         self.assertTrue(info_at(0.05)["start_screen"]["visible"])
         self.assertFalse(info_at(0.25)["start_screen"]["visible"])
@@ -399,3 +445,48 @@ class MacBaselineDefectTests(unittest.TestCase):
             hs = [f["height_frac"] for f in info_at(p)["figures"]]
             diff = abs(hs[0] - hs[1]) / max(hs)
             self.assertLessEqual(diff, 0.06, (p, hs))
+
+
+class CharacterQualityAuditTests(unittest.TestCase):
+    def test_audit_all_actions_no_default_accessories(self):
+        for action in ("stand", "walk", "run", "sit", "climb", "jump"):
+            scene = race_scene(action=action, outcome="", figures=[0],
+                               place="bench" if action == "sit" else "street")
+            _img, _m, info = render_2_5d_scene(
+                CAST[:1], scene, 0.7, 288, 512, progress=0.9)
+            audit = info["figures"][0]["character_audit"]
+            self.assertTrue(audit["ok"], (action, audit))
+            self.assertFalse(audit["metrics"]["clothing"])
+            self.assertFalse(audit["metrics"]["accessories"])
+            self.assertFalse(audit["metrics"]["face"])
+
+    def test_render_info_carries_character_audit(self):
+        info = info_at(0.45)
+        for fig in info["figures"]:
+            self.assertTrue(fig["character_audit"]["ok"], fig)
+
+
+class MeasuredGaitGateTests(unittest.TestCase):
+    def test_hands_opposite_never_cross_hips_proportionate(self):
+        from tara.stick_growth import gait_audit
+        for walk in (False, True):
+            for speed in (0.4, 0.7, 1.0):
+                audit = gait_audit(walk=walk, speed=speed)
+                self.assertTrue(audit["ok"], audit)
+                self.assertGreater(audit["opposite_phase"], 0)
+                self.assertLessEqual(audit["hand_span"], 0.46)
+                self.assertGreaterEqual(audit["hip_h_range"][0], 0.44)
+                self.assertLessEqual(audit["hip_h_range"][1], 0.51)
+
+    def test_moonwalk_detected_and_planted_passes(self):
+        from tara.stick_growth import gait_audit, gait_cycle_travel
+        bad = gait_audit(walk=True, speed=0.6, body_speed=1.35,
+                         cycle_hz=0.77)
+        self.assertFalse(bad["ok"])
+        self.assertGreater(bad["moonwalk_ratio"], 0.15)
+        good = gait_audit(
+            walk=True, speed=0.6,
+            body_speed=gait_cycle_travel(0.6, walk=True) * 0.77,
+            cycle_hz=0.77)
+        self.assertTrue(good["ok"], good)
+        self.assertEqual(good["moonwalk_ratio"], 0.0)

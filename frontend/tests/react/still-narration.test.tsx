@@ -156,12 +156,14 @@ describe('New Video still-narration controls and payloads', () => {
 
 describe('stick depth, captions and voice presets', () => {
   it('normalises render mode and voice preset with no silent default', () => {
-    expect(readStickRenderMode('growth')).toBe('growth')
-    expect(readStickRenderMode('depth')).toBe('depth')
+    expect(readStickRenderMode('growth')).toBe('2_5d')
+    expect(readStickRenderMode('depth')).toBe('2_5d')
+    expect(readStickRenderMode('2d')).toBe('2d')
+    expect(readStickRenderMode('2_5d')).toBe('2_5d')
     expect(readStickCaptionFormat('captions_only')).toBe('captions_only')
     expect(readStickCaptionFormat('music_only')).toBe('music_only')
     expect(readStickCaptionFormat('bogus')).toBe('narration')
-    expect(readStickRenderMode('bogus')).toBe('doodle')
+    expect(readStickRenderMode('bogus')).toBe('2_5d')
     expect(readVoicePreset('deep_narrator')).toBe('deep_narrator')
     expect(readVoicePreset('energetic_hindi')).toBe('energetic_hindi')
     expect(readVoicePreset(undefined)).toBe('deep_narrator')

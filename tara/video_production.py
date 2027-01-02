@@ -1110,7 +1110,7 @@ class VideoProduction:
         from tara.stick_figure import render_mode
         style = render_mode(manifest.get("stick_render_mode"))
         source = None
-        if candidate is not None and style == "growth":
+        if candidate is not None and style == "2_5d":
             _i, cast, stick_scene, _t, _frame = candidate
             try:
                 from tara.stick_growth import render_poster
@@ -1118,7 +1118,7 @@ class VideoProduction:
                               tagline=str(manifest.get("tagline") or ""),
                               width=size[0], height=size[1]
                               ).save(poster_path)
-                source = "growth_poster"
+                source = "2_5d_poster"
             except Exception:
                 source = None       # fall through to the scene frame
         if source is None:
@@ -2464,10 +2464,9 @@ class VideoProduction:
             manifest["stick_render_mode"] = stick_scene.render_style
             manifest["stick_captions"] = bool(manifest.get("stick_captions"))
             mode_label = render_mode_label(stick_scene.render_style)
-            if stick_scene.render_style in ("depth", "depth3d") and palette == "black_white":
-                # Cinematic depth is a colour technique (white bean
-                # head, outfit colour); black & white is the doodle
-                # palette and would flatten it to grey.
+            if stick_scene.render_style == "2_5d" and palette == "black_white":
+                # 2.5D identity is whole-body colour on a dark layered
+                # set; black & white is the 2D doodle palette.
                 palette = "colour"
                 stick_scene.palette = palette
             stick_scene.captions = bool(manifest.get("stick_captions"))
@@ -2497,7 +2496,7 @@ class VideoProduction:
             manifest["stick_caption_format"] = stick_scene.caption_format
             manifest["stick_hud"] = stick_scene.hud
             manifest["stick_music"] = stick_scene.music
-            if stick_scene.render_style == "growth":
+            if stick_scene.render_style == "2_5d":
                 stick_scene.captions = format_has_captions(
                     stick_scene.caption_format)
                 manifest["stick_captions"] = stick_scene.captions
@@ -2526,7 +2525,7 @@ class VideoProduction:
                     stick_scene.narration.rstrip(". ") + ". He wins!").strip()
             scene["outcome"] = outcome_record(
                 stick_scene, i, len(state["scenes"]), progress=1.0)
-            stick_scene.camera = "dolly" if stick_scene.render_style in ("depth", "depth3d") else "pan"
+            stick_scene.camera = "pan"  # 2D/2.5D layered parallax; 3D paused
             # Cross-scene continuity (each scene is planned alone): a
             # required prop / place / story time persists until the
             # story releases or changes it.
@@ -2647,7 +2646,7 @@ class VideoProduction:
                         progress=(_i + done / max(1, total_frames))
                         / max(1, total_scenes))
                 audio_path = narration_slice
-                if stick_scene.render_style == "growth" and stick_scene.music:
+                if stick_scene.render_style == "2_5d" and stick_scene.music:
                     # Activeness-matched score for this scene; falter /
                     # comeback derive from the previous scene's energy.
                     from tara.stick_growth import (mix_score, render_score)
@@ -2701,10 +2700,10 @@ class VideoProduction:
             scene["image_review"] = (
                 f"Passed: {mode_label.lower()} frame (deterministic).")
             scene["text_check"] = {"status": "clear",
-                                   "reason": ("deterministic growth frame; "
+                                   "reason": ("deterministic 2.5D frame; "
                                               "HUD counters/labels and caption "
                                               "pill are intentional"
-                                              if stick_scene.render_style == "growth"
+                                              if stick_scene.render_style == "2_5d"
                                               else "deterministic stick frame; "
                                               "captions are the narration line"
                                               if stick_scene.captions else
@@ -2763,7 +2762,7 @@ class VideoProduction:
             scene["audio_review"] = (
                 {"status": "not_requested",
                  "reason": f"{stick_scene.caption_format} format: no voice"}
-                if stick_scene.render_style == "growth"
+                if stick_scene.render_style == "2_5d"
                 and not format_has_voice(stick_scene.caption_format)
                 else {"status": "deferred_to_export",
                       "reason": "narration measured from TTS; verified once on final export"}

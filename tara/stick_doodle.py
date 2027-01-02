@@ -295,6 +295,26 @@ def _background(draw, scene, t, cam, H, W, Hh, pal, w):
             wy = Hh * (0.93 + 0.03 * (i % 2))
             draw.arc([wx, wy, wx + H * 0.22, wy + H * 0.10], 180, 360,
                      fill=pal["water"], width=w)
+    elif place == "track":
+        # Flat 2D race set: lanes and dashes only; no house/tree
+        # substitution. Finish is drawn by caller from race metres.
+        for lane_y in (ground + H * 0.10, ground + H * 0.34,
+                       ground + H * 0.58):
+            _line(draw, [(0, lane_y), (W, lane_y)], pal["ink"], max(2, w - 2))
+        dash_off = cam % (H * 0.42)
+        for i in range(-1, 7):
+            x = dash_off + i * H * 0.42
+            _line(draw, [(x, ground + H * 0.22), (x + H * 0.20,
+                          ground + H * 0.22)], pal["ink"], max(2, w - 2))
+    elif place == "bench":
+        _tree(draw, W * 0.16 + cam, ground, H, pal, w, sway)
+        _bush(draw, W * 0.84 + cam, ground, H * 0.32, pal, w)
+    elif place == "stairs":
+        for i in range(6):
+            x0 = W * 0.08 + i * W * 0.14
+            top = ground - i * H * 0.11
+            draw.rectangle([x0, top, x0 + W * 0.14, ground + H * 0.55],
+                           fill=pal["wall"], outline=pal["ink"], width=w)
     else:
         _tree(draw, W * 0.15 + cam, ground, H, pal, w, sway)
         door_x = _house(draw, W * 0.58 + cam, ground, H, pal, w, lit)
@@ -588,7 +608,7 @@ def render_doodle_frame(cast, scene, t, width=576, height=1024, labels=False,
     idx = scene.figures or [0]
     H = min(height * 0.355, width * 0.50) * ss
     if len(idx) > 1:
-        H *= 0.88
+        H *= 0.80
     w = max(5, int(H * 0.030))
     direction = -1 if getattr(scene, "direction", 1) < 0 else 1
     # Anchored set: background objects are world-fixed; only
@@ -611,12 +631,24 @@ def render_doodle_frame(cast, scene, t, width=576, height=1024, labels=False,
             -previous_direction if getattr(scene, "backwards", False)
             else previous_direction)
         scale = facing_factor(progress, face_dir, prev)
+        lane_y = 0.0
         if len(idx) == 1:
             x = W * (0.38 if hero_flower else 0.44)
+        elif len(idx) == 2 and getattr(scene, "outcome", "") in (
+                "hero_wins", "hero_loses", "draw", "time_trial"):
+            from tara.stick_growth import (race_layout,
+                                           scene_story_progress)
+            story_p = scene_story_progress(
+                scene, int(getattr(scene, "scene_index", 0) or 0),
+                int(getattr(scene, "scene_count", 1) or 1), progress)
+            positions, _rh, _rg, lanes = race_layout(
+                2, 0.7, scene.action, direction, scene.outcome, story_p)
+            x = positions[n] / 1080.0 * W
+            lane_y = lanes[n] / 1920.0 * Hh
         else:
             x = W * (0.22 + 0.50 * n / max(1, len(idx) - 1))
         j = _figure(draw, fig, scene.action, scene.expression, t + n * 0.7,
-                    x, fig_ground, H * fig.scale, pal, w, label=labels,
+                    x, fig_ground + lane_y, H * fig.scale, pal, w, label=labels,
                     facing=face_dir, facing_scale=scale)
         if scene.prop and n == 0:
             if scene.prop in ("umbrella", "watering_can") or \

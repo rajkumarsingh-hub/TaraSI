@@ -24,7 +24,8 @@ Verdict is ``reject`` when any of these hold:
 * weighted overall < 7.0, or
 * any category < 5.0, or
 * a critical check fails: story outcome wrong, hands/shoulders on the
-  same side, an anchored object moved, or captions misaligned (a
+  same side, weird/segmented character or oversized accessory,
+  wrong overlap depth, an anchored object moved, or captions misaligned (a
   critical failure also caps its category below the 5.0 floor).
 
 History helpers (JSON-lines file) plus baseline comparison and a
@@ -285,6 +286,16 @@ def _anatomy_checks(evidence):
             f"hands_visible={hands!r}" if parsed is not None
             else f"unverified: unrecognised evidence {hands!r}"))
 
+    # Critical hard gate: near arm/leg front layer every frame.
+    checks.append(_bool_check(
+        evidence, "anatomy_profile", "near_limb_visibility",
+        ("near_limb_visibility", "near_arm_visible",
+         "near_hand_visible", "near_limbs_visible"),
+        critical=True,
+        detail_pass="near shoulder/elbow/hand/knee/ankle visible "
+                    "in front of torso every frame",
+        detail_fail="near arm/hand or leg occluded behind torso"))
+    checks[-1]["weight"] = 2.0
     checks.append(_bool_check(
         evidence, "anatomy_profile", "joints_within_limits",
         ("joints_within_limits", "joint_limits_ok", "joints_ok",
@@ -297,6 +308,27 @@ def _anatomy_checks(evidence):
          "accessory_shape_ok", "clothing_ok"),
         detail_pass="limb/accessory proportions look right",
         detail_fail="limb/accessory proportions look wrong"))
+    # Raj C11 rejection: technically shaded but weird characters /
+    # accessories / overlaps must fail, however good other scores are.
+    for name, keys, ok, bad in (
+            ("character_not_weird",
+             ("character_not_weird", "character_ok", "not_weird",
+              "character_audit_ok"),
+             "character reads as a clean stick figure",
+             "character reads weird/segmented/mannequin-like"),
+            ("accessory_proportion_ok",
+             ("accessory_proportion_ok", "accessory_ok",
+              "accessories_proportionate"),
+             "accessory is proportionate and anchored to the body",
+             "accessory is oversized, floating or misplaced"),
+            ("overlap_depth_ok",
+             ("overlap_depth_ok", "depth_order_ok", "occlusion_ok"),
+             "near/far body and prop overlap depth is correct",
+             "body/prop overlap depth is wrong")):
+        checks.append(_bool_check(
+            evidence, "anatomy_profile", name, keys, critical=True,
+            detail_pass=ok, detail_fail=bad))
+        checks[-1]["weight"] = 2.0
     return checks
 
 
@@ -339,6 +371,26 @@ def _gait_checks(evidence):
         checks.append(_check(
             "no_skating", None if parsed is None else not parsed,
             f"skating={skating!r}"))
+    for name, keys, ok, bad in (
+            ("hands_not_crossing",
+             ("hands_not_crossing", "hands_opposite_directions",
+              "hand_crossing_absent"),
+             "hands swing opposite, never crossing the torso",
+             "hands cross directions / cross the torso centreline"),
+            ("no_moonwalk",
+             ("no_moonwalk", "stance_foot_planted",
+              "foot_ground_speed_ok"),
+             "stance foot plants, body travel matches stride",
+             "legs moonwalk: stance foot slides against travel"),
+            ("hips_proportionate",
+             ("hips_proportionate", "pelvis_proportion_ok",
+              "hip_leg_attachment_ok"),
+             "hips proportionate, legs attach below pelvis",
+             "hips oversized or legs attach above pelvis line")):
+        checks.append(_bool_check(
+            evidence, "gait_pose", name, keys, critical=True,
+            detail_pass=ok, detail_fail=bad))
+        checks[-1]["weight"] = 2.0
     checks.append(_bool_check(
         evidence, "gait_pose", "pose_matches_action",
         ("pose_matches_action", "pose_ok", "sitting_pose_ok",

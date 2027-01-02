@@ -385,13 +385,13 @@ class VideoProjectsTests(unittest.TestCase):
             stick_palette="colour", stick_render_mode="depth",
             stick_captions=True), "/exports")
         manifest = project["manifest"]
-        self.assertEqual(manifest["stick_render_mode"], "depth")
+        self.assertEqual(manifest["stick_render_mode"], "2_5d")
         self.assertTrue(manifest["stick_captions"])
         updated = self.projects.update(
             project["id"], self.valid_data(
                 visual_style="stick_figure", stick_render_mode="doodle",
                 stick_captions=False), "/exports")
-        self.assertEqual(updated["manifest"]["stick_render_mode"], "doodle")
+        self.assertEqual(updated["manifest"]["stick_render_mode"], "2d")
         self.assertFalse(updated["manifest"]["stick_captions"])
 
     def test_record_video_segment_update_creates_new_version_and_keeps_original(self):

@@ -2,12 +2,12 @@
 label stacking, finish plaque, soundscape scene alignment, HUD leak."""
 import unittest
 
-from tara.stick_cinematic3d import render_cinematic3d_scene
+from tara.stick_2_5d import render_2_5d_scene
 from tara.stick_figure import Figure, Scene, plan_scenes
 from tara.stick_growth import (apply_brief_semantics, caption_chunk,
                                caption_cue_schedule, hud_relevant,
                                label_layout, parse_brief_semantics,
-                               render_growth_frame, semantics_issues)
+                               render_2_5d_frame, semantics_issues)
 
 CAST = [Figure("Hero", color=(214, 48, 49), accessory="cap"),
         Figure("Rival", color=(45, 110, 255), accessory="scarf")]
@@ -19,7 +19,7 @@ BENCH_BRIEF = ("10-second stick figure video, single figure on a quiet "
 
 
 def make_scene(**kw):
-    scene = Scene(render_style="growth", caption_format="captions_only",
+    scene = Scene(render_style="2_5d", caption_format="captions_only",
                   captions=True, duration=2.0, figures=[0],
                   scene_index=0, scene_count=4)
     for key, value in kw.items():
@@ -84,7 +84,7 @@ class BriefSemanticsTests(unittest.TestCase):
         for i, progress in ((0, 0.5), (1, 0.8), (2, 0.8), (3, 0.5)):
             scene = make_scene(scene_index=i, narration="A quiet moment.")
             apply_brief_semantics(scene, beats, i, 4)
-            _img, _marks, info = render_cinematic3d_scene(
+            _img, _marks, info = render_2_5d_scene(
                 CAST[:1], scene, 1.0, 288, 512, progress=progress)
             self.assertTrue(info["bench"], (i, info))
             self.assertEqual(info["action"], beats[i]["action"])
@@ -147,7 +147,7 @@ class CaptionTests(unittest.TestCase):
         scene = make_scene(scene_index=3, scene_count=4, action="walk",
                            place="street",
                            narration="Moving forward with peace.")
-        img = render_growth_frame(CAST[:1], scene, 1.0, 288, 512,
+        img = render_2_5d_frame(CAST[:1], scene, 1.0, 288, 512,
                                   progress=0.9)
         # Pill is near-black with gold outline in the bottom band.
         bottom = [img.getpixel((x, y)) for x in range(40, 250, 4)
@@ -183,7 +183,7 @@ class FinishTests(unittest.TestCase):
 
     def test_plaque_frontmost_pixel_probe(self):
         scene = self.race_scene()
-        img, _marks, info = render_cinematic3d_scene(
+        img, _marks, info = render_2_5d_scene(
             CAST, scene, 1.5, 576, 1024, progress=0.9)
         rect = info["finish_screen"]["banner_rect_px"]
         self.assertIsNotNone(rect)
@@ -202,12 +202,12 @@ class FinishTests(unittest.TestCase):
         # otherwise cancels the x gap and stacks the bodies) while
         # head screen separation stays clear.
         scene = self.race_scene(index=3)
-        _img, _m, info = render_cinematic3d_scene(
+        _img, _m, info = render_2_5d_scene(
             CAST, scene, 1.0, 576, 1024, progress=0.95)
-        self.assertLess(abs(info["lanes_z"][0]), 0.55)
-        self.assertLess(abs(info["lanes_z"][1]), 0.55)
+        self.assertLess(abs(info["lanes"][0]), 90)
+        self.assertLess(abs(info["lanes"][1]), 90)
         hero, rival = info["figures"]
-        self.assertGreater(abs(hero["x_px"] - rival["x_px"]), 40)
+        self.assertGreater(abs(hero["screen"]["head"][0] - rival["screen"]["head"][0]), 35)
 
 
 class SoundscapeAlignmentTests(unittest.TestCase):

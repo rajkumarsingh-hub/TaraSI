@@ -104,7 +104,7 @@ def text_check_policy(manifest: dict | None) -> dict | None:
                  if isinstance(c, dict) and c.get("name")]
     from tara.stick_figure import render_mode
     from tara.stick_growth import caption_format, format_has_captions
-    growth = render_mode((manifest or {}).get("stick_render_mode")) == "growth"
+    growth = render_mode((manifest or {}).get("stick_render_mode")) == "2_5d"
     fmt = caption_format((manifest or {}).get("stick_caption_format"),
                          captions=bool((manifest or {}).get("stick_captions")))
     return {"deterministic_stick": True,
@@ -172,7 +172,7 @@ def _adjudicate(result: dict, policy: dict | None) -> dict:
         if ocr_words and all(w.isdigit() or w in hud_words
                              for w in ocr_words):
             return {**result, "status": "clear",
-                    "reason": "intentional_growth_hud",
+                    "reason": "intentional_2_5d_hud",
                     "detector_reason": reason, "policy": policy}
         box = result.get("box") if isinstance(result.get("box"), dict) else {}
         try:
@@ -182,7 +182,7 @@ def _adjudicate(result: dict, policy: dict | None) -> dict:
         # Vision boxes: bottom-left origin; HUD top band is y >= 0.82.
         if centre is not None and centre >= 0.82:
             return {**result, "status": "clear",
-                    "reason": "intentional_growth_hud",
+                    "reason": "intentional_2_5d_hud",
                     "detector_reason": reason, "policy": policy}
     return result
 
